@@ -139,7 +139,7 @@ Renderer code that needs a GPU is verified by running it and by validation layer
 1. Read the step in `TODO.md` and the relevant part of `doc/ARCHITECTURE.md`.
 2. Look up any API you are unsure of: dependency bindings' doc comments first, then the library's headers and docs, `doc/` for Zig itself. Never guess.
 3. Implement the step, and only that step.
-4. Run `zig fmt` and `zig build test`, build both examples from their own folders, and build Agon on this checkout (`zig build test --fork=../ousia` there). Fix everything.
+4. Run `zig fmt` and `zig build test`, build every example from its own folder, and build Agon on this checkout (`zig build test --fork=../ousia` there). Fix everything.
 5. Tick the step in `TODO.md` if it is fully done (see rule 2), then commit the finished work (see rule 1).
 6. Write a short final report:
    - what you changed (files)
