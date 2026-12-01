@@ -175,6 +175,10 @@ fn onDebugMessage(
     _: ?*anyopaque,
 ) callconv(vk.vulkan_call_conv) vk.Bool32 {
     const message: []const u8 = if (data) |d| if (d.p_message) |m| std.mem.span(m) else "(no message)" else "(no data)";
+    if (data) |d| {
+        // Not an error: a game's own quad shader reads what it needs of the vertex stage all quads share.
+        if (d.p_message_id_name) |id| if (std.mem.eql(u8, std.mem.span(id), "WARNING-Shader-OutputNotConsumed")) return .false;
+    }
     if (severity.error_ext) log.err(.render, "vulkan: {s}", .{message}) else log.warn(.render, "vulkan: {s}", .{message});
     return .false;
 }

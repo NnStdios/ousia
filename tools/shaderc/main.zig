@@ -32,7 +32,10 @@ pub fn main(init: std.process.Init) !u8 {
 
     const global = try slang.GlobalSession.create();
     defer global.deinit();
-    const targets = [_]slang.TargetDesc{slang.target(.spirv)};
+    var target = slang.target(.spirv);
+    target.compiler_option_entries = &keep_entry_point_names;
+    target.compiler_option_entry_count = 1;
+    const targets = [_]slang.TargetDesc{target};
     const session = try global.createSession(.{
         .targets = &targets,
         .search_paths = &.{ search_dir.ptr, import_dir.ptr },
@@ -52,6 +55,25 @@ pub fn main(init: std.process.Init) !u8 {
     try cwd.writeFile(io, .{ .sub_path = dep_file, .data = try depFile(arena, output, spirv.sources) });
     return 0;
 }
+
+/// `slang::CompilerOptionEntry`, which the bindings leave opaque.
+const CompilerOption = extern struct {
+    name: c_int,
+    value: Value,
+
+    const Value = extern struct {
+        kind: c_int,
+        int_0: i32 = 0,
+        int_1: i32 = 0,
+        string_0: ?[*:0]const u8 = null,
+        string_1: ?[*:0]const u8 = null,
+    };
+};
+
+/// Without this, Slang renames the entry point of a shader with only one to
+/// `main`. The numbers are `CompilerOptionName::VulkanUseEntryPointName` and
+/// `CompilerOptionValueKind::Int` in `slang.h`.
+const keep_entry_point_names: CompilerOption = .{ .name = 52, .value = .{ .kind = 0, .int_0 = 1 } };
 
 const Compiled = struct {
     code: slang.Blob,
