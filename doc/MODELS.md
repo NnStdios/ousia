@@ -16,11 +16,11 @@ Maps are exempt: only their alpha-masked surfaces draw both sides (`doc/MAPS.md`
 
 ## Materials
 
-The engine's material is **OpenPBR** (v1.1). A material gets there in one of three ways; anything none of them can say, procedural node setups included, must be baked to an image first (**Render Properties > Bake**, with Cycles). Images are PNG or JPEG. Maps use the same materials (`doc/MAPS.md`).
+The engine's material is **OpenPBR** (v1.1). A material gets there in one of three ways. With the add-on, what an image and a few nodes cannot say, procedural node setups included, is baked as it is exported; the other two need it baked to an image first (**Render Properties > Bake**, with Cycles). Images are PNG or JPEG. Maps use the same materials (`doc/MAPS.md`).
 
 | Way | What it carries |
 |---|---|
-| An **OpenPBR BSDF**, with the Ousia add-on | All of OpenPBR, in the GLB |
+| An **OpenPBR BSDF**, with the Ousia add-on | All of OpenPBR, in the GLB, baked where needed |
 | A **Principled BSDF**, exported as usual | What glTF can say, converted to the nearest OpenPBR values |
 | A `.mtlx` file beside the GLB | All of OpenPBR |
 
@@ -30,7 +30,9 @@ The packed model holds every input. Drawn so far are the base, specular, and met
 
 ### From an OpenPBR BSDF
 
-Needs Blender 5.4 and the add-on in `tools/blender/ousia`. Build it once with `blender --command extension build --source-dir tools/blender/ousia`, then pick the `.zip` in **Edit > Preferences > Get Extensions > Install from Disk**. From then on an ordinary glTF export holds each material whole, its images included. There is nothing to set; disabling the add-on turns it off.
+Needs Blender 5.4 and the add-on in `tools/blender/ousia`. Build it once with `blender --command extension build --source-dir tools/blender/ousia`, then pick the `.zip` in **Edit > Preferences > Get Extensions > Install from Disk**. From then on an ordinary glTF export holds each material whole, its images included. Disabling the add-on turns it off.
+
+These are exported as they are:
 
 | Input | How to set it up |
 |---|---|
@@ -43,7 +45,25 @@ Needs Blender 5.4 and the add-on in `tools/blender/ousia`. Build it once with `b
 | Placement | **Mapping** (Point, Texture, or Vector, turned about Z) and **Vector Math** with constants, on the first UV map; the same for all of a material's images. |
 | Edges | Image Texture's Repeat, Extend, or Mirror. |
 
-Groups, reroutes, and muted nodes are fine. Anything else stops the export and lists what to change, so a material that exports is the one seen in Cycles. Inputs of a part whose weight is 0 are skipped. Color Attribute nodes are refused too; use a Principled BSDF for vertex colours. Volume and displacement are left out with a warning.
+Groups, reroutes, and muted nodes are fine. Inputs of a part whose weight is 0 are skipped. Volume and displacement are left out with a warning. Any other input is baked (below), or stops the export with a list of what to change, so a material that exports is the one seen in Cycles.
+
+#### Baking
+
+Cycles bakes the inputs that are anything else, as part of the export, on the GPU if one is set up in the preferences. Nothing in the `.blend` changes. Bakes are kept in the add-on's user folder until what they are made from changes, or no export uses them for 90 days, so only the first export is slow. **Material Properties > Ousia** sets each material's:
+
+| Bake | What it does |
+|---|---|
+| Auto (default) | Unique on models. A map stops and asks for one of the others. An export is a map if it goes to a folder named `maps`, or an object has a `class`. |
+| Tile | One square that repeats, shared by every object. For what is made from UVs. |
+| Unique | Images for each object, on new UVs. For what differs over or between objects: Generated, Object, and Geometry coordinates, vertex colours, Ambient Occlusion (with Only Local), Bevel. |
+| Off | Never bakes; stops the export instead. |
+
+**Resolution** is of each image. Normals, bumps included, bake to a normal map; values over 1 to an image times a number; an input that comes out flat to a number; a Greater Than into opacity stays a mask.
+
+- **Tile** bakes the square of UVs 0 to 1, at 1 m a side (which is what Bump goes by), and only the inputs that need it, plus images placed by a Mapping. It warns when the square does not repeat: make what it is made from repeat every 1 in UV, or tick **Blend Seams**, which fades each edge into the other side and softens the pattern there.
+- **Unique** gives the material's faces new UVs in the exported copy's first UV map, taken from a UV map named `Bake` if there is one (within 0..1, not overlapping), and bakes every image of the material to them at Resolution. Copies of one mesh share theirs, unless the material tells them apart. Tangents are refused, as they follow UVs: use Tile. So are curves, text, linked objects, and geometry node instances: convert, make local, or realize them. Shape keys bake as their basis, and armatures in rest pose. With **Apply Modifiers** the modified mesh is baked; without it, the mesh without modifiers.
+
+What depends on the view or on time cannot be baked, nor can tangents, Geometry Thin Walled, or an OpenPBR BSDF mixed with other shaders.
 
 `tools/blender/test_ousia.py` tests the add-on and makes the GLB `assetc`'s tests read; run it after changing the add-on.
 
@@ -71,7 +91,7 @@ Lost on the way, as Blender's glTF exporter or glTF itself leaves it out: diffus
 Version 1.38 and later, with an `open_pbr_surface` whose inputs are:
 
 - **Values**, also through `constant`, and nodegraph inputs.
-- **Images:** `image` and `tiledimage`, with `srgb_texture` or linear Rec. 709 colour, wrapping `periodic`, `clamp`, or `mirror`. `convert`, `extract`, `separate2` to `4`, and `swizzle` pick channels; `dot` is passed through.
+- **Images:** `image` and `tiledimage`, with `srgb_texture` or linear Rec. 709 colour, wrapping `periodic`, `clamp`, or `mirror`. `convert`, `extract`, `separate2` to `4`, and `swizzle` pick channels; `dot` is passed through. `multiply` by a constant, for numbers and colours.
 - **Normal maps:** `normalmap` in tangent space. Tangents: `tangent`, turned about the normal by `rotate3d`.
 - **Masks:** `geometry_opacity` from `ifgreater` or `ifgreatereq`, giving 1 above the cutoff and 0 below.
 - **Placement**, one for the whole material: `texcoord` through `multiply`, `divide`, `add`, and `subtract` with constants, `rotate2d`, `rotate3d` about Z, and `place2d`. `rotate2d` and `rotate3d` turn clockwise, as MaterialX's own shaders do.
