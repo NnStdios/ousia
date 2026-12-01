@@ -1,0 +1,537 @@
+//! Turns a frame's passes into Vulkan commands: plans them, puts their data
+//! in the frame's memory, and records them with the waits and layout changes
+//! between them.
+
+const std = @import("std");
+const core = @import("core");
+const vk = @import("vulkan");
+const barrier = @import("barrier.zig");
+const depth_buffer = @import("depth.zig");
+const Context = @import("Context.zig");
+const FrameArena = @import("FrameArena.zig");
+const FullscreenPass = @import("FullscreenPass.zig");
+const GpuAllocator = @import("GpuAllocator.zig");
+const GpuTimers = @import("GpuTimers.zig");
+const Meshes = @import("Meshes.zig");
+const PipelineVariants = @import("PipelineVariants.zig");
+const QuadPass = @import("QuadPass.zig");
+const ScenePasses = @import("ScenePasses.zig");
+const Shaders = @import("Shaders.zig");
+const Targets = @import("Targets.zig");
+const Textures = @import("Textures.zig");
+const Batcher2d = @import("../Batcher2d.zig");
+const DrawList = @import("../DrawList.zig");
+const Frame = @import("../Frame.zig");
+const Shader = @import("../Shader.zig");
+const Texture = @import("../Texture.zig");
+const frame_plan = @import("../frame_plan.zig");
+const scaling = @import("../scaling.zig");
+
+const log = core.log;
+const State = Targets.State;
+const Target = Frame.Target;
+
+/// Owns everything a frame is drawn with but textures and meshes; free with
+/// `deinit` once the GPU is idle. Main thread only.
+pub const FrameRecorder = @This();
+
+/// Failures that end rendering; the reason is logged before returning.
+pub const Error = FrameArena.Error || Targets.Error || PipelineVariants.Error;
+
+/// What the recorder uses and the backend owns; all must outlive it.
+pub const Gpu = struct {
+    gpa: std.mem.Allocator,
+    context: *const Context,
+    allocator: *GpuAllocator,
+    textures: *Textures,
+    meshes: *Meshes,
+    pipeline_cache: vk.PipelineCache,
+
+    fn builder(gpu: Gpu) PipelineVariants.Builder {
+        return .{ .gpa = gpu.gpa, .device = &gpu.context.device, .cache = gpu.pipeline_cache, .set_layout = gpu.textures.set_layout };
+    }
+};
+
+/// The window's image a frame ends up in.
+pub const Window = struct {
+    image: vk.Image,
+    view: vk.ImageView,
+    extent: vk.Extent2D,
+    /// Scales a `frame_plan.View.scaled` frame.
+    filter: vk.Filter,
+    /// Whether it can be copied to.
+    accepts_blit: bool,
+};
+
+/// The stages that first touch the window's image: colour output when
+/// drawing straight into it, transfers when an image is copied into it.
+pub const acquire_stages: vk.PipelineStageFlags2 = .{ .color_attachment_output = true, .all_transfer = true };
+
+/// The colour around the placed content.
+const bar_color: DrawList.Color = .{ 0, 0, 0, 1 };
+
+/// A pass's data, written by `prepare`.
+const Prepared = union(enum) {
+    nothing,
+    /// Index in `scenes.scenes`.
+    scene: u32,
+    quads: Batcher2d.Range,
+};
+
+/// An image passes draw into.
+const Surface = struct {
+    image: vk.Image,
+    view: vk.ImageView,
+    extent: vk.Extent2D,
+    format: vk.Format,
+    state: *State,
+    layout: frame_plan.Layout,
+};
+
+gpu: Gpu,
+plan: frame_plan.Plan,
+targets: Targets,
+arena: FrameArena,
+batcher: Batcher2d,
+quad_pass: QuadPass = .{},
+scenes: ScenePasses,
+shaders: Shaders,
+prepared: std.ArrayList(Prepared) = .empty,
+instances: FrameArena.Piece = undefined,
+params: vk.DeviceAddress = 0,
+/// Per target, the near plane of the camera whose depth it holds, m.
+nears: [Frame.targets_max]f32 = @splat(1),
+screen_format: vk.Format = .undefined,
+/// The window image's state while a frame is recorded.
+window_state: State = .{},
+barriers: BarrierBatch = .{},
+/// Each set once its problem was logged.
+warned_stale_texture: bool = false,
+warned_no_blit: bool = false,
+
+/// A recorder with nothing built yet.
+pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
+    var scenes: ScenePasses = try .init(gpu.gpa);
+    errdefer scenes.deinit(gpu.builder());
+    return .{
+        .gpu = gpu,
+        .plan = .init(gpu.gpa),
+        .targets = .init(gpu.gpa),
+        .arena = .init(gpu.gpa, gpu.context, gpu.allocator),
+        .batcher = .init(gpu.gpa),
+        .scenes = scenes,
+        .shaders = try .init(gpu.gpa),
+    };
+}
+
+/// Frees everything. The GPU must be idle.
+pub fn deinit(recorder: *FrameRecorder) void {
+    const gpu = recorder.gpu;
+    const builder = gpu.builder();
+    recorder.prepared.deinit(gpu.gpa);
+    recorder.shaders.deinit(builder);
+    recorder.scenes.deinit(builder);
+    recorder.quad_pass.deinit(builder);
+    recorder.batcher.deinit();
+    recorder.arena.deinit();
+    recorder.targets.deinit(gpu.context, gpu.allocator);
+    recorder.plan.deinit();
+}
+
+/// Creates a shader; see `Renderer.createShader`.
+pub fn createShader(recorder: *FrameRecorder, desc: Shader.Desc) Shaders.Error!Shader {
+    const screen_format = if (recorder.screen_format == .undefined) null else recorder.screen_format;
+    return recorder.shaders.create(recorder.gpu.builder(), desc, screen_format);
+}
+
+/// Frees what no frame in flight uses any more and takes over frame slot
+/// `slot`, whose fence was waited for, `submitted` frames in.
+pub fn begin(recorder: *FrameRecorder, slot: usize, submitted: u64, screen_format: vk.Format) Error!void {
+    recorder.screen_format = screen_format;
+    recorder.shaders.collect(recorder.gpu.builder(), submitted);
+    try recorder.arena.reset(slot);
+}
+
+/// Batches the frame's 2D and copies it and the passes' parameters to the GPU's memory.
+pub fn prepareQuads(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.View, probe: core.FrameProfile.Probe) Error!void {
+    const batch = probe.start();
+    const gpa = recorder.gpu.gpa;
+    try recorder.plan.build(frame, view);
+    try recorder.prepared.resize(gpa, frame.passes.items.len);
+    @memset(recorder.prepared.items, .nothing);
+    recorder.batcher.reset();
+    for (frame.passes.items, recorder.prepared.items, 0..) |*pass, *prepared, i| {
+        if (pass.work != .quads or !recorder.plan.isLive(i)) continue;
+        prepared.* = .{ .quads = try recorder.batcher.append(pass.work.quads, recorder) };
+    }
+    probe.stop(.draw_batch, batch);
+    const upload = probe.start();
+    recorder.instances = try recorder.arena.write(std.mem.sliceAsBytes(recorder.batcher.instances.items));
+    recorder.params = (try recorder.arena.write(frame.params.items)).address;
+    probe.stop(.draw_upload, upload);
+}
+
+/// Copies the frame's 3D scenes to the GPU's memory and readies its images.
+pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.View, submitted: u64) Error!void {
+    const gpu = recorder.gpu;
+    recorder.scenes.reset();
+    for (frame.passes.items, recorder.prepared.items, 0..) |*pass, *prepared, i| {
+        if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
+        const work = pass.work.scene;
+        const camera = work.camera orelse work.list.camera orelse continue;
+        const content = view.layout(frame.targetInfo(pass.output).desc.size).content;
+        prepared.* = .{ .scene = try recorder.scenes.prepare(&recorder.arena, gpu.textures, work.list, camera, content) };
+    }
+    try recorder.targets.ready(gpu.context, gpu.allocator, gpu.textures, recorder.plan.images.items, recorder.screen_format, submitted);
+}
+
+/// Records the prepared frame, leaving `window` ready to present.
+pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame: *const Frame, view: frame_plan.View, window: Window, timers: *GpuTimers) Error!void {
+    const vkd = recorder.gpu.context.device.api();
+    recorder.window_state = .{ .stage = acquire_stages };
+    const r: Recording = .{ .vkd = vkd, .command_buffer = command_buffer, .frame = frame, .view = view, .window = window, .timers = timers };
+    var screen_drawn = false;
+    for (recorder.plan.groups.items) |group| {
+        if (group.color == Target.screen) screen_drawn = true;
+        if (group.copy) recorder.recordCopy(r, group) else try recorder.recordGroup(r, group);
+    }
+    if (recorder.plan.own_screen and screen_drawn and window.accepts_blit) {
+        recorder.recordBlit(r);
+    } else if (recorder.plan.own_screen or !screen_drawn) {
+        if (recorder.plan.own_screen and screen_drawn and !recorder.warned_no_blit) {
+            log.warn(.render, "this device cannot copy to the window, so a frame whose passes read the screen is not shown (logged once)", .{});
+            recorder.warned_no_blit = true;
+        }
+        recorder.clearWindow(r);
+    }
+    recorder.useWindow(r, .{ .layout = .present_src_khr }, false);
+}
+
+/// What one call of `record` works with.
+const Recording = struct {
+    vkd: vk.DeviceProxy,
+    command_buffer: vk.CommandBuffer,
+    frame: *const Frame,
+    view: frame_plan.View,
+    window: Window,
+    timers: *GpuTimers,
+};
+
+fn surface(recorder: *FrameRecorder, r: Recording, target: Target) Surface {
+    const layout = r.view.layout(r.frame.targetInfo(target).desc.size);
+    const planned = recorder.plan.imageOf(target) orelse return .{
+        .image = r.window.image,
+        .view = r.window.view,
+        .extent = r.window.extent,
+        .format = recorder.screen_format,
+        .state = &recorder.window_state,
+        .layout = .{ .content = r.view.content, .placement = r.view.placement },
+    };
+    const image = recorder.targets.get(planned);
+    return .{ .image = image.handle, .view = image.view, .extent = image.extent(), .format = image.format, .state = &image.state, .layout = layout };
+}
+
+fn recordGroup(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) Error!void {
+    const color = recorder.surface(r, group.color);
+    recorder.barriers.use(color.image, color.state, .{ .color = true }, .color, group.color_load != .load);
+    const depth = if (group.depth) |target| recorder.surface(r, target) else null;
+    if (depth) |surface_| recorder.barriers.use(surface_.image, surface_.state, .{ .depth = true }, .depth, group.depth_load != .load);
+    for (r.frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
+        if (!recorder.plan.isLive(i)) continue;
+        for (pass.readTargets()) |read| recorder.useTarget(read, .sampled, false);
+    }
+    recorder.barriers.flush(r.vkd, r.command_buffer);
+
+    const bars = group.color == Target.screen and recorder.plan.imageOf(.screen) == null and r.view.placement.hasBars(r.view.window);
+    const clear_color = if (group.color == Target.screen) r.frame.clear_color else r.frame.targetInfo(group.color).desc.clear;
+    beginRendering(r, color, if (bars) bar_color else clear_color, depth, group);
+    if (bars and group.color_load == .clear) {
+        r.vkd.cmdClearAttachments(r.command_buffer, &.{.{
+            .aspect_mask = .{ .color = true },
+            .color_attachment = 0,
+            .clear_value = .{ .color = .{ .float_32 = clear_color } },
+        }}, &.{.{ .rect = rect2d(r.view.placement.dst), .base_array_layer = 0, .layer_count = 1 }});
+    }
+    const key: PipelineVariants.Key = .{
+        .color_format = color.format,
+        .depth_format = if (depth) |surface_| surface_.format else .undefined,
+    };
+    for (r.frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
+        if (recorder.plan.isLive(i)) try recorder.recordPass(r, pass, recorder.prepared.items[i], key, color.layout);
+    }
+    r.vkd.cmdEndRendering(r.command_buffer);
+}
+
+fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, prepared: Prepared, key: PipelineVariants.Key, layout: frame_plan.Layout) Error!void {
+    const gpu = recorder.gpu;
+    switch (pass.work) {
+        .scene => |work| {
+            if (prepared != .scene) return;
+            recorder.nears[pass.depth.?.index] = recorder.scenes.scenes.items[prepared.scene].camera.near;
+            try recorder.scenes.record(gpu.builder(), key, prepared.scene, .{
+                .vkd = r.vkd,
+                .command_buffer = r.command_buffer,
+                .meshes = gpu.meshes,
+                .textures = gpu.textures,
+                .timers = r.timers,
+                .layout = layout,
+                .parts = work.parts,
+                .label = pass.label,
+            });
+        },
+        .quads => {
+            const quad_key = QuadPass.pipelineKey(key.color_format, key.depth_format);
+            const batches = recorder.batcher.batches.items[prepared.quads.first..][0..prepared.quads.count];
+            try recorder.quad_pass.record(gpu.builder(), &recorder.shaders, quad_key, r.vkd, r.command_buffer, gpu.textures, batches, recorder.instances, layout.placement);
+            r.timers.mark(r.vkd, r.command_buffer, pass.label, "");
+        },
+        .fullscreen => |work| {
+            const full_key = FullscreenPass.pipelineKey(key.color_format, work.blend);
+            const pipeline = try recorder.shaders.pipeline(gpu.builder(), work.shader, .fullscreen, full_key) orelse return;
+            const area = areaPixels(layout.placement.dst, work.area);
+            var constants: FullscreenPass.Constants = .{
+                .params = if (work.params_len == 0) 0 else recorder.params + work.params_start,
+                .pixel = .{ 1 / @as(f32, @floatFromInt(area.extent.width)), 1 / @as(f32, @floatFromInt(area.extent.height)) },
+            };
+            for (pass.readTargets(), 0..) |read, i| {
+                constants.reads[i] = Textures.targetDescriptor(recorder.targets.get(recorder.plan.imageOf(read).?).slot);
+                constants.nears[i] = recorder.nears[read.index];
+            }
+            FullscreenPass.record(pipeline, r.vkd, r.command_buffer, gpu.textures.set, constants, area);
+            r.timers.mark(r.vkd, r.command_buffer, pass.label, "");
+        },
+        .copy => unreachable, // a copy is a group of its own
+    }
+}
+
+fn recordCopy(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) void {
+    const pass = &r.frame.passes.items[group.first];
+    const source = pass.reads[0];
+    recorder.useTarget(source, .copy_from, false);
+    recorder.useTarget(pass.output, .copy_to, true);
+    recorder.barriers.flush(r.vkd, r.command_buffer);
+    recorder.nears[pass.output.index] = recorder.nears[source.index];
+    const from = recorder.targets.get(recorder.plan.imageOf(source).?);
+    const to = recorder.targets.get(recorder.plan.imageOf(pass.output).?);
+    const layers: vk.ImageSubresourceLayers = .{ .aspect_mask = from.aspect(), .mip_level = 0, .base_array_layer = 0, .layer_count = 1 };
+    const regions = [_]vk.ImageCopy2{.{
+        .src_subresource = layers,
+        .src_offset = .{ .x = 0, .y = 0, .z = 0 },
+        .dst_subresource = layers,
+        .dst_offset = .{ .x = 0, .y = 0, .z = 0 },
+        .extent = .{ .width = from.desc.size.width, .height = from.desc.size.height, .depth = 1 },
+    }};
+    r.vkd.cmdCopyImage2(r.command_buffer, &.{
+        .src_image = from.handle,
+        .src_image_layout = .transfer_src_optimal,
+        .dst_image = to.handle,
+        .dst_image_layout = .transfer_dst_optimal,
+        .region_count = regions.len,
+        .p_regions = &regions,
+    });
+    r.timers.mark(r.vkd, r.command_buffer, pass.label, "");
+}
+
+/// Copies the screen's own image to its place in the window, over black bars.
+fn recordBlit(recorder: *FrameRecorder, r: Recording) void {
+    const vkd = r.vkd;
+    const screen = recorder.targets.get(recorder.plan.imageOf(.screen).?);
+    recorder.useTarget(.screen, .copy_from, false);
+    recorder.useWindow(r, .copy_to, true);
+    if (r.view.placement.hasBars(r.view.window)) {
+        vkd.cmdClearColorImage(r.command_buffer, r.window.image, .transfer_dst_optimal, &.{ .float_32 = bar_color }, &.{.{
+            .aspect_mask = .{ .color = true },
+            .base_mip_level = 0,
+            .level_count = 1,
+            .base_array_layer = 0,
+            .layer_count = 1,
+        }});
+        recorder.useWindow(r, .copy_to, false);
+    }
+    const layers: vk.ImageSubresourceLayers = .{ .aspect_mask = .{ .color = true }, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 };
+    const regions = [_]vk.ImageBlit2{.{
+        .src_subresource = layers,
+        .src_offsets = corners(if (r.view.scaled) r.view.placement.src else .full(screen.desc.size)),
+        .dst_subresource = layers,
+        .dst_offsets = corners(r.view.placement.dst),
+    }};
+    vkd.cmdBlitImage2(r.command_buffer, &.{
+        .src_image = screen.handle,
+        .src_image_layout = .transfer_src_optimal,
+        .dst_image = r.window.image,
+        .dst_image_layout = .transfer_dst_optimal,
+        .region_count = regions.len,
+        .p_regions = &regions,
+        .filter = if (r.view.scaled) r.window.filter else .nearest,
+    });
+    r.timers.mark(vkd, r.command_buffer, "scaling", "");
+}
+
+fn clearWindow(recorder: *FrameRecorder, r: Recording) void {
+    recorder.useWindow(r, .color, true);
+    const color: Surface = .{
+        .image = r.window.image,
+        .view = r.window.view,
+        .extent = r.window.extent,
+        .format = recorder.screen_format,
+        .state = &recorder.window_state,
+        .layout = .{ .content = r.view.content, .placement = r.view.placement },
+    };
+    beginRendering(r, color, r.frame.clear_color, null, .{
+        .first = 0,
+        .count = 0,
+        .color = .screen,
+        .depth = null,
+        .color_load = .clear,
+        .depth_load = .dont_care,
+        .color_store = true,
+        .depth_store = false,
+        .copy = false,
+    });
+    r.vkd.cmdEndRendering(r.command_buffer);
+}
+
+fn useTarget(recorder: *FrameRecorder, target: Target, to: State, discard: bool) void {
+    const image = recorder.targets.get(recorder.plan.imageOf(target).?);
+    recorder.barriers.use(image.handle, &image.state, image.aspect(), to, discard);
+}
+
+fn useWindow(recorder: *FrameRecorder, r: Recording, to: State, discard: bool) void {
+    recorder.barriers.use(r.window.image, &recorder.window_state, .{ .color = true }, to, discard);
+    recorder.barriers.flush(r.vkd, r.command_buffer);
+}
+
+/// Image barriers recorded together.
+const BarrierBatch = struct {
+    barriers: [max]vk.ImageMemoryBarrier2 = undefined,
+    count: u32 = 0,
+
+    /// Two attachments and every read of every pass in a frame fit.
+    const max = 2 + Frame.targets_max;
+
+    /// Makes `image`, in `state`, ready for `to`; `discard` drops its contents.
+    fn use(batch: *BarrierBatch, image: vk.Image, state: *State, aspect: vk.ImageAspectFlags, to: State, discard: bool) void {
+        const between = Targets.barrierBetween(state.*, to, discard) orelse {
+            state.* = Targets.joined(state.*, to);
+            return;
+        };
+        batch.barriers[batch.count] = barrier.image(image, .{
+            .src_stage_mask = between.src.stage,
+            .src_access_mask = between.src.access,
+            .dst_stage_mask = between.dst.stage,
+            .dst_access_mask = between.dst.access,
+            .old_layout = between.src.layout,
+            .new_layout = between.dst.layout,
+            .aspect = aspect,
+        });
+        batch.count += 1;
+        state.* = to;
+    }
+
+    fn flush(batch: *BarrierBatch, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer) void {
+        if (batch.count == 0) return;
+        vkd.cmdPipelineBarrier2(command_buffer, &.{
+            .image_memory_barrier_count = batch.count,
+            .p_image_memory_barriers = &batch.barriers,
+        });
+        batch.count = 0;
+    }
+};
+
+fn beginRendering(r: Recording, color: Surface, clear_color: DrawList.Color, depth: ?Surface, group: frame_plan.Group) void {
+    const depth_attachment: vk.RenderingAttachmentInfo = if (depth) |surface_| .{
+        .image_view = surface_.view,
+        .image_layout = .depth_attachment_optimal,
+        .resolve_mode = .{},
+        .resolve_image_layout = .undefined,
+        .load_op = loadOp(group.depth_load),
+        .store_op = if (group.depth_store) .store else .dont_care,
+        .clear_value = .{ .depth_stencil = .{ .depth = depth_buffer.clear_depth, .stencil = 0 } },
+    } else undefined;
+    const color_attachments = [_]vk.RenderingAttachmentInfo{.{
+        .image_view = color.view,
+        .image_layout = .color_attachment_optimal,
+        .resolve_mode = .{},
+        .resolve_image_layout = .undefined,
+        .load_op = loadOp(group.color_load),
+        .store_op = if (group.color_store) .store else .dont_care,
+        .clear_value = .{ .color = .{ .float_32 = clear_color } },
+    }};
+    r.vkd.cmdBeginRendering(r.command_buffer, &.{
+        .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = color.extent },
+        .layer_count = 1,
+        .view_mask = 0,
+        .color_attachment_count = color_attachments.len,
+        .p_color_attachments = &color_attachments,
+        .p_depth_attachment = if (depth == null) null else &depth_attachment,
+    });
+}
+
+fn loadOp(load: frame_plan.Load) vk.AttachmentLoadOp {
+    return switch (load) {
+        .clear => .clear,
+        .load => .load,
+        .dont_care => .dont_care,
+    };
+}
+
+/// `area` of `dst` in whole pixels, at least one.
+fn areaPixels(dst: scaling.Rect, area: ?Frame.Area) vk.Rect2D {
+    const part = area orelse return rect2d(dst);
+    const left = fraction(dst.width, part.x);
+    const top = fraction(dst.height, part.y);
+    const right = fraction(dst.width, part.x + part.width);
+    const bottom = fraction(dst.height, part.y + part.height);
+    const x = @min(left, dst.width - 1);
+    const y = @min(top, dst.height - 1);
+    return .{
+        .offset = .{ .x = @intCast(dst.x + x), .y = @intCast(dst.y + y) },
+        .extent = .{ .width = @max(right, x + 1) - x, .height = @max(bottom, y + 1) - y },
+    };
+}
+
+fn fraction(pixels: u32, part: f32) u32 {
+    return @intFromFloat(@round(@as(f32, @floatFromInt(pixels)) * part));
+}
+
+fn rect2d(rect: scaling.Rect) vk.Rect2D {
+    return .{
+        .offset = .{ .x = @intCast(rect.x), .y = @intCast(rect.y) },
+        .extent = .{ .width = rect.width, .height = rect.height },
+    };
+}
+
+/// A blit region's two corners.
+fn corners(rect: scaling.Rect) [2]vk.Offset3D {
+    return .{
+        .{ .x = @intCast(rect.x), .y = @intCast(rect.y), .z = 0 },
+        .{ .x = @intCast(rect.x + rect.width), .y = @intCast(rect.y + rect.height), .z = 1 },
+    };
+}
+
+/// The descriptor slot for `texture` (`Batcher2d.append` calls it), falling
+/// back to white (logged once) for a texture that was destroyed while a draw
+/// list still held it.
+pub fn textureIndex(recorder: *FrameRecorder, texture: ?Texture) u32 {
+    return recorder.gpu.textures.descriptorIndex(texture) orelse {
+        if (!recorder.warned_stale_texture) {
+            log.warn(.render, "a draw list used destroyed texture {f}; drawing it white (logged once)", .{texture.?.handle});
+            recorder.warned_stale_texture = true;
+        }
+        return recorder.gpu.textures.descriptorIndex(null).?;
+    };
+}
+
+const testing = std.testing;
+
+test "an area becomes whole pixels of the target, never none, neighbours meeting" {
+    const dst: scaling.Rect = .{ .x = 100, .y = 10, .width = 801, .height = 601 };
+    const left = areaPixels(dst, .{ .width = 0.5 });
+    const right = areaPixels(dst, .{ .x = 0.5, .width = 0.5 });
+    try testing.expectEqual(@as(i32, @intCast(left.extent.width)) + left.offset.x, right.offset.x);
+    try testing.expectEqual(dst.width, left.extent.width + right.extent.width);
+    const sliver = areaPixels(dst, .{ .x = 0.9999, .width = 0.0001 });
+    try testing.expectEqual(1, sliver.extent.width);
+    try testing.expectEqual(900, sliver.offset.x);
+    try testing.expectEqual(rect2d(dst), areaPixels(dst, null));
+}

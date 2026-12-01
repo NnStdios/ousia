@@ -63,6 +63,10 @@ vulkan_library: platform.VulkanLibrary,
 gfx: renderer.Renderer,
 /// What `endFrame` draws, emptied by `beginFrame`. The UI goes on top.
 draw_list: renderer.DrawList,
+/// Add passes between `beginFrame` and `endFrame` to say how `draw_list`, and
+/// anything else, makes a frame; `endFrame` fills in the UI before any pass
+/// is drawn. Empty is `renderer.passes.standard`.
+passes: renderer.Frame,
 /// Register the game's own before `start`.
 cvars: core.CvarRegistry,
 /// Register the game's own before `start`.
@@ -187,6 +191,7 @@ pub fn beginFrame(app: *App) std.mem.Allocator.Error!?Frame {
     const elapsed_ns = app.clock.?.lap();
     app.frame = .{ .elapsed_ns = elapsed_ns, .dt = @as(f32, @floatFromInt(elapsed_ns)) / std.time.ns_per_s };
     app.draw_list.reset(app.config.clear_color);
+    app.passes.reset(app.config.clear_color);
     return app.frame;
 }
 
@@ -229,7 +234,7 @@ pub fn endFrame(app: *App, idle_ns: u64) EndFrameError!void {
     probe.stop(.ui_declare, declare_started);
     try app.layout.end(&app.draw_list, &app.gfx, &app.fonts.glyphs);
     app.ui_input.clear();
-    const drawn = try app.gfx.draw(&app.draw_list);
+    const drawn = if (app.passes.isEmpty()) try app.gfx.draw(&app.draw_list) else try app.gfx.drawFrame(&app.passes);
     if (!drawn) platform.Clock.sleep(idle_ns);
     app.profile.finishFrame(app.frame.elapsed_ns);
 }
@@ -254,12 +259,15 @@ fn openWindow(app: *App) InitError!void {
     errdefer app.gfx.destroy();
     app.draw_list = .init(app.gpa);
     errdefer app.draw_list.deinit();
+    app.passes = .init(app.gpa);
+    errdefer app.passes.deinit();
     app.draw_list.reset(app.config.clear_color);
     _ = try app.gfx.draw(&app.draw_list);
     app.first_frame = .now(app.io, .awake);
 }
 
 fn closeWindow(app: *App) void {
+    app.passes.deinit();
     app.draw_list.deinit();
     app.gfx.destroy();
     app.vulkan_library.deinit();

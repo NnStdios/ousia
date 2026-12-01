@@ -144,6 +144,15 @@ pub const color_range: vk.ImageSubresourceRange = .{
     .layer_count = 1,
 };
 
+/// The best filter for copying an image of the window's format into the
+/// window, or null when the device cannot.
+pub fn blitFilter(swapchain: *const Swapchain, context: *const Context) ?vk.Filter {
+    if (!swapchain.transfer_dst) return null;
+    const features = context.instance.api().getPhysicalDeviceFormatProperties(context.gpu.handle, swapchain.format).optimal_tiling_features;
+    if (!(features.color_attachment and features.blit_src and features.blit_dst)) return null;
+    return if (features.sampled_image_filter_linear) .linear else .nearest;
+}
+
 /// 8-bit BGRA in sRGB if offered (the common desktop format), else the
 /// driver's first choice. `formats` must not be empty.
 fn chooseFormat(formats: []const vk.SurfaceFormatKHR) vk.SurfaceFormatKHR {

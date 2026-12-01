@@ -55,3 +55,10 @@ float4 fragmentMain(VertexOutput input, bool front_face : SV_IsFrontFace) : SV_T
     float grid = draw.material.texture == 0 ? grid_strength * gridLine(input.world, surface.normal) : 0.0;
     return float4(color * (1.0 - grid), 1.0);
 }
+
+// For `Frame.Format.mask` targets.
+[shader("fragment")]
+float4 fragmentMask(VertexOutput input) : SV_Target
+{
+    return maskSurface(draw.material, input.uv, input.color);
+}

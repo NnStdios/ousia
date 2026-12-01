@@ -1,23 +1,22 @@
 //! Draws a draw list's static world: its surfaces that the camera can see,
 //! one indexed draw each, textured and lightmapped through the bindless set
-//! and depth-tested with reverse depth. Reads the scene constants `SceneConstants` writes.
+//! and depth-tested with reverse depth. Reads the scene constants `scene_constants` writes.
 
 const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const shaders = @import("shaders");
-const Device = @import("Device.zig");
-const DepthBuffer = @import("DepthBuffer.zig");
 const MaterialConstants = @import("MaterialConstants.zig").MaterialConstants;
 const Meshes = @import("Meshes.zig");
 const Pipeline = @import("Pipeline.zig");
+const PipelineVariants = @import("PipelineVariants.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
 
 const log = core.log;
 
-/// Owns the pipeline; free with `deinit` once the GPU is done with it.
+/// Owns its pipelines; free with `deinit` once the GPU is done with them.
 /// Main thread only.
 pub const WorldPass = @This();
 
@@ -31,63 +30,58 @@ const DrawConstants = extern struct {
     padding: u32 = 0,
 };
 
-/// Built with the first swapchain, since it needs the swapchain's format.
-pipeline: ?Pipeline = null,
+pipelines: PipelineVariants = .{},
 /// For surfaces with an alpha cutoff, drawn apart because a shader that can
 /// discard loses early depth rejection (measured at about 10% of a frame).
-masked_pipeline: ?Pipeline = null,
+masked_pipelines: PipelineVariants = .{},
 /// Each set once its problem was logged, so a bad list does not flood the log.
 warned_stale_mesh: bool = false,
 warned_stale_texture: bool = false,
 warned_stale_lightmap: bool = false,
 warned_bad_surface: bool = false,
 
-/// Frees the pipeline. The GPU must be done with it.
-pub fn deinit(pass: *WorldPass, device: *const Device) void {
-    if (pass.pipeline) |*pipeline| pipeline.deinit(device);
-    if (pass.masked_pipeline) |*pipeline| pipeline.deinit(device);
+/// Frees the pipelines. The GPU must be done with them.
+pub fn deinit(pass: *WorldPass, builder: PipelineVariants.Builder) void {
+    pass.pipelines.free(builder);
+    pass.masked_pipelines.free(builder);
 }
 
-/// (Re)builds the pipeline when there is none yet or `color_format` changed.
-pub fn matchFormat(pass: *WorldPass, device: *const Device, cache: vk.PipelineCache, color_format: vk.Format, set_layout: vk.DescriptorSetLayout) Pipeline.Error!void {
-    if (pass.pipeline) |pipeline| {
-        if (pipeline.color_format == color_format) return;
-    }
-    const opaque_pipeline = try initPipeline(device, cache, color_format, set_layout, "fragmentMain", "world");
-    errdefer {
-        var failed = opaque_pipeline;
-        failed.deinit(device);
-    }
-    const masked_pipeline = try initPipeline(device, cache, color_format, set_layout, "fragmentMasked", "world masked");
-    pass.deinit(device);
-    pass.pipeline = opaque_pipeline;
-    pass.masked_pipeline = masked_pipeline;
+/// A pipeline for surfaces with an alpha cutoff and one for the rest.
+pub const Pair = struct {
+    plain: Pipeline,
+    masked: Pipeline,
+};
+
+/// The pipelines for targets like `key`, built if they are the first.
+pub fn pipelinePair(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pair {
+    return .{
+        .plain = try pass.pipelines.get(builder, key, pipelineDesc(key.sceneEntry("fragmentMain"), "world")),
+        .masked = try pass.masked_pipelines.get(builder, key, pipelineDesc(key.sceneEntry("fragmentMasked"), "world masked")),
+    };
 }
 
-fn initPipeline(device: *const Device, cache: vk.PipelineCache, color_format: vk.Format, set_layout: vk.DescriptorSetLayout, fragment_entry: [:0]const u8, name: []const u8) Pipeline.Error!Pipeline {
-    return Pipeline.init(device, cache, .{
+fn pipelineDesc(fragment_entry: [:0]const u8, name: []const u8) Pipeline.Desc {
+    return .{
         .spirv = &shaders.world,
         .vertex_entry = "vertexMain",
         .fragment_entry = fragment_entry,
-        .color_format = color_format,
-        .depth_format = DepthBuffer.format,
         .depth_test = true,
         .dynamic_cull_mode = true,
         // A face whose (b - a) x (c - a) points at the camera winds clockwise on screen.
         .front_face = .clockwise,
         .push_constant_size = @sizeOf(DrawConstants),
         .push_constant_stages = push_constant_stages,
-        .set_layouts = &.{set_layout},
         .name = name,
-    });
+    };
 }
 
 /// Records `world`'s surfaces that `frustum` may see, with the scene at
-/// `scene` (from `SceneConstants.write`), drawn into `viewport` and clipped to
+/// `scene` (from `scene_constants.write`), drawn into `viewport` and clipped to
 /// `scissor`. A destroyed mesh draws nothing, a destroyed texture reads
 /// as absent, and a destroyed lightmap draws with the fixed light (each logged once).
 pub fn record(
     pass: *WorldPass,
+    pipelines: Pair,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
     meshes: *const Meshes,
@@ -105,8 +99,8 @@ pub fn record(
     vkd.cmdSetViewport(command_buffer, 0, &.{viewport});
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
     vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-    pass.recordSurfaces(vkd, command_buffer, pass.pipeline.?, false, mesh, textures, world.surfaces, scene, frustum);
-    pass.recordSurfaces(vkd, command_buffer, pass.masked_pipeline.?, true, mesh, textures, world.surfaces, scene, frustum);
+    pass.recordSurfaces(vkd, command_buffer, pipelines.plain, false, mesh, textures, world.surfaces, scene, frustum);
+    pass.recordSurfaces(vkd, command_buffer, pipelines.masked, true, mesh, textures, world.surfaces, scene, frustum);
 }
 
 /// Records the `masked` ones of `surfaces` with `pipeline`.

@@ -1,0 +1,73 @@
+//! One pipeline per kind of target it draws into, each built the first time
+//! it is wanted.
+
+const std = @import("std");
+const core = @import("core");
+const vk = @import("vulkan");
+const Device = @import("Device.zig");
+const Frame = @import("../Frame.zig");
+const Pipeline = @import("Pipeline.zig");
+const Targets = @import("Targets.zig");
+
+/// Owns its pipelines; free with `free` once the GPU is done with them. Main thread only.
+pub const PipelineVariants = @This();
+
+/// What a pipeline is built for.
+pub const Key = struct {
+    color_format: vk.Format,
+    /// `.undefined` when rendering has no depth.
+    depth_format: vk.Format = .undefined,
+    blend: Pipeline.Blend = .none,
+
+    /// The entry point scenes are drawn into it with, `usual` unless it is a mask.
+    pub fn sceneEntry(key: Key, usual: [:0]const u8) [:0]const u8 {
+        return if (key.color_format == Targets.vulkanFormat(.mask, .undefined)) "fragmentMask" else usual;
+    }
+};
+
+/// What building a pipeline needs, the same for all of them.
+pub const Builder = struct {
+    gpa: std.mem.Allocator,
+    device: *const Device,
+    cache: vk.PipelineCache,
+    set_layout: vk.DescriptorSetLayout,
+};
+
+/// Building failures; the reason is logged before returning.
+pub const Error = Pipeline.Error || std.mem.Allocator.Error;
+
+const Variant = struct {
+    key: Key,
+    pipeline: Pipeline,
+};
+
+variants: std.ArrayList(Variant) = .empty,
+
+/// Frees the pipelines; the GPU must be done with them. Not `deinit`, which
+/// `zpool` would call without the builder.
+pub fn free(all: *PipelineVariants, builder: Builder) void {
+    for (all.variants.items) |*variant| variant.pipeline.deinit(builder.device);
+    all.variants.deinit(builder.gpa);
+    all.* = .{};
+}
+
+/// The pipeline for `key`, or null if it was not built yet.
+pub fn find(all: *const PipelineVariants, key: Key) ?Pipeline {
+    for (all.variants.items) |variant| if (std.meta.eql(variant.key, key)) return variant.pipeline;
+    return null;
+}
+
+/// The pipeline for `key`, built from `desc` (whose formats and blend are
+/// filled in here) if it was not yet.
+pub fn get(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.Desc) Error!Pipeline {
+    if (all.find(key)) |pipeline| return pipeline;
+    try all.variants.ensureUnusedCapacity(builder.gpa, 1);
+    var filled = desc;
+    filled.color_format = key.color_format;
+    filled.depth_format = key.depth_format;
+    filled.blend = key.blend;
+    filled.set_layouts = &.{builder.set_layout};
+    const pipeline = try Pipeline.init(builder.device, builder.cache, filled);
+    all.variants.appendAssumeCapacity(.{ .key = key, .pipeline = pipeline });
+    return pipeline;
+}

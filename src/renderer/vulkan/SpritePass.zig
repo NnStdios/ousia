@@ -1,19 +1,15 @@
 //! Draws a draw list's sprites over the solid scene: depth-tested but not
 //! written, so they hide behind geometry and not behind each other. They
-//! go into a per-frame buffer in draw order, alpha sprites far to near,
+//! go into the frame's memory in draw order, alpha sprites far to near,
 //! then additive ones, and the vertex shader pulls each by instance index.
 
 const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const shaders = @import("shaders");
-const Context = @import("Context.zig");
-const Device = @import("Device.zig");
-const DepthBuffer = @import("DepthBuffer.zig");
-const DynamicBuffer = @import("DynamicBuffer.zig");
-const FrameSync = @import("FrameSync.zig");
-const GpuAllocator = @import("GpuAllocator.zig");
+const FrameArena = @import("FrameArena.zig");
 const Pipeline = @import("Pipeline.zig");
+const PipelineVariants = @import("PipelineVariants.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 const Texture = @import("../Texture.zig");
@@ -22,8 +18,8 @@ const log = core.log;
 const Mat4 = core.math.Mat4;
 const Sprite = DrawList.Sprite;
 
-/// Owns the pipelines, sprite buffers, and sort storage; free with
-/// `deinit` once the GPU is done with them. Main thread only.
+/// Owns its pipelines and sort storage; free with `deinit` once the GPU is
+/// done with them. Main thread only.
 pub const SpritePass = @This();
 
 /// Must match `Sprite` in `shaders/sprite.slang`.
@@ -43,7 +39,7 @@ const DrawConstants = extern struct {
     scene: vk.DeviceAddress,
 };
 
-/// Where `prepare` put one frame's sprites: `alpha_count` alpha sprites,
+/// Where `prepare` put one view's sprites: `alpha_count` alpha sprites,
 /// then `additive_count` additive ones.
 pub const Prepared = struct {
     sprites: vk.DeviceAddress,
@@ -64,74 +60,54 @@ const Ordered = struct {
     }
 };
 
-/// Built with the first swapchain, since they need the swapchain's format.
-alpha_pipeline: ?Pipeline = null,
-additive_pipeline: ?Pipeline = null,
-/// One per frame in flight, so the CPU never writes sprites the GPU is still reading.
-sprites: [FrameSync.frames_in_flight]DynamicBuffer = @splat(.init(.{ .storage_buffer = true, .shader_device_address = true })),
+pipelines: PipelineVariants = .{},
 /// Kept between frames, so steady frames allocate nothing.
 order: std.ArrayList(Ordered) = .empty,
 /// Set once a sprite used a destroyed texture, so the warning is logged once.
 warned_stale_texture: bool = false,
 
-/// Frees the pipelines, buffers, and sort storage. The GPU must be done with them.
-pub fn deinit(pass: *SpritePass, gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllocator) void {
-    if (pass.alpha_pipeline) |*pipeline| pipeline.deinit(&context.device);
-    if (pass.additive_pipeline) |*pipeline| pipeline.deinit(&context.device);
-    for (&pass.sprites) |*buffer| buffer.deinit(context, allocator);
-    pass.order.deinit(gpa);
+/// Frees the pipelines and sort storage. The GPU must be done with them.
+pub fn deinit(pass: *SpritePass, builder: PipelineVariants.Builder) void {
+    pass.pipelines.free(builder);
+    pass.order.deinit(builder.gpa);
 }
 
-/// (Re)builds the pipelines when there are none yet or `color_format` changed.
-pub fn matchFormat(pass: *SpritePass, device: *const Device, cache: vk.PipelineCache, color_format: vk.Format, set_layout: vk.DescriptorSetLayout) Pipeline.Error!void {
-    if (pass.alpha_pipeline) |pipeline| {
-        if (pipeline.color_format == color_format) return;
-    }
-    var alpha = try buildPipeline(device, cache, color_format, set_layout, .alpha, "sprite alpha");
-    errdefer alpha.deinit(device);
-    const additive = try buildPipeline(device, cache, color_format, set_layout, .additive, "sprite additive");
-    if (pass.alpha_pipeline) |*old| old.deinit(device);
-    if (pass.additive_pipeline) |*old| old.deinit(device);
-    pass.alpha_pipeline = alpha;
-    pass.additive_pipeline = additive;
+/// The pipelines for both blends into targets like `key`, built if they are the first.
+pub fn pipelinePair(pass: *SpritePass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pair {
+    return .{
+        .alpha = try pass.pipeline(builder, key, .alpha),
+        .additive = try pass.pipeline(builder, key, .additive),
+    };
 }
 
-fn buildPipeline(device: *const Device, cache: vk.PipelineCache, color_format: vk.Format, set_layout: vk.DescriptorSetLayout, blend: Pipeline.Blend, name: []const u8) Pipeline.Error!Pipeline {
-    return Pipeline.init(device, cache, .{
+/// A pipeline for each `Sprite.Blend`.
+pub const Pair = struct {
+    alpha: Pipeline,
+    additive: Pipeline,
+};
+
+fn pipeline(pass: *SpritePass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, blend: Pipeline.Blend) PipelineVariants.Error!Pipeline {
+    var blended = key;
+    blended.blend = blend;
+    return pass.pipelines.get(builder, blended, .{
         .spirv = &shaders.sprite,
         .vertex_entry = "vertexMain",
-        .fragment_entry = "fragmentMain",
-        .color_format = color_format,
-        .depth_format = DepthBuffer.format,
+        .fragment_entry = key.sceneEntry("fragmentMain"),
         .depth_test = true,
         .depth_write = false,
         .push_constant_size = @sizeOf(DrawConstants),
-        .set_layouts = &.{set_layout},
-        .blend = blend,
-        .name = name,
+        .name = "sprite",
     });
 }
 
-/// Writes `sprites`, in draw order as seen through `view`, into frame
-/// `frame_index`'s buffer, which the GPU must be done with. A destroyed
-/// texture draws white (logged once).
-pub fn prepare(
-    pass: *SpritePass,
-    gpa: std.mem.Allocator,
-    context: *const Context,
-    allocator: *GpuAllocator,
-    frame_index: usize,
-    textures: *const Textures,
-    sprites: []const Sprite,
-    view: Mat4,
-) (DynamicBuffer.Error || std.mem.Allocator.Error)!Prepared {
+/// Writes `sprites`, in draw order as seen through `view`, for this frame. A
+/// destroyed texture draws white (logged once).
+pub fn prepare(pass: *SpritePass, gpa: std.mem.Allocator, arena: *FrameArena, textures: *const Textures, sprites: []const Sprite, view: Mat4) FrameArena.Error!Prepared {
     try pass.order.resize(gpa, sprites.len);
     const alpha_count = sortForDrawing(pass.order.items, sprites, view);
 
-    const size = sprites.len * @sizeOf(GpuSprite);
-    const buffer = &pass.sprites[frame_index];
-    const mapped = try buffer.reserve(context, allocator, size);
-    const written = std.mem.bytesAsSlice(GpuSprite, mapped[0..size]);
+    const piece = try arena.alloc(sprites.len * @sizeOf(GpuSprite));
+    const written: []GpuSprite = @alignCast(std.mem.bytesAsSlice(GpuSprite, piece.bytes));
     for (written, pass.order.items) |*out, ordered| {
         const sprite = sprites[ordered.index];
         out.* = .{
@@ -144,7 +120,7 @@ pub fn prepare(
         };
     }
     return .{
-        .sprites = context.device.api().getBufferDeviceAddress(&.{ .buffer = buffer.handle }),
+        .sprites = piece.address,
         .alpha_count = alpha_count,
         .additive_count = @intCast(sprites.len - alpha_count),
     };
@@ -175,7 +151,7 @@ fn sortForDrawing(order: []Ordered, sprites: []const Sprite, view: Mat4) u32 {
 /// Records the sprites at `prepared` (from `prepare`) with the scene at
 /// `scene`, drawn into `viewport` and clipped to `scissor`.
 pub fn record(
-    pass: *SpritePass,
+    pipelines: Pair,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
     textures: *const Textures,
@@ -186,8 +162,8 @@ pub fn record(
 ) void {
     const constants: DrawConstants = .{ .sprites = prepared.sprites, .scene = scene };
     const runs = [_]struct { pipeline: Pipeline, count: u32, first: u32 }{
-        .{ .pipeline = pass.alpha_pipeline.?, .count = prepared.alpha_count, .first = 0 },
-        .{ .pipeline = pass.additive_pipeline.?, .count = prepared.additive_count, .first = prepared.alpha_count },
+        .{ .pipeline = pipelines.alpha, .count = prepared.alpha_count, .first = 0 },
+        .{ .pipeline = pipelines.additive, .count = prepared.additive_count, .first = prepared.alpha_count },
     };
     for (runs) |run| {
         if (run.count == 0) continue;

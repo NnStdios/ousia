@@ -37,7 +37,7 @@ pub const Desc = struct {
     fragment_spirv: ?[]align(4) const u8 = null,
     vertex_entry: [:0]const u8,
     fragment_entry: [:0]const u8,
-    color_format: vk.Format,
+    color_format: vk.Format = .undefined,
     /// The depth attachment's format, or `.undefined` when rendering has none.
     depth_format: vk.Format = .undefined,
     /// Tests depth, reverse (nearer is greater); needs `depth_format`.
@@ -46,7 +46,9 @@ pub const Desc = struct {
     depth_write: bool = true,
     /// Which winding, as seen on screen with +Y up, faces the camera; the back is culled.
     front_face: vk.FrontFace = .counter_clockwise,
-    /// Set per draw with `cmdSetCullMode` instead of culling back faces.
+    /// Which side is not drawn, unless `dynamic_cull_mode`.
+    cull_mode: vk.CullModeFlags = .{ .back = true },
+    /// Set per draw with `cmdSetCullMode`.
     dynamic_cull_mode: bool = false,
     /// Bytes of push constants, starting at offset 0, read by `push_constant_stages`.
     push_constant_size: u32 = 0,
@@ -67,8 +69,6 @@ pub const Desc = struct {
 
 handle: vk.Pipeline,
 layout: vk.PipelineLayout,
-/// The attachment format it was built for; a swapchain with another format needs a new pipeline.
-color_format: vk.Format,
 
 /// Builds the pipeline through `cache`, so a cached build is fast.
 pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pipeline {
@@ -137,7 +137,7 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
             .depth_clamp_enable = .false,
             .rasterizer_discard_enable = .false,
             .polygon_mode = .fill,
-            .cull_mode = .{ .back = true },
+            .cull_mode = desc.cull_mode,
             // Vulkan judges winding in framebuffer space. The flipped viewport
             // keeps that matching +Y-up clip space.
             .front_face = desc.front_face,
@@ -178,7 +178,7 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
         .base_pipeline_index = -1,
     }}, null, (&handle)[0..1]) catch |err| return failed(desc.name, "vkCreateGraphicsPipelines", err);
 
-    return .{ .handle = handle, .layout = layout, .color_format = desc.color_format };
+    return .{ .handle = handle, .layout = layout };
 }
 
 fn createModule(vkd: vk.DeviceProxy, spirv: []align(4) const u8, name: []const u8) Error!vk.ShaderModule {

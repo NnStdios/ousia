@@ -70,15 +70,33 @@ pub fn deinit(batcher: *Batcher2d) void {
     batcher.batches.deinit(batcher.gpa);
 }
 
-/// Replaces `instances` and `batches` with `list`'s quads, under its backdrops.
-/// `slots` maps a quad's texture to its descriptor slot: it needs a method
-/// `textureIndex(slots, ?Texture) u32` (null is the white texture).
+/// Replaces `instances` and `batches` with `list`'s quads; see `append`.
 pub fn build(batcher: *Batcher2d, list: *const DrawList, slots: anytype) std.mem.Allocator.Error!void {
+    batcher.reset();
+    _ = try batcher.append(list, slots);
+}
+
+/// Forgets every quad, keeping the memory.
+pub fn reset(batcher: *Batcher2d) void {
     batcher.instances.clearRetainingCapacity();
     batcher.batches.clearRetainingCapacity();
-    try batcher.instances.ensureTotalCapacity(batcher.gpa, list.quads.items.len);
+}
+
+/// The batches of one appended list: `batches[first..][0..count]`.
+pub const Range = struct {
+    first: u32,
+    count: u32,
+};
+
+/// Adds `list`'s quads, under its backdrops, as batches of their own.
+/// `slots` maps a quad's texture to its descriptor slot: it needs a method
+/// `textureIndex(slots, ?Texture) u32` (null is the white texture).
+pub fn append(batcher: *Batcher2d, list: *const DrawList, slots: anytype) std.mem.Allocator.Error!Range {
+    const first_batch: u32 = @intCast(batcher.batches.items.len);
+    const first_instance = batcher.instances.items.len;
+    try batcher.instances.ensureUnusedCapacity(batcher.gpa, list.quads.items.len);
     for (list.quads.items) |quad| {
-        try batcher.extendBatch(quad.clip, quad.shader);
+        try batcher.extendBatch(first_batch, quad.clip, quad.shader);
         const half_size: [2]f32 = .{ @abs(quad.rect.width) / 2, @abs(quad.rect.height) / 2 };
         batcher.instances.appendAssumeCapacity(.{
             .position = .{ quad.rect.x, quad.rect.y },
@@ -95,12 +113,14 @@ pub fn build(batcher: *Batcher2d, list: *const DrawList, slots: anytype) std.mem
             .params = quad.params,
         });
     }
-    for (list.backdrops.items) |backdrop| batcher.applyBackdrop(backdrop);
+    const added = batcher.instances.items[first_instance..];
+    for (list.backdrops.items) |backdrop| applyBackdrop(added, backdrop);
+    return .{ .first = first_batch, .count = @intCast(batcher.batches.items.len - first_batch) };
 }
 
-fn applyBackdrop(batcher: *Batcher2d, backdrop: DrawList.Backdrop) void {
+fn applyBackdrop(instances: []Instance, backdrop: DrawList.Backdrop) void {
     switch (backdrop.effect) {
-        .dim => |strength| for (batcher.instances.items[0..backdrop.first_quad]) |*instance| {
+        .dim => |strength| for (instances[0..backdrop.first_quad]) |*instance| {
             for (instance.color[0..3]) |*channel| channel.* *= 1 - strength;
         },
     }
@@ -119,9 +139,10 @@ fn borderWidths(border: ?DrawList.BorderWidth) [4]f32 {
     return .{ @max(width.left, 0), @max(width.right, 0), @max(width.top, 0), @max(width.bottom, 0) };
 }
 
-/// Counts one more quad in the last batch, or starts a batch when the clip or shader changes.
-fn extendBatch(batcher: *Batcher2d, clip: ?DrawList.Rect, shader: ?Shader) std.mem.Allocator.Error!void {
-    if (batcher.batches.items.len > 0) {
+/// Counts one more quad in the last batch, or starts a batch when the clip or
+/// shader changes or there is none from `first_batch` on.
+fn extendBatch(batcher: *Batcher2d, first_batch: u32, clip: ?DrawList.Rect, shader: ?Shader) std.mem.Allocator.Error!void {
+    if (batcher.batches.items.len > first_batch) {
         const last = &batcher.batches.items[batcher.batches.items.len - 1];
         if (sameClip(last.clip, clip) and sameShader(last.shader, shader)) {
             last.instance_count += 1;
@@ -344,4 +365,22 @@ test "reset stops clipping" {
     list.reset(.{ 0, 0, 0, 1 });
     try list.quad(.{ .x = 0, .y = 0, .width = 1, .height = 1 }, .{ 1, 1, 1, 1 });
     try std.testing.expectEqual(null, list.quads.items[0].clip);
+}
+
+test "lists appended one after another keep their own batches and backdrops" {
+    var list = DrawList.init(std.testing.allocator);
+    defer list.deinit();
+    const r: DrawList.Rect = .{ .x = 0, .y = 0, .width = 1, .height = 1 };
+    try list.quad(r, .{ 1, 1, 1, 1 });
+    try list.backdrop(.{ .dim = 0.5 });
+    try list.quad(r, .{ 1, 1, 1, 1 });
+    var batcher = init(std.testing.allocator);
+    defer batcher.deinit();
+    const first = try batcher.append(&list, TestSlots{});
+    const second = try batcher.append(&list, TestSlots{});
+
+    try std.testing.expectEqual(Range{ .first = 0, .count = 1 }, first);
+    try std.testing.expectEqual(Range{ .first = 1, .count = 1 }, second);
+    try std.testing.expectEqual(Batch{ .first_instance = 2, .instance_count = 2, .clip = null }, batcher.batches.items[1]);
+    for (batcher.instances.items, [_]f32{ 0.5, 1, 0.5, 1 }) |instance, red| try std.testing.expectEqual(red, instance.color[0]);
 }

@@ -14,38 +14,21 @@ const Probe = core.FrameProfile.Probe;
 /// Owns one query pool; free with `deinit` once the GPU is idle. Main thread only.
 pub const GpuTimers = @This();
 
-/// The end of a part of the frame, in recording order.
-pub const Mark = enum(u32) {
-    start,
-    upload,
-    world,
-    mesh,
-    skinned,
-    sprites,
-    quads,
-    blit,
+/// The most parts of a frame that are timed; later ones are not.
+const parts_max = 64;
+const queries_per_slot = parts_max + 1;
 
-    fn zone(ended: Mark) core.FrameProfile.Zone {
-        return switch (ended) {
-            .start => unreachable, // Nothing ends at the first mark.
-            .upload => .gpu_upload,
-            .world => .gpu_world,
-            .mesh => .gpu_mesh,
-            .skinned => .gpu_skinned,
-            .sprites => .gpu_sprites,
-            .quads => .gpu_quads,
-            .blit => .gpu_blit,
-        };
-    }
+/// A timed part of a frame, named for the profile.
+const Part = struct {
+    label: []const u8,
+    part: []const u8,
 };
-
-const marks = std.enums.values(Mark);
-const mark_count: u32 = marks.len;
 
 /// One frame slot's recording state.
 const Slot = struct {
-    /// Marks written so far in the slot's command buffer.
+    /// Timestamps written so far in the slot's command buffer, the first at its start.
     written: u32 = 0,
+    parts: [parts_max]Part = undefined,
 };
 
 /// Null on a device without timestamps.
@@ -72,7 +55,7 @@ pub fn init(gpa: std.mem.Allocator, context: *const Context) GpuTimers {
     }
     const pool = context.device.api().createQueryPool(&.{
         .query_type = .timestamp,
-        .query_count = FrameSync.frames_in_flight * marks.len,
+        .query_count = FrameSync.frames_in_flight * queries_per_slot,
     }, null) catch |err| {
         log.warn(.render, "creating the GPU timestamp pool failed: {t}; GPU times are off", .{err});
         return .{};
@@ -89,42 +72,50 @@ pub fn deinit(timers: *GpuTimers, context: *const Context) void {
 /// the wait on the slot's fence.
 pub fn collect(timers: *GpuTimers, context: *const Context, slot: u32, probe: Probe) void {
     const pool = timers.pool orelse return;
-    if (timers.slots[slot].written != marks.len) return;
-    timers.slots[slot].written = 0;
-    var ticks: [marks.len]u64 = undefined;
-    const result = context.device.api().getQueryPoolResults(pool, firstQuery(slot), marks.len, @sizeOf(@TypeOf(ticks)), &ticks, @sizeOf(u64), .{ .@"64" = true }) catch |err| {
+    const state = &timers.slots[slot];
+    const written = state.written;
+    state.written = 0;
+    if (written < 2) return;
+    var ticks: [queries_per_slot]u64 = undefined;
+    const result = context.device.api().getQueryPoolResults(pool, firstQuery(slot), written, written * @sizeOf(u64), &ticks, @sizeOf(u64), .{ .@"64" = true }) catch |err| {
         log.warn(.render, "reading GPU timestamps failed: {t}", .{err});
         return;
     };
     if (result != .success) return;
-    for (marks[1..], 1..) |ended, i| {
-        probe.add(ended.zone(), elapsedNs(ticks[i - 1], ticks[i], timers.valid_bits, timers.ns_per_tick));
+    for (state.parts[0 .. written - 1], 1..) |part, i| {
+        probe.addGpu(part.label, part.part, elapsedNs(ticks[i - 1], ticks[i], timers.valid_bits, timers.ns_per_tick));
     }
 }
 
-/// Prepares `slot`'s queries in `command_buffer`, outside any rendering,
-/// and writes `.start`. With `enabled` false the frame's marks do nothing.
+/// Prepares `slot`'s queries in `command_buffer`, outside any rendering, and
+/// starts timing. With `enabled` false the frame's marks do nothing.
 pub fn begin(timers: *GpuTimers, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, slot: u32, enabled: bool) void {
     const pool = timers.pool orelse return;
     timers.slots[slot].written = 0;
     timers.recording = if (enabled) slot else null;
     if (!enabled) return;
-    vkd.cmdResetQueryPool(command_buffer, pool, firstQuery(slot), marks.len);
-    timers.mark(vkd, command_buffer, .start);
+    vkd.cmdResetQueryPool(command_buffer, pool, firstQuery(slot), queries_per_slot);
+    timers.writeTimestamp(vkd, command_buffer, slot);
 }
 
-/// Writes `mark`, and any earlier mark not written yet, so a skipped part
-/// of the frame reads as zero time.
-pub fn mark(timers: *GpuTimers, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, through: Mark) void {
+/// Ends a part of the frame, which started where the last one ended. `label`
+/// and `part` are kept; see `FrameProfile.GpuPass`.
+pub fn mark(timers: *GpuTimers, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, label: []const u8, part: []const u8) void {
     const slot = timers.recording orelse return;
     const state = &timers.slots[slot];
-    while (state.written <= @backingInt(through)) : (state.written += 1) {
-        vkd.cmdWriteTimestamp2(command_buffer, .{ .all_commands = true }, timers.pool.?, firstQuery(slot) + state.written);
-    }
+    if (state.written == queries_per_slot) return;
+    state.parts[state.written - 1] = .{ .label = label, .part = part };
+    timers.writeTimestamp(vkd, command_buffer, slot);
+}
+
+fn writeTimestamp(timers: *GpuTimers, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, slot: u32) void {
+    const state = &timers.slots[slot];
+    vkd.cmdWriteTimestamp2(command_buffer, .{ .all_commands = true }, timers.pool.?, firstQuery(slot) + state.written);
+    state.written += 1;
 }
 
 fn firstQuery(slot: u32) u32 {
-    return slot * mark_count;
+    return slot * queries_per_slot;
 }
 
 /// Nanoseconds from timestamp `from` to `to`, which wrap at `valid_bits`.

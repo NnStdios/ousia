@@ -94,7 +94,7 @@ pub fn installHrtfs(tools: ContentTools) void {
 }
 
 /// Compiles Slang sources, which may import modules beside them and the
-/// engine's `ousia_quad` (for `Renderer.createShader`), and returns a module
+/// engine's `ousia_quad` and `ousia_fullscreen` (for `Renderer.createShader`), and returns a module
 /// exposing each one's SPIR-V under its file name without `.slang`, as a
 /// 4-byte-aligned array, as Vulkan requires.
 pub fn addShaders(tools: ContentTools, sources: []const []const u8) *std.Build.Module {

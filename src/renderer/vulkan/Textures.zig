@@ -2,6 +2,7 @@
 //! of all of them, and a texture's handle index is its slot in that array,
 //! so shaders pick a texture by index and nothing rebinds per texture.
 //! Slot 0 is always a 1x1 white texture, which solid quads sample.
+//! After the textures come the slots of frame targets (`Targets`).
 //! Three samplers sit beside the array: one clamping for 2D, one repeating
 //! with anisotropic filtering for the world, and one clamping that magnifies
 //! to sharp squares, for pixel art.
@@ -17,6 +18,7 @@ const Context = @import("Context.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const FrameSync = @import("FrameSync.zig");
 const UploadQueue = @import("UploadQueue.zig");
+const Frame = @import("../Frame.zig");
 const Texture = @import("../Texture.zig");
 
 const log = core.log;
@@ -46,6 +48,11 @@ const Slot = struct {
 
 /// Handles from this pool are exactly `Texture.Handle`.
 const Slots = zpool.Pool(Texture.index_bits, Texture.generation_bits, Texture, Slot);
+
+/// How many frame targets can have a descriptor: several frames' worth, as a resize leaves old ones behind for a while.
+pub const targets_max = 4 * Frame.targets_max;
+/// Textures and targets.
+const descriptor_count = Texture.max_count + targets_max;
 
 /// The texture-array binding in the set; must match `shaders/ousia_quad.slang`.
 const textures_binding = 0;
@@ -91,7 +98,7 @@ pub fn init(gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllo
     const set_layout = try createSetLayout(vkd, &sampler, &repeat_sampler, &nearest_sampler);
     errdefer vkd.destroyDescriptorSetLayout(set_layout, null);
     const pool_sizes = [_]vk.DescriptorPoolSize{
-        .{ .type = .sampled_image, .descriptor_count = Texture.max_count },
+        .{ .type = .sampled_image, .descriptor_count = descriptor_count },
         .{ .type = .sampler, .descriptor_count = 3 },
     };
     const descriptor_pool = vkd.createDescriptorPool(&.{
@@ -266,6 +273,16 @@ pub fn descriptorIndex(textures: *const Textures, texture: ?Texture) ?u32 {
     return slotIndex(&textures.slots, texture);
 }
 
+/// The descriptor-array slot of target slot `slot`, under `targets_max`.
+pub fn targetDescriptor(slot: u32) u32 {
+    return Texture.max_count + slot;
+}
+
+/// Points target slot `slot` at `view`. No frame in flight may be using it.
+pub fn writeTarget(textures: *const Textures, vkd: vk.DeviceProxy, slot: u32, view: vk.ImageView) void {
+    textures.writeDescriptor(vkd, targetDescriptor(slot), view);
+}
+
 fn liveSlot(textures: *const Textures, texture: Texture) ?Slot {
     const slot = textures.slots.getColumnsIfLive(texture.handle) orelse return null;
     return if (slot.destroyed_at == null) slot else null;
@@ -329,7 +346,7 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, repeat_sampl
         .{
             .binding = textures_binding,
             .descriptor_type = .sampled_image,
-            .descriptor_count = Texture.max_count,
+            .descriptor_count = descriptor_count,
             .stage_flags = .{ .fragment = true },
         },
         .{

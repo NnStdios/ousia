@@ -1,6 +1,6 @@
 //! Draws a draw list's 3D scene: every mesh, lit and depth-tested with
-//! reverse depth. Each draw's transform and light go into a per-frame
-//! buffer, read like the scene constants (`SceneConstants`) and each
+//! reverse depth. Each draw's transform and light go into the frame's
+//! memory, read like the scene constants (`scene_constants`) and each
 //! mesh's vertices through device addresses, so a draw binds only its
 //! index buffer and push constants.
 
@@ -8,24 +8,22 @@ const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const shaders = @import("shaders");
-const Context = @import("Context.zig");
-const Device = @import("Device.zig");
-const DepthBuffer = @import("DepthBuffer.zig");
-const DynamicBuffer = @import("DynamicBuffer.zig");
-const FrameSync = @import("FrameSync.zig");
-const GpuAllocator = @import("GpuAllocator.zig");
+const depth = @import("depth.zig");
+const FrameArena = @import("FrameArena.zig");
 const MaterialConstants = @import("MaterialConstants.zig").MaterialConstants;
 const MeshParts = @import("MeshParts.zig");
 const Meshes = @import("Meshes.zig");
 const Pipeline = @import("Pipeline.zig");
+const PipelineVariants = @import("PipelineVariants.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
+const Frame = @import("../Frame.zig");
 
 const log = core.log;
 const Mat4 = core.math.Mat4;
 
-/// Owns the pipeline and draw buffers; free with `deinit` once the GPU is
-/// done with them. Main thread only.
+/// Owns its pipelines; free with `deinit` once the GPU is done with them.
+/// Main thread only.
 pub const MeshPass = @This();
 
 /// Must match `DrawData` in `shaders/scene.slang`.
@@ -46,53 +44,39 @@ const DrawConstants = extern struct {
     scene: vk.DeviceAddress,
 };
 
-/// Built with the first swapchain, since it needs the swapchain's format.
-pipeline: ?Pipeline = null,
-/// One per frame in flight, so the CPU never writes draws the GPU is still reading.
-draws: [FrameSync.frames_in_flight]DynamicBuffer = @splat(.init(.{ .storage_buffer = true, .shader_device_address = true })),
+pipelines: PipelineVariants = .{},
 /// Set once a draw list used a destroyed mesh, so the warning is logged once.
 warned_stale_mesh: bool = false,
 parts: MeshParts = .{},
 
-/// Frees the pipeline and draw buffers. The GPU must be done with them.
-pub fn deinit(pass: *MeshPass, context: *const Context, allocator: *GpuAllocator) void {
-    if (pass.pipeline) |*pipeline| pipeline.deinit(&context.device);
-    for (&pass.draws) |*buffer| buffer.deinit(context, allocator);
+/// Frees the pipelines. The GPU must be done with them.
+pub fn deinit(pass: *MeshPass, builder: PipelineVariants.Builder) void {
+    pass.pipelines.free(builder);
 }
 
-/// (Re)builds the pipeline when there is none yet or `color_format` changed.
-pub fn matchFormat(pass: *MeshPass, device: *const Device, cache: vk.PipelineCache, color_format: vk.Format, set_layout: vk.DescriptorSetLayout) Pipeline.Error!void {
-    if (pass.pipeline) |pipeline| {
-        if (pipeline.color_format == color_format) return;
-    }
-    const fresh = try Pipeline.init(device, cache, .{
+/// The pipeline for targets like `key`, built if it is the first.
+pub fn pipeline(pass: *MeshPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipeline {
+    return pass.pipelines.get(builder, key, .{
         .spirv = &shaders.mesh,
         .vertex_entry = "vertexMain",
-        .fragment_entry = "fragmentMain",
-        .color_format = color_format,
-        .depth_format = DepthBuffer.format,
+        .fragment_entry = key.sceneEntry("fragmentMain"),
         .depth_test = true,
         // A face whose (b - a) x (c - a) points at the camera winds clockwise on screen.
         .front_face = .clockwise,
         .dynamic_cull_mode = true,
         .push_constant_size = @sizeOf(DrawConstants),
         .push_constant_stages = push_constant_stages,
-        .set_layouts = &.{set_layout},
         .name = "mesh",
     });
-    if (pass.pipeline) |*old| old.deinit(device);
-    pass.pipeline = fresh;
 }
 
-/// Writes the transform and light of every mesh in `list`, in order, into
-/// frame `frame_index`'s buffer, which the GPU must be done with, and
-/// returns its device address for `record`.
-pub fn prepare(pass: *MeshPass, context: *const Context, allocator: *GpuAllocator, frame_index: usize, list: *const DrawList) DynamicBuffer.Error!vk.DeviceAddress {
-    const buffer = &pass.draws[frame_index];
-    const mapped = try buffer.reserve(context, allocator, list.meshes.items.len * @sizeOf(DrawData));
-    const draws = std.mem.bytesAsSlice(DrawData, mapped[0 .. list.meshes.items.len * @sizeOf(DrawData)]);
+/// Writes the transform and light of every mesh in `list`, in order, for
+/// this frame, and returns their device address for `record`.
+pub fn prepare(arena: *FrameArena, list: *const DrawList) FrameArena.Error!vk.DeviceAddress {
+    const piece = try arena.alloc(list.meshes.items.len * @sizeOf(DrawData));
+    const draws: []DrawData = @alignCast(std.mem.bytesAsSlice(DrawData, piece.bytes));
     for (draws, list.meshes.items) |*out, draw| out.* = drawData(draw);
-    return context.device.api().getBufferDeviceAddress(&.{ .buffer = buffer.handle });
+    return piece.address;
 }
 
 /// `draw`'s transform and light as the shaders read them.
@@ -105,28 +89,31 @@ pub fn drawData(draw: DrawList.MeshDraw) DrawData {
     return data;
 }
 
-/// Records every mesh in `list`, part by part, with its draw data at
-/// `draws` (from `prepare`) and the scene at `scene` (from `SceneConstants.write`),
+/// Records every mesh of `list` in the layers of `parts`, part by part, with its draw data at
+/// `draws` (from `prepare`) and the scene at `scene` (from `scene_constants.write`),
 /// drawn into `viewport`, each in its layer's share of the depth range,
 /// and clipped to `scissor`. Destroyed meshes are skipped (logged once).
 pub fn record(
     pass: *MeshPass,
+    bound: Pipeline,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
     meshes: *const Meshes,
     textures: *const Textures,
     list: *const DrawList,
+    parts: Frame.Parts,
     draws: vk.DeviceAddress,
     scene: vk.DeviceAddress,
     viewport: vk.Viewport,
     scissor: vk.Rect2D,
 ) void {
-    const pipeline = pass.pipeline.?;
-    vkd.cmdBindPipeline(command_buffer, .graphics, pipeline.handle);
-    vkd.cmdBindDescriptorSets(command_buffer, .graphics, pipeline.layout, 0, &.{textures.set}, null);
+    if (list.meshes.items.len == 0) return;
+    vkd.cmdBindPipeline(command_buffer, .graphics, bound.handle);
+    vkd.cmdBindDescriptorSets(command_buffer, .graphics, bound.layout, 0, &.{textures.set}, null);
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
     var layer: ?DrawList.Layer = null;
     for (list.meshes.items, 0..) |draw, i| {
+        if (!parts.hasLayer(draw.layer)) continue;
         const mesh = meshes.get(draw.mesh) orelse {
             if (!pass.warned_stale_mesh) {
                 log.warn(.render, "a draw list used destroyed mesh {f}; skipping it (logged once)", .{draw.mesh.handle});
@@ -136,11 +123,11 @@ pub fn record(
         };
         if (layer != draw.layer) {
             layer = draw.layer;
-            vkd.cmdSetViewport(command_buffer, 0, &.{DepthBuffer.layerViewport(viewport, draw.layer)});
+            vkd.cmdSetViewport(command_buffer, 0, &.{depth.layerViewport(viewport, draw.layer)});
         }
         var constants: DrawConstants = .{ .material = undefined, .draw = draws + i * @sizeOf(DrawData), .vertices = mesh.vertices, .scene = scene };
         vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-        pass.parts.draw(vkd, command_buffer, pipeline.layout, push_constant_stages, textures, mesh.index_count, draw.parts, &constants);
+        pass.parts.draw(vkd, command_buffer, bound.layout, push_constant_stages, textures, mesh.index_count, draw.parts, &constants);
     }
 }
 

@@ -70,3 +70,10 @@ float4 fragmentMain(VertexOutput input) : SV_Target
 {
     return textures[NonUniformResourceIndex(input.texture)].Sample(clamp_sampler, input.uv) * input.color;
 }
+
+// For `Frame.Format.mask` targets: as much of 1 as the sprite covers.
+[shader("fragment")]
+float4 fragmentMask(VertexOutput input) : SV_Target
+{
+    return float4(float3(1.0), fragmentMain(input).a);
+}

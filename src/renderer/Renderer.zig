@@ -1,5 +1,6 @@
 //! The boundary between the game and the GPU. The game builds a `DrawList`
-//! each frame and hands it to `draw`; it never sees a backend object, and
+//! each frame and hands it to `draw`, or says itself how the frame is put
+//! together with a `Frame` and `drawFrame`; it never sees a backend object, and
 //! no backend type appears in this file's public API. Everything behind it
 //! (`vulkan/`) can be replaced without touching callers.
 //!
@@ -16,9 +17,11 @@ const core = @import("core");
 const platform = @import("platform");
 const Backend = @import("vulkan/Backend.zig");
 const DrawList = @import("DrawList.zig");
+const Frame = @import("Frame.zig");
 const Mesh = @import("Mesh.zig");
 const Shader = @import("Shader.zig");
 const Texture = @import("Texture.zig");
+const passes = @import("passes.zig");
 const scaling = @import("scaling.zig");
 
 /// Create with `create`, free with `destroy` before the window and the
@@ -52,15 +55,18 @@ pub const ShaderError = Backend.ShaderError;
 pub const Storage = Backend.Storage;
 
 backend: *Backend,
+/// What `draw` fills.
+standard: Frame,
 
 /// Brings up rendering for `window`. `library`, `window`, and `storage.dir`
 /// must outlive the renderer; `gpa` owns its memory.
 pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform.VulkanLibrary, window: *platform.Window) Error!Renderer {
-    return .{ .backend = try Backend.create(gpa, storage, library, window) };
+    return .{ .backend = try Backend.create(gpa, storage, library, window), .standard = .init(gpa) };
 }
 
 /// Waits for the GPU, saves caches, and frees everything.
 pub fn destroy(renderer: *Renderer) void {
+    renderer.standard.deinit();
     renderer.backend.destroy();
 }
 
@@ -99,23 +105,37 @@ pub fn destroyMesh(renderer: *Renderer, mesh: Mesh) void {
     renderer.backend.destroyMesh(mesh);
 }
 
-/// Creates a shader for `DrawList.Quad.shader`; the next `draw` can use it.
-/// Compiles it for the GPU, so call it while loading, though after the
-/// first launch it comes from the pipeline cache.
+/// Creates a shader for `DrawList.Quad.shader` or `Frame.fullscreen`; the
+/// next frame drawn can use it. Compiles it for the GPU, so call it while
+/// loading, though after the first launch it comes from the pipeline cache.
 pub fn createShader(renderer: *Renderer, desc: Shader.Desc) ShaderError!Shader {
     return renderer.backend.createShader(desc);
 }
 
-/// Frees `shader` without waiting; quads using it draw without it. A handle
+/// Frees `shader` without waiting; quads using it draw without it and
+/// full-screen passes not at all. A handle
 /// that was already destroyed is logged and ignored.
 pub fn destroyShader(renderer: *Renderer, shader: Shader) void {
     renderer.backend.destroyShader(shader);
 }
 
-/// Draws `list` and presents it. Returns false without drawing when the
-/// window has no drawable area (minimised). `list` is only read during the call.
+/// Draws `list`, as `passes.standard` does, and presents it. Returns false
+/// without drawing when the window has no drawable area (minimised). `list`
+/// is only read during the call.
 pub fn draw(renderer: *Renderer, list: *const DrawList) DrawError!bool {
-    return renderer.backend.drawFrame(list);
+    renderer.standard.reset(list.clear_color);
+    passes.standard(&renderer.standard, list) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidPass => unreachable, // it only draws to the screen
+    };
+    return renderer.drawFrame(&renderer.standard);
+}
+
+/// Draws `frame`'s passes and presents what is on the screen. Returns false
+/// without drawing when the window has no drawable area (minimised). `frame`
+/// and the lists it draws are only read during the call.
+pub fn drawFrame(renderer: *Renderer, frame: *const Frame) DrawError!bool {
+    return renderer.backend.drawFrame(frame);
 }
 
 /// Changes how content is placed in the window and drawn; applies from the

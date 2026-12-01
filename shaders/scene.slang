@@ -172,6 +172,14 @@ public Surface readSurface(Material material, float2 uv, float4 vertex_color, fl
     return readOpaqueSurface(material, uv, vertex_color, normal, tangent, front_face);
 }
 
+// What a pass into a `Frame.Format.mask` target writes: 1 wherever the surface is.
+public float4 maskSurface(Material material, float2 uv, float4 vertex_color)
+{
+    if (baseColor(material, uv, vertex_color).a < material.alpha_cutoff)
+        discard;
+    return float4(1.0);
+}
+
 // Reads `material` at `uv`. `normal` and `tangent` are the interpolated
 // ones, in world space, and `vertex_color` the linear vertex colour. A shader
 // that can reach `discard` loses early depth rejection, so surfaces with no

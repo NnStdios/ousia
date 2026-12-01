@@ -10,11 +10,15 @@ const vulkan_bindings = @import("vulkan");
 pub const Renderer = @import("Renderer.zig");
 /// One frame's drawing, filled by the game.
 pub const DrawList = @import("DrawList.zig");
+/// One frame as a list of passes, for a game that puts its frames together itself.
+pub const Frame = @import("Frame.zig");
+/// Passes to add to a `Frame`, the standard frame among them.
+pub const passes = @import("passes.zig");
 /// A handle to a texture on the GPU.
 pub const Texture = @import("Texture.zig");
 /// A handle to a triangle mesh on the GPU.
 pub const Mesh = @import("Mesh.zig");
-/// A handle to a game's own 2D shader.
+/// A handle to a game's own shader.
 pub const Shader = @import("Shader.zig");
 /// KTX2 textures from `assetc`, transcoded to BC7 on any thread.
 pub const ktx2 = @import("ktx2.zig");
@@ -43,6 +47,12 @@ test {
     _ = @import("vulkan/GpuTimers.zig");
     _ = @import("vulkan/SpritePass.zig");
     _ = @import("vulkan/BufferUploads.zig");
+    _ = @import("vulkan/Targets.zig");
+    _ = @import("vulkan/FrameRecorder.zig");
+    _ = @import("vulkan/scene_constants.zig");
+    _ = &Frame;
+    _ = &passes;
+    _ = @import("frame_plan.zig");
     _ = @import("Batcher2d.zig");
     _ = &scaling;
     _ = &ktx2;

@@ -31,13 +31,6 @@ pub const Zone = enum {
     draw_present,
     text_measure,
     text_shape,
-    gpu_upload,
-    gpu_world,
-    gpu_mesh,
-    gpu_skinned,
-    gpu_sprites,
-    gpu_quads,
-    gpu_blit,
 
     /// How a zone's time relates to the frame time.
     pub const Kind = enum {
@@ -45,18 +38,35 @@ pub const Zone = enum {
         cpu,
         /// Main-thread time already counted inside `cpu` zones.
         nested,
-        /// Time on the GPU, which runs beside the main thread.
-        gpu,
     };
 
     /// See `Kind`.
     pub fn kind(zone: Zone) Kind {
         return switch (zone) {
             .text_measure, .text_shape => .nested,
-            .gpu_upload, .gpu_world, .gpu_mesh, .gpu_skinned, .gpu_sprites, .gpu_quads, .gpu_blit => .gpu,
             else => .cpu,
         };
     }
+};
+
+/// A measured pass on the GPU, which runs beside the main thread.
+pub const GpuPass = struct {
+    /// The pass's own label, kept by reference, so a literal.
+    label: []const u8,
+    /// What of it, also a literal; may be empty.
+    part: []const u8,
+    /// Milliseconds per frame over the last finished window.
+    ms: f64,
+};
+
+/// The most GPU passes told apart; the rest are not measured.
+const gpu_passes_max = 64;
+
+/// A GPU pass's time, counted in this window.
+const GpuCount = struct {
+    label: []const u8,
+    part: []const u8,
+    ns: u64,
 };
 
 const Totals = std.enums.EnumArray(Zone, u64);
@@ -84,7 +94,14 @@ pub const Probe = struct {
         return profile.enabled;
     }
 
-    /// Adds `ns` measured elsewhere, such as on the GPU, to `zone`.
+    /// Adds `ns` measured on the GPU to the pass of that label and part,
+    /// which are kept by reference.
+    pub fn addGpu(handle: Probe, label: []const u8, part: []const u8, ns: u64) void {
+        const profile = handle.profile orelse return;
+        if (profile.enabled) profile.addGpuPass(label, part, ns);
+    }
+
+    /// Adds `ns` measured elsewhere to `zone`.
     pub fn add(handle: Probe, zone: Zone, ns: u64) void {
         const profile = handle.profile orelse return;
         if (profile.enabled) profile.add(zone, ns);
@@ -95,6 +112,10 @@ enabled: bool = false,
 counted: Totals = .initFill(0),
 counted_frames: u32 = 0,
 counted_ns: u64 = 0,
+gpu_counted: [gpu_passes_max]GpuCount = undefined,
+gpu_counted_len: u32 = 0,
+gpu_passes: [gpu_passes_max]GpuPass = undefined,
+gpu_passes_len: u32 = 0,
 /// Milliseconds per frame over the last finished window; 0 until one finishes.
 zone_ms: std.enums.EnumArray(Zone, f64) = .initFill(0),
 frame_ms: f64 = 0,
@@ -115,17 +136,25 @@ pub fn setEnabled(profile: *FrameProfile, enabled: bool) void {
     profile.* = .{ .enabled = enabled, .windows_finished = profile.windows_finished };
 }
 
-/// Whether the last finished window saw any GPU time; false on a device
-/// without timestamps.
-pub fn hasGpuTimes(profile: *const FrameProfile) bool {
-    for (std.enums.values(Zone)) |zone| {
-        if (zone.kind() == .gpu and profile.zone_ms.get(zone) > 0) return true;
-    }
-    return false;
+/// The last finished window's GPU passes, in the order they first ran; none
+/// on a device without timestamps.
+pub fn gpuPasses(profile: *const FrameProfile) []const GpuPass {
+    return profile.gpu_passes[0..profile.gpu_passes_len];
 }
 
 fn add(profile: *FrameProfile, zone: Zone, ns: u64) void {
     profile.counted.getPtr(zone).* += ns;
+}
+
+fn addGpuPass(profile: *FrameProfile, label: []const u8, part: []const u8, ns: u64) void {
+    for (profile.gpu_counted[0..profile.gpu_counted_len]) |*count| {
+        if (!std.mem.eql(u8, count.label, label) or !std.mem.eql(u8, count.part, part)) continue;
+        count.ns += ns;
+        return;
+    }
+    if (profile.gpu_counted_len == gpu_passes_max) return;
+    profile.gpu_counted[profile.gpu_counted_len] = .{ .label = label, .part = part, .ns = ns };
+    profile.gpu_counted_len += 1;
 }
 
 /// Counts one frame that took `elapsed_ns`, refreshing the averages once a
@@ -143,6 +172,11 @@ pub fn finishFrame(profile: *FrameProfile, elapsed_ns: u64) void {
         profile.zone_ms.set(zone, ms);
         if (zone.kind() == .cpu) cpu_ms += ms;
     }
+    for (profile.gpu_counted[0..profile.gpu_counted_len], profile.gpu_passes[0..profile.gpu_counted_len]) |count, *pass| {
+        pass.* = .{ .label = count.label, .part = count.part, .ms = msPerFrame(count.ns, frames) };
+    }
+    profile.gpu_passes_len = profile.gpu_counted_len;
+    profile.gpu_counted_len = 0;
     profile.other_ms = @max(0, profile.frame_ms - cpu_ms);
     profile.counted = .initFill(0);
     profile.counted_frames = 0;
@@ -174,16 +208,37 @@ test "a window averages zones per frame and starts counting over" {
     try testing.expectEqual(0, profile.counted.get(.input));
 }
 
-test "other time leaves out nested and GPU zones" {
+test "other time leaves out nested zones and GPU passes" {
     var profile: FrameProfile = .{ .enabled = true };
     const ms = std.time.ns_per_ms;
     profile.add(.clay_layout, 4 * ms);
     profile.add(.text_measure, 3 * ms);
-    profile.add(.gpu_world, 5 * ms);
+    profile.probe().addGpu("scene", "world", 5 * ms);
     profile.finishFrame(window_ns);
     const frame_ms: f64 = window_ns / ms;
     try testing.expectApproxEqAbs(frame_ms - 4, profile.other_ms, 1e-9);
-    try testing.expect(profile.hasGpuTimes());
+    try testing.expectEqual(1, profile.gpuPasses().len);
+}
+
+test "GPU passes add up by label and part, and one no longer run is dropped" {
+    var profile: FrameProfile = .{ .enabled = true };
+    const ms = std.time.ns_per_ms;
+    const gpu = profile.probe();
+    gpu.addGpu("scene", "world", 2 * ms);
+    gpu.addGpu("glow", "", 4 * ms);
+    gpu.addGpu("scene", "world", 2 * ms);
+    gpu.addGpu("scene", "sprites", 1 * ms);
+    profile.finishFrame(window_ns);
+    const passes = profile.gpuPasses();
+    try testing.expectEqual(3, passes.len);
+    try testing.expectEqualStrings("world", passes[0].part);
+    try testing.expectApproxEqAbs(4, passes[0].ms, 1e-9);
+    try testing.expectEqualStrings("glow", passes[1].label);
+
+    gpu.addGpu("glow", "", 1 * ms);
+    profile.finishFrame(window_ns);
+    try testing.expectEqual(1, profile.gpuPasses().len);
+    try testing.expectApproxEqAbs(1, profile.gpuPasses()[0].ms, 1e-9);
 }
 
 test "other time is never negative when zones overrun the frame" {

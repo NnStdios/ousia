@@ -58,7 +58,7 @@ const Wiring = struct {
 
 /// The renderer's shaders, compiled to SPIR-V at build time; each reaches it
 /// as `@import("shaders").<name>`.
-const shader_sources = [_][]const u8{ "shaders/quad.slang", "shaders/mesh.slang", "shaders/skinned.slang", "shaders/world.slang", "shaders/sprite.slang" };
+const shader_sources = [_][]const u8{ "shaders/quad.slang", "shaders/mesh.slang", "shaders/skinned.slang", "shaders/world.slang", "shaders/sprite.slang", "shaders/fullscreen.slang" };
 
 /// The sounds the audio tests decode.
 const test_flac_source = "assets/test/test_tone.flac";

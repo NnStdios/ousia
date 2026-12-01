@@ -1,31 +1,29 @@
 //! Draws a draw list's skinned meshes, lit and depth-tested like
-//! `MeshPass`. Each draw's data and the frame's joint matrices go into
-//! per-frame buffers the vertex shader reads through device addresses.
+//! `MeshPass`. Each draw's data and the list's joint matrices go into the
+//! frame's memory, which the vertex shader reads through device addresses.
 
 const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const shaders = @import("shaders");
-const Context = @import("Context.zig");
-const Device = @import("Device.zig");
-const DepthBuffer = @import("DepthBuffer.zig");
-const DynamicBuffer = @import("DynamicBuffer.zig");
-const FrameSync = @import("FrameSync.zig");
-const GpuAllocator = @import("GpuAllocator.zig");
+const depth = @import("depth.zig");
+const FrameArena = @import("FrameArena.zig");
 const MaterialConstants = @import("MaterialConstants.zig").MaterialConstants;
 const Meshes = @import("Meshes.zig");
 const MeshParts = @import("MeshParts.zig");
 const MeshPass = @import("MeshPass.zig");
 const Pipeline = @import("Pipeline.zig");
+const PipelineVariants = @import("PipelineVariants.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
+const Frame = @import("../Frame.zig");
 
 const log = core.log;
 const Mat4 = core.math.Mat4;
 const DrawData = MeshPass.DrawData;
 
-/// Owns the pipeline and draw buffers; free with `deinit` once the GPU is
-/// done with them. Main thread only.
+/// Owns its pipelines; free with `deinit` once the GPU is done with them.
+/// Main thread only.
 pub const SkinnedPass = @This();
 
 /// Must match `DrawConstants` in `shaders/skinned.slang`.
@@ -38,102 +36,76 @@ const DrawConstants = extern struct {
     scene: vk.DeviceAddress,
 };
 
-/// Where `prepare` put one frame's data.
+/// Where `prepare` put one list's data.
 pub const Prepared = struct {
     draws: vk.DeviceAddress,
     joints: vk.DeviceAddress,
 };
 
-const buffer_usage: vk.BufferUsageFlags = .{ .storage_buffer = true, .shader_device_address = true };
-
-/// Built with the first swapchain, since it needs the swapchain's format.
-pipeline: ?Pipeline = null,
-/// One per frame in flight, so the CPU never writes data the GPU is still reading.
-draws: [FrameSync.frames_in_flight]DynamicBuffer = @splat(.init(buffer_usage)),
-joints: [FrameSync.frames_in_flight]DynamicBuffer = @splat(.init(buffer_usage)),
+pipelines: PipelineVariants = .{},
 /// Set once a draw list used a destroyed or unskinned mesh, so the warning is logged once.
 warned_bad_mesh: bool = false,
 parts: MeshParts = .{},
 
-/// Frees the pipeline and draw buffers. The GPU must be done with them.
-pub fn deinit(pass: *SkinnedPass, context: *const Context, allocator: *GpuAllocator) void {
-    if (pass.pipeline) |*pipeline| pipeline.deinit(&context.device);
-    for (&pass.draws) |*buffer| buffer.deinit(context, allocator);
-    for (&pass.joints) |*buffer| buffer.deinit(context, allocator);
+/// Frees the pipelines. The GPU must be done with them.
+pub fn deinit(pass: *SkinnedPass, builder: PipelineVariants.Builder) void {
+    pass.pipelines.free(builder);
 }
 
-/// (Re)builds the pipeline when there is none yet or `color_format` changed.
-pub fn matchFormat(pass: *SkinnedPass, device: *const Device, cache: vk.PipelineCache, color_format: vk.Format, set_layout: vk.DescriptorSetLayout) Pipeline.Error!void {
-    if (pass.pipeline) |pipeline| {
-        if (pipeline.color_format == color_format) return;
-    }
-    const fresh = try Pipeline.init(device, cache, .{
+/// The pipeline for targets like `key`, built if it is the first.
+pub fn pipeline(pass: *SkinnedPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipeline {
+    return pass.pipelines.get(builder, key, .{
         .spirv = &shaders.skinned,
         .vertex_entry = "vertexMain",
-        .fragment_entry = "fragmentMain",
-        .color_format = color_format,
-        .depth_format = DepthBuffer.format,
+        .fragment_entry = key.sceneEntry("fragmentMain"),
         .depth_test = true,
         // A face whose (b - a) x (c - a) points at the camera winds clockwise on screen.
         .front_face = .clockwise,
         .dynamic_cull_mode = true,
         .push_constant_size = @sizeOf(DrawConstants),
         .push_constant_stages = push_constant_stages,
-        .set_layouts = &.{set_layout},
         .name = "skinned",
     });
-    if (pass.pipeline) |*old| old.deinit(device);
-    pass.pipeline = fresh;
 }
 
-/// Writes every skinned draw and joint matrix in `list` into frame
-/// `frame_index`'s buffers, which the GPU must be done with.
-pub fn prepare(pass: *SkinnedPass, context: *const Context, allocator: *GpuAllocator, frame_index: usize, list: *const DrawList) DynamicBuffer.Error!Prepared {
-    const draw_size = list.skinned.items.len * @sizeOf(DrawData);
-    const draw_buffer = &pass.draws[frame_index];
-    const mapped_draws = try draw_buffer.reserve(context, allocator, draw_size);
-    const draws = std.mem.bytesAsSlice(DrawData, mapped_draws[0..draw_size]);
+/// Writes every skinned draw and joint matrix in `list` for this frame.
+pub fn prepare(arena: *FrameArena, list: *const DrawList) FrameArena.Error!Prepared {
+    const piece = try arena.alloc(list.skinned.items.len * @sizeOf(DrawData));
+    const draws: []DrawData = @alignCast(std.mem.bytesAsSlice(DrawData, piece.bytes));
     for (draws, list.skinned.items) |*out, skinned| out.* = MeshPass.drawData(skinned.draw);
-
-    const joint_bytes = std.mem.sliceAsBytes(list.joints.items);
-    const joint_buffer = &pass.joints[frame_index];
-    const mapped_joints = try joint_buffer.reserve(context, allocator, joint_bytes.len);
-    @memcpy(mapped_joints[0..joint_bytes.len], joint_bytes);
-
-    const vkd = context.device.api();
-    return .{
-        .draws = vkd.getBufferDeviceAddress(&.{ .buffer = draw_buffer.handle }),
-        .joints = vkd.getBufferDeviceAddress(&.{ .buffer = joint_buffer.handle }),
-    };
+    const joints = try arena.write(std.mem.sliceAsBytes(list.joints.items));
+    return .{ .draws = piece.address, .joints = joints.address };
 }
 
-/// Records every skinned mesh in `list` with the data at `prepared` and the
+/// Records every skinned mesh of `list` in the layers of `parts` with the data at `prepared` and the
 /// scene at `scene`, drawn into `viewport`, each in its layer's share of
 /// the depth range, and clipped to `scissor`.
 /// Destroyed and unskinned meshes are skipped (logged once).
 pub fn record(
     pass: *SkinnedPass,
+    bound: Pipeline,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
     meshes: *const Meshes,
     textures: *const Textures,
     list: *const DrawList,
+    parts: Frame.Parts,
     prepared: Prepared,
     scene: vk.DeviceAddress,
     viewport: vk.Viewport,
     scissor: vk.Rect2D,
 ) void {
     if (list.skinned.items.len == 0) return;
-    const pipeline = pass.pipeline.?;
-    vkd.cmdBindPipeline(command_buffer, .graphics, pipeline.handle);
-    vkd.cmdBindDescriptorSets(command_buffer, .graphics, pipeline.layout, 0, &.{textures.set}, null);
+    vkd.cmdBindPipeline(command_buffer, .graphics, bound.handle);
+    vkd.cmdBindDescriptorSets(command_buffer, .graphics, bound.layout, 0, &.{textures.set}, null);
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
     var layer: ?DrawList.Layer = null;
     for (list.skinned.items, 0..) |skinned, i| {
+        if (!parts.hasLayer(skinned.draw.layer)) continue;
         const mesh = pass.drawable(meshes, skinned) orelse continue;
         if (layer != skinned.draw.layer) {
             layer = skinned.draw.layer;
-            vkd.cmdSetViewport(command_buffer, 0, &.{DepthBuffer.layerViewport(viewport, skinned.draw.layer)});
+            vkd.cmdSetViewport(command_buffer, 0, &.{depth.layerViewport(viewport, skinned.draw.layer)});
         }
         var constants: DrawConstants = .{
             .material = undefined,
@@ -144,7 +116,7 @@ pub fn record(
             .scene = scene,
         };
         vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-        pass.parts.draw(vkd, command_buffer, pipeline.layout, push_constant_stages, textures, mesh.index_count, skinned.draw.parts, &constants);
+        pass.parts.draw(vkd, command_buffer, bound.layout, push_constant_stages, textures, mesh.index_count, skinned.draw.parts, &constants);
     }
 }
 

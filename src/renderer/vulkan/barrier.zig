@@ -15,9 +15,9 @@ pub const Transition = struct {
     aspect: vk.ImageAspectFlags = .{ .color = true },
 };
 
-/// Records one image barrier over `t.aspect` of `image`.
-pub fn transition(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, image: vk.Image, t: Transition) void {
-    const barriers = [_]vk.ImageMemoryBarrier2{.{
+/// The image barrier `t` over its aspect of `handle`.
+pub fn image(handle: vk.Image, t: Transition) vk.ImageMemoryBarrier2 {
+    return .{
         .src_stage_mask = t.src_stage_mask,
         .src_access_mask = t.src_access_mask,
         .dst_stage_mask = t.dst_stage_mask,
@@ -26,7 +26,7 @@ pub fn transition(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, image: 
         .new_layout = t.new_layout,
         .src_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
         .dst_queue_family_index = vk.QUEUE_FAMILY_IGNORED,
-        .image = image,
+        .image = handle,
         .subresource_range = .{
             .aspect_mask = t.aspect,
             .base_mip_level = 0,
@@ -34,7 +34,12 @@ pub fn transition(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, image: 
             .base_array_layer = 0,
             .layer_count = 1,
         },
-    }};
+    };
+}
+
+/// Records one image barrier over `t.aspect` of `handle`.
+pub fn transition(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, handle: vk.Image, t: Transition) void {
+    const barriers = [_]vk.ImageMemoryBarrier2{image(handle, t)};
     vkd.cmdPipelineBarrier2(command_buffer, &.{
         .image_memory_barrier_count = barriers.len,
         .p_image_memory_barriers = &barriers,

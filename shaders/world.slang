@@ -69,3 +69,10 @@ float4 fragmentMasked(VertexOutput input, bool front_face : SV_IsFrontFace) : SV
 {
     return surfaceColor(input, readSurface(draw.material, input.uv, input.color, input.normal, input.tangent, front_face));
 }
+
+// For `Frame.Format.mask` targets.
+[shader("fragment")]
+float4 fragmentMask(VertexOutput input) : SV_Target
+{
+    return maskSurface(draw.material, input.uv, input.color);
+}

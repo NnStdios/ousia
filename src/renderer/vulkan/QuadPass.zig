@@ -1,32 +1,24 @@
-//! Draws the 2D batches: the built-in quad pipeline, and one for each of the
-//! game's own shaders, which share its vertex stage.
+//! Draws the 2D batches: the built-in quad pipelines, and those of games'
+//! own shaders (`Shaders`), which share their vertex stage.
 
 const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const shaders = @import("shaders");
-const zpool = @import("zpool");
-const Context = @import("Context.zig");
-const Device = @import("Device.zig");
-const DepthBuffer = @import("DepthBuffer.zig");
-const DynamicBuffer = @import("DynamicBuffer.zig");
-const FrameSync = @import("FrameSync.zig");
-const GpuAllocator = @import("GpuAllocator.zig");
+const FrameArena = @import("FrameArena.zig");
 const Pipeline = @import("Pipeline.zig");
+const PipelineVariants = @import("PipelineVariants.zig");
+const Shaders = @import("Shaders.zig");
 const Textures = @import("Textures.zig");
 const Batcher2d = @import("../Batcher2d.zig");
 const Shader = @import("../Shader.zig");
 const scaling = @import("../scaling.zig");
 
-const log = core.log;
 const Mat4 = core.math.Mat4;
 
-/// Owns the pipelines, shader slots, and instance buffers; free with
-/// `deinit` once the GPU is done with them. Main thread only.
+/// Owns the built-in pipelines; free with `deinit` once the GPU is done with
+/// them. Main thread only.
 pub const QuadPass = @This();
-
-/// Shader creation failures; the reason is logged before returning.
-pub const ShaderError = error{TooManyShaders} || Pipeline.Error;
 
 /// The push constants; must match `QuadConstants` in `shaders/quad.slang`.
 const QuadConstants = extern struct {
@@ -34,148 +26,62 @@ const QuadConstants = extern struct {
     projection: Mat4,
 };
 
-/// What a shader's slot holds.
-const Slot = struct {
-    desc: Shader.Desc,
-    /// Null until the first swapchain, whose format it needs.
-    pipeline: ?Pipeline,
-    /// Frames submitted when it was destroyed; set while it waits to be freed.
-    destroyed_at: ?u64 = null,
-};
+pipelines: PipelineVariants = .{},
 
-/// Handles from this pool are exactly `Shader.Handle`.
-const Slots = zpool.Pool(Shader.index_bits, Shader.generation_bits, Shader, Slot);
-
-/// Null until the first swapchain, whose format it needs.
-pipeline: ?Pipeline = null,
-slots: Slots,
-/// One per frame in flight, so the CPU never writes instances the GPU is still reading.
-instances: [FrameSync.frames_in_flight]DynamicBuffer = @splat(.init(.{ .vertex_buffer = true })),
-/// Set once a quad used a destroyed shader, so the warning is logged once.
-warned_stale_shader: bool = false,
-
-/// A pass with no pipelines yet; `gpa` owns the shader slots.
-pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!QuadPass {
-    return .{ .slots = Slots.initMaxCapacity(gpa) catch return error.OutOfMemory };
+/// Frees the pipelines. The GPU must be done with them.
+pub fn deinit(pass: *QuadPass, builder: PipelineVariants.Builder) void {
+    pass.pipelines.free(builder);
 }
 
-/// Frees every pipeline, the game's shaders, and the instance buffers. The
-/// GPU must be done with them.
-pub fn deinit(pass: *QuadPass, context: *const Context, allocator: *GpuAllocator) void {
-    const device = &context.device;
-    if (pass.pipeline) |*pipeline| pipeline.deinit(device);
-    var live = pass.slots.liveHandles();
-    while (live.next()) |handle| {
-        var slot = pass.slots.getColumnsAssumeLive(handle);
-        if (slot.pipeline) |*pipeline| pipeline.deinit(device);
-    }
-    pass.slots.deinit();
-    for (&pass.instances) |*buffer| buffer.deinit(context, allocator);
-}
-
-/// (Re)builds the pipelines when there are none yet or `color_format`
-/// changed. The GPU must be idle.
-pub fn matchFormat(pass: *QuadPass, device: *const Device, cache: vk.PipelineCache, color_format: vk.Format, set_layout: vk.DescriptorSetLayout) Pipeline.Error!void {
-    try rebuild(&pass.pipeline, device, cache, color_format, set_layout, null);
-    var live = pass.slots.liveHandles();
-    while (live.next()) |handle| {
-        const slot = pass.slots.getColumnsAssumeLive(handle);
-        try rebuild(pass.slots.getColumnPtrAssumeLive(handle, .pipeline), device, cache, color_format, set_layout, slot.desc);
-    }
-}
-
-/// Makes `pipeline` one for `color_format`, drawing with `shader` or as a plain quad.
-fn rebuild(pipeline: *?Pipeline, device: *const Device, cache: vk.PipelineCache, color_format: vk.Format, set_layout: vk.DescriptorSetLayout, shader: ?Shader.Desc) Pipeline.Error!void {
-    if (pipeline.*) |old| {
-        if (old.color_format == color_format) return;
-    }
-    const fresh = try Pipeline.init(device, cache, .{
+/// What quads are drawn with, with `shader`'s fragment stage or the built-in one.
+pub fn pipelineDesc(shader: ?Shader.Desc) Pipeline.Desc {
+    return .{
         .spirv = &shaders.quad,
         .fragment_spirv = if (shader) |desc| desc.spirv else null,
         .vertex_entry = "vertexMain",
         .fragment_entry = "fragmentMain",
-        .color_format = color_format,
-        .depth_format = DepthBuffer.format,
         .vertex_attributes = &instance_attributes,
         .vertex_stride = @sizeOf(Batcher2d.Instance),
         .instanced = true,
         .push_constant_size = @sizeOf(QuadConstants),
-        .set_layouts = &.{set_layout},
-        .blend = .premultiplied,
         .name = if (shader) |desc| desc.name else "quad",
-    });
-    if (pipeline.*) |*old| old.deinit(device);
-    pipeline.* = fresh;
-}
-
-/// Creates a shader; see `Renderer.createShader`.
-pub fn createShader(pass: *QuadPass, device: *const Device, cache: vk.PipelineCache, set_layout: vk.DescriptorSetLayout, desc: Shader.Desc) ShaderError!Shader {
-    var pipeline: ?Pipeline = null;
-    // Without a swapchain yet, `matchFormat` builds it with the first one.
-    if (pass.pipeline) |plain| try rebuild(&pipeline, device, cache, plain.color_format, set_layout, desc);
-    errdefer if (pipeline) |*built| built.deinit(device);
-    const handle = pass.slots.add(.{ .desc = desc, .pipeline = pipeline }) catch {
-        log.err(.render, "cannot create shader {s}: all {d} shader slots are in use", .{ desc.name, Shader.max_count });
-        return error.TooManyShaders;
     };
-    return .{ .handle = handle };
 }
 
-/// Frees a shader; see `Renderer.destroyShader`.
-pub fn destroyShader(pass: *QuadPass, shader: Shader, submitted: u64) void {
-    const slot = pass.liveSlot(shader) orelse {
-        log.warn(.render, "destroying shader {f}, which was already destroyed", .{shader.handle});
-        return;
-    };
-    log.debug(.render, "destroying shader {s}", .{slot.desc.name});
-    pass.slots.getColumnPtrAssumeLive(shader.handle, .destroyed_at).* = submitted;
+/// The built-in pipeline for targets like `key`. The first one for a kind of
+/// target also builds those of every quad shader.
+pub fn pipeline(pass: *QuadPass, builder: PipelineVariants.Builder, all: *Shaders, key: PipelineVariants.Key) PipelineVariants.Error!Pipeline {
+    if (pass.pipelines.find(key)) |found| return found;
+    const built = try pass.pipelines.get(builder, key, pipelineDesc(null));
+    try all.addQuadKey(builder, key);
+    return built;
 }
 
-/// Frees destroyed shaders no frame can still draw with. Call after waiting
-/// for the fence of the frame about to record, `submitted` frames in.
-pub fn collect(pass: *QuadPass, device: *const Device, submitted: u64) void {
-    var live = pass.slots.liveHandles();
-    while (live.next()) |handle| {
-        var slot = pass.slots.getColumnsAssumeLive(handle);
-        const destroyed_at = slot.destroyed_at orelse continue;
-        if (!FrameSync.isRetired(destroyed_at, submitted)) continue;
-        if (slot.pipeline) |*pipeline| pipeline.deinit(device);
-        pass.slots.removeAssumeLive(handle);
-    }
+/// What quads are drawn into, as `color_format` and `depth_format` say.
+pub fn pipelineKey(color_format: vk.Format, depth_format: vk.Format) PipelineVariants.Key {
+    return .{ .color_format = color_format, .depth_format = depth_format, .blend = .premultiplied };
 }
 
-fn liveSlot(pass: *const QuadPass, shader: Shader) ?Slot {
-    const slot = pass.slots.getColumnsIfLive(shader.handle) orelse return null;
-    return if (slot.destroyed_at == null) slot else null;
-}
-
-/// Copies `batcher`'s instances into frame `frame_index`'s buffer, which the
-/// GPU must be done with, and returns it.
-pub fn prepare(pass: *QuadPass, context: *const Context, allocator: *GpuAllocator, frame_index: usize, batcher: *const Batcher2d) DynamicBuffer.Error!vk.Buffer {
-    const bytes = std.mem.sliceAsBytes(batcher.instances.items);
-    const buffer = &pass.instances[frame_index];
-    const mapped = try buffer.reserve(context, allocator, bytes.len);
-    @memcpy(mapped[0..bytes.len], bytes);
-    return buffer.handle;
-}
-
-/// Records `batches`, whose instances are in `instances` (from `prepare`),
-/// with `placed.src` (content pixels) spread over `placed.dst` (pixels of
-/// the image being drawn). A destroyed shader draws plain quads (logged once).
+/// Records `batches`, whose instances are `instances`, into targets like
+/// `key`, with `placed.src` (content pixels) spread over `placed.dst` (pixels
+/// of the image being drawn). A destroyed shader draws plain quads (logged once).
 pub fn record(
     pass: *QuadPass,
+    builder: PipelineVariants.Builder,
+    all: *Shaders,
+    key: PipelineVariants.Key,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
     textures: *const Textures,
     batches: []const Batcher2d.Batch,
-    instances: vk.Buffer,
+    instances: FrameArena.Piece,
     placed: scaling.Placement,
-) void {
-    const plain = pass.pipeline.?;
+) PipelineVariants.Error!void {
+    const plain = try pass.pipeline(builder, all, key);
     // Every pipeline has the same layout, so what is bound stays bound across them.
     vkd.cmdBindDescriptorSets(command_buffer, .graphics, plain.layout, 0, &.{textures.set}, null);
     vkd.cmdSetViewport(command_buffer, 0, &.{Pipeline.flippedViewport(rect2d(placed.dst))});
-    vkd.cmdBindVertexBuffers(command_buffer, 0, &.{instances}, &.{0});
+    vkd.cmdBindVertexBuffers(command_buffer, 0, &.{instances.buffer}, &.{instances.offset});
     const src = placed.src;
     const left: f32 = @floatFromInt(src.x);
     const top: f32 = @floatFromInt(src.y);
@@ -185,22 +91,13 @@ pub fn record(
     vkd.cmdPushConstants(command_buffer, plain.layout, .{ .vertex = true }, 0, @sizeOf(QuadConstants), &constants);
     var bound: vk.Pipeline = .null;
     for (batches) |batch| {
-        const pipeline = pass.pipelineFor(batch.shader);
-        if (pipeline != bound) vkd.cmdBindPipeline(command_buffer, .graphics, pipeline);
-        bound = pipeline;
+        const own = if (batch.shader) |shader| try all.pipeline(builder, shader, .quad, key) else null;
+        const wanted = (own orelse plain).handle;
+        if (wanted != bound) vkd.cmdBindPipeline(command_buffer, .graphics, wanted);
+        bound = wanted;
         vkd.cmdSetScissor(command_buffer, 0, &.{rect2d(placed.scissor(batch.clip))});
         vkd.cmdDraw(command_buffer, Batcher2d.vertices_per_quad, batch.instance_count, 0, batch.first_instance);
     }
-}
-
-fn pipelineFor(pass: *QuadPass, shader: ?Shader) vk.Pipeline {
-    const wanted = shader orelse return pass.pipeline.?.handle;
-    if (pass.liveSlot(wanted)) |slot| return slot.pipeline.?.handle;
-    if (!pass.warned_stale_shader) {
-        log.warn(.render, "a quad used destroyed shader {f}; drawing it without (logged once)", .{wanted.handle});
-        pass.warned_stale_shader = true;
-    }
-    return pass.pipeline.?.handle;
 }
 
 fn rect2d(rect: scaling.Rect) vk.Rect2D {

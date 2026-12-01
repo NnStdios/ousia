@@ -1,0 +1,174 @@
+//! Draws 3D scenes: the world, meshes, skinned meshes, and sprites of a draw
+//! list as one camera sees them.
+
+const std = @import("std");
+const core = @import("core");
+const vk = @import("vulkan");
+const DrawList = @import("../DrawList.zig");
+const DynamicLights = @import("../DynamicLights.zig");
+const Frame = @import("../Frame.zig");
+const Frustum = @import("../Frustum.zig");
+const frame_plan = @import("../frame_plan.zig");
+const scaling = @import("../scaling.zig");
+const depth = @import("depth.zig");
+const FrameArena = @import("FrameArena.zig");
+const GpuTimers = @import("GpuTimers.zig");
+const MeshPass = @import("MeshPass.zig");
+const Meshes = @import("Meshes.zig");
+const Pipeline = @import("Pipeline.zig");
+const PipelineVariants = @import("PipelineVariants.zig");
+const scene_constants = @import("scene_constants.zig");
+const SkinnedPass = @import("SkinnedPass.zig");
+const SpritePass = @import("SpritePass.zig");
+const Textures = @import("Textures.zig");
+const WorldPass = @import("WorldPass.zig");
+
+const Mat4 = core.math.Mat4;
+
+/// Owns the passes; free with `deinit` once the GPU is done with them. Main thread only.
+pub const ScenePasses = @This();
+
+/// A draw list as one camera sees it, its data in the frame's memory.
+pub const Scene = struct {
+    list: *const DrawList,
+    camera: DrawList.Camera,
+    aspect: f32,
+    /// The scene constants.
+    constants: vk.DeviceAddress,
+    /// The mesh draws' data, from `MeshPass.prepare`.
+    draws: vk.DeviceAddress,
+    skinned: SkinnedPass.Prepared,
+    sprites: SpritePass.Prepared,
+    frustum: Frustum,
+};
+
+/// Every pass's pipelines for one kind of target.
+const Pipelines = struct {
+    world: WorldPass.Pair,
+    mesh: Pipeline,
+    skinned: Pipeline,
+    sprites: SpritePass.Pair,
+};
+
+gpa: std.mem.Allocator,
+mesh_pass: MeshPass = .{},
+skinned_pass: SkinnedPass = .{},
+sprite_pass: SpritePass = .{},
+world_pass: WorldPass = .{},
+dynamic_lights: DynamicLights,
+/// The most dynamic lights drawn at once; see `Renderer.setDynamicLightsMax`.
+dynamic_lights_max: u32 = DynamicLights.lights_max,
+/// The frame's scenes, so one drawn in several passes is prepared once.
+scenes: std.ArrayList(Scene) = .empty,
+
+pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!ScenePasses {
+    return .{ .gpa = gpa, .dynamic_lights = try .init(gpa) };
+}
+
+pub fn deinit(passes: *ScenePasses, builder: PipelineVariants.Builder) void {
+    passes.mesh_pass.deinit(builder);
+    passes.skinned_pass.deinit(builder);
+    passes.sprite_pass.deinit(builder);
+    passes.world_pass.deinit(builder);
+    passes.dynamic_lights.deinit();
+    passes.scenes.deinit(passes.gpa);
+}
+
+/// Forgets the last frame's scenes.
+pub fn reset(passes: *ScenePasses) void {
+    passes.scenes.clearRetainingCapacity();
+}
+
+/// The index in `scenes` of `list` seen from `camera`, written for this frame if it was not yet.
+pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textures, list: *const DrawList, camera: DrawList.Camera, content: scaling.Size) FrameArena.Error!u32 {
+    const aspect = @as(f32, @floatFromInt(content.width)) / @as(f32, @floatFromInt(content.height));
+    for (passes.scenes.items, 0..) |*scene, i| {
+        if (scene.list == list and scene.aspect == aspect and std.meta.eql(scene.camera, camera)) return @intCast(i);
+    }
+    const projection: Mat4 = .perspective(camera.fov_y, aspect, camera.near);
+    try passes.dynamic_lights.build(list.lights.items, camera.view, .fromPerspective(projection), passes.dynamic_lights_max);
+    try passes.scenes.append(passes.gpa, .{
+        .list = list,
+        .camera = camera,
+        .aspect = aspect,
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, list.sceneBrightness()),
+        .draws = try MeshPass.prepare(arena, list),
+        .skinned = try SkinnedPass.prepare(arena, list),
+        .sprites = try passes.sprite_pass.prepare(passes.gpa, arena, textures, list.sprites.items, camera.view),
+        .frustum = .fromViewProjection(camera.view.mul(projection)),
+    });
+    return @intCast(passes.scenes.items.len - 1);
+}
+
+/// What `record` draws with and into.
+pub const Recording = struct {
+    vkd: vk.DeviceProxy,
+    command_buffer: vk.CommandBuffer,
+    meshes: *const Meshes,
+    textures: *const Textures,
+    timers: *GpuTimers,
+    layout: frame_plan.Layout,
+    parts: Frame.Parts,
+    label: []const u8,
+};
+
+/// Records scene `index` of `scenes` into targets like `key`.
+pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, index: u32, r: Recording) PipelineVariants.Error!void {
+    const pipelines = try passes.pipelinesFor(builder, key);
+    const scene = &passes.scenes.items[index];
+    const scissor = rect2d(r.layout.placement.dst);
+    const viewport = contentViewport(r.layout);
+    const scene_viewport = depth.layerViewport(viewport, .scene);
+    if (r.parts.world) {
+        if (scene.list.world) |world| {
+            passes.world_pass.record(pipelines.world, r.vkd, r.command_buffer, r.meshes, r.textures, world, scene.constants, scene.frustum, scene_viewport, scissor);
+        }
+        r.timers.mark(r.vkd, r.command_buffer, r.label, "world");
+    }
+    if (r.parts.meshes or r.parts.held) {
+        passes.mesh_pass.record(pipelines.mesh, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, r.parts, scene.draws, scene.constants, viewport, scissor);
+        r.timers.mark(r.vkd, r.command_buffer, r.label, "meshes");
+        passes.skinned_pass.record(pipelines.skinned, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, r.parts, scene.skinned, scene.constants, viewport, scissor);
+        r.timers.mark(r.vkd, r.command_buffer, r.label, "skinned");
+    }
+    if (r.parts.sprites) {
+        SpritePass.record(pipelines.sprites, r.vkd, r.command_buffer, r.textures, scene.sprites, scene.constants, scene_viewport, scissor);
+        r.timers.mark(r.vkd, r.command_buffer, r.label, "sprites");
+    }
+}
+
+/// All of them even for a scene without some, so the first sprite of a match does not wait for its pipeline.
+fn pipelinesFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipelines {
+    return .{
+        .world = try passes.world_pass.pipelinePair(builder, key),
+        .mesh = try passes.mesh_pass.pipeline(builder, key),
+        .skinned = try passes.skinned_pass.pipeline(builder, key),
+        .sprites = try passes.sprite_pass.pipelinePair(builder, key),
+    };
+}
+
+/// The whole content laid out as `layout` lays out the part it shows.
+fn contentViewport(layout: frame_plan.Layout) vk.Viewport {
+    const src = layout.placement.src;
+    const dst = layout.placement.dst;
+    const scale_x = @as(f32, @floatFromInt(dst.width)) / @as(f32, @floatFromInt(src.width));
+    const scale_y = @as(f32, @floatFromInt(dst.height)) / @as(f32, @floatFromInt(src.height));
+    const height = @as(f32, @floatFromInt(layout.content.height)) * scale_y;
+    const y = @as(f32, @floatFromInt(dst.y)) - @as(f32, @floatFromInt(src.y)) * scale_y;
+    // Flipped like `Pipeline.flippedViewport`, so clip space keeps +Y up.
+    return .{
+        .x = @as(f32, @floatFromInt(dst.x)) - @as(f32, @floatFromInt(src.x)) * scale_x,
+        .y = y + height,
+        .width = @as(f32, @floatFromInt(layout.content.width)) * scale_x,
+        .height = -height,
+        .min_depth = 0,
+        .max_depth = 1,
+    };
+}
+
+fn rect2d(rect: scaling.Rect) vk.Rect2D {
+    return .{
+        .offset = .{ .x = @intCast(rect.x), .y = @intCast(rect.y) },
+        .extent = .{ .width = rect.width, .height = rect.height },
+    };
+}
