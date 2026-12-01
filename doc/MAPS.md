@@ -1,6 +1,6 @@
 # Making maps
 
-Maps are made in Blender with nothing but its built-in tools: no add-ons. Everything the game needs is plain geometry, empties, and custom properties, which Blender's own glTF exporter writes out.
+Maps are made in Blender with nothing but its built-in tools; only OpenPBR materials need an add-on (`doc/MODELS.md`). Everything the game needs is plain geometry, empties, and custom properties, which Blender's own glTF exporter writes out.
 
 ## Workflow
 
@@ -44,7 +44,7 @@ A surface's colour is its material's base colour times its base colour image tim
 
 - **Image:** add an **Image Texture** node (PNG or JPEG) and feed it into the Principled BSDF's Base Color. The GLB embeds the image; the build converts it to a texture in `<name>/`. Textures repeat, so UVs may run past 0..1; give every textured mesh a UV map.
 - **Vertex colours:** add a **Color Attribute** to a mesh and feed it into Base Color through a **Color Attribute** node (what Blender's Vertex Paint mode shows). To use both, join them with a **Mix** node (Color, Multiply, factor 1): the exporter writes that as the image with vertex colours.
-- **Everything else:** normal maps, metallic and roughness, emission, alpha masks, and MaterialX (`maps/<name>.mtlx`) work as on models; see `doc/MODELS.md`. Tick **Tangents** in the export settings when using normal maps. Lightmaps hold no direction, so normal maps only show under dynamic lights. Emission lights nothing else, and an alpha mask's holes still cast a solid shadow in the bake.
+- **Everything else:** normal maps, metallic and roughness, emission, alpha masks, OpenPBR BSDF nodes, and MaterialX (`maps/<name>.mtlx`) work as on models; see `doc/MODELS.md`. Tick **Tangents** in the export settings when using normal maps. Lightmaps hold no direction, so normal maps only show under dynamic lights. Emission lights nothing else, and an alpha mask's holes still cast a solid shadow in the bake.
 - Surfaces with no material at all show a 1 m grid, so they are easy to spot.
 
 ### Acoustic materials

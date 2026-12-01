@@ -1,6 +1,6 @@
 # Making models
 
-Models are made in Blender with no add-ons and exported as GLB. Install the source with `ContentTools.installAsset` in `build.zig`; `zig build` converts it to `zig-out/data/<source path>.oum` and its images to a `<name>/` folder beside it.
+Models are made in Blender and exported as GLB. An add-on is only needed for OpenPBR materials. Install the source with `ContentTools.installAsset` in `build.zig`; `zig build` converts it to `zig-out/data/<source path>.oum` and its images to a `<name>/` folder beside it.
 
 ## Turn on Backface Culling
 
@@ -20,13 +20,32 @@ The engine's material is **OpenPBR** (v1.1). A material gets there in one of thr
 
 | Way | What it carries |
 |---|---|
+| An **OpenPBR BSDF**, with the Ousia add-on | All of OpenPBR, in the GLB |
 | A **Principled BSDF**, exported as usual | What glTF can say, converted to the nearest OpenPBR values |
 | A `.mtlx` file beside the GLB | All of OpenPBR |
-| MaterialX in the GLB | All of OpenPBR, in the one file, written by an exporter add-on |
 
-Blender's glTF exporter writes nothing of an **OpenPBR BSDF** node, so such a material needs one of the last two; the build stops rather than draw it blank. (A Principled BSDF left white, fully metallic, and fully rough is exported as nothing too. Make one of them slightly less.)
+Without the add-on, Blender's glTF exporter writes nothing of an **OpenPBR BSDF** node, so such a material needs a `.mtlx`; the build stops rather than draw it blank. (A Principled BSDF left white, fully metallic, and fully rough is exported as nothing too. Make one of them slightly less.)
 
 The packed model holds every input. Drawn so far are base colour and weight, metalness, roughness, the normal map, emission, and opacity as a mask, all with images repeating past their edges.
+
+### From an OpenPBR BSDF
+
+Needs Blender 5.4 and the add-on in `tools/blender/ousia`. Build it once with `blender --command extension build --source-dir tools/blender/ousia`, then pick the `.zip` in **Edit > Preferences > Get Extensions > Install from Disk**. From then on an ordinary glTF export holds each material whole, its images included. There is nothing to set; disabling the add-on turns it off.
+
+| Input | How to set it up |
+|---|---|
+| Any number or colour | Its value, or constant math. |
+| Any colour | **Image Texture**'s Color, as sRGB, Non-Color, or Linear Rec.709. |
+| Any number | A grey Non-Color image's Color, an image's Alpha, or one channel through **Separate Color**. Pack several into one image. |
+| Normal, coat normal | **Normal Map** (tangent space, OpenGL) with a Non-Color image. A Strength other than 1 is close to Cycles, not the same. |
+| Tangent, coat tangent | **Tangent** set to UV Map, turned by **Vector Rotate** (Axis Angle) about a **Geometry** node's Normal. Left unconnected, Cycles uses another tangent than the game, and anisotropy warns. |
+| Opacity as a mask | Through a **Math** node (Greater Than, the cutoff). |
+| Placement | **Mapping** (Point, Texture, or Vector, turned about Z) and **Vector Math** with constants, on the first UV map; the same for all of a material's images. |
+| Edges | Image Texture's Repeat, Extend, or Mirror. |
+
+Groups, reroutes, and muted nodes are fine. Anything else stops the export and lists what to change, so a material that exports is the one seen in Cycles. Inputs of a part whose weight is 0 are skipped. Color Attribute nodes are refused too; use a Principled BSDF for vertex colours. Volume and displacement are left out with a warning.
+
+`tools/blender/test_ousia.py` tests the add-on and makes the GLB `assetc`'s tests read; run it after changing the add-on.
 
 ### From a Principled BSDF
 
@@ -59,7 +78,7 @@ Version 1.38 and later, with an `open_pbr_surface` whose inputs are:
 
 Anything else stops the build, naming the material, input, and node.
 
-An exporter puts the same document in a material's `OUSIA_materials_materialx` extension: `{"version": 1, "document": "<materialx ...>", "images": [{"file": "a.png", "source": 0}]}`, where `file` is the name the document gives an image and `source` the glTF image's index.
+The add-on puts the same document in a material's `OUSIA_materials_materialx` extension: `{"version": 1, "document": "<materialx ...>", "images": [{"file": "a.png", "source": 0}]}`, where `file` is the name the document gives an image and `source` the glTF image's index.
 
 ### Textures
 
