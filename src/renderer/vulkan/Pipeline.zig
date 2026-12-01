@@ -1,4 +1,4 @@
-//! A graphics pipeline that draws triangles from one SPIR-V module, with
+//! A graphics pipeline that draws triangles, with
 //! at most one vertex buffer binding, into a single colour attachment and
 //! an optional depth attachment with dynamic rendering.
 //! Viewport and scissor are dynamic, so a window resize does not rebuild it.
@@ -23,14 +23,18 @@ pub const Blend = enum {
     none,
     /// Over it by the output's alpha (straight, not premultiplied).
     alpha,
+    /// Over it by the output's alpha, which its colour is already multiplied by.
+    premultiplied,
     /// Adds the output, scaled by its alpha, leaving the target's alpha.
     additive,
 };
 
 /// What to build.
 pub const Desc = struct {
-    /// One SPIR-V module holding both entry points.
+    /// One SPIR-V module holding both entry points, or only the vertex one.
     spirv: []align(4) const u8,
+    /// The module holding the fragment entry point, when it is not `spirv`.
+    fragment_spirv: ?[]align(4) const u8 = null,
     vertex_entry: [:0]const u8,
     fragment_entry: [:0]const u8,
     color_format: vk.Format,
@@ -69,12 +73,11 @@ color_format: vk.Format,
 /// Builds the pipeline through `cache`, so a cached build is fast.
 pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pipeline {
     const vkd = device.api();
-    const module = vkd.createShaderModule(&.{
-        .code_size = desc.spirv.len,
-        .p_code = @ptrCast(desc.spirv.ptr),
-    }, null) catch |err| return failed(desc.name, "vkCreateShaderModule", err);
     // A shader module is only read while pipelines are created.
+    const module = try createModule(vkd, desc.spirv, desc.name);
     defer vkd.destroyShaderModule(module, null);
+    const fragment_module = if (desc.fragment_spirv) |spirv| try createModule(vkd, spirv, desc.name) else module;
+    defer if (fragment_module != module) vkd.destroyShaderModule(fragment_module, null);
 
     const push_constants = [_]vk.PushConstantRange{.{
         .stage_flags = desc.push_constant_stages,
@@ -92,7 +95,7 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
 
     const stages = [_]vk.PipelineShaderStageCreateInfo{
         .{ .stage = .{ .vertex = true }, .module = module, .p_name = desc.vertex_entry },
-        .{ .stage = .{ .fragment = true }, .module = module, .p_name = desc.fragment_entry },
+        .{ .stage = .{ .fragment = true }, .module = fragment_module, .p_name = desc.fragment_entry },
     };
     const color_formats = [_]vk.Format{desc.color_format};
     const rendering: vk.PipelineRenderingCreateInfo = .{
@@ -104,7 +107,7 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
     };
     const blend_attachments = [_]vk.PipelineColorBlendAttachmentState{.{
         .blend_enable = if (desc.blend == .none) .false else .true,
-        .src_color_blend_factor = .src_alpha,
+        .src_color_blend_factor = if (desc.blend == .premultiplied) .one else .src_alpha,
         .dst_color_blend_factor = if (desc.blend == .additive) .one else .one_minus_src_alpha,
         .color_blend_op = .add,
         .src_alpha_blend_factor = if (desc.blend == .additive) .zero else .one,
@@ -176,6 +179,13 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
     }}, null, (&handle)[0..1]) catch |err| return failed(desc.name, "vkCreateGraphicsPipelines", err);
 
     return .{ .handle = handle, .layout = layout, .color_format = desc.color_format };
+}
+
+fn createModule(vkd: vk.DeviceProxy, spirv: []align(4) const u8, name: []const u8) Error!vk.ShaderModule {
+    return vkd.createShaderModule(&.{
+        .code_size = spirv.len,
+        .p_code = @ptrCast(spirv.ptr),
+    }, null) catch |err| failed(name, "vkCreateShaderModule", err);
 }
 
 const no_stencil: vk.StencilOpState = .{

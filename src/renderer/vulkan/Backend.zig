@@ -10,7 +10,6 @@ const std = @import("std");
 const core = @import("core");
 const platform = @import("platform");
 const vk = @import("vulkan");
-const shaders = @import("shaders");
 const Context = @import("Context.zig");
 const Swapchain = @import("Swapchain.zig");
 const FrameSync = @import("FrameSync.zig");
@@ -26,6 +25,7 @@ const Meshes = @import("Meshes.zig");
 const MeshPass = @import("MeshPass.zig");
 const SkinnedPass = @import("SkinnedPass.zig");
 const SpritePass = @import("SpritePass.zig");
+const QuadPass = @import("QuadPass.zig");
 const SceneConstants = @import("SceneConstants.zig");
 const WorldPass = @import("WorldPass.zig");
 const Frustum = @import("../Frustum.zig");
@@ -33,6 +33,7 @@ const DynamicLights = @import("../DynamicLights.zig");
 const barrier = @import("barrier.zig");
 const Batcher2d = @import("../Batcher2d.zig");
 const DrawList = @import("../DrawList.zig");
+const Shader = @import("../Shader.zig");
 const Texture = @import("../Texture.zig");
 const Mesh = @import("../Mesh.zig");
 const scaling = @import("../scaling.zig");
@@ -56,6 +57,9 @@ pub const TextureUpdateError = Textures.UpdateError;
 
 /// Mesh creation failures; the reason is logged before returning.
 pub const MeshError = Meshes.Error;
+
+/// Shader creation failures; the reason is logged before returning.
+pub const ShaderError = QuadPass.ShaderError;
 
 /// Drawing failures that end rendering (device lost, out of memory, ...);
 /// the reason is logged before returning.
@@ -89,10 +93,7 @@ dynamic_lights: DynamicLights,
 /// The most dynamic lights drawn at once; see `Renderer.setDynamicLightsMax`.
 dynamic_lights_max: u32 = DynamicLights.lights_max,
 batcher: Batcher2d,
-/// One per frame in flight, so the CPU never writes vertices the GPU is still reading.
-vertex_buffers: [FrameSync.frames_in_flight]DynamicBuffer = @splat(.init(.{ .vertex_buffer = true })),
-/// Built with the first swapchain, since it needs the swapchain's format.
-quad_pipeline: ?Pipeline = null,
+quad_pass: QuadPass,
 /// Set when present or acquire reports the swapchain no longer matches,
 /// or when `vsync` changes.
 stale: bool = false,
@@ -143,6 +144,7 @@ pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform
         .textures = undefined,
         .meshes = undefined,
         .batcher = .init(gpa),
+        .quad_pass = undefined,
         .dynamic_lights = undefined,
         .gpu_timers = .init(gpa, context),
     };
@@ -153,6 +155,8 @@ pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform
     backend.meshes = try .init(gpa);
     errdefer backend.meshes.deinit(context, &backend.gpu_allocator);
     backend.dynamic_lights = try .init(gpa);
+    errdefer backend.dynamic_lights.deinit();
+    backend.quad_pass = try .init(gpa);
     return backend;
 }
 
@@ -163,7 +167,7 @@ pub fn destroy(backend: *Backend) void {
     const device = &context.device;
     device.api().deviceWaitIdle() catch |err| log.warn(.render, "vkDeviceWaitIdle failed during shutdown: {t}", .{err});
     if (backend.storage.dir) |dir| backend.pipeline_cache.save(backend.gpa, backend.storage.io, device, dir);
-    if (backend.quad_pipeline) |*pipeline| pipeline.deinit(device);
+    backend.quad_pass.deinit(context, &backend.gpu_allocator);
     backend.mesh_pass.deinit(context, &backend.gpu_allocator);
     backend.skinned_pass.deinit(context, &backend.gpu_allocator);
     backend.sprite_pass.deinit(backend.gpa, context, &backend.gpu_allocator);
@@ -172,7 +176,6 @@ pub fn destroy(backend: *Backend) void {
     backend.dynamic_lights.deinit();
     if (backend.depth) |*depth| depth.deinit(context, &backend.gpu_allocator);
     if (backend.target) |*target| target.deinit(context, &backend.gpu_allocator);
-    for (&backend.vertex_buffers) |*buffer| buffer.deinit(context, &backend.gpu_allocator);
     backend.batcher.deinit();
     backend.meshes.deinit(context, &backend.gpu_allocator);
     backend.textures.deinit(context, &backend.gpu_allocator);
@@ -210,6 +213,16 @@ pub fn createMesh(backend: *Backend, desc: Mesh.Desc) MeshError!Mesh {
 /// Frees a mesh; see `Renderer.destroyMesh`.
 pub fn destroyMesh(backend: *Backend, mesh: Mesh) void {
     backend.meshes.destroy(mesh, backend.frames.submitted);
+}
+
+/// Creates a shader; see `Renderer.createShader`.
+pub fn createShader(backend: *Backend, desc: Shader.Desc) ShaderError!Shader {
+    return backend.quad_pass.createShader(&backend.context.device, backend.pipeline_cache.handle, backend.textures.set_layout, desc);
+}
+
+/// Frees a shader; see `Renderer.destroyShader`.
+pub fn destroyShader(backend: *Backend, shader: Shader) void {
+    backend.quad_pass.destroyShader(shader, backend.frames.submitted);
 }
 
 /// Changes how content is placed and drawn; applies from the next frame.
@@ -279,11 +292,12 @@ pub fn drawFrame(backend: *Backend, list: *const DrawList) DrawError!bool {
     // After the fence wait: the GPU is done with this frame's buffers.
     backend.textures.collect(backend.context, &backend.gpu_allocator, backend.frames.submitted);
     backend.meshes.collect(backend.context, &backend.gpu_allocator, backend.frames.submitted);
-    const vertex_buffer = try backend.uploadVertices(list);
+    backend.quad_pass.collect(&backend.context.device, backend.frames.submitted);
+    const quad_instances = try backend.uploadQuads(list);
     const prepare = probe.start();
     const prepared: Prepared = .{
         .list = list,
-        .vertex_buffer = vertex_buffer,
+        .quad_instances = quad_instances,
         .scene = try backend.prepareScene(list, content),
     };
     probe.stop(.draw_prepare_scene, prepare);
@@ -411,7 +425,7 @@ fn readyTarget(backend: *Backend, extent: vk.Extent2D, format: vk.Format) DrawEr
 /// One frame's draw list with its data already in this frame's buffers.
 const Prepared = struct {
     list: *const DrawList,
-    vertex_buffer: vk.Buffer,
+    quad_instances: vk.Buffer,
     /// Null when the list has no camera.
     scene: ?Scene,
 };
@@ -494,73 +508,23 @@ fn rebuildSwapchain(backend: *Backend, extent: vk.Extent2D) DrawError!void {
     backend.swapchain = fresh;
     backend.stale = false;
     backend.blit_filter = if (fresh.transfer_dst) RenderTarget.blitFilter(context, fresh.format) else null;
-    try backend.matchPipelines(fresh.format);
+    try backend.quad_pass.matchFormat(&context.device, backend.pipeline_cache.handle, fresh.format, backend.textures.set_layout);
     try backend.mesh_pass.matchFormat(&context.device, backend.pipeline_cache.handle, fresh.format, backend.textures.set_layout);
     try backend.skinned_pass.matchFormat(&context.device, backend.pipeline_cache.handle, fresh.format, backend.textures.set_layout);
     try backend.sprite_pass.matchFormat(&context.device, backend.pipeline_cache.handle, fresh.format, backend.textures.set_layout);
     try backend.world_pass.matchFormat(&context.device, backend.pipeline_cache.handle, fresh.format, backend.textures.set_layout);
 }
 
-/// (Re)builds the pipelines when there are none yet or the swapchain format changed.
-fn matchPipelines(backend: *Backend, format: vk.Format) Pipeline.Error!void {
-    if (backend.quad_pipeline) |pipeline| {
-        if (pipeline.color_format == format) return;
-    }
-    const device = &backend.context.device;
-    const io = backend.storage.io;
-    const start = std.Io.Timestamp.now(io, .awake);
-    const fresh = try Pipeline.init(device, backend.pipeline_cache.handle, .{
-        .spirv = &shaders.quad,
-        .vertex_entry = "vertexMain",
-        .fragment_entry = "fragmentMain",
-        .color_format = format,
-        .depth_format = DepthBuffer.format,
-        .vertex_attributes = &instance_attributes,
-        .vertex_stride = @sizeOf(Batcher2d.Instance),
-        .instanced = true,
-        .push_constant_size = @sizeOf(QuadConstants),
-        .set_layouts = &.{backend.textures.set_layout},
-        .blend = .alpha,
-        .name = "quad",
-    });
-    if (backend.quad_pipeline) |*old| old.deinit(device);
-    backend.quad_pipeline = fresh;
-    log.debug(.render, "quad pipeline built in {d} us", .{start.untilNow(io, .awake).toMicroseconds()});
-}
-
-/// The quad pipeline's push constants; must match `QuadConstants` in `shaders/quad.slang`.
-const QuadConstants = extern struct {
-    /// Content pixels to clip space; uploaded as-is, see the shader's header.
-    projection: Mat4,
-};
-
-/// `Batcher2d.Instance` as the quad shader reads it.
-const instance_attributes = [_]vk.VertexInputAttributeDescription{
-    .{ .location = 0, .binding = 0, .format = .r32g32_sfloat, .offset = @offsetOf(Batcher2d.Instance, "position") },
-    .{ .location = 1, .binding = 0, .format = .r32g32_sfloat, .offset = @offsetOf(Batcher2d.Instance, "size") },
-    .{ .location = 2, .binding = 0, .format = .r32g32_sfloat, .offset = @offsetOf(Batcher2d.Instance, "uv_position") },
-    .{ .location = 3, .binding = 0, .format = .r32g32_sfloat, .offset = @offsetOf(Batcher2d.Instance, "uv_size") },
-    .{ .location = 4, .binding = 0, .format = .r32g32b32a32_sfloat, .offset = @offsetOf(Batcher2d.Instance, "color") },
-    .{ .location = 5, .binding = 0, .format = .r32_uint, .offset = @offsetOf(Batcher2d.Instance, "texture") },
-    .{ .location = 6, .binding = 0, .format = .r32_sfloat, .offset = @offsetOf(Batcher2d.Instance, "corner_power") },
-    .{ .location = 7, .binding = 0, .format = .r32g32b32a32_sfloat, .offset = @offsetOf(Batcher2d.Instance, "corner_radius") },
-    .{ .location = 8, .binding = 0, .format = .r32g32b32a32_sfloat, .offset = @offsetOf(Batcher2d.Instance, "border") },
-};
-
 /// Batches `list` and copies its instances into the current frame's
-/// buffer, which the GPU must be done with. Returns that buffer.
-fn uploadVertices(backend: *Backend, list: *const DrawList) DrawError!vk.Buffer {
+/// buffer, which the GPU must be done with.
+fn uploadQuads(backend: *Backend, list: *const DrawList) DrawError!vk.Buffer {
     const probe = backend.probe;
     const batch = probe.start();
     try backend.batcher.build(list, backend);
     probe.stop(.draw_batch, batch);
     const upload = probe.start();
     defer probe.stop(.draw_upload, upload);
-    const bytes = std.mem.sliceAsBytes(backend.batcher.instances.items);
-    const buffer = &backend.vertex_buffers[backend.frames.index];
-    const mapped = try buffer.reserve(backend.context, &backend.gpu_allocator, bytes.len);
-    @memcpy(mapped[0..bytes.len], bytes);
-    return buffer.handle;
+    return backend.quad_pass.prepare(backend.context, &backend.gpu_allocator, backend.frames.index, &backend.batcher);
 }
 
 fn recordFrame(backend: *Backend, frame: *const FrameSync.Frame, swapchain: *const Swapchain, image: u32, prepared: Prepared, view: View) !void {
@@ -621,7 +585,7 @@ fn recordDirect(backend: *Backend, command_buffer: vk.CommandBuffer, swapchain: 
         }}, &.{.{ .rect = rect2d(view.placement.dst), .base_array_layer = 0, .layer_count = 1 }});
     }
     backend.recordScene(command_buffer, prepared, view.placement, view.content);
-    backend.recordQuads(command_buffer, view.placement, prepared.vertex_buffer);
+    backend.recordQuads(command_buffer, prepared, view.placement);
     vkd.cmdEndRendering(command_buffer);
     barrier.transition(vkd, command_buffer, swapchain.images[image], .{
         .src_stage_mask = .{ .color_attachment_output = true },
@@ -649,7 +613,7 @@ fn recordScaled(backend: *Backend, command_buffer: vk.CommandBuffer, swapchain_i
     backend.beginRendering(command_buffer, target.view, target.extent, clear_color);
     const whole: scaling.Placement = .{ .src = .full(content), .dst = .full(content) };
     backend.recordScene(command_buffer, prepared, whole, content);
-    backend.recordQuads(command_buffer, whole, prepared.vertex_buffer);
+    backend.recordQuads(command_buffer, prepared, whole);
     vkd.cmdEndRendering(command_buffer);
     barrier.transition(vkd, command_buffer, target.image, .{
         .src_stage_mask = .{ .color_attachment_output = true },
@@ -773,26 +737,9 @@ fn recordScene(backend: *Backend, command_buffer: vk.CommandBuffer, prepared: Pr
     timers.mark(vkd, command_buffer, .sprites);
 }
 
-/// Records the batched quads with `placed.src` (content pixels) spread over
-/// `placed.dst` (pixels of the image being drawn).
-fn recordQuads(backend: *Backend, command_buffer: vk.CommandBuffer, placed: scaling.Placement, vertex_buffer: vk.Buffer) void {
+fn recordQuads(backend: *Backend, command_buffer: vk.CommandBuffer, prepared: Prepared, placed: scaling.Placement) void {
     const vkd = backend.context.device.api();
-    const pipeline = backend.quad_pipeline.?;
-    vkd.cmdBindPipeline(command_buffer, .graphics, pipeline.handle);
-    vkd.cmdBindDescriptorSets(command_buffer, .graphics, pipeline.layout, 0, &.{backend.textures.set}, null);
-    vkd.cmdSetViewport(command_buffer, 0, &.{Pipeline.flippedViewport(rect2d(placed.dst))});
-    vkd.cmdBindVertexBuffers(command_buffer, 0, &.{vertex_buffer}, &.{0});
-    const src = placed.src;
-    const left: f32 = @floatFromInt(src.x);
-    const top: f32 = @floatFromInt(src.y);
-    const right = left + @as(f32, @floatFromInt(src.width));
-    const bottom = top + @as(f32, @floatFromInt(src.height));
-    const constants: QuadConstants = .{ .projection = .orthographic(left, right, top, bottom, 0, 1) };
-    vkd.cmdPushConstants(command_buffer, pipeline.layout, .{ .vertex = true }, 0, @sizeOf(QuadConstants), &constants);
-    for (backend.batcher.batches.items) |batch| {
-        vkd.cmdSetScissor(command_buffer, 0, &.{rect2d(placed.scissor(batch.clip))});
-        vkd.cmdDraw(command_buffer, Batcher2d.vertices_per_quad, batch.instance_count, 0, batch.first_instance);
-    }
+    backend.quad_pass.record(vkd, command_buffer, &backend.textures, backend.batcher.batches.items, prepared.quad_instances, placed);
     backend.gpu_timers.mark(vkd, command_buffer, .quads);
 }
 

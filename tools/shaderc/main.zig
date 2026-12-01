@@ -1,7 +1,8 @@
 //! Build-time shader compiler: compiles one Slang file, with every entry
 //! point it defines, into a single SPIR-V module for Vulkan.
 //!
-//! Usage: shaderc <input.slang> <output.spv> <output.d>
+//! Usage: shaderc <input.slang> <output.spv> <output.d> <import folder>
+//! Imports are looked for beside the input, then in the folder.
 //! The `.d` file lists every source the shader read (Make syntax), so the
 //! build reruns this when an imported file changes.
 
@@ -14,13 +15,14 @@ const max_source_bytes = 4 * 1024 * 1024;
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 4) {
-        std.debug.print("usage: shaderc <input.slang> <output.spv> <output.d>\n", .{});
+    if (args.len != 5) {
+        std.debug.print("usage: shaderc <input.slang> <output.spv> <output.d> <import folder>\n", .{});
         return 2;
     }
     const input = args[1];
     const output = args[2];
     const dep_file = args[3];
+    const import_dir = args[4];
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
 
@@ -33,7 +35,7 @@ pub fn main(init: std.process.Init) !u8 {
     const targets = [_]slang.TargetDesc{slang.target(.spirv)};
     const session = try global.createSession(.{
         .targets = &targets,
-        .search_paths = &.{search_dir.ptr},
+        .search_paths = &.{ search_dir.ptr, import_dir.ptr },
     });
     defer session.deinit();
 

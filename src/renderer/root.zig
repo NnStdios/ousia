@@ -14,6 +14,8 @@ pub const DrawList = @import("DrawList.zig");
 pub const Texture = @import("Texture.zig");
 /// A handle to a triangle mesh on the GPU.
 pub const Mesh = @import("Mesh.zig");
+/// A handle to a game's own 2D shader.
+pub const Shader = @import("Shader.zig");
 /// KTX2 textures from `assetc`, transcoded to BC7 on any thread.
 pub const ktx2 = @import("ktx2.zig");
 /// What a camera sees, for culling boxes.
@@ -34,6 +36,7 @@ test {
     _ = @import("vulkan/Textures.zig");
     _ = @import("vulkan/UploadQueue.zig");
     _ = &Texture;
+    _ = &Shader;
     _ = &Mesh;
     _ = @import("vulkan/Meshes.zig");
     _ = @import("vulkan/WorldPass.zig");

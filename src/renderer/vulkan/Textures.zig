@@ -2,8 +2,9 @@
 //! of all of them, and a texture's handle index is its slot in that array,
 //! so shaders pick a texture by index and nothing rebinds per texture.
 //! Slot 0 is always a 1x1 white texture, which solid quads sample.
-//! Two samplers sit beside the array: one clamping for 2D, one repeating
-//! with anisotropic filtering for the world.
+//! Three samplers sit beside the array: one clamping for 2D, one repeating
+//! with anisotropic filtering for the world, and one clamping that magnifies
+//! to sharp squares, for pixel art.
 //! Uploads are recorded into the next frame (`record`), and a destroyed
 //! texture is freed once no frame in flight can still sample it (`collect`),
 //! so nothing here waits for the GPU.
@@ -46,12 +47,14 @@ const Slot = struct {
 /// Handles from this pool are exactly `Texture.Handle`.
 const Slots = zpool.Pool(Texture.index_bits, Texture.generation_bits, Texture, Slot);
 
-/// The texture-array binding in the set; must match `shaders/quad.slang`.
+/// The texture-array binding in the set; must match `shaders/ousia_quad.slang`.
 const textures_binding = 0;
-/// The clamping sampler binding in the set; must match `shaders/quad.slang` and `shaders/world.slang`.
+/// The clamping sampler binding in the set; must match `shaders/ousia_quad.slang` and `shaders/world.slang`.
 const sampler_binding = 1;
 /// The repeating sampler's binding in the set; must match `shaders/world.slang`.
 const repeat_sampler_binding = 2;
+/// The nearest sampler's binding in the set; must match `shaders/ousia_quad.slang`.
+const nearest_sampler_binding = 3;
 /// The most anisotropic filtering used; GPUs cap it at 16 anyway.
 const anisotropy_max = 16;
 
@@ -61,6 +64,7 @@ uploads: UploadQueue,
 dying_count: u32 = 0,
 sampler: vk.Sampler,
 repeat_sampler: vk.Sampler,
+nearest_sampler: vk.Sampler,
 set_layout: vk.DescriptorSetLayout,
 descriptor_pool: vk.DescriptorPool,
 /// Bound once per frame; every texture is in it.
@@ -76,17 +80,19 @@ pub fn init(gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllo
     var uploads: UploadQueue = .init(gpa);
     errdefer uploads.deinit(context, allocator);
 
-    const sampler = try createSampler(vkd, .clamp_to_edge, 1);
+    const sampler = try createSampler(vkd, .linear, .clamp_to_edge, 1);
     errdefer vkd.destroySampler(sampler, null);
     const anisotropy = @min(anisotropy_max, context.gpu.properties.limits.max_sampler_anisotropy);
-    const repeat_sampler = try createSampler(vkd, .repeat, anisotropy);
+    const repeat_sampler = try createSampler(vkd, .linear, .repeat, anisotropy);
     errdefer vkd.destroySampler(repeat_sampler, null);
+    const nearest_sampler = try createSampler(vkd, .nearest, .clamp_to_edge, 1);
+    errdefer vkd.destroySampler(nearest_sampler, null);
 
-    const set_layout = try createSetLayout(vkd, &sampler, &repeat_sampler);
+    const set_layout = try createSetLayout(vkd, &sampler, &repeat_sampler, &nearest_sampler);
     errdefer vkd.destroyDescriptorSetLayout(set_layout, null);
     const pool_sizes = [_]vk.DescriptorPoolSize{
         .{ .type = .sampled_image, .descriptor_count = Texture.max_count },
-        .{ .type = .sampler, .descriptor_count = 2 },
+        .{ .type = .sampler, .descriptor_count = 3 },
     };
     const descriptor_pool = vkd.createDescriptorPool(&.{
         .flags = .{ .update_after_bind = true },
@@ -107,6 +113,7 @@ pub fn init(gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllo
         .uploads = uploads,
         .sampler = sampler,
         .repeat_sampler = repeat_sampler,
+        .nearest_sampler = nearest_sampler,
         .set_layout = set_layout,
         .descriptor_pool = descriptor_pool,
         .set = set,
@@ -135,6 +142,7 @@ pub fn deinit(textures: *Textures, context: *const Context, allocator: *GpuAlloc
     vkd.destroyDescriptorSetLayout(textures.set_layout, null);
     vkd.destroySampler(textures.sampler, null);
     vkd.destroySampler(textures.repeat_sampler, null);
+    vkd.destroySampler(textures.nearest_sampler, null);
     textures.uploads.deinit(context, allocator);
 }
 
@@ -294,10 +302,11 @@ fn writeDescriptor(textures: *const Textures, vkd: vk.DeviceProxy, index: u32, v
     }}, null);
 }
 
-/// A trilinear sampler, anisotropic when `anisotropy` is over 1.
-fn createSampler(vkd: vk.DeviceProxy, address_mode: vk.SamplerAddressMode, anisotropy: f32) Error!vk.Sampler {
+/// A sampler that magnifies by `mag_filter`, trilinear below full size and
+/// anisotropic when `anisotropy` is over 1.
+fn createSampler(vkd: vk.DeviceProxy, mag_filter: vk.Filter, address_mode: vk.SamplerAddressMode, anisotropy: f32) Error!vk.Sampler {
     return vkd.createSampler(&.{
-        .mag_filter = .linear,
+        .mag_filter = mag_filter,
         .min_filter = .linear,
         .mipmap_mode = .linear,
         .address_mode_u = address_mode,
@@ -315,7 +324,7 @@ fn createSampler(vkd: vk.DeviceProxy, address_mode: vk.SamplerAddressMode, aniso
     }, null) catch |err| return failed("creating a texture sampler", err);
 }
 
-fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, repeat_sampler: *const vk.Sampler) Error!vk.DescriptorSetLayout {
+fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, repeat_sampler: *const vk.Sampler, nearest_sampler: *const vk.Sampler) Error!vk.DescriptorSetLayout {
     const bindings = [_]vk.DescriptorSetLayoutBinding{
         .{
             .binding = textures_binding,
@@ -337,11 +346,19 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, repeat_sampl
             .stage_flags = .{ .fragment = true },
             .p_immutable_samplers = @ptrCast(repeat_sampler),
         },
+        .{
+            .binding = nearest_sampler_binding,
+            .descriptor_type = .sampler,
+            .descriptor_count = 1,
+            .stage_flags = .{ .fragment = true },
+            .p_immutable_samplers = @ptrCast(nearest_sampler),
+        },
     };
     // Slots are written while frames that sample other slots are in flight,
     // and slots never written are never sampled.
     const binding_flags = [_]vk.DescriptorBindingFlags{
         .{ .update_after_bind = true, .update_unused_while_pending = true, .partially_bound = true },
+        .{},
         .{},
         .{},
     };

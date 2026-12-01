@@ -9,6 +9,7 @@ const Aabb = math.Aabb;
 const Mat4 = math.Mat4;
 const Vec3 = math.Vec3;
 const Mesh = @import("Mesh.zig");
+const Shader = @import("Shader.zig");
 const Texture = @import("Texture.zig");
 
 /// Owns its quad and mesh storage; free with `deinit`. One thread at a time.
@@ -78,6 +79,30 @@ pub const Quad = struct {
     /// Null fills the whole shape; otherwise only this outline is drawn,
     /// following the rounded corners.
     border: ?BorderWidth = null,
+    /// Turned about its centre, radians, from +X towards +Y (clockwise on screen).
+    rotation: f32 = 0,
+    blend: Blend = .alpha,
+    filter: Filter = .linear,
+    /// Draws with this instead of showing `texture` tinted by `color`.
+    shader: ?Shader = null,
+    /// For `shader`, with whatever meaning it gives them.
+    params: [4]f32 = @splat(0),
+
+    /// How a quad combines with what is under it.
+    pub const Blend = enum {
+        /// Over it by alpha.
+        alpha,
+        /// Adds light to it, scaled by alpha, for glows and flashes.
+        additive,
+    };
+
+    /// How `texture` looks when drawn larger than it is.
+    pub const Filter = enum {
+        /// Smooth.
+        linear,
+        /// Sharp squares, for pixel art.
+        nearest,
+    };
 };
 
 /// An effect over the whole content and everything drawn before it, such
@@ -374,6 +399,15 @@ pub fn dimmedClearColor(list: *const DrawList) Color {
     const brightness = list.sceneBrightness();
     const color = list.clear_color;
     return .{ color[0] * brightness, color[1] * brightness, color[2] * brightness, color[3] };
+}
+
+/// Adds `item` on top of everything added so far, clipped as `setClip` says
+/// unless it has a clip of its own. Its texture and shader must stay alive
+/// until the list is drawn.
+pub fn addQuad(list: *DrawList, item: Quad) std.mem.Allocator.Error!void {
+    var added = item;
+    added.clip = item.clip orelse list.clip;
+    try list.quads.append(list.gpa, added);
 }
 
 /// Adds a solid quad on top of everything added so far.

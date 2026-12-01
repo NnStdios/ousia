@@ -93,9 +93,10 @@ pub fn installHrtfs(tools: ContentTools) void {
     tools.installFile(tools.engine.path("assets/hrtf/LICENSES.md"), "assets/hrtf/LICENSES.md");
 }
 
-/// Compiles Slang sources, which may import modules beside them, and returns
-/// a module exposing each one's SPIR-V under its file name without `.slang`,
-/// as a 4-byte-aligned array, as Vulkan requires.
+/// Compiles Slang sources, which may import modules beside them and the
+/// engine's `ousia_quad` (for `Renderer.createShader`), and returns a module
+/// exposing each one's SPIR-V under its file name without `.slang`, as a
+/// 4-byte-aligned array, as Vulkan requires.
 pub fn addShaders(tools: ContentTools, sources: []const []const u8) *std.Build.Module {
     const b = tools.project;
     const files = b.addWriteFiles();
@@ -107,6 +108,7 @@ pub fn addShaders(tools: ContentTools, sources: []const []const u8) *std.Build.M
         compile.addFileArg2(b.path(source), .{});
         const spv = compile.addOutputFileArg2(spv_name, .{});
         _ = compile.addDepFileOutputArg2(b.fmt("{s}.d", .{name}), .{});
+        compile.addDirectoryArg2(tools.engine.path("shaders"), .{});
         _ = files.addCopyFile(spv, spv_name);
         root = b.fmt(
             \\{s}

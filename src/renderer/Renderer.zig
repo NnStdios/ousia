@@ -17,6 +17,7 @@ const platform = @import("platform");
 const Backend = @import("vulkan/Backend.zig");
 const DrawList = @import("DrawList.zig");
 const Mesh = @import("Mesh.zig");
+const Shader = @import("Shader.zig");
 const Texture = @import("Texture.zig");
 const scaling = @import("scaling.zig");
 
@@ -42,6 +43,10 @@ pub const TextureUpdateError = Backend.TextureUpdateError;
 /// Mesh creation failures (bad indices, out of memory or slots); the
 /// reason is logged before returning.
 pub const MeshError = Backend.MeshError;
+
+/// Shader creation failures (a bad shader, out of slots); the reason is
+/// logged before returning.
+pub const ShaderError = Backend.ShaderError;
 
 /// Where the renderer keeps files between launches (the pipeline cache).
 pub const Storage = Backend.Storage;
@@ -92,6 +97,19 @@ pub fn createMesh(renderer: *Renderer, desc: Mesh.Desc) MeshError!Mesh {
 /// destroyed is logged and ignored.
 pub fn destroyMesh(renderer: *Renderer, mesh: Mesh) void {
     renderer.backend.destroyMesh(mesh);
+}
+
+/// Creates a shader for `DrawList.Quad.shader`; the next `draw` can use it.
+/// Compiles it for the GPU, so call it while loading, though after the
+/// first launch it comes from the pipeline cache.
+pub fn createShader(renderer: *Renderer, desc: Shader.Desc) ShaderError!Shader {
+    return renderer.backend.createShader(desc);
+}
+
+/// Frees `shader` without waiting; quads using it draw without it. A handle
+/// that was already destroyed is logged and ignored.
+pub fn destroyShader(renderer: *Renderer, shader: Shader) void {
+    renderer.backend.destroyShader(shader);
 }
 
 /// Draws `list` and presents it. Returns false without drawing when the

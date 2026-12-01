@@ -1,10 +1,11 @@
 //! Turns a draw list into one instance array and the few draw calls that
 //! cover it. Every texture is reachable from one shader (bindless), so a
-//! new batch starts only where the clip rectangle changes. CPU only: the
+//! new batch starts only where the clip rectangle or the shader changes. CPU only: the
 //! backend copies `instances` to the GPU and records one draw per batch.
 
 const std = @import("std");
 const DrawList = @import("DrawList.zig");
+const Shader = @import("Shader.zig");
 const Texture = @import("Texture.zig");
 
 /// Owns its instance and batch storage; free with `deinit`. Reuse it across
@@ -28,14 +29,25 @@ pub const Instance = extern struct {
     corner_radius: [4]f32,
     /// Left, right, top, bottom outline widths; all zero fills the shape.
     border: [4]f32,
+    rotation: f32,
+    flags: Flags,
+    params: [4]f32,
 };
 
-/// Consecutive quads drawn with the same clip.
+/// Must match the flags in `shaders/ousia_quad.slang`.
+pub const Flags = packed struct(u32) {
+    nearest: bool = false,
+    additive: bool = false,
+    _: u30 = 0,
+};
+
+/// Consecutive quads drawn with the same clip and shader.
 pub const Batch = struct {
     first_instance: u32,
     instance_count: u32,
     /// Content pixels; null draws anywhere.
     clip: ?DrawList.Rect,
+    shader: ?Shader = null,
 };
 
 /// Two triangles, no index buffer; the shader places each quad's corners.
@@ -66,7 +78,7 @@ pub fn build(batcher: *Batcher2d, list: *const DrawList, slots: anytype) std.mem
     batcher.batches.clearRetainingCapacity();
     try batcher.instances.ensureTotalCapacity(batcher.gpa, list.quads.items.len);
     for (list.quads.items) |quad| {
-        try batcher.extendBatch(quad.clip);
+        try batcher.extendBatch(quad.clip, quad.shader);
         const half_size: [2]f32 = .{ @abs(quad.rect.width) / 2, @abs(quad.rect.height) / 2 };
         batcher.instances.appendAssumeCapacity(.{
             .position = .{ quad.rect.x, quad.rect.y },
@@ -78,6 +90,9 @@ pub fn build(batcher: *Batcher2d, list: *const DrawList, slots: anytype) std.mem
             .corner_power = std.math.clamp(quad.corner_radius.power, DrawList.CornerRadius.power_min, DrawList.CornerRadius.power_max),
             .corner_radius = cornerRadius(quad.corner_radius, half_size),
             .border = borderWidths(quad.border),
+            .rotation = quad.rotation,
+            .flags = .{ .nearest = quad.filter == .nearest, .additive = quad.blend == .additive },
+            .params = quad.params,
         });
     }
     for (list.backdrops.items) |backdrop| batcher.applyBackdrop(backdrop);
@@ -104,11 +119,11 @@ fn borderWidths(border: ?DrawList.BorderWidth) [4]f32 {
     return .{ @max(width.left, 0), @max(width.right, 0), @max(width.top, 0), @max(width.bottom, 0) };
 }
 
-/// Counts one more quad in the last batch, or starts a batch when the clip changes.
-fn extendBatch(batcher: *Batcher2d, clip: ?DrawList.Rect) std.mem.Allocator.Error!void {
+/// Counts one more quad in the last batch, or starts a batch when the clip or shader changes.
+fn extendBatch(batcher: *Batcher2d, clip: ?DrawList.Rect, shader: ?Shader) std.mem.Allocator.Error!void {
     if (batcher.batches.items.len > 0) {
         const last = &batcher.batches.items[batcher.batches.items.len - 1];
-        if (sameClip(last.clip, clip)) {
+        if (sameClip(last.clip, clip) and sameShader(last.shader, shader)) {
             last.instance_count += 1;
             return;
         }
@@ -117,7 +132,14 @@ fn extendBatch(batcher: *Batcher2d, clip: ?DrawList.Rect) std.mem.Allocator.Erro
         .first_instance = @intCast(batcher.instances.items.len),
         .instance_count = 1,
         .clip = clip,
+        .shader = shader,
     });
+}
+
+fn sameShader(a: ?Shader, b: ?Shader) bool {
+    const x = a orelse return b == null;
+    const y = b orelse return false;
+    return x.handle.id == y.handle.id;
 }
 
 fn sameClip(a: ?DrawList.Rect, b: ?DrawList.Rect) bool {
@@ -273,6 +295,46 @@ test "dims in a row multiply, on quads and on the scene" {
     try std.testing.expectEqual(0.25, batcher.instances.items[0].color[0]);
     try std.testing.expectEqual(0.25, list.sceneBrightness());
     try std.testing.expectEqual(DrawList.Color{ 0.25, 0.25, 0.25, 1 }, list.dimmedClearColor());
+}
+
+test "a new batch starts where the shader changes, and other differences share one" {
+    var list = DrawList.init(std.testing.allocator);
+    defer list.deinit();
+    const r: DrawList.Rect = .{ .x = 0, .y = 0, .width = 1, .height = 1 };
+    const water: Shader = .{ .handle = .{ .id = 1 } };
+    const fire: Shader = .{ .handle = .{ .id = 2 } };
+    try list.addQuad(.{ .rect = r, .color = @splat(1) });
+    try list.addQuad(.{ .rect = r, .color = @splat(1), .rotation = 1, .blend = .additive, .filter = .nearest });
+    for ([_]Shader{ water, water, fire }) |shader| {
+        try list.addQuad(.{ .rect = r, .color = @splat(1), .shader = shader, .params = .{ 1, 2, 3, 4 } });
+    }
+    try list.addQuad(.{ .rect = r, .color = @splat(1) });
+    var batcher = init(std.testing.allocator);
+    defer batcher.deinit();
+    try batcher.build(&list, TestSlots{});
+
+    const want = [_]Batch{
+        .{ .first_instance = 0, .instance_count = 2, .clip = null },
+        .{ .first_instance = 2, .instance_count = 2, .clip = null, .shader = water },
+        .{ .first_instance = 4, .instance_count = 1, .clip = null, .shader = fire },
+        .{ .first_instance = 5, .instance_count = 1, .clip = null },
+    };
+    try std.testing.expectEqualSlices(Batch, &want, batcher.batches.items);
+    try std.testing.expectEqual(1, batcher.instances.items[1].rotation);
+    try std.testing.expectEqual(3, @as(u32, @bitCast(batcher.instances.items[1].flags)));
+    try std.testing.expectEqual([4]f32{ 1, 2, 3, 4 }, batcher.instances.items[4].params);
+}
+
+test "an added quad takes the list's clip unless it has its own" {
+    var list = DrawList.init(std.testing.allocator);
+    defer list.deinit();
+    const r: DrawList.Rect = .{ .x = 0, .y = 0, .width = 1, .height = 1 };
+    const own: DrawList.Rect = .{ .x = 5, .y = 5, .width = 2, .height = 2 };
+    list.setClip(r);
+    try list.addQuad(.{ .rect = r, .color = @splat(1) });
+    try list.addQuad(.{ .rect = r, .color = @splat(1), .clip = own });
+    try std.testing.expectEqual(r, list.quads.items[0].clip.?);
+    try std.testing.expectEqual(own, list.quads.items[1].clip.?);
 }
 
 test "reset stops clipping" {
