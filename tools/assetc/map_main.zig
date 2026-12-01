@@ -31,16 +31,17 @@ fn convert(arena: std.mem.Allocator, io: std.Io, args: []const [:0]const u8, dia
 /// With `dep_file`, also lists there the files beside `input` it read.
 fn writeMap(arena: std.mem.Allocator, io: std.Io, input: [:0]const u8, output_folder: []const u8, dep_file: ?[]const u8, diagnostics: *std.Io.Writer) !void {
     const name = std.fs.path.stem(input);
-    var imported = try map_import.importFile(arena, input, name, diagnostics);
+    var inputs: std.ArrayList([]const u8) = .empty;
+    var imported = try map_import.importFile(arena, input, try model_output.readMaterialX(arena, io, input, &inputs), diagnostics);
     var folder = try std.Io.Dir.cwd().createDirPathOpen(io, output_folder, .{});
     defer folder.close(io);
     const input_folder = std.fs.path.dirname(input) orelse ".";
-    var inputs: std.ArrayList([]const u8) = .empty;
-    const texture_colors = try model_output.writeTextures(arena, io, folder, name, input, imported.textures, &inputs, diagnostics);
+    const textures = try model_output.writeTextures(arena, io, folder, name, input, .of(imported.map), imported.images, &inputs, diagnostics);
+    model_output.replaceMaterials(&imported.map, textures.set);
     try inputs.appendSlice(arena, try acoustics.apply(arena, io, &imported.map, input_folder, diagnostics));
 
     const lightmap_path = try std.fmt.allocPrint(arena, "{s}/lightmap.ktx2", .{name});
-    const lit = try lighting.apply(arena, &imported.map, imported.lighting, imported.has_lightmap_uvs, try materialColors(arena, imported, texture_colors), input_folder, lightmap_path, diagnostics);
+    const lit = try lighting.apply(arena, &imported.map, imported.lighting, imported.has_lightmap_uvs, try materialColors(arena, textures), input_folder, lightmap_path, diagnostics);
     try inputs.appendSlice(arena, lit.inputs);
     if (lit.ktx2) |ktx2| try folder.writeFile(io, .{ .sub_path = lightmap_path, .data = ktx2 });
 
@@ -55,16 +56,13 @@ fn writeMap(arena: std.mem.Allocator, io: std.Io, input: [:0]const u8, output_fo
 }
 
 /// Per material, its linear colour: its base colour times its texture's average.
-fn materialColors(arena: std.mem.Allocator, imported: map_import.Imported, texture_colors: []const [3]f32) ![]const [3]f32 {
-    const map = imported.map;
-    const colors = try arena.alloc([3]f32, map.materials.len);
-    for (colors, map.materials) |*rgb, material| {
-        rgb.* = material.base_color[0..3].*;
-        const path = map.string(material.base_color_texture);
-        for (imported.textures, texture_colors) |texture, average| {
-            if (!std.mem.eql(u8, texture.path, path)) continue;
-            for (rgb, average) |*channel, a| channel.* *= a;
-        }
+fn materialColors(arena: std.mem.Allocator, textures: model_output.Textures) ![]const [3]f32 {
+    const colors = try arena.alloc([3]f32, textures.set.materials.len);
+    for (colors, textures.set.materials) |*rgb, material| {
+        rgb.* = material.base_color.value;
+        for (rgb) |*channel| channel.* *= material.base_weight.value;
+        if (material.base_color.texture == core.material_format.none) continue;
+        for (rgb, textures.colors[material.base_color.texture]) |*channel, a| channel.* *= a;
     }
     return colors;
 }

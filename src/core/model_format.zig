@@ -18,7 +18,7 @@ const Mat4 = math.Mat4;
 pub const magic = "OUMD".*;
 
 /// Bumped whenever the layout changes; `decode` refuses any other version.
-pub const version: u16 = 4;
+pub const version: u16 = 5;
 
 /// File extension of packed models.
 pub const extension = ".oum";
@@ -62,7 +62,6 @@ pub const Mesh = extern struct {
     primitive_count: u32,
 };
 
-pub const AlphaMode = material_format.AlphaMode;
 pub const Material = material_format.Material;
 
 /// Nodes are ordered so a parent always comes before its children.
@@ -142,6 +141,13 @@ pub const Model = struct {
     primitives: []const Primitive = &.{},
     meshes: []const Mesh = &.{},
     materials: []const Material = &.{},
+    /// What its materials are made of; see `material_format.Set`.
+    textures: []const material_format.Texture = &.{},
+    transmissions: []const material_format.Transmission = &.{},
+    subsurfaces: []const material_format.Subsurface = &.{},
+    fuzzes: []const material_format.Fuzz = &.{},
+    coats: []const material_format.Coat = &.{},
+    thin_films: []const material_format.ThinFilm = &.{},
     nodes: []const Node = &.{},
     skins: []const Skin = &.{},
     joints: []const u32 = &.{},
@@ -201,9 +207,7 @@ pub fn validate(model: Model) bool {
         if (!strInRange(model, mesh.name)) return false;
         if (!inRange(mesh.first_primitive, mesh.primitive_count, model.primitives.len)) return false;
     }
-    for (model.materials) |material| {
-        if (!material_format.valid(material, model.strings.len)) return false;
-    }
+    if (!material_format.Set.of(model).valid()) return false;
     for (model.nodes, 0..) |node, i| {
         if (!strInRange(model, node.name) or !strInRange(model, node.properties)) return false;
         if (node.parent != none and node.parent >= i) return false;
@@ -260,7 +264,22 @@ const sample: Model = .{
     .indices = &.{ 0, 2, 1, 0, 3, 2 },
     .primitives = &.{.{ .first_vertex = 0, .vertex_count = 4, .first_index = 0, .index_count = 6, .material = 0 }},
     .meshes = &.{.{ .name = .{ .offset = 0, .len = 4 }, .first_primitive = 0, .primitive_count = 1 }},
-    .materials = &.{.{ .base_color = .{ 1, 0.5, 0.25, 1 }, .alpha_mode = .mask }},
+    .materials = &.{.{
+        .base_color = .{ .value = .{ 1, 0.5, 0.25 }, .texture = 0 },
+        .geometry_opacity = .{ .value = 1, .texture = 0, .channel = .a },
+        .transmission = 0,
+        .subsurface = 0,
+        .fuzz = 0,
+        .coat = 0,
+        .thin_film = 0,
+        .alpha_mode = .mask,
+    }},
+    .textures = &.{.{ .path = .{ .offset = 0, .len = 4 }, .wrap_u = .clamp, .wrap_v = .mirror }},
+    .transmissions = &.{.{ .weight = .of(1) }},
+    .subsurfaces = &.{.{ .weight = .of(1) }},
+    .fuzzes = &.{.{ .weight = .of(1) }},
+    .coats = &.{.{ .weight = .of(1), .normal = .{ .texture = 0 } }},
+    .thin_films = &.{.{ .weight = .of(1) }},
     .nodes = &.{
         .{ .name = .{ .offset = 4, .len = 4 }, .mesh = 0, .skin = 0 },
         .{ .name = .{ .offset = 8, .len = 5 }, .parent = 0, .translation = .{ .x = -1, .y = 2, .z = 3 }, .properties = .{ .offset = 13, .len = 11 } },

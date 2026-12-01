@@ -2,36 +2,87 @@
 //! textures, and the list of files read.
 
 const std = @import("std");
+const core = @import("core");
+const material_source = @import("material_source.zig");
 const material_textures = @import("material_textures.zig");
 const texture_import = @import("texture_import.zig");
+const texture_packing = @import("texture_packing.zig");
+const format = core.material_format;
 
-/// Converts `textures` into `folder`, each to its path under `<name>/`, and
-/// returns each one's average colour. Files read go in `inputs`.
+/// The text of the MaterialX document beside `input`, listed in `inputs`, or
+/// null when there is none.
+pub fn readMaterialX(arena: std.mem.Allocator, io: std.Io, input: []const u8, inputs: *std.ArrayList([]const u8)) !?[]const u8 {
+    const file = try std.fmt.allocPrint(arena, "{s}" ++ material_source.document_extension, .{std.fs.path.stem(input)});
+    const path = try std.fs.path.join(arena, &.{ std.fs.path.dirname(input) orelse ".", file });
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(document_size_max)) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    try inputs.append(arena, file);
+    return text;
+}
+
+const document_size_max = 64 << 20;
+
+/// Packs the textures of `set`, whose texture indices are `images.uses`, into
+/// `<name>/` in `folder`. Image files read go in `inputs`.
 pub fn writeTextures(
     arena: std.mem.Allocator,
     io: std.Io,
     folder: std.Io.Dir,
     name: []const u8,
     input: []const u8,
-    textures: []const material_textures.Texture,
+    set: format.Set,
+    images: material_textures.Images,
     inputs: *std.ArrayList([]const u8),
     diagnostics: *std.Io.Writer,
-) ![]const [3]f32 {
+) !Textures {
     try folder.createDirPath(io, name);
     const input_folder = std.fs.path.dirname(input) orelse ".";
-    const texture_colors = try arena.alloc([3]f32, textures.len);
-    for (textures, texture_colors) |texture, *average| {
-        var pixels = switch (texture.source) {
-            .embedded => |bytes| try texture_import.decodeBytes(arena, bytes, texture.path, diagnostics),
-            .file => |file| pixels: {
-                try inputs.append(arena, file);
-                break :pixels try texture_import.decodeFile(arena, try std.fs.path.joinZ(arena, &.{ input_folder, file }), diagnostics);
-            },
-        };
-        average.* = pixels.averageColor();
-        try folder.writeFile(io, .{ .sub_path = texture.path, .data = try texture_import.convert(arena, pixels.rgba, pixels.width, pixels.height, .{ .color_space = texture.color_space }) });
+    // Pixels are large, so each image's and texture's are freed before the next.
+    var scratch_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    const stats = try arena.alloc(texture_packing.Stats, images.images.len);
+    for (images.images, stats) |image, *stat| {
+        if (image.source == .file) try inputs.append(arena, image.source.file);
+        stat.* = .of(try decode(scratch, image, input_folder, diagnostics));
+        _ = scratch_state.reset(.retain_capacity);
     }
-    return texture_colors;
+    const plan = try texture_packing.plan(arena, set, images, stats, name);
+    const colors = try arena.alloc([3]f32, plan.recipes.len);
+    for (plan.recipes, plan.set.textures, colors) |recipe, texture, *average| {
+        const decoded = try scratch.alloc(?texture_import.Pixels, images.images.len);
+        @memset(decoded, null);
+        var buffer: [4]u32 = undefined;
+        for (recipe.images(&buffer)) |image| decoded[image] = try decode(scratch, images.images[image], input_folder, diagnostics);
+        const pixels = try recipe.make(scratch, decoded);
+        average.* = pixels.averageColor();
+        const data = try texture_import.convert(scratch, pixels.rgba, pixels.width, pixels.height, .{ .color_space = recipe.color_space });
+        try folder.writeFile(io, .{ .sub_path = plan.set.string(texture.path), .data = data });
+        _ = scratch_state.reset(.retain_capacity);
+    }
+    return .{ .set = plan.set, .colors = colors };
+}
+
+/// A file's materials and the textures written for them.
+pub const Textures = struct {
+    set: format.Set,
+    /// Per texture, its average colour.
+    colors: []const [3]f32,
+};
+
+/// Replaces the sections of `file`, a `Model` or `Map`, with `set`'s.
+pub fn replaceMaterials(file: anytype, set: format.Set) void {
+    inline for (@typeInfo(format.Set).@"struct".field_names) |section| @field(file, section) = @field(set, section);
+}
+
+fn decode(allocator: std.mem.Allocator, image: material_textures.Image, input_folder: []const u8, diagnostics: *std.Io.Writer) !texture_import.Pixels {
+    return switch (image.source) {
+        .embedded => |bytes| texture_import.decodeBytes(allocator, bytes, image.stem, diagnostics),
+        .file => |file| texture_import.decodeFile(allocator, try std.fs.path.joinZ(allocator, &.{ input_folder, file }), diagnostics),
+    };
 }
 
 /// Writes a Make rule to `path` saying `packed_file` in `output_folder` was

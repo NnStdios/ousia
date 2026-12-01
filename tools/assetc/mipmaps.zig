@@ -123,7 +123,7 @@ pub fn srgbToLinear(value: f32) f32 {
     return if (value <= 0.04045) value / 12.92 else std.math.pow(f32, (value + 0.055) / 1.055, 2.4);
 }
 
-fn linearToSrgb(value: f32) f32 {
+pub fn linearToSrgb(value: f32) f32 {
     return if (value <= 0.0031308) value * 12.92 else 1.055 * std.math.pow(f32, value, 1.0 / 2.4) - 0.055;
 }
 

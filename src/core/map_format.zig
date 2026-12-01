@@ -18,7 +18,7 @@ const Pose = math.Pose;
 pub const magic = "OUMP".*;
 
 /// Bumped whenever the layout changes; `decode` refuses any other version.
-pub const version: u16 = 9;
+pub const version: u16 = 10;
 
 /// File extension of packed maps.
 pub const extension = ".oumap";
@@ -183,6 +183,13 @@ pub const Map = struct {
     indices: []const u32 = &.{},
     surfaces: []const Surface = &.{},
     materials: []const Material = &.{},
+    /// What its materials are made of; see `material_format.Set`.
+    textures: []const material_format.Texture = &.{},
+    transmissions: []const material_format.Transmission = &.{},
+    subsurfaces: []const material_format.Subsurface = &.{},
+    fuzzes: []const material_format.Fuzz = &.{},
+    coats: []const material_format.Coat = &.{},
+    thin_films: []const material_format.ThinFilm = &.{},
     lightmaps: []const Lightmap = &.{},
     collision_vertices: []const Vec3 = &.{},
     /// Each an index into `collision_vertices`, wound like `Surface` triangles.
@@ -248,9 +255,7 @@ pub fn validate(map: Map) bool {
         if (!optionalInRange(surface.material, map.materials.len)) return false;
         if (!optionalInRange(surface.lightmap, map.lightmaps.len)) return false;
     }
-    for (map.materials) |material| {
-        if (!material_format.valid(material, map.strings.len)) return false;
-    }
+    if (!material_format.Set.of(map).valid()) return false;
     for (map.lightmaps) |lightmap| if (!strInRange(map, lightmap.texture)) return false;
     for (map.collision_triangles) |triangle| {
         for (triangle) |index| if (index >= map.collision_vertices.len) return false;
@@ -316,7 +321,13 @@ const sample: Map = .{
     },
     .indices = &.{ 0, 2, 1, 0, 3, 2 },
     .surfaces = &.{.{ .first_index = 0, .index_count = 6, .material = 0, .lightmap = 0 }},
-    .materials = &.{.{ .name = .{ .offset = 0, .len = 5 }, .base_color = .{ 1, 0.5, 0.25, 1 }, .base_color_texture = .{ .offset = 5, .len = 9 } }},
+    .materials = &.{.{ .name = .{ .offset = 0, .len = 5 }, .base_color = .{ .value = .{ 1, 0.5, 0.25 }, .texture = 0 }, .transmission = 0, .subsurface = 0, .fuzz = 0, .coat = 0, .thin_film = 0 }},
+    .textures = &.{.{ .path = .{ .offset = 5, .len = 9 }, .wrap_u = .clamp, .wrap_v = .mirror }},
+    .transmissions = &.{.{ .weight = .of(1) }},
+    .subsurfaces = &.{.{ .weight = .of(1) }},
+    .fuzzes = &.{.{ .weight = .of(1) }},
+    .coats = &.{.{ .weight = .of(1), .normal = .{ .texture = 0 } }},
+    .thin_films = &.{.{ .weight = .of(1) }},
     .lightmaps = &.{.{ .texture = .{ .offset = 14, .len = 12 } }},
     .collision_vertices = &.{
         .{ .x = -1, .y = 0, .z = -1 }, .{ .x = 1, .y = 0, .z = -1 },
