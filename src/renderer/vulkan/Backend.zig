@@ -238,6 +238,11 @@ pub fn contentSize(backend: *const Backend) scaling.Size {
     return backend.content_scaling.contentSize(windowSize(backend.window));
 }
 
+/// The pixels of a target of scale 1; see `Renderer.targetSize`.
+pub fn targetSize(backend: *Backend) scaling.Size {
+    return if (backend.swapchain) |*swapchain| backend.viewFor(swapchain).baseSize() else backend.contentSize();
+}
+
 /// Where the content lands in the window now, or null while the window
 /// has no drawable area.
 pub fn placement(backend: *const Backend) ?scaling.Placement {

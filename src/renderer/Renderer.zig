@@ -58,11 +58,21 @@ pub const Storage = Backend.Storage;
 backend: *Backend,
 /// What `draw` fills.
 standard: Frame,
+/// What the passes in `passes.zig` draw with.
+shaders: passes.Shaders,
+/// How `passes.standard` shows the scene; see `setLook`.
+look: passes.Look = .{},
 
 /// Brings up rendering for `window`. `library`, `window`, and `storage.dir`
 /// must outlive the renderer; `gpa` owns its memory.
 pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform.VulkanLibrary, window: *platform.Window) Error!Renderer {
-    return .{ .backend = try Backend.create(gpa, storage, library, window), .standard = .init(gpa) };
+    var renderer: Renderer = .{
+        .backend = try Backend.create(gpa, storage, library, window),
+        .standard = .init(gpa),
+        .shaders = undefined,
+    };
+    renderer.shaders = passes.Shaders.create(&renderer) catch unreachable; // the first few always fit
+    return renderer;
 }
 
 /// Waits for the GPU, saves caches, and frees everything.
@@ -125,9 +135,9 @@ pub fn destroyShader(renderer: *Renderer, shader: Shader) void {
 /// is only read during the call.
 pub fn draw(renderer: *Renderer, list: *const DrawList) DrawError!bool {
     renderer.standard.reset(list.clear_color);
-    passes.standard(&renderer.standard, list) catch |err| switch (err) {
+    passes.standard(&renderer.standard, renderer, list) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidPass => unreachable, // it only draws to the screen
+        error.InvalidPass => unreachable, // its targets are its own
     };
     return renderer.drawFrame(&renderer.standard);
 }
@@ -168,6 +178,11 @@ pub fn setVsync(renderer: *Renderer, vsync: bool) void {
     renderer.backend.setVsync(vsync);
 }
 
+/// Changes how `passes.standard` shows the scene; applies from the next frame.
+pub fn setLook(renderer: *Renderer, look: passes.Look) void {
+    renderer.look = look;
+}
+
 /// Reports each frame's CPU zones and GPU passes to `probe`, whose profile
 /// must outlive the renderer or be replaced first. GPU times arrive a few
 /// frames late. Not called: nothing is measured.
@@ -186,6 +201,11 @@ pub fn setDynamicLightsMax(renderer: *Renderer, max: u32) void {
 /// content size, or the window's drawable size when it follows the window.
 pub fn contentSize(renderer: *const Renderer) scaling.Size {
     return renderer.backend.contentSize();
+}
+
+/// The pixels of a target of scale 1 (`Frame.Size`), as of the last frame.
+pub fn targetSize(renderer: *const Renderer) scaling.Size {
+    return renderer.backend.targetSize();
 }
 
 /// The content point under `window_point` (window pixels, not logical

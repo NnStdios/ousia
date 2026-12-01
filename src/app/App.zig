@@ -271,9 +271,10 @@ fn warmUpStandard(app: *App) WarmUpError!void {
     var frame: renderer.Frame = .init(app.gpa);
     defer frame.deinit();
     frame.reset(app.config.clear_color);
-    renderer.passes.standard(&frame, &list) catch |err| switch (err) {
+    video_cvars.applyLook(&app.cvars, &app.gfx);
+    renderer.passes.standard(&frame, &app.gfx, &list) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidPass => unreachable, // it only draws to the screen
+        error.InvalidPass => unreachable, // its targets are its own
     };
     try app.warmUp(&frame);
 }

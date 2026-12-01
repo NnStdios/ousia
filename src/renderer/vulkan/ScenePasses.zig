@@ -34,6 +34,7 @@ pub const Scene = struct {
     list: *const DrawList,
     camera: DrawList.Camera,
     aspect: f32,
+    brightness: f32,
     /// The scene constants.
     constants: vk.DeviceAddress,
     /// The mesh draws' data, from `MeshPass.prepare`.
@@ -80,11 +81,11 @@ pub fn reset(passes: *ScenePasses) void {
     passes.scenes.clearRetainingCapacity();
 }
 
-/// The index in `scenes` of `list` seen from `camera`, written for this frame if it was not yet.
-pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textures, list: *const DrawList, camera: DrawList.Camera, content: scaling.Size) FrameArena.Error!u32 {
+/// The index in `scenes` of `list` seen from `camera` and scaled by `brightness`, written for this frame if it was not yet.
+pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textures, list: *const DrawList, camera: DrawList.Camera, content: scaling.Size, brightness: f32) FrameArena.Error!u32 {
     const aspect = @as(f32, @floatFromInt(content.width)) / @as(f32, @floatFromInt(content.height));
     for (passes.scenes.items, 0..) |*scene, i| {
-        if (scene.list == list and scene.aspect == aspect and std.meta.eql(scene.camera, camera)) return @intCast(i);
+        if (scene.list == list and scene.aspect == aspect and scene.brightness == brightness and std.meta.eql(scene.camera, camera)) return @intCast(i);
     }
     const projection: Mat4 = .perspective(camera.fov_y, aspect, camera.near);
     try passes.dynamic_lights.build(list.lights.items, camera.view, .fromPerspective(projection), passes.dynamic_lights_max);
@@ -92,7 +93,8 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
         .list = list,
         .camera = camera,
         .aspect = aspect,
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, list.sceneBrightness()),
+        .brightness = brightness,
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, brightness),
         .draws = try MeshPass.prepare(arena, list),
         .skinned = try SkinnedPass.prepare(arena, list),
         .sprites = try passes.sprite_pass.prepare(passes.gpa, arena, textures, list.sprites.items, camera.view),

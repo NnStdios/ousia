@@ -76,6 +76,26 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
         .max = renderer.dynamic_lights_max,
     });
     _ = try cvars.register(.{
+        .name = "render_tone_mapping",
+        .description = "Ease very bright light to white, in place of cutting it off at the brightest the screen can show",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = true },
+    });
+    _ = try cvars.register(.{
+        .name = "render_bloom",
+        .description = "Let very bright light glow over what is around it",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = false },
+    });
+    _ = try cvars.register(.{
+        .name = "render_bloom_strength",
+        .description = "How bright render_bloom's glow is",
+        .flags = .initOne(.client),
+        .default = .{ .floating = renderer.passes.bloom_strength_default },
+        .min = 0,
+        .max = 4,
+    });
+    _ = try cvars.register(.{
         .name = "render_warm_up",
         .description = "Compile shaders in the background while loading, so drawing something for the first time does not stutter; applies at the next start",
         .flags = .initOne(.client),
@@ -89,6 +109,16 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
     gfx.setScaling(scalingFromCvars(cvars));
     gfx.setVsync(cvars.boolean("render_vsync"));
     gfx.setDynamicLightsMax(@intCast(cvars.integer("render_dynamic_lights_max")));
+    applyLook(cvars, gfx);
+}
+
+/// Applies those for how the scene is shown.
+pub fn applyLook(cvars: *const core.CvarRegistry, gfx: *renderer.Renderer) void {
+    gfx.setLook(.{
+        .tone_mapping = cvars.boolean("render_tone_mapping"),
+        .bloom = cvars.boolean("render_bloom"),
+        .bloom_strength = @floatCast(cvars.get("render_bloom_strength").?.value.floating),
+    });
 }
 
 /// The window mode and size saved in `saved_config`, so the window opens in

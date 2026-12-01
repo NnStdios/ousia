@@ -201,7 +201,7 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
         const work = pass.work.scene;
         const camera = work.camera orelse work.list.camera orelse continue;
         const content = view.layout(frame.targetInfo(pass.output).desc.size).content;
-        prepared.* = .{ .scene = try recorder.scenes.prepare(&recorder.arena, gpu.textures, work.list, camera, content) };
+        prepared.* = .{ .scene = try recorder.scenes.prepare(&recorder.arena, gpu.textures, work.list, camera, content, if (work.dim) work.list.sceneBrightness() else 1) };
     }
     try recorder.targets.ready(gpu.context, gpu.allocator, gpu.textures, recorder.plan.images.items, recorder.screen_format, submitted);
 }

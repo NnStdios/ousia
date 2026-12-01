@@ -110,6 +110,9 @@ pub const ScenePass = struct {
     /// Null is the list's own.
     camera: ?DrawList.Camera = null,
     parts: Parts = .all,
+    /// Darkens it as the list's dims say; see `DrawList.Backdrop`. Turn off
+    /// when a later pass darkens the whole target.
+    dim: bool = true,
     /// For the profile; must outlive the renderer, so use a literal.
     label: []const u8 = "scene",
 };
@@ -169,7 +172,7 @@ pub const Pass = struct {
     work: Work,
 
     pub const Work = union(enum) {
-        scene: struct { list: *const DrawList, camera: ?DrawList.Camera, parts: Parts },
+        scene: struct { list: *const DrawList, camera: ?DrawList.Camera, parts: Parts, dim: bool },
         quads: *const DrawList,
         fullscreen: Fullscreen,
         /// Copies the one read target.
@@ -269,7 +272,7 @@ pub fn scene(frame: *Frame, pass: ScenePass) Error!void {
         .label = pass.label,
         .output = pass.color,
         .depth = depth,
-        .work = .{ .scene = .{ .list = pass.list, .camera = pass.camera, .parts = pass.parts } },
+        .work = .{ .scene = .{ .list = pass.list, .camera = pass.camera, .parts = pass.parts, .dim = pass.dim } },
     });
 }
 

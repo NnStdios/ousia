@@ -37,6 +37,10 @@ SamplerState clamp_sampler;
 // Must match `held_depth_min` in src/renderer/vulkan/depth.zig.
 static const float held_depth_min = 0.5;
 
+// The largest value an `hdr` target holds. Clamp what is read from one to it
+// before spreading it, or one broken pixel spreads too.
+public static const float half_float_max = 65504.0;
+
 // What `FullscreenPass.params` holds, as the struct it was made from.
 public T readParams<T>()
 {
