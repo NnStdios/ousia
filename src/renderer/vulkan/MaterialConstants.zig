@@ -20,7 +20,8 @@ pub const MaterialConstants = extern struct {
     normal_texture: u32,
     metallic_roughness_texture: u32,
     emissive_texture: u32,
-    padding: u32 = 0,
+    /// 1 draws the grid.
+    grid: u32,
 
     /// `material` with each texture's slot. A destroyed one reads as absent
     /// and sets `stale`, for the caller to log once.
@@ -36,6 +37,7 @@ pub const MaterialConstants = extern struct {
             .normal_texture = slot(textures, material.normal_texture, stale),
             .metallic_roughness_texture = slot(textures, material.metallic_roughness_texture, stale),
             .emissive_texture = slot(textures, material.emissive_texture, stale),
+            .grid = @intFromBool(material.grid),
         };
     }
 

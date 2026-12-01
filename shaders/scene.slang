@@ -93,7 +93,8 @@ public struct Material
     public uint normal_texture;
     public uint metallic_roughness_texture;
     public uint emissive_texture;
-    public uint padding;
+    // 1 draws the grid.
+    public uint grid;
 };
 
 // Bindings must match src/renderer/vulkan/Textures.zig.

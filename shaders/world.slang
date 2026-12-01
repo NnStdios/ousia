@@ -1,8 +1,7 @@
 // The static world: one mesh in world space drawn surface by surface, each
 // with a material and a lightmap (bindless, by slot) from push constants.
-// Untextured surfaces show the 1 m grid, and surfaces without a lightmap get
-// the fixed sun and sky. Lightmaps hold no direction, so baked light ignores
-// normal maps; only dynamic lights show them.
+// Surfaces without a lightmap get the fixed sun and sky. Lightmaps hold no
+// direction, so baked light ignores normal maps; only dynamic lights show them.
 
 import scene;
 
@@ -30,7 +29,7 @@ struct VertexOutput
     float2 lightmap_uv : TEXCOORD1;
 };
 
-// How much darker the 1 m grid lines are on untextured surfaces.
+// How much darker the 1 m grid lines are on materials with it.
 static const float grid_strength = 0.18;
 
 [shader("vertex")]
@@ -51,7 +50,7 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
 
 float4 surfaceColor(VertexOutput input, Surface surface)
 {
-    float grid = draw.material.texture == 0 ? grid_strength * gridLine(input.world, surface.normal) : 0.0;
+    float grid = draw.material.grid != 0 ? grid_strength * gridLine(input.world, surface.normal) : 0.0;
     float3 light = draw.lightmap == 0
         ? sceneLight(surface.normal)
         : textures[NonUniformResourceIndex(draw.lightmap)].Sample(clamp_sampler, input.lightmap_uv).rgb;

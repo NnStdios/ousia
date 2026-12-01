@@ -1,7 +1,7 @@
 // Lit, textured meshes in world space (metres, +Y up), drawn with reverse
 // depth, part by part. Vertices and the draw's transform and light are
 // pulled through buffer device addresses rather than bound, so a part needs
-// only push constants. Untextured parts show the 1 m grid.
+// only push constants.
 
 import scene;
 
@@ -27,7 +27,7 @@ struct VertexOutput
     float2 uv : TEXCOORD0;
 };
 
-// How much darker the 1 m grid lines are on untextured parts, so distances and speed can be judged.
+// How much darker the 1 m grid lines are on materials with it.
 static const float grid_strength = 0.18;
 
 [shader("vertex")]
@@ -52,7 +52,7 @@ float4 fragmentMain(VertexOutput input, bool front_face : SV_IsFrontFace) : SV_T
 {
     Surface surface = readSurface(draw.material, input.uv, input.color, input.normal, input.tangent, front_face);
     float3 color = shadeModel(draw.data, draw.scene, surface, input.world);
-    float grid = draw.material.texture == 0 ? grid_strength * gridLine(input.world, surface.normal) : 0.0;
+    float grid = draw.material.grid != 0 ? grid_strength * gridLine(input.world, surface.normal) : 0.0;
     return float4(color * (1.0 - grid), 1.0);
 }
 

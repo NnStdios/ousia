@@ -143,7 +143,7 @@ pub const AmbientCube = [6][3]f32;
 pub const Material = struct {
     /// Multiplies `texture` and the vertex colours.
     color: Color = .{ 1, 1, 1, 1 },
-    /// Null is untextured, which meshes and the world show with a 1 m grid.
+    /// Null is `color` alone.
     texture: ?Texture = null,
     /// Tangent-space normals, +Y up the image; null is flat. Read through
     /// the mesh's tangents.
@@ -163,9 +163,11 @@ pub const Material = struct {
     alpha_cutoff: f32 = 0,
     /// Draws back faces too, lit from their own side.
     double_sided: bool = false,
+    /// Darkens 1 m grid lines, in world space, for judging distance and speed.
+    grid: bool = false,
 
-    /// White, rough, and plain.
-    pub const default: Material = .{};
+    /// White and rough, with a grid that shows no material was given.
+    pub const default: Material = .{ .grid = true };
 };
 
 /// Triangles of a mesh drawn with one material.

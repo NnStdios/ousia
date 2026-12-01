@@ -32,7 +32,7 @@ The packed model holds every input. Drawn so far are base colour and weight, met
 
 | Input | How to set it up | Notes |
 |---|---|---|
-| Base colour | **Image Texture** into Base Color, and/or its colour. | Multiplied with the vertex colours. Untextured meshes show a 1 m grid. |
+| Base colour | **Image Texture** into Base Color, and/or its colour. | Multiplied with the vertex colours. A mesh with no material at all shows a 1 m grid. |
 | Vertex colours | **Color Attribute** node into Base Color, joined to an image with a **Mix** node (Color, Multiply, factor 1). | |
 | Normal map | **Image Texture** (Non-Color) into a **Normal Map** node, into Normal. | Tangent space, +Y up (OpenGL style). The Normal Map node's Strength is exported. |
 | Metallic, roughness | The Metallic and Roughness values, or one Non-Color image through **Separate Color**: Green into Roughness, Blue into Metallic. | The exporter packs separate images into one. |
@@ -63,6 +63,6 @@ An exporter puts the same document in a material's `OUSIA_materials_materialx` e
 
 ### Textures
 
-An image of one flat value becomes a number and costs nothing, though a flat base colour then shows the grid like any untextured one. Images of single values (roughness, metalness, weights) are packed up to four to a texture, smaller ones scaled up to the largest. Opacity goes in the base colour's alpha, so an image holding both stays one texture.
+An image of one flat value becomes a number and costs nothing. Images of single values (roughness, metalness, weights) are packed up to four to a texture, smaller ones scaled up to the largest. Opacity goes in the base colour's alpha, so an image holding both stays one texture.
 
 **Reflections:** metals mirror the baked light around them (the map's light probes), blurred, plus sharp highlights from dynamic lights. There are no mirror reflections yet.
