@@ -20,6 +20,8 @@ pub const Texture = @import("Texture.zig");
 pub const Mesh = @import("Mesh.zig");
 /// A handle to a game's own shader.
 pub const Shader = @import("Shader.zig");
+/// A game's shader on a `DrawList.Material`.
+pub const SurfaceShader = @import("SurfaceShader.zig");
 /// How far `Renderer.warmUp` has come.
 pub const WarmUpProgress = @import("WarmUpProgress.zig");
 /// KTX2 textures from `assetc`, transcoded to BC7 on any thread.
@@ -62,6 +64,8 @@ test {
     _ = &ktx2;
     _ = &Frustum;
     _ = @import("DynamicLights.zig");
+    _ = @import("noise_image.zig");
+    _ = @import("vulkan/Shaders.zig");
 }
 
 test "zpool compiles on this Zig version" {

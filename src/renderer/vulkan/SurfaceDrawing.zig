@@ -1,0 +1,57 @@
+//! What the scene's passes need to draw materials with games' shaders.
+
+const std = @import("std");
+const core = @import("core");
+const vk = @import("vulkan");
+const FrameArena = @import("FrameArena.zig");
+const ImageSlot = @import("MaterialConstants.zig").ImageSlot;
+const Pipeline = @import("Pipeline.zig");
+const PipelineVariants = @import("PipelineVariants.zig");
+const Shaders = @import("Shaders.zig");
+const Textures = @import("Textures.zig");
+const Material = @import("../Material.zig");
+const SurfaceShader = @import("../SurfaceShader.zig");
+
+const log = core.log;
+
+/// For one recording.
+pub const SurfaceDrawing = @This();
+
+pub const Error = FrameArena.Error || PipelineVariants.Error;
+
+/// What comes before the params; must match `readImage` and `params_offset`
+/// in `shaders/ousia_surface.slang`.
+const SurfaceData = extern struct {
+    images: [SurfaceShader.images_max]ImageSlot,
+    padding: [2]u32 = @splat(0),
+};
+
+shaders: *Shaders,
+builder: PipelineVariants.Builder,
+arena: *FrameArena,
+textures: *const Textures,
+/// The targets being drawn into.
+key: PipelineVariants.Key,
+
+/// What `material` is drawn with in `pass`; null when it has no shader, or
+/// one that cannot be drawn (logged once).
+pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, pass: Shaders.ScenePass) Error!?Pipeline {
+    const surface = material.shader orelse return null;
+    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, .of(pass, material), drawing.key);
+}
+
+/// What the shader of `material` reads, written for this frame; 0 for one
+/// without. A destroyed image sets `stale`, for the caller to log once.
+pub fn data(drawing: SurfaceDrawing, material: *const Material, stale: *bool) Error!vk.DeviceAddress {
+    const surface = material.shader orelse return 0;
+    var header: SurfaceData = .{ .images = undefined };
+    for (&header.images, surface.images) |*slot, image| slot.* = .of(image, drawing.textures, stale);
+    const piece = try drawing.arena.alloc(@sizeOf(SurfaceData) + surface.params.len);
+    @memcpy(piece.bytes[0..@sizeOf(SurfaceData)], std.mem.asBytes(&header));
+    @memcpy(piece.bytes[@sizeOf(SurfaceData)..], surface.params);
+    return piece.address;
+}
+
+comptime {
+    std.debug.assert(@sizeOf(SurfaceData) == 16);
+}

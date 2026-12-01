@@ -1,8 +1,10 @@
 //! Build-time shader compiler: compiles one Slang file, with every entry
 //! point it defines, into a single SPIR-V module for Vulkan.
 //!
-//! Usage: shaderc <input.slang> <output.spv> <output.d> <import folder>
-//! Imports are looked for beside the input, then in the folder.
+//! Usage: shaderc [--surface] <input.slang> <output.spv> <output.d> <import folder>
+//! Imports are looked for beside the input, then in the folder. With
+//! `--surface` the input defines `surface`, and the entry points are those of
+//! the folder's `surface_shader.slang`, which draw with it.
 //! The `.d` file lists every source the shader read (Make syntax), so the
 //! build reruns this when an imported file changes.
 
@@ -15,18 +17,20 @@ const max_source_bytes = 4 * 1024 * 1024;
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    if (args.len != 5) {
-        std.debug.print("usage: shaderc <input.slang> <output.spv> <output.d> <import folder>\n", .{});
+    const surface = args.len > 1 and std.mem.eql(u8, args[1], "--surface");
+    const paths = args[if (surface) 2 else 1..];
+    if (paths.len != 4) {
+        std.debug.print("usage: shaderc [--surface] <input.slang> <output.spv> <output.d> <import folder>\n", .{});
         return 2;
     }
-    const input = args[1];
-    const output = args[2];
-    const dep_file = args[3];
-    const import_dir = args[4];
+    const input = paths[0];
+    const output = paths[1];
+    const dep_file = paths[2];
+    const import_dir = paths[3];
     const io = init.io;
     const cwd = std.Io.Dir.cwd();
 
-    const source = try cwd.readFileAllocOptions(io, input, arena, .limited(max_source_bytes), .of(u8), 0);
+    const source = try readSource(arena, io, input);
     const search_dir = try arena.dupeSentinel(u8, std.Io.Dir.path.dirname(input) orelse ".", 0);
     const module_name = try arena.dupeSentinel(u8, std.Io.Dir.path.stem(input), 0);
 
@@ -44,8 +48,14 @@ pub fn main(init: std.process.Init) !u8 {
 
     var diagnostics: slang.Diagnostics = .{};
     defer diagnostics.deinit();
-    const spirv = compile(arena, session, module_name, input, source, &diagnostics) catch |err| {
+    const entries: Source = if (surface) entries: {
+        const path = try std.Io.Dir.path.joinZ(arena, &.{ import_dir, surface_entries });
+        break :entries .{ .name = "surface_shader", .path = path, .text = try readSource(arena, io, path) };
+    } else .{ .name = module_name, .path = input, .text = source };
+    const game: ?Source = if (surface) .{ .name = "game_surface", .path = input, .text = source } else null;
+    const spirv = compile(arena, session, game, entries, &diagnostics) catch |err| {
         std.debug.print("{s}: {t}\n{s}", .{ input, err, diagnostics.text() });
+        if (surface) std.debug.print("a surface shader needs `import ousia_surface;` and `public Surface surface(SurfaceInput input)`\n", .{});
         return 1;
     };
     defer spirv.code.deinit();
@@ -55,6 +65,20 @@ pub fn main(init: std.process.Init) !u8 {
     try cwd.writeFile(io, .{ .sub_path = dep_file, .data = try depFile(arena, output, spirv.sources) });
     return 0;
 }
+
+fn readSource(arena: std.mem.Allocator, io: std.Io, path: []const u8) ![:0]const u8 {
+    return std.Io.Dir.cwd().readFileAllocOptions(io, path, arena, .limited(max_source_bytes), .of(u8), 0);
+}
+
+/// In the import folder.
+const surface_entries = "surface_shader.slang";
+
+const Source = struct {
+    /// What other modules import it as.
+    name: [:0]const u8,
+    path: [:0]const u8,
+    text: [:0]const u8,
+};
 
 /// `slang::CompilerOptionEntry`, which the bindings leave opaque.
 const CompilerOption = extern struct {
@@ -81,15 +105,17 @@ const Compiled = struct {
     sources: []const []const u8,
 };
 
+/// Compiles the entry points of `entries`, which may import `game` by its name.
 fn compile(
     arena: std.mem.Allocator,
     session: slang.Session,
-    module_name: [:0]const u8,
-    path: [:0]const u8,
-    source: [:0]const u8,
+    game: ?Source,
+    entries: Source,
     diagnostics: *slang.Diagnostics,
 ) !Compiled {
-    const module = try session.loadModuleFromSource(module_name, path, source, diagnostics);
+    const game_module = if (game) |source| try session.loadModuleFromSource(source.name, source.path, source.text, diagnostics) else null;
+    defer if (game_module) |loaded| loaded.deinit();
+    const module = try session.loadModuleFromSource(entries.name, entries.path, entries.text, diagnostics);
     defer module.deinit();
 
     const entry_point_count = module.definedEntryPointCount();

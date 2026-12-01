@@ -156,7 +156,7 @@ pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.Vi
         };
         for (frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
             if (recorder.plan.isLive(i)) switch (pass.work) {
-                .scene => try recorder.scenes.warmUp(builder, key, warm_up),
+                .scene => try recorder.scenes.warmUp(builder, &recorder.shaders, key, warm_up),
                 .quads => try recorder.quad_pass.warmUp(builder, &recorder.shaders, QuadPass.pipelineKey(key.color_format, key.depth_format), warm_up),
                 .fullscreen => |work| try recorder.shaders.warmUp(builder, work.shader, .fullscreen, FullscreenPass.pipelineKey(key.color_format, work.blend), warm_up),
                 .copy => unreachable, // a copy is a group of its own
@@ -294,6 +294,8 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
                 .command_buffer = r.command_buffer,
                 .meshes = gpu.meshes,
                 .textures = gpu.textures,
+                .shaders = &recorder.shaders,
+                .arena = &recorder.arena,
                 .timers = r.timers,
                 .layout = layout,
                 .parts = work.parts,

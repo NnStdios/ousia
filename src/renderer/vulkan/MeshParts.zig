@@ -8,6 +8,8 @@ const MaterialConstants = @import("MaterialConstants.zig").MaterialConstants;
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
+const Shaders = @import("Shaders.zig");
+const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 
@@ -65,8 +67,8 @@ pub fn begin(state: *MeshParts, vkd: vk.DeviceProxy, command_buffer: vk.CommandB
     vkd.cmdBindDescriptorSets(command_buffer, .graphics, pair.plain.layout, 0, &.{textures.set}, null);
 }
 
-/// `constants` points at a pass's push constants, whose `material` is
-/// filled in per part. A null `parts` draws all `index_count` indices
+/// `constants` points at a pass's push constants, whose `material` and
+/// `shader_data` are filled in per part. A null `parts` draws all `index_count` indices
 /// plainly. A part past the mesh's end is skipped, and a destroyed texture
 /// reads as absent (each logged once).
 pub fn draw(
@@ -74,12 +76,14 @@ pub fn draw(
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
     pair: Pair,
+    surfaces: SurfaceDrawing,
+    pass: Shaders.ScenePass,
     stages: vk.ShaderStageFlags,
     textures: *const Textures,
     index_count: u32,
     parts: ?[]const DrawList.Part,
     constants: anytype,
-) void {
+) SurfaceDrawing.Error!void {
     const whole = [_]DrawList.Part{.{ .first_index = 0, .index_count = index_count }};
     for (parts orelse &whole) |part| {
         if (@as(u64, part.first_index) + part.index_count > index_count) {
@@ -89,11 +93,13 @@ pub fn draw(
         }
         var stale = false;
         constants.material = .init(part.material, textures, &stale);
+        constants.shader_data = try surfaces.data(part.material, &stale);
         if (stale and !state.warned_stale_texture) {
             log.warn(.render, "a mesh part used a destroyed texture; drawing without it (logged once)", .{});
             state.warned_stale_texture = true;
         }
-        const pipeline = if (MaterialConstants.isDetailed(part.material)) pair.detailed else pair.plain;
+        const plain = if (MaterialConstants.isDetailed(part.material)) pair.detailed else pair.plain;
+        const pipeline = try surfaces.pipeline(part.material, pass) orelse plain;
         if (state.bound != pipeline.handle) {
             vkd.cmdBindPipeline(command_buffer, .graphics, pipeline.handle);
             state.bound = pipeline.handle;

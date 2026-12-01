@@ -78,6 +78,8 @@ public struct Scene
     public float slice_bias;
     // Multiplies everything the scene draws; see `DrawList.Backdrop`.
     public float brightness;
+    // Seconds; see `DrawList.time_seconds`.
+    public float time;
 };
 
 // Must match `MaterialConstants` in src/renderer/vulkan/MaterialConstants.zig,
@@ -129,6 +131,9 @@ public SamplerState clamp_sampler;
 [[vk::binding(2, 0)]]
 public SamplerState material_samplers[9];
 
+// Must match `Textures.noise_descriptor` in src/renderer/vulkan/Textures.zig.
+public static const uint noise_slot = 4608;
+
 // Must match `DynamicLights.tiles_x`, `tiles_y`, and `slices`.
 static const uint tiles_x = 16;
 static const uint tiles_y = 9;
@@ -169,6 +174,12 @@ uint clusterOf(Scene* scene, float3 view)
     return (slice * tiles_y + tileOf(ndc.y, tiles_y)) * tiles_x + tileOf(ndc.x, tiles_x);
 }
 
+// What slot 0 holds is white, so it reads as no image.
+public float4 sampleImage(uint slot, float2 uv)
+{
+    return textures[NonUniformResourceIndex(slot & 0xfff)].Sample(material_samplers[slot >> 12], uv);
+}
+
 // The last image a material's numbers were read from, as most share one.
 struct ImageCache
 {
@@ -185,11 +196,6 @@ float4 unpackHalfFloats(uint2 packed)
 uint imageSlot(Material material, uint which)
 {
     return (material.images[which >> 1] >> ((which & 1) * 16)) & 0xffff;
-}
-
-float4 sampleImage(uint slot, float2 uv)
-{
-    return textures[NonUniformResourceIndex(slot & 0xfff)].Sample(material_samplers[slot >> 12], uv);
 }
 
 float4 sampleCached(uint slot, float2 uv, inout ImageCache cache)
@@ -233,6 +239,13 @@ float alphaCutoff(Material material)
     return unpackHalf2x16ToFloat(material.detail.x).y;
 }
 
+// Discards what the alpha cutoff masks out.
+public void cutOut(Material material, float opacity)
+{
+    if (saturate(opacity) < alphaCutoff(material))
+        discard;
+}
+
 // Like `readOpaqueSurface`, discarding what the alpha cutoff masks out.
 public Surface readSurface<let detailed : bool>(Material material, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
 {
@@ -258,6 +271,27 @@ public Surface readOpaqueSurface<let detailed : bool>(Material material, float2 
 {
     float3 base = readColor(material, unpackHalfFloats(material.base_color).rgb * vertex_color.rgb, base_color_image, uv);
     return readRest<detailed>(material, base, uv, normal, tangent, front_face);
+}
+
+// Reads all of `material`, opacity and tangent included, discarding nothing.
+public Surface readWholeSurface(Material material, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
+{
+    float4 base = baseColor(material, uv, vertex_color);
+    Surface surface = readRest<true>(material, base.rgb, uv, normal, tangent, front_face);
+    surface.opacity = base.a;
+    if (surface.anisotropy <= 0.0)
+        surface.tangent = turnedTangent(material, normalize(normal), tangent);
+    return surface;
+}
+
+// Along the surface facing `n`, turned as the material says.
+public float3 turnedTangent(Material material, float3 n, float4 tangent)
+{
+    float4 detail = unpackHalfFloats(material.detail);
+    float3 t = tangent.xyz - n * dot(n, tangent.xyz);
+    t *= rsqrt(max(dot(t, t), 1e-12));
+    // The world is left-handed, so counter-clockwise is this way round.
+    return t * detail.z + cross(t, n) * detail.w;
 }
 
 // `readOpaqueSurface` with the base colour read.
@@ -293,11 +327,8 @@ Surface readRest<let detailed : bool>(Material material, float3 base_color, floa
     surface.normal = front_face ? n : -n;
     surface.tangent = float3(0.0);
     if (detailed && surface.anisotropy > 0.0)
-    {
-        float3 t = normalize(tangent.xyz - n * dot(n, tangent.xyz));
-        // The world is left-handed, so counter-clockwise is this way round.
-        surface.tangent = t * detail.z + cross(t, n) * detail.w;
-    }
+        surface.tangent = turnedTangent(material, n, tangent);
+    surface.opacity = 1.0;
     return surface;
 }
 

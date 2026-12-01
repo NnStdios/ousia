@@ -98,6 +98,24 @@ pub fn installHrtfs(tools: ContentTools) void {
 /// exposing each one's SPIR-V under its file name without `.slang`, as a
 /// 4-byte-aligned array, as Vulkan requires.
 pub fn addShaders(tools: ContentTools, sources: []const []const u8) *std.Build.Module {
+    return tools.compileShaders(sources, .whole);
+}
+
+/// Like `addShaders` for shaders of kind `surface`: each defines `surface`,
+/// as the engine's `ousia_surface.slang` describes.
+pub fn addSurfaceShaders(tools: ContentTools, sources: []const []const u8) *std.Build.Module {
+    return tools.compileShaders(sources, .surface);
+}
+
+/// What a Slang source holds.
+const ShaderSource = enum {
+    /// Its own entry points.
+    whole,
+    /// A `surface` function for the engine's.
+    surface,
+};
+
+fn compileShaders(tools: ContentTools, sources: []const []const u8, kind: ShaderSource) *std.Build.Module {
     const b = tools.project;
     const files = b.addWriteFiles();
     var root: []const u8 = "//! SPIR-V compiled at build time.\n";
@@ -105,6 +123,7 @@ pub fn addShaders(tools: ContentTools, sources: []const []const u8) *std.Build.M
         const name = std.fs.path.stem(source);
         const spv_name = b.fmt("{s}.spv", .{name});
         const compile = tools.runTool(engine_build.shaderCompiler(tools.engine), "shaderc", source);
+        if (kind == .surface) compile.addArg("--surface");
         compile.addFileArg2(b.path(source), .{});
         const spv = compile.addOutputFileArg2(spv_name, .{});
         _ = compile.addDepFileOutputArg2(b.fmt("{s}.d", .{name}), .{});

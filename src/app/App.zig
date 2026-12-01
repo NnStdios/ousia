@@ -67,7 +67,8 @@ saved_config: ?[]u8,
 window: platform.Window,
 vulkan_library: platform.VulkanLibrary,
 gfx: renderer.Renderer,
-/// What `endFrame` draws, emptied by `beginFrame`. The UI goes on top.
+/// What `endFrame` draws, emptied by `beginFrame`, which also moves its
+/// `time_seconds` on. The UI goes on top.
 draw_list: renderer.DrawList,
 /// Add passes between `beginFrame` and `endFrame` to say how `draw_list`, and
 /// anything else, makes a frame; `endFrame` fills in the UI before any pass
@@ -206,6 +207,7 @@ pub fn beginFrame(app: *App) std.mem.Allocator.Error!?Frame {
     const elapsed_ns = app.clock.?.lap();
     app.frame = .{ .elapsed_ns = elapsed_ns, .dt = @as(f32, @floatFromInt(elapsed_ns)) / std.time.ns_per_s };
     app.draw_list.reset(app.config.clear_color);
+    app.draw_list.time_seconds += app.frame.dt;
     app.passes.reset(app.config.clear_color);
     return app.frame;
 }

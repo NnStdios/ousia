@@ -21,6 +21,7 @@ const UploadQueue = @import("UploadQueue.zig");
 const Frame = @import("../Frame.zig");
 const Material = @import("../Material.zig");
 const Texture = @import("../Texture.zig");
+const noise_image = @import("../noise_image.zig");
 
 const log = core.log;
 
@@ -52,8 +53,13 @@ const Slots = zpool.Pool(Texture.index_bits, Texture.generation_bits, Texture, S
 
 /// How many frame targets can have a descriptor: several frames' worth, as a resize leaves old ones behind for a while.
 pub const targets_max = 4 * Frame.targets_max;
-/// Textures and targets.
-const descriptor_count = Texture.max_count + targets_max;
+/// Where shaders read `noise_image`, once `createNoise` was called; must match `noise_slot` in `shaders/scene.slang`.
+const noise_descriptor = Texture.max_count + targets_max;
+comptime {
+    std.debug.assert(noise_descriptor == 4608);
+}
+/// Textures, targets, and the noise.
+const descriptor_count = noise_descriptor + 1;
 
 /// The texture-array binding in the set; must match `shaders/ousia_quad.slang`.
 const textures_binding = 0;
@@ -84,6 +90,8 @@ descriptor_pool: vk.DescriptorPool,
 /// Bound once per frame; every texture is in it.
 set: vk.DescriptorSet,
 white: Texture,
+/// Null until `createNoise`.
+noise: ?Texture = null,
 
 /// Creates the descriptor set and the white texture. `context` must
 /// outlive the store; `gpa` owns the slot storage.
@@ -216,6 +224,24 @@ pub fn create(textures: *Textures, context: *const Context, allocator: *GpuAlloc
     textures.writeDescriptor(vkd, handle.index(), view);
     log.debug(.render, "texture {s}: {d}x{d}, {d} levels, slot {d}", .{ desc.name, desc.width, desc.height, levels.len, handle.index() });
     return .{ .handle = handle };
+}
+
+/// Creates the noise surface shaders read, unless it was before. `gpa` is
+/// only used during the call.
+pub fn createNoise(textures: *Textures, gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllocator) Error!void {
+    if (textures.noise != null) return;
+    const pixels = gpa.create([noise_image.byte_count]u8) catch return failed("making noise", error.OutOfMemory);
+    defer gpa.destroy(pixels);
+    noise_image.fill(pixels);
+    const noise = try textures.create(context, allocator, .{
+        .width = noise_image.size,
+        .height = noise_image.size,
+        .format = .rgba8_unorm,
+        .levels = &.{pixels},
+        .name = "noise",
+    });
+    textures.writeDescriptor(context.device.api(), noise_descriptor, textures.liveSlot(noise).?.view);
+    textures.noise = noise;
 }
 
 /// Queues `pixels` (tightly packed rows of `region`, in `texture`'s format)

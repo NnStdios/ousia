@@ -131,12 +131,25 @@ const Images = enum {
 };
 
 /// An image in the bindless set, and which of its `material_samplers` reads it.
-const ImageSlot = packed struct(u16) {
+pub const ImageSlot = packed struct(u16) {
     slot: u12 = 0,
     sampler: u4 = 0,
 
     /// Slot 0 is the white texture, which no image is.
     const none: ImageSlot = .{};
+
+    /// A destroyed texture reads as none and sets `stale`.
+    pub fn of(image: ?Material.Image, textures: *const Textures, stale: *bool) ImageSlot {
+        const present = image orelse return .none;
+        const slot = textures.descriptorIndex(present.texture) orelse {
+            stale.* = true;
+            return .none;
+        };
+        return .{
+            .slot = @intCast(slot),
+            .sampler = @intCast(Textures.materialSampler(present.wrap_u, present.wrap_v)),
+        };
+    }
 };
 
 const Slots = struct {
@@ -145,15 +158,7 @@ const Slots = struct {
     images: [@typeInfo(Images).@"enum".field_names.len]ImageSlot = @splat(.none),
 
     fn set(slots: *Slots, which: Images, image: ?Material.Image) void {
-        const present = image orelse return;
-        const slot = slots.textures.descriptorIndex(present.texture) orelse {
-            slots.stale.* = true;
-            return;
-        };
-        slots.images[@backingInt(which)] = .{
-            .slot = @intCast(slot),
-            .sampler = @intCast(Textures.materialSampler(present.wrap_u, present.wrap_v)),
-        };
+        slots.images[@backingInt(which)] = .of(image, slots.textures, slots.stale);
     }
 
     /// Whether any image from `first` on is there.

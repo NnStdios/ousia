@@ -19,8 +19,10 @@ const MeshParts = @import("MeshParts.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const scene_constants = @import("scene_constants.zig");
+const Shaders = @import("Shaders.zig");
 const SkinnedPass = @import("SkinnedPass.zig");
 const SpritePass = @import("SpritePass.zig");
+const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
 const WorldPass = @import("WorldPass.zig");
 
@@ -94,7 +96,7 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
         .camera = camera,
         .aspect = aspect,
         .brightness = brightness,
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, brightness),
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, brightness, @floatCast(list.time_seconds)),
         .draws = try MeshPass.prepare(arena, list),
         .skinned = try SkinnedPass.prepare(arena, list),
         .sprites = try passes.sprite_pass.prepare(passes.gpa, arena, textures, list.sprites.items, camera.view),
@@ -109,6 +111,8 @@ pub const Recording = struct {
     command_buffer: vk.CommandBuffer,
     meshes: *const Meshes,
     textures: *const Textures,
+    shaders: *Shaders,
+    arena: *FrameArena,
     timers: *GpuTimers,
     layout: frame_plan.Layout,
     parts: Frame.Parts,
@@ -116,22 +120,23 @@ pub const Recording = struct {
 };
 
 /// Records scene `index` of `scenes` into targets like `key`.
-pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, index: u32, r: Recording) PipelineVariants.Error!void {
+pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, index: u32, r: Recording) SurfaceDrawing.Error!void {
     const pipelines = try passes.pipelinesFor(builder, key);
     const scene = &passes.scenes.items[index];
+    const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = key };
     const scissor = rect2d(r.layout.placement.dst);
     const viewport = contentViewport(r.layout);
     const scene_viewport = depth.layerViewport(viewport, .scene);
     if (r.parts.world) {
         if (scene.list.world) |world| {
-            passes.world_pass.record(pipelines.world, r.vkd, r.command_buffer, r.meshes, r.textures, world, scene.constants, scene.frustum, scene_viewport, scissor);
+            try passes.world_pass.record(pipelines.world, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, world, scene.constants, scene.frustum, scene_viewport, scissor);
         }
         r.timers.mark(r.vkd, r.command_buffer, r.label, "world");
     }
     if (r.parts.meshes or r.parts.held) {
-        passes.mesh_pass.record(pipelines.mesh, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, r.parts, scene.draws, scene.constants, viewport, scissor);
+        try passes.mesh_pass.record(pipelines.mesh, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, r.parts, scene.draws, scene.constants, viewport, scissor);
         r.timers.mark(r.vkd, r.command_buffer, r.label, "meshes");
-        passes.skinned_pass.record(pipelines.skinned, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, r.parts, scene.skinned, scene.constants, viewport, scissor);
+        try passes.skinned_pass.record(pipelines.skinned, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, r.parts, scene.skinned, scene.constants, viewport, scissor);
         r.timers.mark(r.vkd, r.command_buffer, r.label, "skinned");
     }
     if (r.parts.sprites) {
@@ -151,12 +156,13 @@ fn pipelinesFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pi
 }
 
 /// Adds what `record` draws with into targets like `key` to `warm_up`.
-pub fn warmUp(passes: *const ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+pub fn warmUp(passes: *const ScenePasses, builder: PipelineVariants.Builder, shaders: *Shaders, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     // The slowest first, so the last one is not left to a single thread.
     try passes.skinned_pass.warmUp(builder, key, warm_up);
     try passes.mesh_pass.warmUp(builder, key, warm_up);
     try passes.world_pass.warmUp(builder, key, warm_up);
     try passes.sprite_pass.warmUp(builder, key, warm_up);
+    try shaders.warmUpSurfaces(builder, key, warm_up);
 }
 
 /// The whole content laid out as `layout` lays out the part it shows.

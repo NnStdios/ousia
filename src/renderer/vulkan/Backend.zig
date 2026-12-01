@@ -50,7 +50,7 @@ pub const TextureUpdateError = Textures.UpdateError;
 pub const MeshError = Meshes.Error;
 
 /// Shader creation failures; the reason is logged before returning.
-pub const ShaderError = Shaders.Error;
+pub const ShaderError = Shaders.Error || Textures.Error;
 
 /// Drawing failures that end rendering (device lost, out of memory, ...);
 /// the reason is logged before returning.
@@ -190,6 +190,7 @@ pub fn destroyMesh(backend: *Backend, mesh: Mesh) void {
 
 /// Creates a shader; see `Renderer.createShader`.
 pub fn createShader(backend: *Backend, desc: Shader.Desc) ShaderError!Shader {
+    if (desc.kind == .surface) try backend.textures.createNoise(backend.gpa, backend.context, &backend.gpu_allocator);
     return backend.recorder.createShader(desc);
 }
 

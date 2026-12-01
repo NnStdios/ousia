@@ -20,9 +20,14 @@ pub const Key = struct {
     depth_format: vk.Format = .undefined,
     blend: Pipeline.Blend = .none,
 
+    /// Whether what is drawn is only marked.
+    pub fn isMask(key: Key) bool {
+        return key.color_format == Targets.vulkanFormat(.mask, .undefined);
+    }
+
     /// The entry point scenes are drawn into it with, `usual` unless it is a mask.
     pub fn sceneEntry(key: Key, usual: [:0]const u8) [:0]const u8 {
-        return if (key.color_format == Targets.vulkanFormat(.mask, .undefined)) "fragmentMask" else usual;
+        return if (key.isMask()) "fragmentMask" else usual;
     }
 };
 

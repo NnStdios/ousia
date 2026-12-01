@@ -1,0 +1,116 @@
+// Skinned meshes: each vertex moved by up to four joint matrices, then
+// textured and lit like the mesh pass, part by part. Everything but the
+// material is pulled through buffer device addresses.
+
+import scene;
+__exported import ousia_surface;
+
+struct Joint
+{
+    float4x4 matrix;
+};
+
+// Must match `DrawConstants` in src/renderer/vulkan/SkinnedPass.zig.
+struct DrawConstants
+{
+    Material material;
+    DrawData* data;
+    Vertex* vertices;
+    SkinWeights* skin;
+    Joint* joints;
+    Scene* scene;
+    // What the game's shader reads; see `surfaceInput`.
+    uint* shader_data;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<DrawConstants> draw;
+
+public struct SkinnedVertex
+{
+    public float4 position : SV_Position;
+    public float3 world : POSITION0;
+    public float3 normal : NORMAL0;
+    public float4 tangent : TANGENT0;
+    public float4 color : COLOR0;
+    public float2 uv : TEXCOORD0;
+};
+
+uint4 unpackHalves(uint2 packed)
+{
+    return uint4(packed.x & 0xffff, packed.x >> 16, packed.y & 0xffff, packed.y >> 16);
+}
+
+float4x4 skinMatrix(SkinWeights skin)
+{
+    uint4 joints = unpackHalves(skin.joints);
+    public float4 weights = float4(unpackHalves(skin.weights)) / 65535.0;
+    return draw.joints[joints.x].matrix * weights.x
+        + draw.joints[joints.y].matrix * weights.y
+        + draw.joints[joints.z].matrix * weights.z
+        + draw.joints[joints.w].matrix * weights.w;
+}
+
+public SkinnedVertex skinnedVertex(uint vertex_index)
+{
+    Vertex v = draw.vertices[vertex_index];
+    float4x4 skin = skinMatrix(draw.skin[vertex_index]);
+    float4 world = mul(mul(float4(v.position, 1.0), skin), draw.data.model);
+    SkinnedVertex output;
+    output.position = mul(world, draw.scene.view_projection);
+    output.world = world.xyz;
+    // Right for rotations and uniform scales, as in the mesh shader.
+    output.normal = mul(mul(float4(v.normal, 0.0), skin), draw.data.model).xyz;
+    output.tangent = float4(mul(mul(float4(v.tangent.xyz, 0.0), skin), draw.data.model).xyz, v.tangent.w);
+    float4 color = unpackColor(v.color);
+    output.color = float4(srgbToLinear(color.rgb), color.a);
+    output.uv = v.uv;
+    return output;
+}
+
+float4 skinnedColor<let detailed : bool>(SkinnedVertex v, Surface surface)
+{
+    float3 color = shadeModel<detailed>(draw.data, draw.scene, surface, v.world);
+    return float4(color, 1.0);
+}
+
+public float4 skinnedLit<let detailed : bool>(SkinnedVertex v, bool front_face)
+{
+    return skinnedColor<detailed>(v, readSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
+}
+
+// For `Frame.Format.mask` targets.
+public float4 skinnedMask(SkinnedVertex v)
+{
+    return maskSurface(draw.material, v.uv, v.color);
+}
+
+public struct ShadedSkinnedVertex
+{
+    public SkinnedVertex base;
+    public float3 object_position : POSITION1;
+};
+
+public ShadedSkinnedVertex shadedSkinnedVertex(uint vertex_index)
+{
+    return { skinnedVertex(vertex_index), draw.vertices[vertex_index].position };
+}
+
+SurfaceInput skinnedInput(ShadedSkinnedVertex v, bool front_face)
+{
+    return surfaceInput(draw.material, draw.scene, draw.shader_data, v.base.world, v.object_position, v.base.uv, v.base.color, v.base.normal, v.base.tangent, front_face);
+}
+
+// The mesh as a game's shader draws it.
+public float4 shadedSkinned<S : ISurfaceShader, let detailed : bool>(ShadedSkinnedVertex v, bool front_face)
+{
+    Surface surface = S.surface(skinnedInput(v, front_face));
+    cutOut(draw.material, surface.opacity);
+    return skinnedColor<detailed>(v.base, surface);
+}
+
+public float4 shadedSkinnedMask<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)
+{
+    cutOut(draw.material, S.surface(skinnedInput(v, front_face)).opacity);
+    return float4(1.0);
+}

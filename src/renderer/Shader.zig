@@ -1,5 +1,5 @@
-//! A handle to a game's own shader, for `DrawList.Quad.shader` or
-//! `Frame.fullscreen`: an index plus a generation, so a handle kept after
+//! A handle to a game's own shader, for `DrawList.Quad.shader`,
+//! `Frame.fullscreen`, or `Material.shader`: an index plus a generation, so a handle kept after
 //! `Renderer.destroyShader` is detected. Plain data; copy it freely.
 
 const zpool = @import("zpool");
@@ -24,15 +24,22 @@ pub const Kind = enum {
     quad,
     /// A whole target's pixels; imports `ousia_fullscreen`.
     fullscreen,
+    /// 3D surfaces: imports `ousia_surface` and defines `surface`.
+    surface,
 };
 
 /// What to create.
 pub const Desc = struct {
-    /// Compiled from a Slang file that imports what its `kind` says and has a
-    /// fragment entry point `fragmentMain` (see `ContentTools.addShaders`).
+    /// Compiled from a Slang file that imports what its `kind` says: by
+    /// `ContentTools.addSurfaceShaders` for `surface`, and for the others by
+    /// `addShaders`, with a fragment entry point `fragmentMain`.
     /// Must outlive the shader; an embedded file does.
     spirv: []align(4) const u8,
     kind: Kind = .quad,
+    /// For `surface`: draws the parts of OpenPBR few materials use (anisotropy,
+    /// diffuse roughness, and the specular colour), which costs about a third
+    /// more per pixel. Materials using them themselves are always drawn so.
+    detailed: bool = false,
     /// For the log; must outlive the shader.
     name: []const u8,
 };

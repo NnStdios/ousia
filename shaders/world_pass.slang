@@ -1,0 +1,96 @@
+// The static world: one mesh in world space drawn surface by surface, each
+// with a material and a lightmap (bindless, by slot) from push constants.
+// Surfaces without a lightmap get the fixed sun and sky. Lightmaps hold no
+// direction, so baked light ignores normal maps; only dynamic lights show them.
+
+import scene;
+__exported import ousia_surface;
+
+// Must match `DrawConstants` in src/renderer/vulkan/WorldPass.zig.
+struct DrawConstants
+{
+    Material material;
+    Vertex* vertices;
+    Scene* scene;
+    // What the game's shader reads; see `surfaceInput`.
+    uint* shader_data;
+    // Slot in `textures` of the lightmap; 0 means none.
+    uint lightmap;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<DrawConstants> draw;
+
+public struct WorldVertex
+{
+    public float4 position : SV_Position;
+    public float3 world : POSITION0;
+    public float3 normal : NORMAL0;
+    public float4 tangent : TANGENT0;
+    public float4 color : COLOR0;
+    public float2 uv : TEXCOORD0;
+    public float2 lightmap_uv : TEXCOORD1;
+};
+
+// How much darker the 1 m grid lines are on materials with it.
+static const float grid_strength = 0.18;
+
+public WorldVertex worldVertex(uint vertex_index)
+{
+    Vertex v = draw.vertices[vertex_index];
+    WorldVertex output;
+    output.position = mul(float4(v.position, 1.0), draw.scene.view_projection);
+    output.world = v.position;
+    output.normal = v.normal;
+    output.tangent = v.tangent;
+    float4 color = unpackColor(v.color);
+    output.color = float4(srgbToLinear(color.rgb), color.a);
+    output.uv = v.uv;
+    output.lightmap_uv = v.lightmap_uv;
+    return output;
+}
+
+float4 worldColor<let detailed : bool>(WorldVertex v, Surface surface)
+{
+    float grid = hasGrid(draw.material) ? grid_strength * gridLine(v.world, surface.normal) : 0.0;
+    float3 light = draw.lightmap == 0
+        ? sceneLight(surface.normal)
+        : textures[NonUniformResourceIndex(draw.lightmap)].Sample(clamp_sampler, v.lightmap_uv).rgb;
+    return float4(shade<detailed>(draw.scene, surface, v.world, light, light) * (1.0 - grid), 1.0);
+}
+
+public float4 worldOpaque<let detailed : bool>(WorldVertex v, bool front_face)
+{
+    return worldColor<detailed>(v, readOpaqueSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
+}
+
+public float4 worldMasked<let detailed : bool>(WorldVertex v, bool front_face)
+{
+    return worldColor<detailed>(v, readSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
+}
+
+// For `Frame.Format.mask` targets.
+public float4 worldMask(WorldVertex v)
+{
+    return maskSurface(draw.material, v.uv, v.color);
+}
+
+SurfaceInput worldInput(WorldVertex v, bool front_face)
+{
+    return surfaceInput(draw.material, draw.scene, draw.shader_data, v.world, v.world, v.uv, v.color, v.normal, v.tangent, front_face);
+}
+
+// The world as a game's shader draws it.
+public float4 shadedWorld<S : ISurfaceShader, let detailed : bool, let masked : bool>(WorldVertex v, bool front_face)
+{
+    Surface surface = S.surface(worldInput(v, front_face));
+    if (masked)
+        cutOut(draw.material, surface.opacity);
+    return worldColor<detailed>(v, surface);
+}
+
+public float4 shadedWorldMask<S : ISurfaceShader>(WorldVertex v, bool front_face)
+{
+    cutOut(draw.material, S.surface(worldInput(v, front_face)).opacity);
+    return float4(1.0);
+}

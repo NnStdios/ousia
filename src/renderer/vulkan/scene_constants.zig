@@ -23,16 +23,17 @@ const Scene = extern struct {
     slice_bias: f32,
     /// Multiplies everything the scene draws; see `DrawList.Backdrop`.
     brightness: f32,
-    padding: u32 = 0,
+    /// See `DrawList.time_seconds`.
+    time: f32,
 };
 
 /// Where each array starts in the memory; the shader reads them as structs, so keep them 16-byte aligned.
 const array_alignment = 16;
 
 /// Writes the scene seen through `view` (world to view space) and
-/// `projection` (a `Mat4.perspective`), lit by `lights` and scaled by
-/// `brightness`, for this frame, and returns its device address.
-pub fn write(arena: *FrameArena, view: Mat4, projection: Mat4, lights: *const DynamicLights, brightness: f32) FrameArena.Error!vk.DeviceAddress {
+/// `projection` (a `Mat4.perspective`), lit by `lights`, scaled by
+/// `brightness`, and `time` seconds in, for this frame, and returns its device address.
+pub fn write(arena: *FrameArena, view: Mat4, projection: Mat4, lights: *const DynamicLights, brightness: f32, time: f32) FrameArena.Error!vk.DeviceAddress {
     const light_bytes = std.mem.sliceAsBytes(lights.lights.items);
     const cluster_bytes = std.mem.sliceAsBytes(lights.clusters);
     const index_bytes = std.mem.sliceAsBytes(lights.indices.items);
@@ -53,6 +54,7 @@ pub fn write(arena: *FrameArena, view: Mat4, projection: Mat4, lights: *const Dy
         .slice_scale = DynamicLights.slice_scale,
         .slice_bias = DynamicLights.slice_bias,
         .brightness = brightness,
+        .time = time,
     };
     @memcpy(piece.bytes[0..@sizeOf(Scene)], std.mem.asBytes(&scene));
     @memcpy(piece.bytes[lights_offset..][0..light_bytes.len], light_bytes);

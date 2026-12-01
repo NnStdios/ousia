@@ -1,0 +1,81 @@
+// Every way the engine draws with a game's surface shader, which `shaderc`
+// loads as `game_surface`. Entry points must match `Shaders.SurfacePipeline`.
+
+import game_surface;
+import mesh_pass;
+import skinned_pass;
+import world_pass;
+
+struct GameSurface : ISurfaceShader
+{
+    static Surface surface(SurfaceInput input)
+    {
+        return ::surface(input);
+    }
+};
+
+[shader("fragment")]
+float4 worldMain(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedWorld<GameSurface, false, false>(v, front_face);
+}
+
+[shader("fragment")]
+float4 worldMasked(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedWorld<GameSurface, false, true>(v, front_face);
+}
+
+[shader("fragment")]
+float4 worldDetailed(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedWorld<GameSurface, true, false>(v, front_face);
+}
+
+[shader("fragment")]
+float4 worldDetailedMasked(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedWorld<GameSurface, true, true>(v, front_face);
+}
+
+[shader("fragment")]
+float4 worldMask(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedWorldMask<GameSurface>(v, front_face);
+}
+
+[shader("fragment")]
+float4 meshMain(ShadedMeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedMesh<GameSurface, false>(v, front_face);
+}
+
+[shader("fragment")]
+float4 meshDetailed(ShadedMeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedMesh<GameSurface, true>(v, front_face);
+}
+
+[shader("fragment")]
+float4 meshMask(ShadedMeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedMeshMask<GameSurface>(v, front_face);
+}
+
+[shader("fragment")]
+float4 skinnedMain(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedSkinned<GameSurface, false>(v, front_face);
+}
+
+[shader("fragment")]
+float4 skinnedDetailed(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedSkinned<GameSurface, true>(v, front_face);
+}
+
+[shader("fragment")]
+float4 skinnedMask(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedSkinnedMask<GameSurface>(v, front_face);
+}

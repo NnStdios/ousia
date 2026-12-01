@@ -116,14 +116,14 @@ pub fn destroyMesh(renderer: *Renderer, mesh: Mesh) void {
     renderer.backend.destroyMesh(mesh);
 }
 
-/// Creates a shader for `DrawList.Quad.shader` or `Frame.fullscreen`; the
+/// Creates a shader for `DrawList.Quad.shader`, `Frame.fullscreen`, or `Material.shader`; the
 /// next frame drawn can use it. Compiled for the GPU by `warmUp` or the first
 /// time it is drawn, whichever is first.
 pub fn createShader(renderer: *Renderer, desc: Shader.Desc) ShaderError!Shader {
     return renderer.backend.createShader(desc);
 }
 
-/// Frees `shader` without waiting; quads using it draw without it and
+/// Frees `shader` without waiting; quads and surfaces using it draw without it and
 /// full-screen passes not at all. A handle
 /// that was already destroyed is logged and ignored.
 pub fn destroyShader(renderer: *Renderer, shader: Shader) void {
@@ -143,7 +143,7 @@ pub fn draw(renderer: *Renderer, list: *const DrawList) DrawError!bool {
 }
 
 /// Compiles everything `frame` would draw with in the background, and every
-/// quad shader when it draws quads, so drawing it later does not wait. Draws
+/// quad shader when it draws quads and every surface shader when it draws a scene, so drawing it later does not wait. Draws
 /// nothing; `frame` is only read during the call. Without it, or before it is
 /// done, shaders compile the first time they are drawn, which can be felt
 /// until the pipeline cache has them. Does nothing while the window has no

@@ -22,6 +22,8 @@ public struct Surface
     public float3 tangent;
     public float3 normal;
     public float3 emission;
+    // Compared with the material's alpha cutoff.
+    public float opacity;
 };
 
 // How a `Surface` answers light toward one viewer, worked out once for all lights.

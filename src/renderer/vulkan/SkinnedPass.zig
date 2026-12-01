@@ -15,6 +15,7 @@ const MeshPass = @import("MeshPass.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
+const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 const Frame = @import("../Frame.zig");
@@ -27,7 +28,7 @@ const DrawData = MeshPass.DrawData;
 /// Main thread only.
 pub const SkinnedPass = @This();
 
-/// Must match `DrawConstants` in `shaders/skinned.slang`.
+/// Must match `DrawConstants` in `shaders/skinned_pass.slang`.
 const DrawConstants = extern struct {
     material: MaterialConstants,
     draw: vk.DeviceAddress,
@@ -35,6 +36,8 @@ const DrawConstants = extern struct {
     skin: vk.DeviceAddress,
     joints: vk.DeviceAddress,
     scene: vk.DeviceAddress,
+    /// What a game's shader reads, filled in per part.
+    shader_data: vk.DeviceAddress = 0,
 };
 
 /// Where `prepare` put one list's data.
@@ -63,11 +66,12 @@ pub fn warmUp(pass: *const SkinnedPass, builder: PipelineVariants.Builder, key: 
     try pass.pipelines.warmUp(builder, key, pipelineDesc(), warm_up);
 }
 
-fn pipelineDesc() Pipeline.Desc {
+/// Without its fragment entry.
+pub fn pipelineDesc() Pipeline.Desc {
     return .{
         .spirv = &shaders.skinned,
         .vertex_entry = "vertexMain",
-        .fragment_entry = undefined, // by `MeshParts.Variants`
+        .fragment_entry = undefined, // by `MeshParts.Variants` and `Shaders`
         .depth_test = true,
         // A face whose (b - a) x (c - a) points at the camera winds clockwise on screen.
         .front_face = .clockwise,
@@ -94,6 +98,7 @@ pub fn prepare(arena: *FrameArena, list: *const DrawList) FrameArena.Error!Prepa
 pub fn record(
     pass: *SkinnedPass,
     pipelines: MeshParts.Pair,
+    surfaces: SurfaceDrawing,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
     meshes: *const Meshes,
@@ -104,7 +109,7 @@ pub fn record(
     scene: vk.DeviceAddress,
     viewport: vk.Viewport,
     scissor: vk.Rect2D,
-) void {
+) SurfaceDrawing.Error!void {
     if (list.skinned.items.len == 0) return;
     pass.parts.begin(vkd, command_buffer, pipelines, textures);
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
@@ -125,7 +130,7 @@ pub fn record(
             .scene = scene,
         };
         vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-        pass.parts.draw(vkd, command_buffer, pipelines, push_constant_stages, textures, mesh.index_count, skinned.draw.parts, &constants);
+        try pass.parts.draw(vkd, command_buffer, pipelines, surfaces, .skinned, push_constant_stages, textures, mesh.index_count, skinned.draw.parts, &constants);
     }
 }
 

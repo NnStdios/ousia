@@ -1,0 +1,98 @@
+// Lit, textured meshes in world space (metres, +Y up), drawn with reverse
+// depth, part by part. Vertices and the draw's transform and light are
+// pulled through buffer device addresses rather than bound, so a part needs
+// only push constants.
+
+import scene;
+__exported import ousia_surface;
+
+// Must match `DrawConstants` in src/renderer/vulkan/MeshPass.zig.
+struct DrawConstants
+{
+    Material material;
+    DrawData* data;
+    Vertex* vertices;
+    Scene* scene;
+    // What the game's shader reads; see `surfaceInput`.
+    uint* shader_data;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<DrawConstants> draw;
+
+public struct MeshVertex
+{
+    public float4 position : SV_Position;
+    public float3 world : POSITION0;
+    public float3 normal : NORMAL0;
+    public float4 tangent : TANGENT0;
+    public float4 color : COLOR0;
+    public float2 uv : TEXCOORD0;
+};
+
+// How much darker the 1 m grid lines are on materials with it.
+static const float grid_strength = 0.18;
+
+public MeshVertex meshVertex(uint vertex_index)
+{
+    Vertex v = draw.vertices[vertex_index];
+    float4 world = mul(float4(v.position, 1.0), draw.data.model);
+    MeshVertex output;
+    output.position = mul(world, draw.scene.view_projection);
+    output.world = world.xyz;
+    // Right for rotations and uniform scales, the only transforms meshes get so far.
+    output.normal = mul(float4(v.normal, 0.0), draw.data.model).xyz;
+    output.tangent = float4(mul(float4(v.tangent.xyz, 0.0), draw.data.model).xyz, v.tangent.w);
+    float4 color = unpackColor(v.color);
+    output.color = float4(srgbToLinear(color.rgb), color.a);
+    output.uv = v.uv;
+    return output;
+}
+
+float4 meshColor<let detailed : bool>(MeshVertex v, Surface surface)
+{
+    float3 color = shadeModel<detailed>(draw.data, draw.scene, surface, v.world);
+    float grid = hasGrid(draw.material) ? grid_strength * gridLine(v.world, surface.normal) : 0.0;
+    return float4(color * (1.0 - grid), 1.0);
+}
+
+public float4 meshLit<let detailed : bool>(MeshVertex v, bool front_face)
+{
+    return meshColor<detailed>(v, readSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
+}
+
+// For `Frame.Format.mask` targets.
+public float4 meshMask(MeshVertex v)
+{
+    return maskSurface(draw.material, v.uv, v.color);
+}
+
+public struct ShadedMeshVertex
+{
+    public MeshVertex base;
+    public float3 object_position : POSITION1;
+};
+
+public ShadedMeshVertex shadedMeshVertex(uint vertex_index)
+{
+    return { meshVertex(vertex_index), draw.vertices[vertex_index].position };
+}
+
+SurfaceInput meshInput(ShadedMeshVertex v, bool front_face)
+{
+    return surfaceInput(draw.material, draw.scene, draw.shader_data, v.base.world, v.object_position, v.base.uv, v.base.color, v.base.normal, v.base.tangent, front_face);
+}
+
+// The mesh as a game's shader draws it.
+public float4 shadedMesh<S : ISurfaceShader, let detailed : bool>(ShadedMeshVertex v, bool front_face)
+{
+    Surface surface = S.surface(meshInput(v, front_face));
+    cutOut(draw.material, surface.opacity);
+    return meshColor<detailed>(v.base, surface);
+}
+
+public float4 shadedMeshMask<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)
+{
+    cutOut(draw.material, S.surface(meshInput(v, front_face)).opacity);
+    return float4(1.0);
+}

@@ -2,9 +2,10 @@
 //! defaults, those the renderer draws so far.
 
 const core = @import("core");
+const SurfaceShader = @import("SurfaceShader.zig");
 const Texture = @import("Texture.zig");
 
-/// Plain data; copy it freely. Textures are read by the mesh's UVs.
+/// Plain data; copy it freely, as long as what `shader` points at lives. Textures are read by the mesh's UVs.
 pub const Material = @This();
 
 pub const Channel = core.material_format.Channel;
@@ -73,6 +74,8 @@ alpha_cutoff: f32 = 0,
 double_sided: bool = false,
 /// Darkens 1 m grid lines, in world space, for judging distance and speed.
 grid: bool = false,
+/// Changes all of the above per pixel, as the game's own shader says.
+shader: ?SurfaceShader = null,
 
 /// White and rough, with a grid that shows no material was given.
 pub const default: Material = .{ .base_color = .gray(1), .specular_roughness = .of(1), .grid = true };

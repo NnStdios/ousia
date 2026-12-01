@@ -257,6 +257,10 @@ pub const Light = struct {
 };
 
 gpa: std.mem.Allocator,
+/// What games' shaders on 3D surfaces take the time from, seconds; they lose
+/// precision after some hours. `reset` leaves it, and `App` moves on its own
+/// list's; set any other's.
+time_seconds: f64 = 0,
 /// Null draws no 3D scene, and `world`, `meshes`, `skinned`, `sprites`, and `lights` are ignored.
 camera: ?Camera = null,
 /// Drawn in the 3D scene with `meshes`; nothing when null.

@@ -6,10 +6,15 @@ const vk = @import("vulkan");
 const zpool = @import("zpool");
 const FrameSync = @import("FrameSync.zig");
 const FullscreenPass = @import("FullscreenPass.zig");
+const MaterialConstants = @import("MaterialConstants.zig").MaterialConstants;
+const MeshPass = @import("MeshPass.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const QuadPass = @import("QuadPass.zig");
+const SkinnedPass = @import("SkinnedPass.zig");
+const WorldPass = @import("WorldPass.zig");
+const Material = @import("../Material.zig");
 const Shader = @import("../Shader.zig");
 
 const log = core.log;
@@ -18,11 +23,74 @@ const log = core.log;
 pub const Shaders = @This();
 
 /// Creation failures; the reason is logged before returning.
-pub const Error = error{TooManyShaders};
+pub const Error = error{ TooManyShaders, InvalidShader };
+
+/// A pass that draws games' surface shaders.
+pub const ScenePass = enum { world, mesh, skinned };
+
+/// What a surface shader is built into, one for each way of drawing with it.
+pub const SurfacePipeline = enum {
+    world,
+    world_masked,
+    world_detailed,
+    world_detailed_masked,
+    mesh,
+    mesh_detailed,
+    skinned,
+    skinned_detailed,
+
+    /// As `material` is drawn by itself.
+    pub fn of(scene_pass: ScenePass, material: *const Material) SurfacePipeline {
+        const detailed = MaterialConstants.isDetailed(material);
+        return switch (scene_pass) {
+            .world => if (material.alpha_cutoff > 0)
+                if (detailed) .world_detailed_masked else .world_masked
+            else if (detailed) .world_detailed else .world,
+            .mesh => if (detailed) .mesh_detailed else .mesh,
+            .skinned => if (detailed) .skinned_detailed else .skinned,
+        };
+    }
+
+    fn pass(which: SurfacePipeline) ScenePass {
+        return switch (which) {
+            .world, .world_masked, .world_detailed, .world_detailed_masked => .world,
+            .mesh, .mesh_detailed => .mesh,
+            .skinned, .skinned_detailed => .skinned,
+        };
+    }
+
+    /// In `shaders/surface_shader.slang`.
+    fn fragmentEntry(which: SurfacePipeline) [:0]const u8 {
+        return switch (which) {
+            .world => "worldMain",
+            .world_masked => "worldMasked",
+            .world_detailed => "worldDetailed",
+            .world_detailed_masked => "worldDetailedMasked",
+            .mesh => "meshMain",
+            .mesh_detailed => "meshDetailed",
+            .skinned => "skinnedMain",
+            .skinned_detailed => "skinnedDetailed",
+        };
+    }
+
+    /// The one for `desc`, which may want details the material does not.
+    fn withDetails(which: SurfacePipeline, desc: Shader.Desc) SurfacePipeline {
+        if (!desc.detailed) return which;
+        return switch (which) {
+            .world, .world_detailed => .world_detailed,
+            .world_masked, .world_detailed_masked => .world_detailed_masked,
+            .mesh, .mesh_detailed => .mesh_detailed,
+            .skinned, .skinned_detailed => .skinned_detailed,
+        };
+    }
+};
 
 const Slot = struct {
     desc: Shader.Desc,
+    /// Of a quad or fullscreen shader.
     pipelines: PipelineVariants = .{},
+    /// Of a surface shader.
+    surface_pipelines: std.EnumArray(SurfacePipeline, PipelineVariants) = .initFill(.{}),
     /// Frames submitted when it was destroyed; set while it waits to be freed.
     destroyed_at: ?u64 = null,
 };
@@ -40,12 +108,20 @@ pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Shaders {
 /// Frees every shader, dying ones included.
 pub fn deinit(shaders: *Shaders, builder: PipelineVariants.Builder) void {
     var live = shaders.slots.liveHandles();
-    while (live.next()) |handle| shaders.slots.getColumnPtrAssumeLive(handle, .pipelines).free(builder);
+    while (live.next()) |handle| shaders.freePipelines(handle, builder);
     shaders.slots.deinit();
 }
 
 /// Creates a shader; see `Renderer.createShader`.
 pub fn create(shaders: *Shaders, desc: Shader.Desc) Error!Shader {
+    const entry = switch (desc.kind) {
+        .quad, .fullscreen => "fragmentMain",
+        .surface => SurfacePipeline.world.fragmentEntry(),
+    };
+    if (!hasEntryPoint(desc.spirv, entry)) {
+        log.err(.render, "cannot create shader {s}: it was not compiled as a {t} shader", .{ desc.name, desc.kind });
+        return error.InvalidShader;
+    }
     const handle = shaders.slots.add(.{ .desc = desc }) catch {
         log.err(.render, "cannot create shader {s}: all {d} shader slots are in use", .{ desc.name, Shader.max_count });
         return error.TooManyShaders;
@@ -72,7 +148,7 @@ pub fn collect(shaders: *Shaders, builder: PipelineVariants.Builder, submitted: 
     while (live.next()) |handle| {
         const destroyed_at = shaders.slots.getColumnAssumeLive(handle, .destroyed_at) orelse continue;
         if (!FrameSync.isRetired(destroyed_at, submitted)) continue;
-        shaders.slots.getColumnPtrAssumeLive(handle, .pipelines).free(builder);
+        shaders.freePipelines(handle, builder);
         shaders.slots.removeAssumeLive(handle);
     }
 }
@@ -94,13 +170,43 @@ pub fn warmUp(shaders: *Shaders, builder: PipelineVariants.Builder, shader: Shad
 /// The pipeline drawing with `shader` into targets like `key`, built if it is
 /// the first. Null (logged once) for one destroyed or of another kind.
 pub fn pipeline(shaders: *Shaders, builder: PipelineVariants.Builder, shader: Shader, kind: Shader.Kind, key: PipelineVariants.Key) PipelineVariants.Error!?Pipeline {
-    if (shaders.liveKind(shader) != kind) {
-        if (!shaders.warned_unusable) log.warn(.render, "a {t} pass used shader {f}, which was destroyed or is of another kind; drawing without it (logged once)", .{ kind, shader.handle });
-        shaders.warned_unusable = true;
-        return null;
-    }
+    if (!shaders.isUsable(shader, kind)) return null;
     const desc = shaders.slots.getColumnAssumeLive(shader.handle, .desc);
     return try shaders.slots.getColumnPtrAssumeLive(shader.handle, .pipelines).get(builder, key, pipelineDesc(desc));
+}
+
+/// Adds every surface shader's pipelines for targets like `key` to `warm_up`.
+pub fn warmUpSurfaces(shaders: *Shaders, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    var live = shaders.slots.liveHandles();
+    while (live.next()) |handle| {
+        if (shaders.liveKind(.{ .handle = handle }) != .surface) continue;
+        const desc = shaders.slots.getColumnAssumeLive(handle, .desc);
+        for (std.enums.values(SurfacePipeline)) |which| {
+            if (which != which.withDetails(desc)) continue;
+            try shaders.slots.getColumnPtrAssumeLive(handle, .surface_pipelines).getPtr(which).warmUp(builder, key, surfaceDesc(desc, which, key), warm_up);
+        }
+    }
+}
+
+/// The pipeline drawing surfaces with `shader` into targets like `key`, built
+/// if it is the first. Null (logged once) for one destroyed or of another kind.
+pub fn surfacePipeline(shaders: *Shaders, builder: PipelineVariants.Builder, shader: Shader, wanted: SurfacePipeline, key: PipelineVariants.Key) PipelineVariants.Error!?Pipeline {
+    if (!shaders.isUsable(shader, .surface)) return null;
+    const desc = shaders.slots.getColumnAssumeLive(shader.handle, .desc);
+    const which = wanted.withDetails(desc);
+    return try shaders.slots.getColumnPtrAssumeLive(shader.handle, .surface_pipelines).getPtr(which).get(builder, key, surfaceDesc(desc, which, key));
+}
+
+fn isUsable(shaders: *Shaders, shader: Shader, kind: Shader.Kind) bool {
+    if (shaders.liveKind(shader) == kind) return true;
+    if (!shaders.warned_unusable) log.warn(.render, "drawing a {t} used shader {f}, which was destroyed or is of another kind; drawing without it (logged once)", .{ kind, shader.handle });
+    shaders.warned_unusable = true;
+    return false;
+}
+
+fn freePipelines(shaders: *Shaders, handle: Shader.Handle, builder: PipelineVariants.Builder) void {
+    shaders.slots.getColumnPtrAssumeLive(handle, .pipelines).free(builder);
+    for (&shaders.slots.getColumnPtrAssumeLive(handle, .surface_pipelines).values) |*variants| variants.free(builder);
 }
 
 fn liveKind(shaders: *const Shaders, shader: Shader) ?Shader.Kind {
@@ -112,5 +218,74 @@ fn pipelineDesc(desc: Shader.Desc) Pipeline.Desc {
     return switch (desc.kind) {
         .quad => QuadPass.pipelineDesc(desc),
         .fullscreen => FullscreenPass.pipelineDesc(desc),
+        .surface => unreachable, // `surfaceDesc` makes these
     };
+}
+
+fn surfaceDesc(desc: Shader.Desc, which: SurfacePipeline, key: PipelineVariants.Key) Pipeline.Desc {
+    var result = switch (which.pass()) {
+        .world => WorldPass.pipelineDesc(),
+        .mesh => MeshPass.pipelineDesc(),
+        .skinned => SkinnedPass.pipelineDesc(),
+    };
+    result.vertex_entry = switch (which.pass()) {
+        .world => "vertexMain",
+        .mesh, .skinned => "vertexShaded",
+    };
+    result.fragment_spirv = desc.spirv;
+    result.fragment_entry = if (!key.isMask()) which.fragmentEntry() else switch (which.pass()) {
+        .world => "worldMask",
+        .mesh => "meshMask",
+        .skinned => "skinnedMask",
+    };
+    result.name = desc.name;
+    return result;
+}
+
+const spirv_magic = 0x07230203;
+/// Words before the first instruction.
+const spirv_header_words = 5;
+const op_entry_point = 15;
+/// Words of `OpEntryPoint` before its name.
+const entry_point_name_word = 3;
+
+/// Whether the SPIR-V module defines entry point `name`; false for broken ones.
+fn hasEntryPoint(spirv: []align(4) const u8, name: []const u8) bool {
+    if (spirv.len % 4 != 0) return false;
+    const words = std.mem.bytesAsSlice(u32, spirv);
+    if (words.len < spirv_header_words or words[0] != spirv_magic) return false;
+    var at: usize = spirv_header_words;
+    while (at < words.len) {
+        const length = words[at] >> 16;
+        if (length == 0 or length > words.len - at) return false;
+        if (words[at] & 0xffff == op_entry_point and length > entry_point_name_word) {
+            const bytes = std.mem.sliceAsBytes(words[at + entry_point_name_word ..][0 .. length - entry_point_name_word]);
+            if (std.mem.eql(u8, std.mem.sliceTo(bytes, 0), name)) return true;
+        }
+        at += length;
+    }
+    return false;
+}
+
+test "entry points are found by name, and broken modules have none" {
+    const name: [8]u8 = "mainA\x00\x00\x00".*;
+    const words = [_]u32{ spirv_magic, 0, 0, 0, 0, (2 << 16) | 17, 1, (5 << 16) | op_entry_point, 4, 1 } ++ @as([2]u32, @bitCast(name));
+    const bytes: []align(4) const u8 = std.mem.sliceAsBytes(&words);
+    try std.testing.expect(hasEntryPoint(bytes, "mainA"));
+    try std.testing.expect(!hasEntryPoint(bytes, "main"));
+    try std.testing.expect(!hasEntryPoint(bytes[0 .. bytes.len - 4], "mainA"));
+    try std.testing.expect(!hasEntryPoint(bytes[0..8], "mainA"));
+    try std.testing.expect(!hasEntryPoint(bytes[4..], "mainA"));
+}
+
+test "a surface shader's details are drawn if it or the material wants them" {
+    const plain: Shader.Desc = .{ .spirv = &.{}, .kind = .surface, .name = "" };
+    var detailed = plain;
+    detailed.detailed = true;
+    const anisotropic: Material = .{ .specular_roughness_anisotropy = .of(0.5), .alpha_cutoff = 0.5 };
+    try std.testing.expectEqual(.world, SurfacePipeline.of(.world, &.{}).withDetails(plain));
+    try std.testing.expectEqual(.world_detailed, SurfacePipeline.of(.world, &.{}).withDetails(detailed));
+    try std.testing.expectEqual(.world_detailed_masked, SurfacePipeline.of(.world, &anisotropic).withDetails(plain));
+    try std.testing.expectEqual(.skinned_detailed, SurfacePipeline.of(.skinned, &anisotropic).withDetails(plain));
+    try std.testing.expectEqual(.mesh, SurfacePipeline.of(.mesh, &.{ .alpha_cutoff = 0.5 }).withDetails(plain));
 }

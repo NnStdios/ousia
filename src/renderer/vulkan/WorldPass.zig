@@ -11,6 +11,7 @@ const Meshes = @import("Meshes.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
+const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
@@ -22,11 +23,13 @@ const log = core.log;
 /// Main thread only.
 pub const WorldPass = @This();
 
-/// Must match `DrawConstants` in `shaders/world.slang`.
+/// Must match `DrawConstants` in `shaders/world_pass.slang`.
 const DrawConstants = extern struct {
     material: MaterialConstants,
     vertices: vk.DeviceAddress,
     scene: vk.DeviceAddress,
+    /// What a game's shader reads; 0 without one.
+    shader_data: vk.DeviceAddress,
     /// 0 when the surface has no lightmap.
     lightmap: u32,
     padding: u32 = 0,
@@ -77,7 +80,7 @@ pub const Pipelines = std.EnumArray(Variant, Pipeline);
 pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipelines {
     var pipelines: Pipelines = undefined;
     for (std.enums.values(Variant)) |variant| {
-        pipelines.set(variant, try pass.variants.getPtr(variant).get(builder, key, pipelineDesc(variant, key)));
+        pipelines.set(variant, try pass.variants.getPtr(variant).get(builder, key, variantDesc(variant, key)));
     }
     return pipelines;
 }
@@ -85,15 +88,22 @@ pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: Pi
 /// Adds the pipelines for targets like `key` to `warm_up`.
 pub fn warmUp(pass: *const WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     for (std.enums.values(Variant)) |variant| {
-        try pass.variants.getPtrConst(variant).warmUp(builder, key, pipelineDesc(variant, key), warm_up);
+        try pass.variants.getPtrConst(variant).warmUp(builder, key, variantDesc(variant, key), warm_up);
     }
 }
 
-fn pipelineDesc(variant: Variant, key: PipelineVariants.Key) Pipeline.Desc {
+fn variantDesc(variant: Variant, key: PipelineVariants.Key) Pipeline.Desc {
+    var desc = pipelineDesc();
+    desc.fragment_entry = key.sceneEntry(variant.fragmentEntry());
+    return desc;
+}
+
+/// Without its fragment entry.
+pub fn pipelineDesc() Pipeline.Desc {
     return .{
         .spirv = &shaders.world,
         .vertex_entry = "vertexMain",
-        .fragment_entry = key.sceneEntry(variant.fragmentEntry()),
+        .fragment_entry = undefined, // by `variantDesc` and `Shaders`
         .depth_test = true,
         .dynamic_cull_mode = true,
         // A face whose (b - a) x (c - a) points at the camera winds clockwise on screen.
@@ -104,13 +114,27 @@ fn pipelineDesc(variant: Variant, key: PipelineVariants.Key) Pipeline.Desc {
     };
 }
 
+/// What a recording works with.
+const Recording = struct {
+    vkd: vk.DeviceProxy,
+    command_buffer: vk.CommandBuffer,
+    mesh: Meshes.Drawable,
+    textures: *const Textures,
+    surfaces: SurfaceDrawing,
+    scene: vk.DeviceAddress,
+    frustum: Frustum,
+    /// What the last surface was drawn with.
+    bound: ?vk.Pipeline = null,
+};
+
 /// Records `world`'s surfaces that `frustum` may see, with the scene at
 /// `scene` (from `scene_constants.write`), drawn into `viewport` and clipped to
-/// `scissor`. A destroyed mesh draws nothing, a destroyed texture reads
-/// as absent, and a destroyed lightmap draws with the fixed light (each logged once).
+/// `scissor`. A destroyed mesh draws nothing, a destroyed texture or shader is
+/// left out, and a destroyed lightmap draws with the fixed light (each logged once).
 pub fn record(
     pass: *WorldPass,
     pipelines: Pipelines,
+    surfaces: SurfaceDrawing,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
     meshes: *const Meshes,
@@ -120,7 +144,7 @@ pub fn record(
     frustum: Frustum,
     viewport: vk.Viewport,
     scissor: vk.Rect2D,
-) void {
+) SurfaceDrawing.Error!void {
     const mesh = meshes.get(world.mesh) orelse {
         warnOnce(&pass.warned_stale_mesh, "a draw list's world used a destroyed mesh; skipping it (logged once)");
         return;
@@ -128,53 +152,56 @@ pub fn record(
     vkd.cmdSetViewport(command_buffer, 0, &.{viewport});
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
     vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
+    var recording: Recording = .{
+        .vkd = vkd,
+        .command_buffer = command_buffer,
+        .mesh = mesh,
+        .textures = textures,
+        .surfaces = surfaces,
+        .scene = scene,
+        .frustum = frustum,
+    };
     for (std.enums.values(Variant)) |variant| {
-        pass.recordSurfaces(vkd, command_buffer, pipelines.get(variant), variant, mesh, textures, world.surfaces, scene, frustum);
+        for (world.surfaces) |*surface| {
+            if (surface.material.shader == null and Variant.of(surface.material) == variant) {
+                try pass.recordSurface(&recording, pipelines.get(variant), surface);
+            }
+        }
+    }
+    for (world.surfaces) |*surface| {
+        if (surface.material.shader == null) continue;
+        const own = try surfaces.pipeline(surface.material, .world);
+        try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material)), surface);
     }
 }
 
-/// Records the `variant` ones of `surfaces` with `pipeline`.
-fn recordSurfaces(
-    pass: *WorldPass,
-    vkd: vk.DeviceProxy,
-    command_buffer: vk.CommandBuffer,
-    pipeline: Pipeline,
-    variant: Variant,
-    mesh: Meshes.Drawable,
-    textures: *const Textures,
-    surfaces: []const DrawList.World.Surface,
-    scene: vk.DeviceAddress,
-    frustum: Frustum,
-) void {
-    var bound = false;
-    for (surfaces) |surface| {
-        if (Variant.of(surface.material) != variant) continue;
-        if (@as(u64, surface.first_index) + surface.index_count > mesh.index_count) {
-            warnOnce(&pass.warned_bad_surface, "a world surface reaches past its mesh's indices; skipping it (logged once)");
-            continue;
-        }
-        if (!frustum.intersects(surface.bounds)) continue;
-        if (!bound) {
-            vkd.cmdBindPipeline(command_buffer, .graphics, pipeline.handle);
-            vkd.cmdBindDescriptorSets(command_buffer, .graphics, pipeline.layout, 0, &.{textures.set}, null);
-            bound = true;
-        }
-        const lightmap = if (surface.lightmap == null) 0 else textures.descriptorIndex(surface.lightmap) orelse lightmap: {
-            warnOnce(&pass.warned_stale_lightmap, "a world surface used a destroyed lightmap; lighting it with the fixed light (logged once)");
-            break :lightmap 0;
-        };
-        var stale = false;
-        const constants: DrawConstants = .{
-            .material = .init(surface.material, textures, &stale),
-            .vertices = mesh.vertices,
-            .scene = scene,
-            .lightmap = lightmap,
-        };
-        if (stale) warnOnce(&pass.warned_stale_texture, "a world surface used a destroyed texture; drawing without it (logged once)");
-        vkd.cmdSetCullMode(command_buffer, MaterialConstants.cullMode(surface.material));
-        vkd.cmdPushConstants(command_buffer, pipeline.layout, push_constant_stages, 0, @sizeOf(DrawConstants), &constants);
-        vkd.cmdDrawIndexed(command_buffer, surface.index_count, 1, surface.first_index, 0, 0);
+fn recordSurface(pass: *WorldPass, r: *Recording, pipeline: Pipeline, surface: *const DrawList.World.Surface) SurfaceDrawing.Error!void {
+    if (@as(u64, surface.first_index) + surface.index_count > r.mesh.index_count) {
+        return warnOnce(&pass.warned_bad_surface, "a world surface reaches past its mesh's indices; skipping it (logged once)");
     }
+    if (!r.frustum.intersects(surface.bounds)) return;
+    if (r.bound != pipeline.handle) {
+        r.vkd.cmdBindPipeline(r.command_buffer, .graphics, pipeline.handle);
+        // Every pipeline has the same layout, so the set stays bound across them.
+        if (r.bound == null) r.vkd.cmdBindDescriptorSets(r.command_buffer, .graphics, pipeline.layout, 0, &.{r.textures.set}, null);
+        r.bound = pipeline.handle;
+    }
+    const lightmap = if (surface.lightmap == null) 0 else r.textures.descriptorIndex(surface.lightmap) orelse lightmap: {
+        warnOnce(&pass.warned_stale_lightmap, "a world surface used a destroyed lightmap; lighting it with the fixed light (logged once)");
+        break :lightmap 0;
+    };
+    var stale = false;
+    const constants: DrawConstants = .{
+        .material = .init(surface.material, r.textures, &stale),
+        .vertices = r.mesh.vertices,
+        .scene = r.scene,
+        .shader_data = try r.surfaces.data(surface.material, &stale),
+        .lightmap = lightmap,
+    };
+    if (stale) warnOnce(&pass.warned_stale_texture, "a world surface used a destroyed texture; drawing without it (logged once)");
+    r.vkd.cmdSetCullMode(r.command_buffer, MaterialConstants.cullMode(surface.material));
+    r.vkd.cmdPushConstants(r.command_buffer, pipeline.layout, push_constant_stages, 0, @sizeOf(DrawConstants), &constants);
+    r.vkd.cmdDrawIndexed(r.command_buffer, surface.index_count, 1, surface.first_index, 0, 0);
 }
 
 /// The fragment stage reads the scene's dynamic lights.
@@ -187,5 +214,5 @@ fn warnOnce(warned: *bool, comptime message: []const u8) void {
 }
 
 comptime {
-    std.debug.assert(@offsetOf(DrawConstants, "vertices") == @sizeOf(MaterialConstants) and @offsetOf(DrawConstants, "lightmap") == @sizeOf(MaterialConstants) + 16);
+    std.debug.assert(@offsetOf(DrawConstants, "vertices") == @sizeOf(MaterialConstants) and @offsetOf(DrawConstants, "lightmap") == @sizeOf(MaterialConstants) + 24);
 }
