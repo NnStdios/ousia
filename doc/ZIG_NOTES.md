@@ -168,3 +168,4 @@ When unsure about any std function, grep the std source for its definition befor
 - **`zpool.Pool` calls `deinit()` on every column type that declares it** when a slot is removed or the pool freed, so a column whose cleanup needs an argument must name it something else (`PipelineVariants.free`).
 - **`break` or `continue` of an `inline for` under a runtime `if`** is "comptime control flow inside runtime block". Guard the body with the condition instead, or put the loop in a function and `return`.
 - **Captures may not shadow a container's functions:** `|image|` in a method of a struct that has `fn image` does not compile; name such functions `readImage`.
+- **Slang imports find a module already loaded under that name**, so `shaderc --surface` loads a game's file as `game_surface` and the engine's `import game_surface;` gets it. A function of an imported module is named `::surface`; `game_surface::surface` does not exist.
