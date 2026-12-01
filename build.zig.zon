@@ -1,12 +1,119 @@
 .{
-    .fingerprint = 0x599c1006e42f6570,
     .name = .ousia,
-    .version = "0.0.0",
-    .minimum_zig_version = "0.17.0-dev.1811+6716bf52e",
-    .dependencies = .{},
-    .paths = .{
-        "build.zig",
-        "build.zig.zon",
-        "src",
+    .version = "0.0.1",
+    .dependencies = .{
+        .zpool = .{
+            .url = "git+https://github.com/zig-gamedev/zpool.git#f99ee2483b893978492881887a9a256bead24335",
+            .hash = "zpool-0.11.0-dev-bG692RZEAQCXkpITAcuuGU-PUSJppm-C-Lcjo-p2BON6",
+            .lazy = true,
+        },
+        .zaudio = .{
+            .url = "git+https://github.com/zig-gamedev/zaudio#44ea21152c67c8ba02de5441ac2a5d58c01ad591",
+            .hash = "zaudio-0.11.0-dev-_M-91pt8QQDeq8QvBRqa2RZ6EPFLZv2onBXrHaUk9VUS",
+            .lazy = true,
+        },
+        .zmath = .{
+            .url = "git+https://github.com/zig-gamedev/zmath#43250209495cfb8a1a8d56c2977c563139c6eafe",
+            .hash = "zmath-0.11.0-dev-wjwivaAtAwA7W0_rRXAqdwjWGigw6_pxgsYtAdjUbqUj",
+            .lazy = true,
+        },
+        .zmesh = .{
+            .url = "git+https://github.com/zig-gamedev/zmesh#11d6e048f42cd3ee5d08d30d143f8eeab0ae6886",
+            .hash = "zmesh-0.11.0-dev-oO3A5u4-EAB3hsnSTrpDC4M4DknrBb6HUmbUNpERxWBt",
+            .lazy = true,
+        },
+        .zstbi = .{
+            .url = "git+https://github.com/zig-gamedev/zstbi#6b9bea1fd13eb7c8299f23605b4c6b04fccd9aa7",
+            .hash = "zstbi-0.11.0-dev-L0Ea_wGXBwCvXIzUWRNZe-6FpofI_nz4uAOQ4O0Fuxko",
+            .lazy = true,
+        },
+        .zig_sdl3 = .{
+            .url = "git+https://github.com/nnra6864/zig-sdl3#8af89bd90943567fe110f76ef3c0409cc0c4c08a",
+            .hash = "zig_sdl3-0.1.0-rU_auqjqEwBvyqrPXUprAPIKgftjjO0BYJbrLOt3meI-",
+            .lazy = true,
+        },
+        .zig_box3d = .{
+            .url = "git+https://github.com/nnra6864/zig-box3d#b5fb3c35f472b8275c708d8c85b14c6ccdd76dfb",
+            .hash = "zig_box3d-0.1.0-55P_xs3kBgBiULpFIajVeOZbISuo7JZdI3_saPtTDRiU",
+            .lazy = true,
+        },
+        .zclay = .{
+            .url = "git+https://github.com/johan0A/clay-zig-bindings#e0286c488a303b93501944ccde10730cc74ecd58",
+            .hash = "zclay-0.2.2-Ej1rkP3RAACYZGzQB5NGPaqfySgKfO26NYk5Ja6Z15gC",
+            .lazy = true,
+        },
+        .vulkan_headers = .{
+            .url = "git+https://github.com/KhronosGroup/Vulkan-Headers?ref=v1.4.366#73814d006638aa00bd553215b054f0f02e457e22",
+            .hash = "N-V-__8AAFOXiQJm2niapwlfcDuQxKKSbS6BJkr-Yud5uZGS",
+            .lazy = true,
+        },
+        .zslang = .{
+            .url = "git+https://github.com/zig-gamedev/zslang#b596cff7ac714c53832be5fa236e7e55aa5abca1",
+            .hash = "zslang-2026.14.0-dev-c7-3i8uIAQAoRc4Zp-WzdhZ4VCjTxMZGEDIMe67gTjXk",
+            .lazy = true,
+        },
+        .vulkan = .{
+            .url = "git+https://github.com/nnra6864/vulkan-zig?ref=agon#9b31373525f5b3f61d2a3f8096304bc9f6fdd525",
+            .hash = "vulkan-0.0.0-r7Ytx1SJAwARNgQx0Be52QHfGW-T5Xocwqybr7wx-dNU",
+            .lazy = true,
+        },
+        .freetype = .{
+            .url = "git+https://github.com/allyourcodebase/freetype.git#504d85522cc8a45e02bdd3791ea904826b91358d",
+            .hash = "freetype-2.14.3-C3-WdcEaAAD-lcpr49B1QSWrwRLJbTI47BrkJJe5202A",
+            .lazy = true,
+        },
+        .harfbuzz = .{
+            .url = "git+https://github.com/allyourcodebase/harfbuzz/#05ce8b245b7744da623e5a6fef309c8e9ace09f3",
+            .hash = "harfbuzz-14.4.0-Ip1VAiYQAACn-VyaB8b0cfn4QvbblcAz270gTKMGrL1l",
+            .lazy = true,
+        },
+        .basis_universal = .{
+            .url = "git+https://github.com/BinomialLLC/basis_universal#073eb6a0a34a23d77e75e54f41dcd9653a52da83",
+            .hash = "N-V-__8AAAPdGRNi1ufkwihaYD7kpbpHVa9y5sL6OlCQwPmW",
+            .lazy = true,
+        },
+        .tinybvh = .{
+            .url = "git+https://github.com/jbikker/tinybvh#c9be3103cc9693b456b0a0353927c11cac7d710f",
+            .hash = "N-V-__8AAIzHqSYxNSmE56_Y7OxK2VhrBhrDWEv-k0fkbUd5",
+            .lazy = true,
+        },
+        .xatlas = .{
+            .url = "git+https://github.com/jpcy/xatlas#f700c7790aaa030e794b52ba7791a05c085faf0c",
+            .hash = "N-V-__8AAI7BvAEpH_GOton6iA3afQmVrRv2sl2gS1pJG-Uz",
+            .lazy = true,
+        },
+        .opus = .{
+            .url = "git+https://github.com/allyourcodebase/opus?ref=0.17-dev#7fc2bef07389ad5731d670099774e8368f83f61b",
+            .hash = "opus-0.0.2-vuF-cPiQAABH1lEhaTs-C3DF8-YrJ4AAcKInLdVTwKKP",
+            .lazy = true,
+        },
+        .steam_audio = .{
+            .url = "git+https://github.com/nnra6864/steam-audio?ref=agon#509cc048a2357f8239f01b25dc619a67df2633c2",
+            .hash = "N-V-__8AAC2ppAbmXFYAj84yBLGCYf-PmywNT72RvdIyaNTM",
+            .lazy = true,
+        },
+        .pffft = .{
+            .url = "git+https://github.com/marton78/pffft#e0bf595c98ded55cc457a371c1b29c8cab552628",
+            .hash = "N-V-__8AAH-pDQAO6H-dhfTwFk-GGselrB8KkrtGggSRDE3n",
+            .lazy = true,
+        },
+        .flatbuffers = .{
+            .url = "git+https://github.com/google/flatbuffers?ref=v25.2.10#1c514626e83c20fffa8557e75641848e1e15cd5e",
+            .hash = "N-V-__8AAIAzxAAZDMuJsUsMzAQLIIo46m--Do6EHUr9YRF4",
+            .lazy = true,
+        },
+        .zlib = .{
+            .url = "git+https://github.com/allyourcodebase/zlib?ref=1.3.2#d3b5519d3b73616a6bfece0712f080029d2a9244",
+            .hash = "zlib-1.3.2-ZZQ7lc8NAAAHm9MDfplvwoesXvk4tVm6VCsiI8KnIbT0",
+            .lazy = true,
+        },
+        .libmysofa = .{
+            .url = "git+https://github.com/hoene/libmysofa#dd315a8ec1fee7193d40e4a59b12c5590a4a918c",
+            .hash = "N-V-__8AAJKqmw8ZwQmQ71UbdQBHwn1bGejqpgEwzwSpYvZm",
+            .lazy = true,
+        },
     },
+    .minimum_zig_version = "0.17.0",
+    .paths = .{""},
+    .fingerprint = 0x599c1006e42f6570,
 }

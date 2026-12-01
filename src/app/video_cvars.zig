@@ -1,0 +1,175 @@
+//! The cvars for how the game is shown, which every game has: window mode and
+//! size, content scaling, and the renderer's own settings.
+
+const std = @import("std");
+const core = @import("core");
+const platform = @import("platform");
+const renderer = @import("renderer");
+
+/// What the cvars default to.
+pub const Defaults = struct {
+    window: platform.Window.Config,
+    scaling: renderer.scaling.Scaling = .{},
+};
+
+/// The `content_*` value that follows the window.
+const follow_window = 0;
+
+/// Bounds for `window_width` and `window_height`, in logical units.
+const min_window_size = 320;
+const max_window_size = 16384;
+
+/// Registers them all.
+pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry.Error!void {
+    try registerWindowCvars(cvars, defaults.window);
+    const content = defaults.scaling.content_size;
+    _ = try cvars.register(.{
+        .name = "content_width",
+        .description = "Width the game is laid out in, in pixels; 0 follows the window",
+        .default = .{ .integer = if (content) |size| size.width else follow_window },
+        .min = follow_window,
+        .max = max_window_size,
+    });
+    _ = try cvars.register(.{
+        .name = "content_height",
+        .description = "Height the game is laid out in, in pixels; 0 follows the window",
+        .default = .{ .integer = if (content) |size| size.height else follow_window },
+        .min = follow_window,
+        .max = max_window_size,
+    });
+    _ = try cvars.register(.{
+        .name = "content_scale_mode",
+        .description = "How content fits the window: 0 stretch, 1 fit with bars, 2 center 1:1, 3 whole-number scale",
+        .default = .{ .integer = @backingInt(defaults.scaling.mode) },
+        .min = 0,
+        .max = @backingInt(renderer.scaling.Mode.integer),
+        .choices = &.{ "stretch", "fit with bars", "center 1:1", "whole-number scale" },
+    });
+    _ = try cvars.register(.{
+        .name = "content_scale_resolution",
+        .description = "0 draws sharp at the window resolution, 1 draws at the content size and scales it",
+        .default = .{ .integer = @backingInt(defaults.scaling.resolution) },
+        .min = 0,
+        .max = @backingInt(renderer.scaling.Resolution.fixed),
+        .choices = &.{ "window resolution", "content resolution" },
+    });
+    _ = try cvars.register(.{
+        .name = "content_scale_filter",
+        .description = "Scaling filter for content_scale_resolution 1: 0 nearest (blocky), 1 linear (smooth)",
+        .default = .{ .integer = @backingInt(defaults.scaling.filter) },
+        .min = 0,
+        .max = @backingInt(renderer.scaling.Filter.linear),
+        .choices = &.{ "nearest", "linear" },
+    });
+    _ = try cvars.register(.{
+        .name = "render_vsync",
+        .description = "Wait for the display before showing each frame: no tearing, more latency; off shows frames as soon as they are drawn",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = true },
+    });
+    _ = try cvars.register(.{
+        .name = "render_dynamic_lights_max",
+        .description = "Most dynamic lights drawn at once, nearest first; lower is faster with many lights in view",
+        .flags = .initOne(.client),
+        .default = .{ .integer = 256 },
+        .min = 0,
+        .max = renderer.dynamic_lights_max,
+    });
+}
+
+/// Applies them, where they differ from what is in effect. Cheap enough for every frame.
+pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *renderer.Renderer) void {
+    syncWindowMode(window, cvars);
+    gfx.setScaling(scalingFromCvars(cvars));
+    gfx.setVsync(cvars.boolean("render_vsync"));
+    gfx.setDynamicLightsMax(@intCast(cvars.integer("render_dynamic_lights_max")));
+}
+
+/// The window mode and size saved in `saved_config`, so the window opens in
+/// them instead of first showing a default windowed frame. Defaults when
+/// nothing is saved; a bad saved value keeps that cvar's default.
+pub fn savedWindow(gpa: std.mem.Allocator, default: platform.Window.Config, saved_config: ?[]const u8) platform.Window.Config {
+    const text = saved_config orelse return default;
+    var cvars = core.CvarRegistry.init(gpa);
+    defer cvars.deinit();
+    var commands = core.CommandRegistry.init(gpa, &cvars);
+    defer commands.deinit();
+    registerWindowCvars(&cvars, default) catch return default;
+    // Only the window cvars exist here, so every other line fails quietly.
+    var discard: std.Io.Writer.Discarding = .init(&.{});
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| commands.execute(line, &discard.writer);
+    return .{
+        .title = default.title,
+        .mode = @fromBackingInt(@intCast(cvars.integer("window_mode"))), // range-checked by the cvar
+        .width = @intCast(cvars.integer("window_width")),
+        .height = @intCast(cvars.integer("window_height")),
+    };
+}
+
+/// The cvars the window opens with, also read from the saved settings before the window exists.
+fn registerWindowCvars(cvars: *core.CvarRegistry, default: platform.Window.Config) core.CvarRegistry.Error!void {
+    _ = try cvars.register(.{
+        .name = "window_mode",
+        .description = "Window mode: 0 windowed, 1 borderless fullscreen, 2 exclusive fullscreen",
+        .default = .{ .integer = @backingInt(default.mode) },
+        .min = 0,
+        .max = @backingInt(platform.Window.Mode.exclusive),
+        .choices = &.{ "windowed", "borderless fullscreen", "exclusive fullscreen" },
+    });
+    _ = try cvars.register(.{
+        .name = "window_width",
+        .description = "Window width when windowed, in logical units",
+        .default = .{ .integer = default.width },
+        .min = min_window_size,
+        .max = max_window_size,
+    });
+    _ = try cvars.register(.{
+        .name = "window_height",
+        .description = "Window height when windowed, in logical units",
+        .default = .{ .integer = default.height },
+        .min = min_window_size,
+        .max = max_window_size,
+    });
+}
+
+/// Applies `window_mode`, `window_width`, and `window_height` when they differ from
+/// what the window was last asked for.
+fn syncWindowMode(window: *platform.Window, cvars: *const core.CvarRegistry) void {
+    const mode: platform.Window.Mode = @fromBackingInt(@intCast(cvars.integer("window_mode"))); // range-checked by the cvar
+    const size: platform.Window.Size = .{
+        .width = @intCast(cvars.integer("window_width")),
+        .height = @intCast(cvars.integer("window_height")),
+    };
+    if (mode != window.mode or !std.meta.eql(size, window.windowed_size)) window.setMode(mode, size);
+}
+
+/// The scaling the `content_*` and `content_scale_*` cvars ask for.
+fn scalingFromCvars(cvars: *const core.CvarRegistry) renderer.scaling.Scaling {
+    const width: u32 = @intCast(cvars.integer("content_width"));
+    const height: u32 = @intCast(cvars.integer("content_height"));
+    // The enum casts are range-checked by the cvars.
+    return .{
+        .content_size = if (width == follow_window or height == follow_window) null else .{ .width = width, .height = height },
+        .mode = @fromBackingInt(@intCast(cvars.integer("content_scale_mode"))),
+        .resolution = @fromBackingInt(@intCast(cvars.integer("content_scale_resolution"))),
+        .filter = @fromBackingInt(@intCast(cvars.integer("content_scale_filter"))),
+    };
+}
+
+test "the window opens in the saved mode and size, and keeps defaults for bad or missing values" {
+    const default_window: platform.Window.Config = .{ .title = "Test" };
+    const gpa = std.testing.allocator;
+    try std.testing.expectEqual(default_window, savedWindow(gpa, default_window, null));
+    const saved =
+        \\# comment
+        \\window_mode 1
+        \\window_width 1600  # trailing comment
+        \\window_height 99999
+        \\bind w "+move_forward"
+    ;
+    const config = savedWindow(gpa, default_window, saved);
+    try std.testing.expectEqual(platform.Window.Mode.borderless, config.mode);
+    try std.testing.expectEqual(@as(u32, 1600), config.width);
+    try std.testing.expectEqual(default_window.height, config.height);
+}

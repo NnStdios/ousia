@@ -1,0 +1,51 @@
+//! The platform layer's single view of SDL3: the zig-sdl3 bindings it uses.
+//! Only `platform/` imports this; missing bindings go into the zig-sdl3 fork.
+
+const c = @import("sdl3");
+
+pub const Window = c.Window;
+pub const Event = c.Event;
+pub const Error = c.Error;
+pub const DisplayMode = c.DisplayMode;
+pub const init = c.init;
+pub const quit = c.quit;
+pub const setHint = c.setHint;
+pub const initSubSystem = c.initSubSystem;
+pub const setCurrentThreadPriority = c.setCurrentThreadPriority;
+pub const hint_thread_force_realtime_time_critical = c.hint_thread_force_realtime_time_critical;
+pub const AudioSpec = c.AudioSpec;
+pub const AudioStream = c.AudioStream;
+pub const audio_device_default_playback = c.audio_device_default_playback;
+pub const openAudioDeviceStream = c.openAudioDeviceStream;
+pub const resumeAudioStreamDevice = c.resumeAudioStreamDevice;
+pub const destroyAudioStream = c.destroyAudioStream;
+pub const putAudioStreamData = c.putAudioStreamData;
+pub const hint_audio_device_sample_frames = c.hint_audio_device_sample_frames;
+pub const hint_audio_device_stream_role = c.hint_audio_device_stream_role;
+pub const getError = c.getError;
+pub const createWindow = c.createWindow;
+pub const destroyWindow = c.destroyWindow;
+pub const getWindowSize = c.getWindowSize;
+pub const getWindowSizeInPixels = c.getWindowSizeInPixels;
+pub const getCurrentVideoDriver = c.getCurrentVideoDriver;
+pub const getWindowDisplayScale = c.getWindowDisplayScale;
+pub const setWindowSize = c.setWindowSize;
+pub const setWindowFullscreen = c.setWindowFullscreen;
+pub const setWindowFullscreenMode = c.setWindowFullscreenMode;
+pub const getDisplayForWindow = c.getDisplayForWindow;
+pub const getDesktopDisplayMode = c.getDesktopDisplayMode;
+pub const pollEvent = c.pollEvent;
+pub const Scancode = c.Scancode;
+pub const button_left = c.button_left;
+pub const button_middle = c.button_middle;
+pub const button_right = c.button_right;
+pub const button_x1 = c.button_x1;
+pub const button_x2 = c.button_x2;
+pub const setWindowRelativeMouseMode = c.setWindowRelativeMouseMode;
+pub const startTextInput = c.startTextInput;
+pub const stopTextInput = c.stopTextInput;
+pub const getTicksNS = c.getTicksNS;
+pub const delayPrecise = c.delayPrecise;
+pub const vk = c.vk;
+pub const getPrefPath = c.getPrefPath;
+pub const free = c.free;

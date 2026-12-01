@@ -1,0 +1,215 @@
+//! A graphics pipeline that draws triangles from one SPIR-V module, with
+//! at most one vertex buffer binding, into a single colour attachment and
+//! an optional depth attachment with dynamic rendering.
+//! Viewport and scissor are dynamic, so a window resize does not rebuild it.
+
+const std = @import("std");
+const core = @import("core");
+const vk = @import("vulkan");
+const Device = @import("Device.zig");
+
+const log = core.log;
+
+/// Owns the pipeline and its layout; free with `deinit` once the GPU is
+/// done with them. Main thread only.
+pub const Pipeline = @This();
+
+/// Creation failures; the reason is logged before returning.
+pub const Error = error{PipelineCreateFailed};
+
+/// How output combines with the target.
+pub const Blend = enum {
+    /// Replaces it.
+    none,
+    /// Over it by the output's alpha (straight, not premultiplied).
+    alpha,
+    /// Adds the output, scaled by its alpha, leaving the target's alpha.
+    additive,
+};
+
+/// What to build.
+pub const Desc = struct {
+    /// One SPIR-V module holding both entry points.
+    spirv: []align(4) const u8,
+    vertex_entry: [:0]const u8,
+    fragment_entry: [:0]const u8,
+    color_format: vk.Format,
+    /// The depth attachment's format, or `.undefined` when rendering has none.
+    depth_format: vk.Format = .undefined,
+    /// Tests depth, reverse (nearer is greater); needs `depth_format`.
+    depth_test: bool = false,
+    /// Also writes depth when `depth_test` is on.
+    depth_write: bool = true,
+    /// Which winding, as seen on screen with +Y up, faces the camera; the back is culled.
+    front_face: vk.FrontFace = .counter_clockwise,
+    /// Set per draw with `cmdSetCullMode` instead of culling back faces.
+    dynamic_cull_mode: bool = false,
+    /// Bytes of push constants, starting at offset 0, read by `push_constant_stages`.
+    push_constant_size: u32 = 0,
+    /// Pushes must name exactly these stages.
+    push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true },
+    /// Inputs read from vertex buffer binding 0; empty means no vertex buffer.
+    vertex_attributes: []const vk.VertexInputAttributeDescription = &.{},
+    /// Bytes between consecutive entries of binding 0.
+    vertex_stride: u32 = 0,
+    /// Binding 0 advances once per instance instead of once per vertex.
+    instanced: bool = false,
+    /// Descriptor sets the shaders read, in set-number order.
+    set_layouts: []const vk.DescriptorSetLayout = &.{},
+    blend: Blend = .none,
+    /// For the log.
+    name: []const u8,
+};
+
+handle: vk.Pipeline,
+layout: vk.PipelineLayout,
+/// The attachment format it was built for; a swapchain with another format needs a new pipeline.
+color_format: vk.Format,
+
+/// Builds the pipeline through `cache`, so a cached build is fast.
+pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pipeline {
+    const vkd = device.api();
+    const module = vkd.createShaderModule(&.{
+        .code_size = desc.spirv.len,
+        .p_code = @ptrCast(desc.spirv.ptr),
+    }, null) catch |err| return failed(desc.name, "vkCreateShaderModule", err);
+    // A shader module is only read while pipelines are created.
+    defer vkd.destroyShaderModule(module, null);
+
+    const push_constants = [_]vk.PushConstantRange{.{
+        .stage_flags = desc.push_constant_stages,
+        .offset = 0,
+        .size = desc.push_constant_size,
+    }};
+    const push_constant_count: u32 = if (desc.push_constant_size > 0) push_constants.len else 0;
+    const layout = vkd.createPipelineLayout(&.{
+        .set_layout_count = @intCast(desc.set_layouts.len),
+        .p_set_layouts = desc.set_layouts.ptr,
+        .push_constant_range_count = push_constant_count,
+        .p_push_constant_ranges = &push_constants,
+    }, null) catch |err| return failed(desc.name, "vkCreatePipelineLayout", err);
+    errdefer vkd.destroyPipelineLayout(layout, null);
+
+    const stages = [_]vk.PipelineShaderStageCreateInfo{
+        .{ .stage = .{ .vertex = true }, .module = module, .p_name = desc.vertex_entry },
+        .{ .stage = .{ .fragment = true }, .module = module, .p_name = desc.fragment_entry },
+    };
+    const color_formats = [_]vk.Format{desc.color_format};
+    const rendering: vk.PipelineRenderingCreateInfo = .{
+        .view_mask = 0,
+        .color_attachment_count = color_formats.len,
+        .p_color_attachment_formats = &color_formats,
+        .depth_attachment_format = desc.depth_format,
+        .stencil_attachment_format = .undefined,
+    };
+    const blend_attachments = [_]vk.PipelineColorBlendAttachmentState{.{
+        .blend_enable = if (desc.blend == .none) .false else .true,
+        .src_color_blend_factor = .src_alpha,
+        .dst_color_blend_factor = if (desc.blend == .additive) .one else .one_minus_src_alpha,
+        .color_blend_op = .add,
+        .src_alpha_blend_factor = if (desc.blend == .additive) .zero else .one,
+        .dst_alpha_blend_factor = if (desc.blend == .additive) .one else .one_minus_src_alpha,
+        .alpha_blend_op = .add,
+        .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true },
+    }};
+    const dynamic_states = [_]vk.DynamicState{ .viewport, .scissor, .cull_mode };
+    const dynamic_state_count: u32 = if (desc.dynamic_cull_mode) dynamic_states.len else dynamic_states.len - 1;
+    const vertex_bindings = [_]vk.VertexInputBindingDescription{.{ .binding = 0, .stride = desc.vertex_stride, .input_rate = if (desc.instanced) .instance else .vertex }};
+    const binding_count: u32 = if (desc.vertex_attributes.len > 0) vertex_bindings.len else 0;
+
+    var handle: vk.Pipeline = .null;
+    _ = vkd.createGraphicsPipelines(cache, &.{.{
+        .p_next = &rendering,
+        .stage_count = stages.len,
+        .p_stages = &stages,
+        .p_vertex_input_state = &.{
+            .vertex_binding_description_count = binding_count,
+            .p_vertex_binding_descriptions = &vertex_bindings,
+            .vertex_attribute_description_count = @intCast(desc.vertex_attributes.len),
+            .p_vertex_attribute_descriptions = desc.vertex_attributes.ptr,
+        },
+        .p_input_assembly_state = &.{ .topology = .triangle_list, .primitive_restart_enable = .false },
+        .p_viewport_state = &.{ .viewport_count = 1, .scissor_count = 1 },
+        .p_rasterization_state = &.{
+            .depth_clamp_enable = .false,
+            .rasterizer_discard_enable = .false,
+            .polygon_mode = .fill,
+            .cull_mode = .{ .back = true },
+            // Vulkan judges winding in framebuffer space. The flipped viewport
+            // keeps that matching +Y-up clip space.
+            .front_face = desc.front_face,
+            .depth_bias_enable = .false,
+            .depth_bias_constant_factor = 0,
+            .depth_bias_clamp = 0,
+            .depth_bias_slope_factor = 0,
+            .line_width = 1,
+        },
+        .p_multisample_state = &.{
+            .rasterization_samples = .{ .@"1" = true },
+            .sample_shading_enable = .false,
+            .min_sample_shading = 0,
+            .alpha_to_coverage_enable = .false,
+            .alpha_to_one_enable = .false,
+        },
+        .p_depth_stencil_state = &.{
+            .depth_test_enable = if (desc.depth_test) .true else .false,
+            .depth_write_enable = if (desc.depth_test and desc.depth_write) .true else .false,
+            .depth_compare_op = .greater_or_equal,
+            .depth_bounds_test_enable = .false,
+            .stencil_test_enable = .false,
+            .front = no_stencil,
+            .back = no_stencil,
+            .min_depth_bounds = 0,
+            .max_depth_bounds = 1,
+        },
+        .p_color_blend_state = &.{
+            .logic_op_enable = .false,
+            .logic_op = .copy,
+            .attachment_count = blend_attachments.len,
+            .p_attachments = &blend_attachments,
+            .blend_constants = @splat(0),
+        },
+        .p_dynamic_state = &.{ .dynamic_state_count = dynamic_state_count, .p_dynamic_states = &dynamic_states },
+        .layout = layout,
+        .subpass = 0,
+        .base_pipeline_index = -1,
+    }}, null, (&handle)[0..1]) catch |err| return failed(desc.name, "vkCreateGraphicsPipelines", err);
+
+    return .{ .handle = handle, .layout = layout, .color_format = desc.color_format };
+}
+
+const no_stencil: vk.StencilOpState = .{
+    .fail_op = .keep,
+    .pass_op = .keep,
+    .depth_fail_op = .keep,
+    .compare_op = .always,
+    .compare_mask = 0,
+    .write_mask = 0,
+    .reference = 0,
+};
+
+/// Destroys the pipeline and its layout. The GPU must be done with them.
+pub fn deinit(pipeline: *Pipeline, device: *const Device) void {
+    const vkd = device.api();
+    vkd.destroyPipeline(pipeline.handle, null);
+    vkd.destroyPipelineLayout(pipeline.layout, null);
+}
+
+/// A viewport covering `rect` with +Y up: Vulkan's clip space points Y
+/// down, so the viewport starts at the rectangle's bottom edge with a negative height.
+pub fn flippedViewport(rect: vk.Rect2D) vk.Viewport {
+    const height: f32 = @floatFromInt(rect.extent.height);
+    return .{
+        .x = @floatFromInt(rect.offset.x),
+        .y = @as(f32, @floatFromInt(rect.offset.y)) + height,
+        .width = @floatFromInt(rect.extent.width),
+        .height = -height,
+        .min_depth = 0,
+        .max_depth = 1,
+    };
+}
+
+fn failed(name: []const u8, what: []const u8, err: anyerror) Error {
+    log.err(.render, "building the {s} pipeline failed in {s}: {t}", .{ name, what, err });
+    return error.PipelineCreateFailed;
+}

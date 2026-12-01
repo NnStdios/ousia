@@ -1,0 +1,406 @@
+//! Everything the game wants drawn in one frame, as plain data the renderer
+//! reads during `Renderer.draw`: the 3D scene seen from `camera`, then 2D
+//! quads over it. Reuse one list across frames with `reset`, so steady
+//! frames allocate nothing.
+
+const std = @import("std");
+const math = @import("core").math;
+const Aabb = math.Aabb;
+const Mat4 = math.Mat4;
+const Vec3 = math.Vec3;
+const Mesh = @import("Mesh.zig");
+const Texture = @import("Texture.zig");
+
+/// Owns its quad and mesh storage; free with `deinit`. One thread at a time.
+pub const DrawList = @This();
+
+/// An RGBA colour in linear space, each channel 0..1. Alpha blends straight
+/// (not premultiplied) over what is already drawn.
+pub const Color = [4]f32;
+
+/// An axis-aligned rectangle, origin top-left, +Y down.
+pub const Rect = struct {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+
+    /// The whole texture, in texture coordinates.
+    pub const full_uv: Rect = .{ .x = 0, .y = 0, .width = 1, .height = 1 };
+};
+
+/// How far each corner is rounded, in content pixels. Radii larger than
+/// half the rectangle's shorter side are reduced to it.
+pub const CornerRadius = struct {
+    top_left: f32 = 0,
+    top_right: f32 = 0,
+    bottom_right: f32 = 0,
+    bottom_left: f32 = 0,
+    /// The corners' curve: 2 is a circular arc, higher is squarer (about
+    /// 4 is a squircle), lower bends inward toward a straight bevel at 1.
+    /// Clamped to `power_min`..`power_max`.
+    power: f32 = 2,
+
+    pub const power_min = 1;
+    pub const power_max = 10;
+
+    /// Square corners.
+    pub const square: CornerRadius = .{};
+
+    /// Every corner rounded by `radius`.
+    pub fn all(radius: f32) CornerRadius {
+        return .{ .top_left = radius, .top_right = radius, .bottom_right = radius, .bottom_left = radius };
+    }
+};
+
+/// The width of each side of an outline, in content pixels, measured
+/// inward from the rectangle's edge.
+pub const BorderWidth = struct {
+    left: f32 = 0,
+    right: f32 = 0,
+    top: f32 = 0,
+    bottom: f32 = 0,
+};
+
+/// A rectangle filled with part of a texture, tinted by `color`, with
+/// optionally rounded corners, or only its outline.
+pub const Quad = struct {
+    /// In content pixels (`Renderer.contentSize`).
+    rect: Rect,
+    color: Color,
+    /// Null draws solid `color`.
+    texture: ?Texture = null,
+    /// The part of `texture` to show, 0..1 from its top-left.
+    uv: Rect = Rect.full_uv,
+    /// Only pixels inside this content-pixel rectangle are drawn; null draws anywhere.
+    clip: ?Rect = null,
+    corner_radius: CornerRadius = .square,
+    /// Null fills the whole shape; otherwise only this outline is drawn,
+    /// following the rounded corners.
+    border: ?BorderWidth = null,
+};
+
+/// An effect over the whole content and everything drawn before it, such
+/// as the dim behind a menu. It is a step of its own in the 2D order, not a
+/// quad, because covering the window with blended pixels is what costs
+/// most: a dim is applied as what is under it is drawn, and an effect that
+/// must read the finished frame has its place in the order to do that.
+pub const Backdrop = struct {
+    /// What the backdrop does; new kinds of effect are added here.
+    pub const Effect = union(enum) {
+        /// Takes away this fraction of the brightness, 0..1.
+        dim: f32,
+    };
+
+    effect: Effect,
+    /// Runs before this many of `quads`, after the ones ahead of it.
+    first_quad: u32,
+};
+
+/// Where the 3D scene is seen from. The renderer adds the projection, with
+/// the content's aspect ratio.
+pub const Camera = struct {
+    /// World to view space (+X right, +Y up, +Z forward); see `Mat4.lookTo`.
+    view: Mat4,
+    /// The full vertical field of view, in radians, between 0 and pi.
+    fov_y: f32,
+    /// Distance to the near plane, m; nothing closer is drawn. There is no far plane.
+    near: f32 = 0.05,
+};
+
+/// The light around a point, as an ambient cube: per direction (+X, -X,
+/// +Y, -Y, +Z, -Z), the light a white surface facing that way gives off,
+/// linear RGB like a lightmap. A surface blends the three faces it faces.
+pub const AmbientCube = [6][3]f32;
+
+/// How a surface looks, as glTF's metallic-roughness materials say. Each
+/// texture is sampled with the mesh's `uv`, repeating.
+pub const Material = struct {
+    /// Multiplies `texture` and the vertex colours.
+    color: Color = .{ 1, 1, 1, 1 },
+    /// Null is untextured, which meshes and the world show with a 1 m grid.
+    texture: ?Texture = null,
+    /// Tangent-space normals, +Y up the image; null is flat. Read through
+    /// the mesh's tangents.
+    normal_texture: ?Texture = null,
+    /// Scales the normal map's X and Y.
+    normal_scale: f32 = 1,
+    /// Multiplied by `metallic_roughness_texture`'s blue channel.
+    metallic: f32 = 0,
+    /// Multiplied by `metallic_roughness_texture`'s green channel.
+    roughness: f32 = 1,
+    metallic_roughness_texture: ?Texture = null,
+    /// Light given off, linear RGB, which may go over 1.
+    emissive: [3]f32 = @splat(0),
+    /// Multiplies `emissive`.
+    emissive_texture: ?Texture = null,
+    /// Pixels with alpha below this are not drawn; 0 draws them all.
+    alpha_cutoff: f32 = 0,
+    /// Draws back faces too, lit from their own side.
+    double_sided: bool = false,
+
+    /// White, rough, and plain.
+    pub const default: Material = .{};
+};
+
+/// Triangles of a mesh drawn with one material.
+pub const Part = struct {
+    /// The mesh's indices `first_index..first_index + index_count`, a whole
+    /// number of triangles inside the mesh.
+    first_index: u32,
+    index_count: u32,
+    /// Read when the list is drawn, so it must stay alive until then.
+    material: *const Material = &.default,
+};
+
+/// Where a mesh sits in the 3D scene's depth.
+pub const Layer = enum {
+    /// Among everything else: hidden by whatever is nearer.
+    scene,
+    /// In the viewer's hands: in front of everything in `scene`, sprites
+    /// included, so it never sinks into a wall. Held meshes hide each other
+    /// by depth as usual.
+    held,
+};
+
+/// One mesh to draw in the 3D scene.
+pub const MeshDraw = struct {
+    mesh: Mesh,
+    /// Mesh space to world space: rotation, uniform scale, and translation.
+    transform: Mat4 = .identity,
+    /// The light where the mesh is (from the map's light probes); null
+    /// lights it with a fixed sun and sky.
+    ambient: ?AmbientCube = null,
+    /// Must stay alive until the list is drawn; null draws the whole mesh
+    /// with `Material.default`.
+    parts: ?[]const Part = null,
+    layer: Layer = .scene,
+};
+
+/// One skinned mesh to draw in the 3D scene.
+pub const SkinnedDraw = struct {
+    /// `draw.mesh` must have skin weights.
+    draw: MeshDraw,
+    /// Its joint matrices: `joints[first_joint..][0..joint_count]`.
+    first_joint: u32,
+    joint_count: u32,
+};
+
+/// A flat image in the 3D scene that always faces the camera, unlit. It
+/// hides behind nearer geometry and never hides what is behind it.
+pub const Sprite = struct {
+    /// Its centre, world metres.
+    position: Vec3,
+    /// Width and height, m.
+    size: [2]f32,
+    /// Turned about the view direction, radians, counter-clockwise on screen.
+    rotation: f32 = 0,
+    /// Multiplies the texture; RGB may go over 1 for bright flashes.
+    color: Color = .{ 1, 1, 1, 1 },
+    /// Null draws solid `color`.
+    texture: ?Texture = null,
+    /// The part of `texture` to show, 0..1 from its top-left.
+    uv: Rect = Rect.full_uv,
+    blend: Blend = .alpha,
+
+    /// How a sprite combines with what is behind it.
+    pub const Blend = enum {
+        /// Over it by alpha, for smoke; drawn far to near.
+        alpha,
+        /// Adds light to it, for fire and flashes; drawn after every `alpha` sprite.
+        additive,
+    };
+};
+
+/// The static world: one mesh in world space, drawn in surfaces, each
+/// with its own material, and skipped when outside the view.
+pub const World = struct {
+    mesh: Mesh,
+    /// Must stay alive until the list is drawn.
+    surfaces: []const Surface,
+
+    /// Triangles of `mesh` drawn with one material.
+    pub const Surface = struct {
+        /// The mesh's indices `first_index..first_index + index_count`, a
+        /// whole number of triangles inside the mesh.
+        first_index: u32,
+        index_count: u32,
+        /// World-space box holding every triangle; used for culling.
+        bounds: Aabb,
+        /// Read when the list is drawn, so it must stay alive until then.
+        material: *const Material = &.default,
+        /// The light reaching the surface (linear, HDR), sampled with the
+        /// mesh's `lightmap_uv`; null lights it with a fixed sun and sky.
+        lightmap: ?Texture = null,
+    };
+};
+
+/// A light drawn live each frame, added to the baked light of everything
+/// within `range`. It casts no shadows yet, so it shines through walls.
+pub const Light = struct {
+    position: Vec3,
+    /// Linear RGB.
+    color: [3]f32 = @splat(1),
+    /// Radiant intensity, W/sr, as map lights: a white surface facing it
+    /// 1 m away shows `color * intensity / pi`.
+    intensity: f32,
+    /// Distance at which it has faded to nothing, m; must be over 0.
+    range: f32,
+    /// Null shines every way.
+    spot: ?Spot = null,
+
+    pub const Spot = struct {
+        /// Unit length, the way it shines.
+        direction: Vec3,
+        /// Half-angles of the full-brightness and outer cones, radians.
+        cone_inner: f32,
+        cone_outer: f32,
+    };
+};
+
+gpa: std.mem.Allocator,
+/// Null draws no 3D scene, and `world`, `meshes`, `skinned`, `sprites`, and `lights` are ignored.
+camera: ?Camera = null,
+/// Drawn in the 3D scene with `meshes`; nothing when null.
+world: ?World = null,
+/// The 3D scene, depth-tested, so their order does not matter.
+meshes: std.ArrayList(MeshDraw) = .empty,
+/// The 3D scene's skinned meshes, depth-tested with `meshes`.
+skinned: std.ArrayList(SkinnedDraw) = .empty,
+/// The joint matrices of every entry of `skinned`.
+joints: std.ArrayList(Mat4) = .empty,
+/// The 3D scene's sprites, depth-tested after everything solid; the
+/// renderer orders them, so their order here does not matter.
+sprites: std.ArrayList(Sprite) = .empty,
+/// Light the world and meshes; the renderer draws at most its cap of
+/// them (see `Renderer.setDynamicLightsMax`), nearest the camera first.
+lights: std.ArrayList(Light) = .empty,
+/// The colour the window is cleared to before anything is drawn.
+clear_color: Color = .{ 0, 0, 0, 1 },
+/// Drawn in order over the 3D scene, later quads over earlier ones.
+quads: std.ArrayList(Quad) = .empty,
+/// In drawing order, each placed among `quads` by its `first_quad`; see `backdrop`.
+backdrops: std.ArrayList(Backdrop) = .empty,
+/// Given to every quad added from now on; see `setClip`.
+clip: ?Rect = null,
+
+/// An empty list cleared to black.
+pub fn init(gpa: std.mem.Allocator) DrawList {
+    return .{ .gpa = gpa };
+}
+
+/// Frees the quad, mesh, joint, sprite, and light storage.
+pub fn deinit(list: *DrawList) void {
+    list.quads.deinit(list.gpa);
+    list.backdrops.deinit(list.gpa);
+    list.meshes.deinit(list.gpa);
+    list.skinned.deinit(list.gpa);
+    list.joints.deinit(list.gpa);
+    list.sprites.deinit(list.gpa);
+    list.lights.deinit(list.gpa);
+}
+
+/// Empties the list for a new frame cleared to `clear_color`, with no
+/// camera, world, or lights, keeping its memory.
+pub fn reset(list: *DrawList, clear_color: Color) void {
+    list.clear_color = clear_color;
+    list.camera = null;
+    list.world = null;
+    list.clip = null;
+    list.quads.clearRetainingCapacity();
+    list.backdrops.clearRetainingCapacity();
+    list.meshes.clearRetainingCapacity();
+    list.skinned.clearRetainingCapacity();
+    list.joints.clearRetainingCapacity();
+    list.sprites.clearRetainingCapacity();
+    list.lights.clearRetainingCapacity();
+}
+
+/// Adds `draw` to the 3D scene. Its mesh must stay alive until the list is
+/// drawn; nothing shows without a `camera`.
+pub fn drawMesh(list: *DrawList, draw: MeshDraw) std.mem.Allocator.Error!void {
+    try list.meshes.append(list.gpa, draw);
+}
+
+/// Adds the skinned mesh of `draw` to the 3D scene like `drawMesh`, its
+/// bind pose moved by `joints` (mesh space to posed mesh space, copied),
+/// which must cover every joint its weights name.
+pub fn drawSkinned(list: *DrawList, draw: MeshDraw, joints: []const Mat4) std.mem.Allocator.Error!void {
+    const first_joint: u32 = @intCast(list.joints.items.len);
+    try list.joints.appendSlice(list.gpa, joints);
+    try list.skinned.append(list.gpa, .{
+        .draw = draw,
+        .first_joint = first_joint,
+        .joint_count = @intCast(joints.len),
+    });
+}
+
+/// Adds `sprite` to the 3D scene. Its texture must stay alive until the
+/// list is drawn; nothing shows without a `camera`.
+pub fn drawSprite(list: *DrawList, sprite: Sprite) std.mem.Allocator.Error!void {
+    try list.sprites.append(list.gpa, sprite);
+}
+
+/// Adds `light` to the 3D scene; `light.range` must be over 0.
+pub fn addLight(list: *DrawList, light: Light) std.mem.Allocator.Error!void {
+    std.debug.assert(light.range > 0);
+    try list.lights.append(list.gpa, light);
+}
+
+/// Clips every quad added after this call to `clip` (content pixels), or
+/// stops clipping when null. Quads added before keep their own clip.
+pub fn setClip(list: *DrawList, clip: ?Rect) void {
+    list.clip = clip;
+}
+
+/// Applies `effect` over everything added so far, 3D scene included, and
+/// under every quad added after.
+pub fn backdrop(list: *DrawList, effect: Backdrop.Effect) std.mem.Allocator.Error!void {
+    try list.backdrops.append(list.gpa, .{ .effect = effect, .first_quad = @intCast(list.quads.items.len) });
+}
+
+/// What the list's backdrops leave of the 3D scene's and the clear colour's
+/// brightness, 0..1.
+pub fn sceneBrightness(list: *const DrawList) f32 {
+    var brightness: f32 = 1;
+    for (list.backdrops.items) |item| switch (item.effect) {
+        .dim => |strength| brightness *= 1 - strength,
+    };
+    return brightness;
+}
+
+/// `clear_color` under the list's backdrops.
+pub fn dimmedClearColor(list: *const DrawList) Color {
+    const brightness = list.sceneBrightness();
+    const color = list.clear_color;
+    return .{ color[0] * brightness, color[1] * brightness, color[2] * brightness, color[3] };
+}
+
+/// Adds a solid quad on top of everything added so far.
+pub fn quad(list: *DrawList, rect: Rect, color: Color) std.mem.Allocator.Error!void {
+    try list.quads.append(list.gpa, .{ .rect = rect, .color = color, .clip = list.clip });
+}
+
+/// Adds the `uv` part of `texture`, tinted by `color` (white shows it
+/// as is), on top of everything added so far. `texture` must stay alive
+/// until the list is drawn.
+pub fn texturedQuad(list: *DrawList, rect: Rect, texture: Texture, uv: Rect, color: Color) std.mem.Allocator.Error!void {
+    try list.quads.append(list.gpa, .{ .rect = rect, .color = color, .texture = texture, .uv = uv, .clip = list.clip });
+}
+
+/// Adds a solid quad with rounded corners, edges antialiased.
+pub fn roundedQuad(list: *DrawList, rect: Rect, color: Color, radius: CornerRadius) std.mem.Allocator.Error!void {
+    try list.quads.append(list.gpa, .{ .rect = rect, .color = color, .clip = list.clip, .corner_radius = radius });
+}
+
+/// Like `texturedQuad`, with the image's corners rounded.
+pub fn roundedTexturedQuad(list: *DrawList, rect: Rect, texture: Texture, uv: Rect, color: Color, radius: CornerRadius) std.mem.Allocator.Error!void {
+    try list.quads.append(list.gpa, .{ .rect = rect, .color = color, .texture = texture, .uv = uv, .clip = list.clip, .corner_radius = radius });
+}
+
+/// Adds the outline of `rect`, `width` thick on each side inside it,
+/// following corners rounded by `radius`.
+pub fn border(list: *DrawList, rect: Rect, color: Color, radius: CornerRadius, width: BorderWidth) std.mem.Allocator.Error!void {
+    if (width.left <= 0 and width.right <= 0 and width.top <= 0 and width.bottom <= 0) return;
+    try list.quads.append(list.gpa, .{ .rect = rect, .color = color, .clip = list.clip, .corner_radius = radius, .border = width });
+}

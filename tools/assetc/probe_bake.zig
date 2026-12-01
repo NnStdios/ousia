@@ -1,0 +1,384 @@
+//! The built-in light probe baker: places a regular grid of probes over a
+//! map, with no authoring, and traces the light around each into an
+//! ambient cube, so players and models moving through the map are lit like
+//! the world around them. Direct light comes from the map's baked lights
+//! with shadows; sky and bounced light come from rays that leave the map or
+//! hit a surface, which gives off its colour times its lightmap. Probes
+//! that land inside geometry are marked and filled from their neighbours.
+//! Results are the same on every run, whatever the thread count.
+
+const std = @import("std");
+const core = @import("core");
+const RayScene = @import("RayScene.zig");
+const lightmap_bake = @import("lightmap_bake.zig");
+const sampling = @import("sampling.zig");
+const format = core.map_format;
+const Vec2 = core.math.Vec2;
+const Vec3 = core.math.Vec3;
+const Rgb = [3]f32;
+
+/// How the grid is laid out and how hard each probe is traced. Defaults
+/// suit a CS-sized map.
+pub const Params = struct {
+    /// Distance between neighbouring probes, m; maps that would need more
+    /// than `probes_max` get twice the spacing until they fit.
+    spacing: f32 = 1.5,
+    probes_max: u32 = 1 << 17,
+    /// Rays per probe gathering sky and bounced light; fewer is noisier.
+    rays: u16 = 512,
+    /// A probe whose rays hit more than this share of back faces is inside
+    /// geometry.
+    inside_share_max: f32 = 0.1,
+    /// How far a probe's light is spread into neighbours inside geometry,
+    /// in probes.
+    fill_steps: u8 = 4,
+    shadows: RayScene.Shadows = .{ .rays = 16, .light_radius = 0.1, .sun_angle_degrees = 1 },
+};
+
+/// What the bake reads.
+pub const Input = struct {
+    rays: *const RayScene,
+    /// The map's lightmap, on its vertices' lightmap UVs; surfaces rays hit
+    /// give off their colour times it. Null leaves bounced light out.
+    lightmap: ?lightmap_bake.Image,
+};
+
+/// A baked grid; `probes` is owned by the caller, `grid.count()` long.
+pub const Result = struct {
+    grid: format.ProbeGrid,
+    probes: []format.Probe,
+};
+
+pub const Error = error{OutOfMemory} || std.Thread.SpawnError;
+
+/// Places and bakes the probe grid over `input.rays.map`'s render mesh,
+/// or returns null when the map has no render mesh. The result is
+/// allocated with `allocator`.
+pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params, diagnostics: *std.Io.Writer) (Error || std.Io.Writer.Error)!?Result {
+    const vertices = input.rays.map.vertices;
+    if (vertices.len == 0) return null;
+    var low = vertices[0].position;
+    var high = low;
+    for (vertices[1..]) |v| {
+        low = .{ .x = @min(low.x, v.position.x), .y = @min(low.y, v.position.y), .z = @min(low.z, v.position.z) };
+        high = .{ .x = @max(high.x, v.position.x), .y = @max(high.y, v.position.y), .z = @max(high.z, v.position.z) };
+    }
+    var spacing = params.spacing;
+    var grid = place(low, high, spacing);
+    while (grid.count() > params.probes_max) {
+        try diagnostics.print("light probes: {d} at {d} m apart is over {d}; trying {d} m\n", .{ grid.count(), spacing, params.probes_max, spacing * 2 });
+        spacing *= 2;
+        grid = place(low, high, spacing);
+    }
+
+    const count: usize = @intCast(grid.count());
+    const cubes = try allocator.alloc([6]Rgb, count);
+    defer allocator.free(cubes);
+    const inside = try allocator.alloc(bool, count);
+    defer allocator.free(inside);
+    var job: Job = .{ .input = input, .params = params, .grid = grid, .cubes = cubes, .inside = inside };
+    try job.run();
+    try fill(allocator, grid, cubes, inside, params.fill_steps);
+
+    const probes = try allocator.alloc(format.Probe, count);
+    for (probes, cubes, inside) |*probe, cube, is_inside| {
+        for (&probe.light, cube) |*out, light| {
+            for (out, light) |*channel, value| channel.* = @floatCast(value);
+        }
+        probe.place = if (is_inside) .inside_geometry else .open;
+    }
+    return .{ .grid = grid, .probes = probes };
+}
+
+/// A grid `spacing` apart over the box from `low` to `high`, its probes
+/// half a spacing in from the box's faces, so none sits on a floor or wall.
+fn place(low: Vec3, high: Vec3, spacing: f32) format.ProbeGrid {
+    const size = high.sub(low);
+    const counts: [3]u32 = .{ axisCount(size.x, spacing), axisCount(size.y, spacing), axisCount(size.z, spacing) };
+    const covered: Vec3 = .{
+        .x = @as(f32, @floatFromInt(counts[0] - 1)) * spacing,
+        .y = @as(f32, @floatFromInt(counts[1] - 1)) * spacing,
+        .z = @as(f32, @floatFromInt(counts[2] - 1)) * spacing,
+    };
+    return .{ .origin = low.add(size.sub(covered).scale(0.5)), .spacing = spacing, .counts = counts };
+}
+
+fn axisCount(size: f32, spacing: f32) u32 {
+    return @max(1, @as(u32, @intFromFloat(@ceil(size / spacing))));
+}
+
+/// Where probe `index` of `grid` sits.
+fn position(grid: format.ProbeGrid, index: usize) Vec3 {
+    const x = index % grid.counts[0];
+    const y = index / grid.counts[0] % grid.counts[1];
+    const z = index / grid.counts[0] / grid.counts[1];
+    return grid.origin.add(.{
+        .x = @as(f32, @floatFromInt(x)) * grid.spacing,
+        .y = @as(f32, @floatFromInt(y)) * grid.spacing,
+        .z = @as(f32, @floatFromInt(z)) * grid.spacing,
+    });
+}
+
+/// The six directions of an ambient cube, in `format.Probe.light` order.
+const axes = [6]Vec3{
+    .{ .x = 1, .y = 0, .z = 0 }, .{ .x = -1, .y = 0, .z = 0 },
+    .{ .x = 0, .y = 1, .z = 0 }, .{ .x = 0, .y = -1, .z = 0 },
+    .{ .x = 0, .y = 0, .z = 1 }, .{ .x = 0, .y = 0, .z = -1 },
+};
+
+/// Every probe, split across threads.
+const Job = struct {
+    input: Input,
+    params: Params,
+    grid: format.ProbeGrid,
+    cubes: [][6]Rgb,
+    inside: []bool,
+    next: std.atomic.Value(usize) = .init(0),
+
+    /// Probes a thread takes at a time.
+    const chunk = 16;
+
+    fn run(job: *Job) Error!void {
+        const thread_count = std.Thread.getCpuCount() catch 1;
+        var threads: [256]std.Thread = undefined;
+        const spawned = @min(thread_count, threads.len) - 1;
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        while (started < spawned) : (started += 1) {
+            threads[started] = try std.Thread.spawn(.{}, work, .{job});
+        }
+        work(job);
+    }
+
+    fn work(job: *Job) void {
+        while (true) {
+            const first = job.next.fetchAdd(chunk, .monotonic);
+            if (first >= job.cubes.len) return;
+            for (first..@min(first + chunk, job.cubes.len)) |i| {
+                var prng: std.Random.DefaultPrng = .init(std.hash.Wyhash.hash(0, std.mem.asBytes(&@as(u64, i))));
+                const traced = trace(job.input, job.params, position(job.grid, i), prng.random());
+                job.cubes[i] = traced.cube;
+                job.inside[i] = traced.inside;
+            }
+        }
+    }
+};
+
+/// The ambient cube at `point`, and whether it lies inside geometry.
+fn trace(input: Input, params: Params, point: Vec3, random: std.Random) struct { cube: [6]Rgb, inside: bool } {
+    const scene = input.rays;
+    var cube: [6]Rgb = @splat(@splat(0));
+    for (scene.map.lights) |light| {
+        if (light.mode != .baked) continue;
+        const arrival = scene.lightArrival(params.shadows, light, point, null, random) orelse continue;
+        for (&cube, axes) |*face, axis| {
+            const cosine = axis.dot(arrival.direction);
+            if (cosine <= 0) continue;
+            for (face, light.color) |*out, c| out.* += c * arrival.irradiance * cosine / std.math.pi;
+        }
+    }
+
+    const rays = @max(params.rays, 1);
+    var gathered: [6]Rgb = @splat(@splat(0));
+    var back_faces: u32 = 0;
+    for (0..rays) |_| {
+        const direction = sampling.sphereDirection(random);
+        const radiance: Rgb = if (scene.bvh.intersect(point, direction, RayScene.far)) |hit| radiance: {
+            if (direction.dot(scene.face_normals[hit.triangle]) > 0) {
+                back_faces += 1;
+                continue;
+            }
+            const lightmap = input.lightmap orelse continue;
+            const surface = scene.surfaceAt(hit.triangle, point.add(direction.scale(hit.t)));
+            const incoming = sampleImage(lightmap, surface.uv);
+            break :radiance .{ surface.color[0] * incoming[0], surface.color[1] * incoming[1], surface.color[2] * incoming[2] };
+        } else scene.sky_color;
+        for (&gathered, axes) |*face, axis| {
+            const cosine = axis.dot(direction);
+            if (cosine <= 0) continue;
+            for (face, radiance) |*out, r| out.* += r * cosine;
+        }
+    }
+    // Uniform rays over the sphere: irradiance over pi is 4 / rays times the cosine-weighted sum.
+    const scale = 4 / @as(f32, @floatFromInt(rays));
+    for (&cube, gathered) |*face, sum| {
+        for (face, sum) |*out, s| out.* += s * scale;
+    }
+    const inside = @as(f32, @floatFromInt(back_faces)) > params.inside_share_max * @as(f32, @floatFromInt(rays));
+    return .{ .cube = cube, .inside = inside };
+}
+
+/// Bilinearly filtered value of `image` at `uv` (0 to 1 across it).
+fn sampleImage(image: lightmap_bake.Image, uv: Vec2) Rgb {
+    const width: f32 = @floatFromInt(image.width);
+    const height: f32 = @floatFromInt(image.height);
+    const x = std.math.clamp(uv.x * width - 0.5, 0, width - 1);
+    const y = std.math.clamp(uv.y * height - 0.5, 0, height - 1);
+    const x0: u32 = @intFromFloat(x);
+    const y0: u32 = @intFromFloat(y);
+    const x1 = @min(x0 + 1, image.width - 1);
+    const y1 = @min(y0 + 1, image.height - 1);
+    const fx = x - @as(f32, @floatFromInt(x0));
+    const fy = y - @as(f32, @floatFromInt(y0));
+    const corners = [4]struct { u32, u32, f32 }{
+        .{ x0, y0, (1 - fx) * (1 - fy) }, .{ x1, y0, fx * (1 - fy) },
+        .{ x0, y1, (1 - fx) * fy },       .{ x1, y1, fx * fy },
+    };
+    var result: Rgb = @splat(0);
+    for (corners) |corner| {
+        const texel = image.texels[@as(usize, corner[1]) * image.width + corner[0]];
+        for (&result, texel[0..3]) |*r, v| r.* += v * corner[2];
+    }
+    return result;
+}
+
+/// Gives each probe inside geometry the average of its filled neighbours,
+/// `steps` rings outward from the open probes; the rest stay dark.
+fn fill(allocator: std.mem.Allocator, grid: format.ProbeGrid, cubes: [][6]Rgb, inside: []const bool, steps: u8) error{OutOfMemory}!void {
+    const filled = try allocator.alloc(bool, cubes.len);
+    defer allocator.free(filled);
+    for (filled, inside) |*f, is_inside| f.* = !is_inside;
+    const next = try allocator.dupe(bool, filled);
+    defer allocator.free(next);
+    const nx = grid.counts[0];
+    const ny = grid.counts[1];
+    const nz = grid.counts[2];
+    for (0..steps) |_| {
+        for (0..cubes.len) |i| {
+            if (filled[i]) continue;
+            const x = i % nx;
+            const y = i / nx % ny;
+            const z = i / nx / ny;
+            var sum: [6]Rgb = @splat(@splat(0));
+            var count: f32 = 0;
+            const neighbours = [6]?usize{
+                if (x > 0) i - 1 else null,       if (x + 1 < nx) i + 1 else null,
+                if (y > 0) i - nx else null,      if (y + 1 < ny) i + nx else null,
+                if (z > 0) i - nx * ny else null, if (z + 1 < nz) i + nx * ny else null,
+            };
+            for (neighbours) |maybe| {
+                const n = maybe orelse continue;
+                if (!filled[n]) continue;
+                for (&sum, cubes[n]) |*s, c| {
+                    for (s, c) |*a, b| a.* += b;
+                }
+                count += 1;
+            }
+            if (count == 0) continue;
+            for (&cubes[i], sum) |*out, s| out.* = .{ s[0] / count, s[1] / count, s[2] / count };
+            next[i] = true;
+        }
+        @memcpy(filled, next);
+    }
+}
+
+const testing = std.testing;
+
+/// A floor `size` m square at height 0 facing up and, with `roof`, the same
+/// square at `roof_height` facing down at it.
+fn testMap(allocator: std.mem.Allocator, size: f32, roof_height: ?f32) !format.Map {
+    var vertices: std.ArrayList(format.Vertex) = .empty;
+    errdefer vertices.deinit(allocator);
+    var indices: std.ArrayList(u32) = .empty;
+    errdefer indices.deinit(allocator);
+    const h = size / 2;
+    const heights: []const f32 = if (roof_height) |r| &.{ 0, r } else &.{0};
+    for (heights) |y| {
+        const first: u32 = @intCast(vertices.items.len);
+        const facing: f32 = if (y == 0) 1 else -1;
+        for ([_][2]f32{ .{ -h, -h }, .{ -h, h }, .{ h, h }, .{ h, -h } }) |c| {
+            try vertices.append(allocator, .{ .position = .{ .x = c[0], .y = y, .z = c[1] }, .normal = .{ .x = 0, .y = facing, .z = 0 }, .uv = .zero });
+        }
+        if (y == 0) {
+            try indices.appendSlice(allocator, &.{ first, first + 1, first + 2, first, first + 2, first + 3 });
+        } else {
+            try indices.appendSlice(allocator, &.{ first, first + 2, first + 1, first, first + 3, first + 2 });
+        }
+    }
+    return .{ .vertices = try vertices.toOwnedSlice(allocator), .indices = try indices.toOwnedSlice(allocator) };
+}
+
+fn freeTestMap(allocator: std.mem.Allocator, map: format.Map) void {
+    allocator.free(map.vertices);
+    allocator.free(map.indices);
+}
+
+fn testBake(map: *const format.Map, sky: Rgb, params: Params) !Result {
+    var rays: RayScene = try .init(testing.allocator, map, &.{}, sky);
+    defer rays.deinit(testing.allocator);
+    var diagnostics: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer diagnostics.deinit();
+    return (try bake(testing.allocator, .{ .rays = &rays, .lightmap = null }, params, &diagnostics.writer)).?;
+}
+
+const quick: Params = .{ .rays = 256, .shadows = .{ .rays = 1, .light_radius = 0, .sun_angle_degrees = 0 } };
+
+test "the grid covers the map's bounds with probes half a spacing in" {
+    const grid = place(.{ .x = 0, .y = 0, .z = 0 }, .{ .x = 10, .y = 3, .z = 1 }, 2);
+    try testing.expectEqual([3]u32{ 5, 2, 1 }, grid.counts);
+    try testing.expectApproxEqAbs(1, grid.origin.x, 1e-6);
+    try testing.expectApproxEqAbs(0.5, grid.origin.y, 1e-6);
+    try testing.expectApproxEqAbs(0.5, grid.origin.z, 1e-6);
+    try testing.expectApproxEqAbs(9, position(grid, 4).x, 1e-6);
+    try testing.expectApproxEqAbs(2.5, position(grid, 5).y, 1e-6);
+}
+
+test "a probe in the open sees the sky above and the dark floor below" {
+    const map = try testMap(testing.allocator, 200, null);
+    defer freeTestMap(testing.allocator, map);
+    var rays: RayScene = try .init(testing.allocator, &map, &.{}, .{ 1, 1, 1 });
+    defer rays.deinit(testing.allocator);
+    var prng: std.Random.DefaultPrng = .init(1);
+    var params = quick;
+    params.rays = 4096;
+    const open = trace(.{ .rays = &rays, .lightmap = null }, params, .{ .x = 0, .y = 1, .z = 0 }, prng.random());
+    try testing.expect(!open.inside);
+    try testing.expectApproxEqAbs(1, open.cube[2][0], 0.05);
+    try testing.expectApproxEqAbs(0.5, open.cube[0][0], 0.05);
+    try testing.expectApproxEqAbs(0, open.cube[3][0], 1e-3);
+}
+
+test "a probe under a roof is not sunlit, while one beside it is" {
+    var map = try testMap(testing.allocator, 4, 3);
+    defer freeTestMap(testing.allocator, map);
+    map.lights = &.{.{ .kind = .directional, .direction = .{ .x = 0, .y = -1, .z = 0 }, .intensity = std.math.pi }};
+    var params = quick;
+    params.rays = 1;
+    var rays: RayScene = try .init(testing.allocator, &map, &.{}, @splat(0));
+    defer rays.deinit(testing.allocator);
+    var prng: std.Random.DefaultPrng = .init(1);
+    const under = trace(.{ .rays = &rays, .lightmap = null }, params, .{ .x = 0, .y = 1, .z = 0 }, prng.random());
+    const beside = trace(.{ .rays = &rays, .lightmap = null }, params, .{ .x = 5, .y = 1, .z = 0 }, prng.random());
+    try testing.expectEqual(0, under.cube[2][0]);
+    try testing.expectApproxEqAbs(1, beside.cube[2][0], 1e-5);
+    try testing.expectEqual(0, beside.cube[3][0]);
+}
+
+test "a probe below the floor is inside geometry and takes its neighbour's light" {
+    const map = try testMap(testing.allocator, 20, null);
+    defer freeTestMap(testing.allocator, map);
+    var rays: RayScene = try .init(testing.allocator, &map, &.{}, .{ 1, 1, 1 });
+    defer rays.deinit(testing.allocator);
+    var prng: std.Random.DefaultPrng = .init(1);
+    const below = trace(.{ .rays = &rays, .lightmap = null }, quick, .{ .x = 0, .y = -1, .z = 0 }, prng.random());
+    try testing.expect(below.inside);
+
+    const grid: format.ProbeGrid = .{ .origin = .zero, .spacing = 1, .counts = .{ 3, 1, 1 } };
+    var cubes = [3][6]Rgb{ @splat(.{ 2, 2, 2 }), @splat(@splat(0)), @splat(@splat(0)) };
+    try fill(testing.allocator, grid, &cubes, &.{ false, true, true }, 1);
+    try testing.expectEqual(Rgb{ 2, 2, 2 }, cubes[1][0]);
+    try testing.expectEqual(Rgb{ 0, 0, 0 }, cubes[2][0]);
+}
+
+test "too many probes widen the spacing" {
+    const map = try testMap(testing.allocator, 20, null);
+    defer freeTestMap(testing.allocator, map);
+    var params = quick;
+    params.rays = 1;
+    params.spacing = 1;
+    params.probes_max = 50;
+    const result = try testBake(&map, @splat(0), params);
+    defer testing.allocator.free(result.probes);
+    try testing.expectEqual(4, result.grid.spacing);
+    try testing.expectEqual([3]u32{ 5, 1, 5 }, result.grid.counts);
+}

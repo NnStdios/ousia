@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "absorption": [0.24, 0.69, 0.73],
+  "scattering": 0.05,
+  "transmission": [0.02, 0.005, 0.003],
+  "reference_thickness_m": 0.02
+}

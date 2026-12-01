@@ -6,3 +6,4 @@ zig-pkg/
 /build/
 /build-*/
 /docgen_tmp/
+/doc/generated/

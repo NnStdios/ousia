@@ -1,0 +1,58 @@
+//! Renderer layer: the drawing interface the game uses, and the Vulkan
+//! backend behind it. Only the interface is public, so Vulkan types never
+//! leave this layer.
+
+const std = @import("std");
+const zpool = @import("zpool");
+const vulkan_bindings = @import("vulkan");
+
+/// Draws a window's frames from draw lists.
+pub const Renderer = @import("Renderer.zig");
+/// One frame's drawing, filled by the game.
+pub const DrawList = @import("DrawList.zig");
+/// A handle to a texture on the GPU.
+pub const Texture = @import("Texture.zig");
+/// A handle to a triangle mesh on the GPU.
+pub const Mesh = @import("Mesh.zig");
+/// KTX2 textures from `assetc`, transcoded to BC7 on any thread.
+pub const ktx2 = @import("ktx2.zig");
+/// What a camera sees, for culling boxes.
+pub const Frustum = @import("Frustum.zig");
+/// The most dynamic lights the renderer draws at once, whatever `Renderer.setDynamicLightsMax` asks for.
+pub const dynamic_lights_max = @import("DynamicLights.zig").lights_max;
+/// Content size and scale modes: how the game's content maps onto the window.
+pub const scaling = @import("scaling.zig");
+
+test {
+    _ = &Renderer;
+    _ = @import("vulkan/Backend.zig");
+    _ = @import("vulkan/Context.zig");
+    _ = @import("vulkan/PhysicalDevice.zig");
+    _ = @import("vulkan/Swapchain.zig");
+    _ = @import("vulkan/PipelineCache.zig");
+    _ = @import("vulkan/RangeAllocator.zig");
+    _ = @import("vulkan/Textures.zig");
+    _ = @import("vulkan/UploadQueue.zig");
+    _ = &Texture;
+    _ = &Mesh;
+    _ = @import("vulkan/Meshes.zig");
+    _ = @import("vulkan/WorldPass.zig");
+    _ = @import("vulkan/GpuTimers.zig");
+    _ = @import("vulkan/SpritePass.zig");
+    _ = @import("vulkan/BufferUploads.zig");
+    _ = @import("Batcher2d.zig");
+    _ = &scaling;
+    _ = &ktx2;
+    _ = &Frustum;
+    _ = @import("DynamicLights.zig");
+}
+
+test "zpool compiles on this Zig version" {
+    std.testing.refAllDecls(zpool);
+}
+
+test "vulkan-zig bindings compile on this Zig version" {
+    // The generated bindings are far past the default comptime branch quota.
+    @setEvalBranchQuota(1_000_000);
+    std.testing.refAllDecls(vulkan_bindings);
+}

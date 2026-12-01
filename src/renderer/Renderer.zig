@@ -1,0 +1,143 @@
+//! The boundary between the game and the GPU. The game builds a `DrawList`
+//! each frame and hands it to `draw`; it never sees a backend object, and
+//! no backend type appears in this file's public API. Everything behind it
+//! (`vulkan/`) can be replaced without touching callers.
+//!
+//! Conventions callers rely on: 2D draws are in content pixels
+//! (`contentSize`), origin top-left, +Y down; colours are linear RGBA 0..1.
+//! How content maps onto the window (stretched, fitted, centred; drawn
+//! sharp or at a fixed resolution) is set with `setScaling`. Textures are handles
+//! (`Texture`) the renderer owns; a stale handle is detected, never drawn
+//! as another texture. Meshes are handles too (`Mesh`), drawn in a 3D
+//! scene under the 2D quads: world units are metres, +Y up, +Z forward.
+
+const std = @import("std");
+const core = @import("core");
+const platform = @import("platform");
+const Backend = @import("vulkan/Backend.zig");
+const DrawList = @import("DrawList.zig");
+const Mesh = @import("Mesh.zig");
+const Texture = @import("Texture.zig");
+const scaling = @import("scaling.zig");
+
+/// Create with `create`, free with `destroy` before the window and the
+/// Vulkan library go. Main thread only.
+pub const Renderer = @This();
+
+/// Startup failures; the reason is logged before returning.
+pub const Error = Backend.Error;
+
+/// Failures that end rendering (device lost, out of memory, ...); the
+/// reason is logged before returning.
+pub const DrawError = Backend.DrawError;
+
+/// Texture creation failures (bad size or data, out of memory or slots);
+/// the reason is logged before returning.
+pub const TextureError = Backend.TextureError;
+
+/// Texture update failures (destroyed texture, region outside it, wrong
+/// byte count, out of memory); the reason is logged before returning.
+pub const TextureUpdateError = Backend.TextureUpdateError;
+
+/// Mesh creation failures (bad indices, out of memory or slots); the
+/// reason is logged before returning.
+pub const MeshError = Backend.MeshError;
+
+/// Where the renderer keeps files between launches (the pipeline cache).
+pub const Storage = Backend.Storage;
+
+backend: *Backend,
+
+/// Brings up rendering for `window`. `library`, `window`, and `storage.dir`
+/// must outlive the renderer; `gpa` owns its memory.
+pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform.VulkanLibrary, window: *platform.Window) Error!Renderer {
+    return .{ .backend = try Backend.create(gpa, storage, library, window) };
+}
+
+/// Waits for the GPU, saves caches, and frees everything.
+pub fn destroy(renderer: *Renderer) void {
+    renderer.backend.destroy();
+}
+
+/// Creates a texture from `desc` and returns its handle; the next `draw`
+/// can use it. The pixel data is copied during the call and reaches the GPU
+/// with the next drawn frame, so nothing waits for the GPU.
+pub fn createTexture(renderer: *Renderer, desc: Texture.Desc) TextureError!Texture {
+    return renderer.backend.createTexture(desc);
+}
+
+/// Replaces `region` of `texture` with `pixels` (tightly packed rows in the
+/// texture's format). Copied during the call; the next drawn frame shows
+/// it. Updates of one texture apply in call order.
+pub fn updateTexture(renderer: *Renderer, texture: Texture, region: Texture.Region, pixels: []const u8) TextureUpdateError!void {
+    return renderer.backend.updateTexture(texture, region, pixels);
+}
+
+/// Frees `texture` without waiting: it stops drawing at once and its memory
+/// is freed once frames in flight are done. A handle that was already
+/// destroyed is logged and ignored.
+pub fn destroyTexture(renderer: *Renderer, texture: Texture) void {
+    renderer.backend.destroyTexture(texture);
+}
+
+/// Creates a mesh from `desc` and returns its handle; the next `draw` can
+/// use it. The data is copied during the call and reaches GPU memory with
+/// the next drawn frame, so nothing waits for the GPU.
+pub fn createMesh(renderer: *Renderer, desc: Mesh.Desc) MeshError!Mesh {
+    return renderer.backend.createMesh(desc);
+}
+
+/// Frees `mesh` without waiting: it stops drawing at once and its memory is
+/// freed once frames in flight are done. A handle that was already
+/// destroyed is logged and ignored.
+pub fn destroyMesh(renderer: *Renderer, mesh: Mesh) void {
+    renderer.backend.destroyMesh(mesh);
+}
+
+/// Draws `list` and presents it. Returns false without drawing when the
+/// window has no drawable area (minimised). `list` is only read during the call.
+pub fn draw(renderer: *Renderer, list: *const DrawList) DrawError!bool {
+    return renderer.backend.drawFrame(list);
+}
+
+/// Changes how content is placed in the window and drawn; applies from the
+/// next frame. Cheap, except that a new content size for `fixed`
+/// resolution rebuilds an offscreen image (a short GPU wait).
+pub fn setScaling(renderer: *Renderer, settings: scaling.Scaling) void {
+    renderer.backend.setScaling(settings);
+}
+
+/// Turns vsync on (presenting waits for the display, no tearing) or off
+/// (the lowest latency the driver offers). A change rebuilds the swapchain
+/// before the next frame, a short GPU wait.
+pub fn setVsync(renderer: *Renderer, vsync: bool) void {
+    renderer.backend.setVsync(vsync);
+}
+
+/// Reports each frame's CPU zones and GPU passes to `probe`, whose profile
+/// must outlive the renderer or be replaced first. GPU times arrive a few
+/// frames late. Not called: nothing is measured.
+pub fn setProfile(renderer: *Renderer, probe: core.FrameProfile.Probe) void {
+    renderer.backend.setProfile(probe);
+}
+
+/// Draws at most `max` of a draw list's dynamic lights at once (those
+/// nearest the camera), and never more than `dynamic_lights_max` in the
+/// renderer's root. Applies from the next frame.
+pub fn setDynamicLightsMax(renderer: *Renderer, max: u32) void {
+    renderer.backend.setDynamicLightsMax(max);
+}
+
+/// The size draw lists are laid out in, in content pixels: the scaling's
+/// content size, or the window's drawable size when it follows the window.
+pub fn contentSize(renderer: *const Renderer) scaling.Size {
+    return renderer.backend.contentSize();
+}
+
+/// The content point under `window_point` (window pixels, not logical
+/// units), or null over the black bars or while minimised. For cursor
+/// positions; relative mouse motion should stay unmapped.
+pub fn contentPoint(renderer: *const Renderer, window_point: [2]f32) ?[2]f32 {
+    const placed = renderer.backend.placement() orelse return null;
+    return placed.toContent(window_point);
+}

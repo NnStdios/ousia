@@ -1,0 +1,74 @@
+//! The logical device on the chosen GPU, with dynamic rendering,
+//! synchronization2, bindless textures, buffer device addresses, and
+//! swapchains enabled, and its graphics and present queues.
+
+const std = @import("std");
+const core = @import("core");
+const vk = @import("vulkan");
+const Instance = @import("Instance.zig");
+const PhysicalDevice = @import("PhysicalDevice.zig");
+
+const log = core.log;
+
+/// Owns the `VkDevice`; free with `deinit` after every object created
+/// from it and before the `Instance`. Must not move once a proxy from
+/// `api` is in use. Main thread only.
+pub const Device = @This();
+
+/// Startup failures; the reason is logged before returning.
+pub const Error = error{DeviceCreateFailed};
+
+wrapper: vk.DeviceWrapper,
+handle: vk.Device,
+graphics_queue: vk.Queue,
+/// The same queue as `graphics_queue` when one family does both.
+present_queue: vk.Queue,
+
+/// Creates the device and fetches queue 0 of each needed family.
+pub fn init(instance: *const Instance, gpu: *const PhysicalDevice) Error!Device {
+    const priority = [_]f32{1.0};
+    const families = gpu.queues;
+    const queue_infos = [_]vk.DeviceQueueCreateInfo{
+        .{ .queue_family_index = families.graphics, .queue_count = 1, .p_queue_priorities = &priority },
+        .{ .queue_family_index = families.present, .queue_count = 1, .p_queue_priorities = &priority },
+    };
+    const queue_count: u32 = if (families.graphics == families.present) 1 else 2;
+
+    var vulkan13: vk.PhysicalDeviceVulkan13Features = .{ .dynamic_rendering = .true, .synchronization_2 = .true };
+    var buffer_device_address: vk.PhysicalDeviceBufferDeviceAddressFeatures = .{ .p_next = &vulkan13, .buffer_device_address = .true };
+    var descriptor_indexing = PhysicalDevice.bindless_features;
+    descriptor_indexing.p_next = &buffer_device_address;
+    const features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &descriptor_indexing, .features = .{ .texture_compression_bc = .true, .sampler_anisotropy = .true } };
+    const extensions = [_][*:0]const u8{vk.device_extensions.khr_swapchain.name};
+
+    const handle = instance.api().createDevice(gpu.handle, &.{
+        .p_next = &features,
+        .queue_create_info_count = queue_count,
+        .p_queue_create_infos = &queue_infos,
+        .enabled_extension_count = extensions.len,
+        .pp_enabled_extension_names = &extensions,
+    }, null) catch |err| {
+        log.err(.render, "vkCreateDevice failed on {s}: {t}", .{ gpu.name(), err });
+        return error.DeviceCreateFailed;
+    };
+
+    const wrapper = vk.DeviceWrapper.load(handle, instance.wrapper.dispatch.vkGetDeviceProcAddr.?);
+    return .{
+        .wrapper = wrapper,
+        .handle = handle,
+        .graphics_queue = wrapper.getDeviceQueue(handle, families.graphics, 0),
+        .present_queue = wrapper.getDeviceQueue(handle, families.present, 0),
+    };
+}
+
+/// Waits for the GPU to finish all work, then destroys the device.
+pub fn deinit(device: *Device) void {
+    const vkd = device.api();
+    vkd.deviceWaitIdle() catch |err| log.warn(.render, "vkDeviceWaitIdle failed during shutdown: {t}", .{err});
+    vkd.destroyDevice(null);
+}
+
+/// Device-level Vulkan calls bound to this device.
+pub fn api(device: *const Device) vk.DeviceProxy {
+    return .init(device.handle, &device.wrapper);
+}
