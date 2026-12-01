@@ -129,13 +129,22 @@ const Operand = union(enum) {
 /// Numbers, or where each is read from an image.
 const Signal = union(enum) {
     constant: Constant,
-    image: struct {
-        /// Index of a `material_textures.Use`.
-        use: u32,
-        color_space: mipmaps.ColorSpace,
-        lanes: [4]format.Channel,
-        count: usize,
-    },
+    image: ImageRead,
+};
+
+const ImageRead = struct {
+    /// Index of a `material_textures.Use`.
+    use: u32,
+    color_space: mipmaps.ColorSpace,
+    lanes: [4]format.Channel,
+    count: usize,
+    /// What each lane is multiplied by.
+    scale: [4]f32 = @splat(1),
+
+    fn isScaled(image: ImageRead) bool {
+        for (image.scale[0..image.count]) |scale| if (scale != 1) return true;
+        return false;
+    }
 };
 
 const Constant = struct {
@@ -248,7 +257,7 @@ const Reader = struct {
             .constant => |constant| return .of(constant.at(0)),
             .image => |image| {
                 if (image.count != 1) return reader.bake("a colour where a number belongs", .{});
-                return .{ .value = 1, .texture = image.use, .channel = image.lanes[0] };
+                return .{ .value = image.scale[0], .texture = image.use, .channel = image.lanes[0] };
             },
         }
     }
@@ -260,7 +269,7 @@ const Reader = struct {
                 if (image.count < 3 or !std.mem.eql(format.Channel, image.lanes[0..3], &.{ .r, .g, .b })) {
                     return reader.bake("a colour made of an image's separate channels", .{});
                 }
-                return .{ .value = @splat(1), .texture = image.use };
+                return .{ .value = image.scale[0..3].*, .texture = image.use };
             },
         }
     }
@@ -299,6 +308,7 @@ const Reader = struct {
         switch (signal) {
             .constant => return reader.bake("a fixed direction", .{}),
             .image => |image| {
+                if (image.isScaled()) return reader.bake("a normal map multiplied by a constant", .{});
                 if (image.color_space != .linear) return reader.unsupported("input '{s}': its normal map is read as sRGB; set the image to Non-Color", .{reader.input});
                 if (image.count < 3 or !std.mem.eql(format.Channel, image.lanes[0..3], &.{ .r, .g, .b })) return reader.bake("a normal map made of an image's separate channels", .{});
                 return .{ .texture = image.use, .scale = scale.lanes[0] };
@@ -376,6 +386,7 @@ const Reader = struct {
             return reader.pickLane(try reader.required(node, "in"), @floatFromInt(try reader.laneOfLetter(output[output.len -| 1..])));
         }
         if (std.mem.eql(u8, kind, "swizzle")) return reader.swizzled(node);
+        if (std.mem.eql(u8, kind, "multiply")) return reader.multiplied(node);
         return reader.bakeNode(node.element);
     }
 
@@ -391,6 +402,7 @@ const Reader = struct {
             inline else => |*lanes| {
                 if (lanes.count == 1) {
                     @memset(lanes.lanes[1..], lanes.lanes[0]);
+                    if (@TypeOf(lanes.*) == ImageRead) @memset(lanes.scale[1..], lanes.scale[0]);
                 } else if (lanes.count < wanted) {
                     return reader.bake("a conversion that makes up channels", .{});
                 }
@@ -406,6 +418,7 @@ const Reader = struct {
             inline else => |*lanes| {
                 if (!(index >= 0 and index < @as(f32, @floatFromInt(lanes.count)))) return reader.fail("input '{s}': a channel is out of range", .{reader.input});
                 lanes.lanes[0] = lanes.lanes[@intFromFloat(index)];
+                if (@TypeOf(lanes.*) == ImageRead) lanes.scale[0] = lanes.scale[@intFromFloat(index)];
                 lanes.count = 1;
             },
         }
@@ -422,12 +435,30 @@ const Reader = struct {
                 for (channels, 0..) |*letter, i| {
                     const index = try reader.laneOfLetter(letter[0..1]);
                     if (index >= lanes.count) return reader.fail("input '{s}': a channel is out of range", .{reader.input});
-                    lanes.lanes[i] = @field(from, if (@TypeOf(lanes.*) == Constant) "constant" else "image").lanes[index];
+                    const source = @field(from, if (@TypeOf(lanes.*) == Constant) "constant" else "image");
+                    lanes.lanes[i] = source.lanes[index];
+                    if (@TypeOf(lanes.*) == ImageRead) lanes.scale[i] = source.scale[index];
                 }
                 lanes.count = channels.len;
             },
         }
         return signal;
+    }
+
+    /// An image times a constant.
+    fn multiplied(reader: *Reader, node: Node) Error!Signal {
+        const a = try reader.required(node, "in1");
+        const b = try reader.required(node, "in2");
+        if (a == .image and b == .image) return reader.bake("two images multiplied", .{});
+        const by = if (a == .constant) a.constant else b.constant;
+        switch (if (a == .constant) b else a) {
+            .image => |image| {
+                var scaled = image;
+                for (scaled.scale[0..scaled.count], 0..) |*scale, i| scale.* *= by.at(i);
+                return .{ .image = scaled };
+            },
+            .constant => return reader.bakeNode(node.element),
+        }
     }
 
     fn laneOfLetter(reader: *Reader, letter: []const u8) Error!usize {
@@ -953,6 +984,32 @@ test "one image serves colour, a channel, and a mask, placed and wrapped" {
     try testing.expectEqual(.clamp, use.wrap_u);
     try testing.expectEqual(.mirror, use.wrap_v);
     try testing.expectEqualStrings("tex/a.png", t.collector.images.items[0].source.file);
+}
+
+test "an image times a constant keeps the constant" {
+    const image = "<image name=\"i\" type=\"color4\"><input name=\"file\" type=\"filename\" value=\"a.png\"/></image>";
+    const d = try readOne(image ++
+        \\<convert name="c" type="color3"><input name="in" type="color4" nodename="i"/></convert>
+        \\<multiply name="scaled" type="color3"><input name="in1" type="color3" nodename="c"/><input name="in2" type="color3" value="2, 3, 4"/></multiply>
+        \\<extract name="blue" type="float"><input name="in" type="color3" nodename="scaled"/><input name="index" type="integer" value="2"/></extract>
+        \\<extract name="g" type="float"><input name="in" type="color4" nodename="i"/><input name="index" type="integer" value="1"/></extract>
+        \\<multiply name="bright" type="float"><input name="in1" type="float" value="50"/><input name="in2" type="float" nodename="g"/></multiply>
+        \\<multiply name="brighter" type="float"><input name="in1" type="float" nodename="bright"/><input name="in2" type="float" value="10"/></multiply>
+    ,
+        \\<input name="emission_color" type="color3" nodename="scaled"/>
+        \\<input name="emission_luminance" type="float" nodename="brighter"/>
+        \\<input name="specular_ior" type="float" nodename="blue"/>
+    );
+    try testing.expectEqual([3]f32{ 2, 3, 4 }, d.material.emission_color.value);
+    try testing.expectEqual(500, d.material.emission_luminance.value);
+    try testing.expectEqual(format.Channel.g, d.material.emission_luminance.channel);
+    try testing.expectEqual(4, d.material.specular_ior.value);
+    try testing.expectEqual(format.Channel.b, d.material.specular_ior.channel);
+    for ([_][2][]const u8{
+        .{ image ++ "<multiply name=\"n\" type=\"color4\"><input name=\"in1\" type=\"color4\" nodename=\"i\"/><input name=\"in2\" type=\"color4\" nodename=\"i\"/></multiply>", "two images" },
+        .{ image ++ "<multiply name=\"n\" type=\"color4\"><input name=\"in1\" type=\"color4\" nodename=\"i\"/></multiply>", "no 'in2'" },
+        .{ "<multiply name=\"n\" type=\"float\"><input name=\"in1\" type=\"float\" value=\"1\"/><input name=\"in2\" type=\"float\" value=\"2\"/></multiply>", "<multiply> node 'n'" },
+    }) |case| try expectRefused(case[0], "<input name=\"base_color\" type=\"color3\" nodename=\"n\"/>", case[1]);
 }
 
 test "opacity without a cutoff blends, unless it is 1" {
