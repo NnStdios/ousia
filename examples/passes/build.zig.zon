@@ -1,0 +1,9 @@
+.{
+    .name = .passes_example,
+    .version = "0.0.1",
+    .dependencies = .{
+        .ousia = .{ .path = "../.." },
+    },
+    .paths = .{""},
+    .fingerprint = 0x5dc33b000d3a958d,
+}
