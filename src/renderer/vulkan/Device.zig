@@ -38,7 +38,7 @@ pub fn init(instance: *const Instance, gpu: *const PhysicalDevice) Error!Device 
     var buffer_device_address: vk.PhysicalDeviceBufferDeviceAddressFeatures = .{ .p_next = &vulkan13, .buffer_device_address = .true };
     var descriptor_indexing = PhysicalDevice.bindless_features;
     descriptor_indexing.p_next = &buffer_device_address;
-    const features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &descriptor_indexing, .features = .{ .texture_compression_bc = .true, .sampler_anisotropy = .true } };
+    const features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &descriptor_indexing, .features = .{ .texture_compression_bc = .true, .sampler_anisotropy = .true, .shader_sampled_image_array_dynamic_indexing = .true } };
     const extensions = [_][*:0]const u8{vk.device_extensions.khr_swapchain.name};
 
     const handle = instance.api().createDevice(gpu.handle, &.{

@@ -1,11 +1,12 @@
 // What the 3D scene's shaders share: the vertex, scene, and material layouts,
-// the bindless textures, colour decoding, shading (Lambert diffuse and GGX
-// specular), clustered dynamic lights, and the fixed sun and sky light for
-// whatever has no baked light (maps converted without lighting, and models
-// on them).
+// the bindless textures, colour decoding, reading materials, clustered
+// dynamic lights, and the fixed sun and sky light for whatever has no baked
+// light (maps converted without lighting, and models on them).
 //
 // Matrices compile row-major (zslang's default), matching `Mat4`'s memory
 // order, and points are row vectors: `mul(p, M)` is `Mat4.transformPoint`.
+
+__exported import openpbr;
 
 // Must match `Mesh.Vertex` in src/renderer/Mesh.zig.
 public struct Vertex
@@ -79,23 +80,46 @@ public struct Scene
     public float brightness;
 };
 
-// Must match `MaterialConstants` in src/renderer/vulkan/MaterialConstants.zig.
+// Must match `MaterialConstants` in src/renderer/vulkan/MaterialConstants.zig,
+// where each part is explained: half floats, then bits, then the images, two to a word.
 public struct Material
 {
-    public float4 color;
-    public float3 emissive;
-    public float normal_scale;
-    public float metallic;
-    public float roughness;
-    public float alpha_cutoff;
-    // Slots in `textures`; 0 is white, and for `normal_texture` means flat.
-    public uint texture;
-    public uint normal_texture;
-    public uint metallic_roughness_texture;
-    public uint emissive_texture;
-    // 1 draws the grid.
-    public uint grid;
+    uint2 base_color;
+    uint2 emission;
+    uint2 specular_color;
+    uint2 surface;
+    uint2 detail;
+    uint bits;
+    uint images[7];
 };
+
+// Must match `Bits` in src/renderer/vulkan/MaterialConstants.zig.
+static const uint bit_grid = 1;
+static const uint bit_uncommon_images = 2;
+static const uint metalness_channel = 2;
+static const uint roughness_channel = 4;
+static const uint opacity_channel = 6;
+static const uint base_weight_channel = 8;
+static const uint diffuse_roughness_channel = 10;
+static const uint specular_weight_channel = 12;
+static const uint ior_channel = 14;
+static const uint anisotropy_channel = 16;
+static const uint emission_luminance_channel = 18;
+
+// Must match `Images` in src/renderer/vulkan/MaterialConstants.zig.
+static const uint base_color_image = 0;
+static const uint normal_image = 1;
+static const uint metalness_image = 2;
+static const uint roughness_image = 3;
+static const uint emission_color_image = 4;
+static const uint opacity_image = 5;
+static const uint base_weight_image = 6;
+static const uint diffuse_roughness_image = 7;
+static const uint specular_weight_image = 8;
+static const uint specular_color_image = 9;
+static const uint ior_image = 10;
+static const uint anisotropy_image = 11;
+static const uint emission_luminance_image = 12;
 
 // Bindings must match src/renderer/vulkan/Textures.zig.
 [[vk::binding(0, 0)]]
@@ -103,7 +127,7 @@ public Texture2D textures[];
 [[vk::binding(1, 0)]]
 public SamplerState clamp_sampler;
 [[vk::binding(2, 0)]]
-public SamplerState repeat_sampler;
+public SamplerState material_samplers[9];
 
 // Must match `DynamicLights.tiles_x`, `tiles_y`, and `slices`.
 static const uint tiles_x = 16;
@@ -145,103 +169,152 @@ uint clusterOf(Scene* scene, float3 view)
     return (slice * tiles_y + tileOf(ndc.y, tiles_y)) * tiles_x + tileOf(ndc.x, tiles_x);
 }
 
-// What a material makes of one point of a surface.
-public struct Surface
+// The last image a material's numbers were read from, as most share one.
+struct ImageCache
 {
-    public float3 albedo;
-    public float metallic;
-    public float3 normal;
-    public float roughness;
-    public float3 emissive;
+    uint image;
+    float4 texel;
 };
 
-// A mirror-smooth GGX lobe is an infinitely small highlight on a point light.
-static const float roughness_min = 0.045;
-// What a non-metal reflects head-on.
-static const float dielectric_reflectance = 0.04;
+float4 unpackHalfFloats(uint2 packed)
+{
+    return float4(unpackHalf2x16ToFloat(packed.x), unpackHalf2x16ToFloat(packed.y));
+}
 
+// The `ImageSlot` of image `which`; 0 is none.
+uint imageSlot(Material material, uint which)
+{
+    return (material.images[which >> 1] >> ((which & 1) * 16)) & 0xffff;
+}
+
+float4 sampleImage(uint slot, float2 uv)
+{
+    return textures[NonUniformResourceIndex(slot & 0xfff)].Sample(material_samplers[slot >> 12], uv);
+}
+
+float4 sampleCached(uint slot, float2 uv, inout ImageCache cache)
+{
+    if (slot != cache.image)
+    {
+        cache.image = slot;
+        cache.texel = sampleImage(slot, uv);
+    }
+    return cache.texel;
+}
+
+float readValue(Material material, float value, uint which, uint channel, float2 uv, inout ImageCache cache)
+{
+    uint slot = imageSlot(material, which);
+    if (slot == 0)
+        return value;
+    return value * sampleCached(slot, uv, cache)[(material.bits >> channel) & 3];
+}
+
+float3 readColor(Material material, float3 value, uint which, float2 uv)
+{
+    uint slot = imageSlot(material, which);
+    return slot == 0 ? value : value * sampleImage(slot, uv).rgb;
+}
+
+// Colour times weight, and opacity.
 float4 baseColor(Material material, float2 uv, float4 vertex_color)
 {
-    return textures[NonUniformResourceIndex(material.texture)].Sample(repeat_sampler, uv) * material.color * vertex_color;
+    float4 color = unpackHalfFloats(material.base_color) * vertex_color;
+    ImageCache cache = { 0, float4(1.0) };
+    uint slot = imageSlot(material, base_color_image);
+    if (slot != 0)
+        color.rgb *= sampleCached(slot, uv, cache).rgb;
+    color.a = readValue(material, color.a, opacity_image, opacity_channel, uv, cache);
+    return color;
+}
+
+float alphaCutoff(Material material)
+{
+    return unpackHalf2x16ToFloat(material.detail.x).y;
 }
 
 // Like `readOpaqueSurface`, discarding what the alpha cutoff masks out.
-public Surface readSurface(Material material, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
+public Surface readSurface<let detailed : bool>(Material material, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
 {
-    if (baseColor(material, uv, vertex_color).a < material.alpha_cutoff)
+    float4 base = baseColor(material, uv, vertex_color);
+    if (base.a < alphaCutoff(material))
         discard;
-    return readOpaqueSurface(material, uv, vertex_color, normal, tangent, front_face);
+    return readRest<detailed>(material, base.rgb, uv, normal, tangent, front_face);
 }
 
 // What a pass into a `Frame.Format.mask` target writes: 1 wherever the surface is.
 public float4 maskSurface(Material material, float2 uv, float4 vertex_color)
 {
-    if (baseColor(material, uv, vertex_color).a < material.alpha_cutoff)
+    if (baseColor(material, uv, vertex_color).a < alphaCutoff(material))
         discard;
     return float4(1.0);
 }
 
-// Reads `material` at `uv`. `normal` and `tangent` are the interpolated
+// Reads `material` at `uv`, its uncommon images only if `detailed`. `normal` and `tangent` are the interpolated
 // ones, in world space, and `vertex_color` the linear vertex colour. A shader
 // that can reach `discard` loses early depth rejection, so surfaces with no
 // alpha cutoff are drawn through this.
-public Surface readOpaqueSurface(Material material, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
+public Surface readOpaqueSurface<let detailed : bool>(Material material, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
 {
-    float4 base = baseColor(material, uv, vertex_color);
+    float3 base = readColor(material, unpackHalfFloats(material.base_color).rgb * vertex_color.rgb, base_color_image, uv);
+    return readRest<detailed>(material, base, uv, normal, tangent, front_face);
+}
+
+// `readOpaqueSurface` with the base colour read.
+Surface readRest<let detailed : bool>(Material material, float3 base_color, float2 uv, float3 normal, float4 tangent, bool front_face)
+{
+    float4 emission = unpackHalfFloats(material.emission);
+    float4 specular = unpackHalfFloats(material.specular_color);
+    float4 values = unpackHalfFloats(material.surface);
+    float4 detail = unpackHalfFloats(material.detail);
+    ImageCache cache = { 0, float4(1.0) };
+    Surface surface;
+    surface.base_color = base_color;
+    surface.metalness = readValue(material, values.x, metalness_image, metalness_channel, uv, cache);
+    surface.roughness = readValue(material, values.z, roughness_image, roughness_channel, uv, cache);
+    surface.emission = readColor(material, emission.rgb, emission_color_image, uv);
+    surface.specular_color = specular.rgb;
+    surface.specular_weight = specular.a;
+    surface.ior = values.w;
+    surface.diffuse_roughness = values.y;
+    surface.anisotropy = detail.x;
+    if (detailed && (material.bits & bit_uncommon_images) != 0)
+        readUncommonImages(material, uv, cache, surface);
+
     float3 n = normalize(normal);
-    if (material.normal_texture != 0)
+    uint normal_slot = imageSlot(material, normal_image);
+    if (normal_slot != 0)
     {
-        float3 texel = textures[NonUniformResourceIndex(material.normal_texture)].Sample(repeat_sampler, uv).rgb * 2.0 - 1.0;
+        float3 texel = sampleImage(normal_slot, uv).rgb * 2.0 - 1.0;
         float3 t = normalize(tangent.xyz - n * dot(n, tangent.xyz));
         float3 b = cross(n, t) * tangent.w;
-        n = normalize(t * texel.x * material.normal_scale + b * texel.y * material.normal_scale + n * texel.z);
+        n = normalize(t * texel.x * emission.a + b * texel.y * emission.a + n * texel.z);
     }
-    // Slot 0 is white, and most surfaces have neither map, so skip reading it per pixel.
-    float4 metal_rough = float4(1.0);
-    if (material.metallic_roughness_texture != 0)
-        metal_rough = textures[NonUniformResourceIndex(material.metallic_roughness_texture)].Sample(repeat_sampler, uv);
-    float3 emissive = float3(1.0);
-    if (material.emissive_texture != 0)
-        emissive = textures[NonUniformResourceIndex(material.emissive_texture)].Sample(repeat_sampler, uv).rgb;
-    Surface surface;
-    surface.albedo = base.rgb;
-    surface.metallic = material.metallic * metal_rough.b;
     surface.normal = front_face ? n : -n;
-    surface.roughness = max(material.roughness * metal_rough.g, roughness_min);
-    surface.emissive = material.emissive * emissive;
+    surface.tangent = float3(0.0);
+    if (detailed && surface.anisotropy > 0.0)
+    {
+        float3 t = normalize(tangent.xyz - n * dot(n, tangent.xyz));
+        // The world is left-handed, so counter-clockwise is this way round.
+        surface.tangent = t * detail.z + cross(t, n) * detail.w;
+    }
     return surface;
 }
 
-// GGX specular for light from `l`, viewed from `v`, both unit length, with
-// `n_dot_l` over 0. Schlick Fresnel, and Smith visibility as Karis's fit.
-float3 specularBrdf(Surface surface, float3 f0, float3 v, float3 l, float n_dot_l)
+void readUncommonImages(Material material, float2 uv, inout ImageCache cache, inout Surface surface)
 {
-    float3 h = normalize(v + l);
-    float n_dot_h = saturate(dot(surface.normal, h));
-    float n_dot_v = max(dot(surface.normal, v), 1e-4);
-    float a = surface.roughness * surface.roughness;
-    float a_sq = a * a;
-    float d = n_dot_h * n_dot_h * (a_sq - 1.0) + 1.0;
-    float distribution = a_sq / (pi * d * d);
-    float k = (surface.roughness + 1.0) * (surface.roughness + 1.0) / 8.0;
-    float visibility = 0.25 / ((n_dot_l * (1.0 - k) + k) * (n_dot_v * (1.0 - k) + k));
-    float3 fresnel = f0 + (1.0 - f0) * pow(1.0 - saturate(dot(v, h)), 5.0);
-    return fresnel * distribution * visibility;
-}
-
-// How much of its surroundings a surface reflects toward the camera, the
-// pre-integrated environment BRDF as Karis's fit for it.
-float3 environmentBrdf(float3 f0, float roughness, float n_dot_v)
-{
-    float4 r = roughness * float4(-1.0, -0.0275, -0.572, 0.022) + float4(1.0, 0.0425, 1.04, -0.04);
-    float scale = min(r.x * r.x, pow(2.0, -9.28 * n_dot_v)) * r.x + r.y;
-    float2 terms = float2(-1.04, 1.04) * scale + r.zw;
-    return f0 * terms.x + terms.y;
+    surface.base_color *= readValue(material, 1.0, base_weight_image, base_weight_channel, uv, cache);
+    surface.diffuse_roughness = readValue(material, surface.diffuse_roughness, diffuse_roughness_image, diffuse_roughness_channel, uv, cache);
+    surface.specular_weight = readValue(material, surface.specular_weight, specular_weight_image, specular_weight_channel, uv, cache);
+    surface.ior = readValue(material, surface.ior, ior_image, ior_channel, uv, cache);
+    surface.anisotropy = readValue(material, surface.anisotropy, anisotropy_image, anisotropy_channel, uv, cache);
+    surface.emission *= readValue(material, 1.0, emission_luminance_image, emission_luminance_channel, uv, cache);
+    surface.specular_color = readColor(material, surface.specular_color, specular_color_image, uv);
 }
 
 // The light the scene's dynamic lights send from `surface` at `world` toward
 // the camera, with the same falloff and cone as baked lights.
-float3 dynamicLight(Scene* scene, Surface surface, float3 world, float3 v, float3 diffuse_color, float3 f0)
+float3 dynamicLight<let detailed : bool>(Scene* scene, Surface surface, Response response, float3 world, float3 v)
 {
     float3 view = mul(float4(world, 1.0), scene.view).xyz;
     ClusterRange range = scene.clusters[clusterOf(scene, view)];
@@ -263,8 +336,8 @@ float3 dynamicLight(Scene* scene, Surface surface, float3 world, float3 v, float
         float spot = saturate(dot(light.direction, -direction) * light.spot_scale + light.spot_offset);
         // The 1 cm floor keeps a surface touching the light finite.
         float3 received = light.color * (cosine * window * window * spot * spot / max(distance_sq, min_light_distance_sq));
-        // `light.color` is over pi already, which only the diffuse term wants.
-        sum += received * (diffuse_color + pi * specularBrdf(surface, f0, v, direction, cosine));
+        // `light.color` is over pi already.
+        sum += received * reflectLight<detailed>(surface, response, v, direction, cosine);
     }
     return sum;
 }
@@ -272,14 +345,12 @@ float3 dynamicLight(Scene* scene, Surface surface, float3 world, float3 v, float
 // The final colour of `surface` at `world`, given the baked light reaching it
 // (`diffuse_light`) and the baked light it mirrors toward the camera
 // (`reflected_light`).
-public float3 shade(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 reflected_light)
+public float3 shade<let detailed : bool>(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 reflected_light)
 {
     float3 v = normalize(scene.camera.xyz - world);
-    float3 f0 = lerp(float3(dielectric_reflectance), surface.albedo, surface.metallic);
-    float3 diffuse_color = surface.albedo * (1.0 - surface.metallic);
-    float n_dot_v = saturate(dot(surface.normal, v));
-    float3 baked = diffuse_color * diffuse_light + reflected_light * environmentBrdf(f0, surface.roughness, n_dot_v);
-    return (surface.emissive + baked + dynamicLight(scene, surface, world, v, diffuse_color, f0)) * scene.brightness;
+    Response response = respond<detailed>(surface, v);
+    float3 baked = response.diffuse_albedo * diffuse_light + response.specular_albedo * reflected_light;
+    return (surface.emission + baked + dynamicLight<detailed>(scene, surface, response, world, v)) * scene.brightness;
 }
 
 // The direction a surface mirrors the view into.
@@ -289,7 +360,6 @@ float3 reflectionOf(Scene* scene, Surface surface, float3 world)
 }
 
 static const float min_light_distance_sq = 1e-4;
-static const float pi = 3.14159265;
 
 // The ambient cube's light on a surface facing `n` (unit length): each
 // face weighted by the squared normal component pointing at it.
@@ -308,11 +378,16 @@ float3 bakedModelLight(DrawData* data, float3 n)
 // The final colour of a model's `surface` at `world`. It has no sharp
 // reflections: the ambient cube stands in for what it mirrors, blending
 // toward the diffuse light as it gets rougher.
-public float3 shadeModel(DrawData* data, Scene* scene, Surface surface, float3 world)
+public float3 shadeModel<let detailed : bool>(DrawData* data, Scene* scene, Surface surface, float3 world)
 {
     float3 diffuse = bakedModelLight(data, surface.normal);
     float3 mirrored = bakedModelLight(data, reflectionOf(scene, surface, world));
-    return shade(scene, surface, world, diffuse, lerp(mirrored, diffuse, surface.roughness));
+    return shade<detailed>(scene, surface, world, diffuse, lerp(mirrored, diffuse, surface.roughness));
+}
+
+public bool hasGrid(Material material)
+{
+    return (material.bits & bit_grid) != 0;
 }
 
 // 1 where a 1 m grid line crosses the surface, antialiased to about a pixel.

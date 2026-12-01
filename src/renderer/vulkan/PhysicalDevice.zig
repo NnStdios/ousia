@@ -206,7 +206,7 @@ fn describe(
         .api_version = properties.api_version,
         .dynamic_rendering = vulkan13.dynamic_rendering == .true,
         .synchronization2 = vulkan13.synchronization_2 == .true,
-        .bindless = hasBindless(descriptor_indexing),
+        .bindless = hasBindless(descriptor_indexing) and features.features.shader_sampled_image_array_dynamic_indexing == .true,
         .buffer_device_address = buffer_device_address.buffer_device_address == .true,
         .texture_compression_bc = features.features.texture_compression_bc == .true,
         .sampler_anisotropy = features.features.sampler_anisotropy == .true,

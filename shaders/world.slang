@@ -48,25 +48,38 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
     return output;
 }
 
-float4 surfaceColor(VertexOutput input, Surface surface)
+float4 surfaceColor<let detailed : bool>(VertexOutput input, Surface surface)
 {
-    float grid = draw.material.grid != 0 ? grid_strength * gridLine(input.world, surface.normal) : 0.0;
+    float grid = hasGrid(draw.material) ? grid_strength * gridLine(input.world, surface.normal) : 0.0;
     float3 light = draw.lightmap == 0
         ? sceneLight(surface.normal)
         : textures[NonUniformResourceIndex(draw.lightmap)].Sample(clamp_sampler, input.lightmap_uv).rgb;
-    return float4(shade(draw.scene, surface, input.world, light, light) * (1.0 - grid), 1.0);
+    return float4(shade<detailed>(draw.scene, surface, input.world, light, light) * (1.0 - grid), 1.0);
 }
 
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input, bool front_face : SV_IsFrontFace) : SV_Target
 {
-    return surfaceColor(input, readOpaqueSurface(draw.material, input.uv, input.color, input.normal, input.tangent, front_face));
+    return surfaceColor<false>(input, readOpaqueSurface<false>(draw.material, input.uv, input.color, input.normal, input.tangent, front_face));
 }
 
 [shader("fragment")]
 float4 fragmentMasked(VertexOutput input, bool front_face : SV_IsFrontFace) : SV_Target
 {
-    return surfaceColor(input, readSurface(draw.material, input.uv, input.color, input.normal, input.tangent, front_face));
+    return surfaceColor<false>(input, readSurface<false>(draw.material, input.uv, input.color, input.normal, input.tangent, front_face));
+}
+
+// For materials that are `MaterialConstants.isDetailed`.
+[shader("fragment")]
+float4 fragmentDetailed(VertexOutput input, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return surfaceColor<true>(input, readOpaqueSurface<true>(draw.material, input.uv, input.color, input.normal, input.tangent, front_face));
+}
+
+[shader("fragment")]
+float4 fragmentDetailedMasked(VertexOutput input, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return surfaceColor<true>(input, readSurface<true>(draw.material, input.uv, input.color, input.normal, input.tangent, front_face));
 }
 
 // For `Frame.Format.mask` targets.

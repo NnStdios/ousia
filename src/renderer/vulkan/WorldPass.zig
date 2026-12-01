@@ -14,6 +14,7 @@ const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
+const Material = @import("../Material.zig");
 
 const log = core.log;
 
@@ -31,10 +32,33 @@ const DrawConstants = extern struct {
     padding: u32 = 0,
 };
 
-pipelines: PipelineVariants = .{},
-/// For surfaces with an alpha cutoff, drawn apart because a shader that can
-/// discard loses early depth rejection (measured at about 10% of a frame).
-masked_pipelines: PipelineVariants = .{},
+/// Surfaces with an alpha cutoff are drawn apart because a shader that can
+/// discard loses early depth rejection (measured at about 10% of a frame),
+/// and detailed materials because the parts of OpenPBR few materials use cost
+/// the others about as much.
+const Variant = enum {
+    plain,
+    masked,
+    detailed,
+    detailed_masked,
+
+    fn of(material: *const Material) Variant {
+        const masked = material.alpha_cutoff > 0;
+        if (MaterialConstants.isDetailed(material)) return if (masked) .detailed_masked else .detailed;
+        return if (masked) .masked else .plain;
+    }
+
+    fn fragmentEntry(variant: Variant) [:0]const u8 {
+        return switch (variant) {
+            .plain => "fragmentMain",
+            .masked => "fragmentMasked",
+            .detailed => "fragmentDetailed",
+            .detailed_masked => "fragmentDetailedMasked",
+        };
+    }
+};
+
+variants: std.EnumArray(Variant, PipelineVariants) = .initFill(.{}),
 /// Each set once its problem was logged, so a bad list does not flood the log.
 warned_stale_mesh: bool = false,
 warned_stale_texture: bool = false,
@@ -43,50 +67,40 @@ warned_bad_surface: bool = false,
 
 /// Frees the pipelines. The GPU must be done with them.
 pub fn deinit(pass: *WorldPass, builder: PipelineVariants.Builder) void {
-    pass.pipelines.free(builder);
-    pass.masked_pipelines.free(builder);
+    for (&pass.variants.values) |*variants| variants.free(builder);
 }
 
-/// A pipeline for surfaces with an alpha cutoff and one for the rest.
-pub const Pair = struct {
-    plain: Pipeline,
-    masked: Pipeline,
-};
+/// One pipeline per kind of surface.
+pub const Pipelines = std.EnumArray(Variant, Pipeline);
 
 /// The pipelines for targets like `key`, built if they are the first.
-pub fn pipelinePair(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pair {
-    return .{
-        .plain = try pass.pipelines.get(builder, key, plainDesc(key)),
-        .masked = try pass.masked_pipelines.get(builder, key, maskedDesc(key)),
-    };
+pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipelines {
+    var pipelines: Pipelines = undefined;
+    for (std.enums.values(Variant)) |variant| {
+        pipelines.set(variant, try pass.variants.getPtr(variant).get(builder, key, pipelineDesc(variant, key)));
+    }
+    return pipelines;
 }
 
 /// Adds the pipelines for targets like `key` to `warm_up`.
 pub fn warmUp(pass: *const WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
-    try pass.pipelines.warmUp(builder, key, plainDesc(key), warm_up);
-    try pass.masked_pipelines.warmUp(builder, key, maskedDesc(key), warm_up);
+    for (std.enums.values(Variant)) |variant| {
+        try pass.variants.getPtrConst(variant).warmUp(builder, key, pipelineDesc(variant, key), warm_up);
+    }
 }
 
-fn plainDesc(key: PipelineVariants.Key) Pipeline.Desc {
-    return pipelineDesc(key.sceneEntry("fragmentMain"), "world");
-}
-
-fn maskedDesc(key: PipelineVariants.Key) Pipeline.Desc {
-    return pipelineDesc(key.sceneEntry("fragmentMasked"), "world masked");
-}
-
-fn pipelineDesc(fragment_entry: [:0]const u8, name: []const u8) Pipeline.Desc {
+fn pipelineDesc(variant: Variant, key: PipelineVariants.Key) Pipeline.Desc {
     return .{
         .spirv = &shaders.world,
         .vertex_entry = "vertexMain",
-        .fragment_entry = fragment_entry,
+        .fragment_entry = key.sceneEntry(variant.fragmentEntry()),
         .depth_test = true,
         .dynamic_cull_mode = true,
         // A face whose (b - a) x (c - a) points at the camera winds clockwise on screen.
         .front_face = .clockwise,
         .push_constant_size = @sizeOf(DrawConstants),
         .push_constant_stages = push_constant_stages,
-        .name = name,
+        .name = "world",
     };
 }
 
@@ -96,7 +110,7 @@ fn pipelineDesc(fragment_entry: [:0]const u8, name: []const u8) Pipeline.Desc {
 /// as absent, and a destroyed lightmap draws with the fixed light (each logged once).
 pub fn record(
     pass: *WorldPass,
-    pipelines: Pair,
+    pipelines: Pipelines,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
     meshes: *const Meshes,
@@ -114,17 +128,18 @@ pub fn record(
     vkd.cmdSetViewport(command_buffer, 0, &.{viewport});
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
     vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-    pass.recordSurfaces(vkd, command_buffer, pipelines.plain, false, mesh, textures, world.surfaces, scene, frustum);
-    pass.recordSurfaces(vkd, command_buffer, pipelines.masked, true, mesh, textures, world.surfaces, scene, frustum);
+    for (std.enums.values(Variant)) |variant| {
+        pass.recordSurfaces(vkd, command_buffer, pipelines.get(variant), variant, mesh, textures, world.surfaces, scene, frustum);
+    }
 }
 
-/// Records the `masked` ones of `surfaces` with `pipeline`.
+/// Records the `variant` ones of `surfaces` with `pipeline`.
 fn recordSurfaces(
     pass: *WorldPass,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
     pipeline: Pipeline,
-    masked: bool,
+    variant: Variant,
     mesh: Meshes.Drawable,
     textures: *const Textures,
     surfaces: []const DrawList.World.Surface,
@@ -133,7 +148,7 @@ fn recordSurfaces(
 ) void {
     var bound = false;
     for (surfaces) |surface| {
-        if ((surface.material.alpha_cutoff > 0) != masked) continue;
+        if (Variant.of(surface.material) != variant) continue;
         if (@as(u64, surface.first_index) + surface.index_count > mesh.index_count) {
             warnOnce(&pass.warned_bad_surface, "a world surface reaches past its mesh's indices; skipping it (logged once)");
             continue;
@@ -172,5 +187,5 @@ fn warnOnce(warned: *bool, comptime message: []const u8) void {
 }
 
 comptime {
-    std.debug.assert(@offsetOf(DrawConstants, "vertices") == 64 and @offsetOf(DrawConstants, "lightmap") == 80);
+    std.debug.assert(@offsetOf(DrawConstants, "vertices") == @sizeOf(MaterialConstants) and @offsetOf(DrawConstants, "lightmap") == @sizeOf(MaterialConstants) + 16);
 }

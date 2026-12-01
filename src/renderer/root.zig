@@ -40,6 +40,7 @@ test {
     _ = @import("vulkan/PipelineCache.zig");
     _ = @import("vulkan/PipelineQueue.zig");
     _ = @import("vulkan/RangeAllocator.zig");
+    _ = @import("vulkan/MaterialConstants.zig");
     _ = @import("vulkan/Textures.zig");
     _ = @import("vulkan/UploadQueue.zig");
     _ = &Texture;

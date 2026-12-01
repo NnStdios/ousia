@@ -66,11 +66,23 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
     return output;
 }
 
+float4 surfaceColor<let detailed : bool>(VertexOutput input, bool front_face)
+{
+    Surface surface = readSurface<detailed>(draw.material, input.uv, input.color, input.normal, input.tangent, front_face);
+    return float4(shadeModel<detailed>(draw.data, draw.scene, surface, input.world), 1.0);
+}
+
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input, bool front_face : SV_IsFrontFace) : SV_Target
 {
-    Surface surface = readSurface(draw.material, input.uv, input.color, input.normal, input.tangent, front_face);
-    return float4(shadeModel(draw.data, draw.scene, surface, input.world), 1.0);
+    return surfaceColor<false>(input, front_face);
+}
+
+// For materials that are `MaterialConstants.isDetailed`.
+[shader("fragment")]
+float4 fragmentDetailed(VertexOutput input, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return surfaceColor<true>(input, front_face);
 }
 
 // For `Frame.Format.mask` targets.

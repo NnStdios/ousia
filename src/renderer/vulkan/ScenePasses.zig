@@ -15,7 +15,7 @@ const FrameArena = @import("FrameArena.zig");
 const GpuTimers = @import("GpuTimers.zig");
 const MeshPass = @import("MeshPass.zig");
 const Meshes = @import("Meshes.zig");
-const Pipeline = @import("Pipeline.zig");
+const MeshParts = @import("MeshParts.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const scene_constants = @import("scene_constants.zig");
@@ -46,9 +46,9 @@ pub const Scene = struct {
 
 /// Every pass's pipelines for one kind of target.
 const Pipelines = struct {
-    world: WorldPass.Pair,
-    mesh: Pipeline,
-    skinned: Pipeline,
+    world: WorldPass.Pipelines,
+    mesh: MeshParts.Pair,
+    skinned: MeshParts.Pair,
     sprites: SpritePass.Pair,
 };
 
@@ -143,9 +143,9 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
 /// All of them even for a scene without some, so the first sprite of a match does not wait for its pipeline.
 fn pipelinesFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipelines {
     return .{
-        .world = try passes.world_pass.pipelinePair(builder, key),
-        .mesh = try passes.mesh_pass.pipeline(builder, key),
-        .skinned = try passes.skinned_pass.pipeline(builder, key),
+        .world = try passes.world_pass.pipelinesFor(builder, key),
+        .mesh = try passes.mesh_pass.pipelinePair(builder, key),
+        .skinned = try passes.skinned_pass.pipelinePair(builder, key),
         .sprites = try passes.sprite_pass.pipelinePair(builder, key),
     };
 }

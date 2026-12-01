@@ -45,7 +45,7 @@ const DrawConstants = extern struct {
     scene: vk.DeviceAddress,
 };
 
-pipelines: PipelineVariants = .{},
+pipelines: MeshParts.Variants = .{},
 /// Set once a draw list used a destroyed mesh, so the warning is logged once.
 warned_stale_mesh: bool = false,
 parts: MeshParts = .{},
@@ -55,21 +55,21 @@ pub fn deinit(pass: *MeshPass, builder: PipelineVariants.Builder) void {
     pass.pipelines.free(builder);
 }
 
-/// The pipeline for targets like `key`, built if it is the first.
-pub fn pipeline(pass: *MeshPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipeline {
-    return pass.pipelines.get(builder, key, pipelineDesc(key));
+/// The pipelines for targets like `key`, built if they are the first.
+pub fn pipelinePair(pass: *MeshPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!MeshParts.Pair {
+    return pass.pipelines.get(builder, key, pipelineDesc());
 }
 
-/// Adds the pipeline for targets like `key` to `warm_up`.
+/// Adds the pipelines for targets like `key` to `warm_up`.
 pub fn warmUp(pass: *const MeshPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
-    try pass.pipelines.warmUp(builder, key, pipelineDesc(key), warm_up);
+    try pass.pipelines.warmUp(builder, key, pipelineDesc(), warm_up);
 }
 
-fn pipelineDesc(key: PipelineVariants.Key) Pipeline.Desc {
+fn pipelineDesc() Pipeline.Desc {
     return .{
         .spirv = &shaders.mesh,
         .vertex_entry = "vertexMain",
-        .fragment_entry = key.sceneEntry("fragmentMain"),
+        .fragment_entry = undefined, // by `MeshParts.Variants`
         .depth_test = true,
         // A face whose (b - a) x (c - a) points at the camera winds clockwise on screen.
         .front_face = .clockwise,
@@ -105,7 +105,7 @@ pub fn drawData(draw: DrawList.MeshDraw) DrawData {
 /// and clipped to `scissor`. Destroyed meshes are skipped (logged once).
 pub fn record(
     pass: *MeshPass,
-    bound: Pipeline,
+    pipelines: MeshParts.Pair,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
     meshes: *const Meshes,
@@ -118,8 +118,7 @@ pub fn record(
     scissor: vk.Rect2D,
 ) void {
     if (list.meshes.items.len == 0) return;
-    vkd.cmdBindPipeline(command_buffer, .graphics, bound.handle);
-    vkd.cmdBindDescriptorSets(command_buffer, .graphics, bound.layout, 0, &.{textures.set}, null);
+    pass.parts.begin(vkd, command_buffer, pipelines, textures);
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
     var layer: ?DrawList.Layer = null;
     for (list.meshes.items, 0..) |draw, i| {
@@ -137,7 +136,7 @@ pub fn record(
         }
         var constants: DrawConstants = .{ .material = undefined, .draw = draws + i * @sizeOf(DrawData), .vertices = mesh.vertices, .scene = scene };
         vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-        pass.parts.draw(vkd, command_buffer, bound.layout, push_constant_stages, textures, mesh.index_count, draw.parts, &constants);
+        pass.parts.draw(vkd, command_buffer, pipelines, push_constant_stages, textures, mesh.index_count, draw.parts, &constants);
     }
 }
 
@@ -145,6 +144,6 @@ pub fn record(
 const push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true, .fragment = true };
 
 comptime {
-    std.debug.assert(@offsetOf(DrawConstants, "draw") == 64);
+    std.debug.assert(@offsetOf(DrawConstants, "draw") == @sizeOf(MaterialConstants));
     std.debug.assert(@offsetOf(DrawData, "ambient") == 64 and @offsetOf(DrawData, "has_ambient") == 160 and @sizeOf(DrawData) == 176);
 }

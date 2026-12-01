@@ -138,37 +138,8 @@ pub const Camera = struct {
 /// linear RGB like a lightmap. A surface blends the three faces it faces.
 pub const AmbientCube = [6][3]f32;
 
-/// How a surface looks, as glTF's metallic-roughness materials say. Each
-/// texture is sampled with the mesh's `uv`, repeating.
-pub const Material = struct {
-    /// Multiplies `texture` and the vertex colours.
-    color: Color = .{ 1, 1, 1, 1 },
-    /// Null is `color` alone.
-    texture: ?Texture = null,
-    /// Tangent-space normals, +Y up the image; null is flat. Read through
-    /// the mesh's tangents.
-    normal_texture: ?Texture = null,
-    /// Scales the normal map's X and Y.
-    normal_scale: f32 = 1,
-    /// Multiplied by `metallic_roughness_texture`'s blue channel.
-    metallic: f32 = 0,
-    /// Multiplied by `metallic_roughness_texture`'s green channel.
-    roughness: f32 = 1,
-    metallic_roughness_texture: ?Texture = null,
-    /// Light given off, linear RGB, which may go over 1.
-    emissive: [3]f32 = @splat(0),
-    /// Multiplies `emissive`.
-    emissive_texture: ?Texture = null,
-    /// Pixels with alpha below this are not drawn; 0 draws them all.
-    alpha_cutoff: f32 = 0,
-    /// Draws back faces too, lit from their own side.
-    double_sided: bool = false,
-    /// Darkens 1 m grid lines, in world space, for judging distance and speed.
-    grid: bool = false,
-
-    /// White and rough, with a grid that shows no material was given.
-    pub const default: Material = .{ .grid = true };
-};
+/// How a surface looks.
+pub const Material = @import("Material.zig");
 
 /// Triangles of a mesh drawn with one material.
 pub const Part = struct {

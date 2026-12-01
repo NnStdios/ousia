@@ -3,9 +3,9 @@
 //! so shaders pick a texture by index and nothing rebinds per texture.
 //! Slot 0 is always a 1x1 white texture, which solid quads sample.
 //! After the textures come the slots of frame targets (`Targets`).
-//! Three samplers sit beside the array: one clamping for 2D, one repeating
-//! with anisotropic filtering for the world, and one clamping that magnifies
-//! to sharp squares, for pixel art.
+//! Beside the array sit samplers: one clamping for 2D, one clamping that
+//! magnifies to sharp squares, for pixel art, and one with anisotropic
+//! filtering for each way materials wrap their images.
 //! Uploads are recorded into the next frame (`record`), and a destroyed
 //! texture is freed once no frame in flight can still sample it (`collect`),
 //! so nothing here waits for the GPU.
@@ -19,6 +19,7 @@ const GpuAllocator = @import("GpuAllocator.zig");
 const FrameSync = @import("FrameSync.zig");
 const UploadQueue = @import("UploadQueue.zig");
 const Frame = @import("../Frame.zig");
+const Material = @import("../Material.zig");
 const Texture = @import("../Texture.zig");
 
 const log = core.log;
@@ -58,19 +59,25 @@ const descriptor_count = Texture.max_count + targets_max;
 const textures_binding = 0;
 /// The clamping sampler binding in the set; must match `shaders/ousia_quad.slang` and `shaders/world.slang`.
 const sampler_binding = 1;
-/// The repeating sampler's binding in the set; must match `shaders/world.slang`.
-const repeat_sampler_binding = 2;
+/// The material samplers' binding in the set; must match `shaders/scene.slang`.
+const material_samplers_binding = 2;
 /// The nearest sampler's binding in the set; must match `shaders/ousia_quad.slang`.
 const nearest_sampler_binding = 3;
 /// The most anisotropic filtering used; GPUs cap it at 16 anyway.
 const anisotropy_max = 16;
+
+/// How many ways materials wrap images.
+pub const material_sampler_count: u32 = wrap_modes.len * wrap_modes.len;
+/// In the order of `Material.Wrap`.
+const wrap_modes = [_]vk.SamplerAddressMode{ .repeat, .clamp_to_edge, .mirrored_repeat };
 
 slots: Slots,
 uploads: UploadQueue,
 /// Destroyed textures not freed yet, so `collect` skips its scan when none are.
 dying_count: u32 = 0,
 sampler: vk.Sampler,
-repeat_sampler: vk.Sampler,
+/// In the order of `materialSampler`.
+material_samplers: [material_sampler_count]vk.Sampler,
 nearest_sampler: vk.Sampler,
 set_layout: vk.DescriptorSetLayout,
 descriptor_pool: vk.DescriptorPool,
@@ -87,19 +94,19 @@ pub fn init(gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllo
     var uploads: UploadQueue = .init(gpa);
     errdefer uploads.deinit(context, allocator);
 
-    const sampler = try createSampler(vkd, .linear, .clamp_to_edge, 1);
+    const sampler = try createSampler(vkd, .linear, .clamp_to_edge, .clamp_to_edge, 1);
     errdefer vkd.destroySampler(sampler, null);
     const anisotropy = @min(anisotropy_max, context.gpu.properties.limits.max_sampler_anisotropy);
-    const repeat_sampler = try createSampler(vkd, .linear, .repeat, anisotropy);
-    errdefer vkd.destroySampler(repeat_sampler, null);
-    const nearest_sampler = try createSampler(vkd, .nearest, .clamp_to_edge, 1);
+    const material_samplers = try createMaterialSamplers(vkd, anisotropy);
+    errdefer for (material_samplers) |material_sampler| vkd.destroySampler(material_sampler, null);
+    const nearest_sampler = try createSampler(vkd, .nearest, .clamp_to_edge, .clamp_to_edge, 1);
     errdefer vkd.destroySampler(nearest_sampler, null);
 
-    const set_layout = try createSetLayout(vkd, &sampler, &repeat_sampler, &nearest_sampler);
+    const set_layout = try createSetLayout(vkd, &sampler, &material_samplers, &nearest_sampler);
     errdefer vkd.destroyDescriptorSetLayout(set_layout, null);
     const pool_sizes = [_]vk.DescriptorPoolSize{
         .{ .type = .sampled_image, .descriptor_count = descriptor_count },
-        .{ .type = .sampler, .descriptor_count = 3 },
+        .{ .type = .sampler, .descriptor_count = 2 + material_sampler_count },
     };
     const descriptor_pool = vkd.createDescriptorPool(&.{
         .flags = .{ .update_after_bind = true },
@@ -119,7 +126,7 @@ pub fn init(gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllo
         .slots = slots,
         .uploads = uploads,
         .sampler = sampler,
-        .repeat_sampler = repeat_sampler,
+        .material_samplers = material_samplers,
         .nearest_sampler = nearest_sampler,
         .set_layout = set_layout,
         .descriptor_pool = descriptor_pool,
@@ -148,7 +155,7 @@ pub fn deinit(textures: *Textures, context: *const Context, allocator: *GpuAlloc
     vkd.destroyDescriptorPool(textures.descriptor_pool, null);
     vkd.destroyDescriptorSetLayout(textures.set_layout, null);
     vkd.destroySampler(textures.sampler, null);
-    vkd.destroySampler(textures.repeat_sampler, null);
+    for (textures.material_samplers) |material_sampler| vkd.destroySampler(material_sampler, null);
     vkd.destroySampler(textures.nearest_sampler, null);
     textures.uploads.deinit(context, allocator);
 }
@@ -273,6 +280,14 @@ pub fn descriptorIndex(textures: *const Textures, texture: ?Texture) ?u32 {
     return slotIndex(&textures.slots, texture);
 }
 
+/// The index in the material samplers of the one wrapping by `wrap_u` and `wrap_v`.
+pub fn materialSampler(wrap_u: Material.Wrap, wrap_v: Material.Wrap) u32 {
+    const modes: u32 = wrap_modes.len;
+    const u: u32 = @backingInt(wrap_u);
+    const v: u32 = @backingInt(wrap_v);
+    return v * modes + u;
+}
+
 /// The descriptor-array slot of target slot `slot`, under `targets_max`.
 pub fn targetDescriptor(slot: u32) u32 {
     return Texture.max_count + slot;
@@ -321,14 +336,14 @@ fn writeDescriptor(textures: *const Textures, vkd: vk.DeviceProxy, index: u32, v
 
 /// A sampler that magnifies by `mag_filter`, trilinear below full size and
 /// anisotropic when `anisotropy` is over 1.
-fn createSampler(vkd: vk.DeviceProxy, mag_filter: vk.Filter, address_mode: vk.SamplerAddressMode, anisotropy: f32) Error!vk.Sampler {
+fn createSampler(vkd: vk.DeviceProxy, mag_filter: vk.Filter, address_mode_u: vk.SamplerAddressMode, address_mode_v: vk.SamplerAddressMode, anisotropy: f32) Error!vk.Sampler {
     return vkd.createSampler(&.{
         .mag_filter = mag_filter,
         .min_filter = .linear,
         .mipmap_mode = .linear,
-        .address_mode_u = address_mode,
-        .address_mode_v = address_mode,
-        .address_mode_w = address_mode,
+        .address_mode_u = address_mode_u,
+        .address_mode_v = address_mode_v,
+        .address_mode_w = .clamp_to_edge,
         .mip_lod_bias = 0,
         .anisotropy_enable = if (anisotropy > 1) .true else .false,
         .max_anisotropy = anisotropy,
@@ -341,7 +356,20 @@ fn createSampler(vkd: vk.DeviceProxy, mag_filter: vk.Filter, address_mode: vk.Sa
     }, null) catch |err| return failed("creating a texture sampler", err);
 }
 
-fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, repeat_sampler: *const vk.Sampler, nearest_sampler: *const vk.Sampler) Error!vk.DescriptorSetLayout {
+fn createMaterialSamplers(vkd: vk.DeviceProxy, anisotropy: f32) Error![material_sampler_count]vk.Sampler {
+    var samplers: [material_sampler_count]vk.Sampler = undefined;
+    var created: usize = 0;
+    errdefer for (samplers[0..created]) |sampler| vkd.destroySampler(sampler, null);
+    for (wrap_modes) |wrap_v| {
+        for (wrap_modes) |wrap_u| {
+            samplers[created] = try createSampler(vkd, .linear, wrap_u, wrap_v, anisotropy);
+            created += 1;
+        }
+    }
+    return samplers;
+}
+
+fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_samplers: *const [material_sampler_count]vk.Sampler, nearest_sampler: *const vk.Sampler) Error!vk.DescriptorSetLayout {
     const bindings = [_]vk.DescriptorSetLayoutBinding{
         .{
             .binding = textures_binding,
@@ -357,11 +385,11 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, repeat_sampl
             .p_immutable_samplers = @ptrCast(sampler),
         },
         .{
-            .binding = repeat_sampler_binding,
+            .binding = material_samplers_binding,
             .descriptor_type = .sampler,
-            .descriptor_count = 1,
+            .descriptor_count = material_sampler_count,
             .stage_flags = .{ .fragment = true },
-            .p_immutable_samplers = @ptrCast(repeat_sampler),
+            .p_immutable_samplers = material_samplers,
         },
         .{
             .binding = nearest_sampler_binding,
