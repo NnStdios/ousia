@@ -106,7 +106,7 @@ pub fn build(b: *Build) Error!void {
         };
     }
     try result;
-    // Another project importing a layer must not build `assetc` for the layer's tests.
+    // Another project importing a layer must not build the asset compilers for the layer's tests.
     if (b.isRoot()) try addTests(wiring);
 }
 
@@ -145,9 +145,10 @@ fn addTests(wiring: Wiring) Error!void {
         const shaderc = try addShaderCompiler(b);
         const shaderc_tests = b.addTest(.{ .root_module = shaderc.exe.root_module });
         test_step.dependOn(&shaderc.runTests(b, shaderc_tests).step);
-        const assetc = try addAssetCompiler(b);
-        const assetc_tests = b.addTest(.{ .root_module = assetc.root_module });
-        test_step.dependOn(&b.addRunArtifact(assetc_tests).step);
+        for (std.enums.values(AssetCompiler)) |kind| {
+            const assetc = try addAssetCompiler(b, kind);
+            test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = assetc.root_module })).step);
+        }
     }
     if (wiring.modules[layerIndex("audio").?]) |audio| {
         const test_flac = embedFile(b, test_flac_source);
@@ -230,11 +231,15 @@ fn wireSteamAudio(wiring: Wiring, steam_audio: *Build.Module) Error!void {
     steam_audio.addImport("phonon", try steamAudioModule(wiring.b, wiring.target));
 }
 
-/// `assetc` built for the host; made on first use.
-pub fn assetCompiler(engine: *Build) Error!Build.LazyPath {
-    const name = "assetc";
+/// A program of `tools/assetc` that converts one kind of source; each is
+/// built from, and fetches, only what its kind needs.
+pub const AssetCompiler = enum { texture, sound, model, map };
+
+/// The asset compiler for `kind` built for the host; made on first use.
+pub fn assetCompiler(engine: *Build, kind: AssetCompiler) Error!Build.LazyPath {
+    const name = engine.fmt("assetc_{t}", .{kind});
     if (engine.named_lazy_paths.get(name)) |path| return path;
-    engine.addNamedLazyPath(name, (try addAssetCompiler(engine)).getEmittedBin());
+    engine.addNamedLazyPath(name, (try addAssetCompiler(engine, kind)).getEmittedBin());
     return engine.named_lazy_paths.get(name).?;
 }
 
@@ -247,33 +252,59 @@ pub fn shaderCompiler(engine: *Build) Error!Build.LazyPath {
     return engine.named_lazy_paths.get(name).?;
 }
 
-/// The offline asset compiler (`tools/assetc`), built for the host on a
-/// host build of `core` so it runs on the build machine whatever the
-/// game's target; zmesh, zstbi, and the Basis encoder never reach the game.
-fn addAssetCompiler(b: *Build) Error!*Build.Step.Compile {
+/// One asset compiler, built for the host on a host build of `core` so it
+/// runs on the build machine whatever the game's target; what it is built
+/// from never reaches the game.
+fn addAssetCompiler(b: *Build, kind: AssetCompiler) Error!*Build.Step.Compile {
     const host = b.graph.host;
-    const core = b.createModule(.{
-        .root_source_file = b.path("src/core/root.zig"),
+    const module = b.createModule(.{
+        .root_source_file = b.path(b.fmt("tools/assetc/{t}_main.zig", .{kind})),
         .target = host,
+        .optimize = .safe,
+    });
+    switch (kind) {
+        .texture => try addImageCompiler(b, module),
+        .sound => try addSoundCompiler(b, module),
+        .model => try addModelCompiler(b, module, try hostCore(b)),
+        .map => {
+            const core = try hostCore(b);
+            try addModelCompiler(b, module, core);
+            module.linkLibrary(try tinybvhLibrary(b, host));
+            module.addImport("xatlas", try xatlasModule(b, host));
+            // The bake shares the game's code, so what it writes is what the game reads.
+            module.addImport("steam_audio_probes", b.createModule(.{
+                .root_source_file = b.path("src/steam_audio/SteamAudioProbes.zig"),
+                .target = host,
+                .optimize = .safe,
+                .imports = &.{
+                    .{ .name = "core", .module = core },
+                    .{ .name = "phonon", .module = try steamAudioModule(b, host) },
+                },
+            }));
+        },
+    }
+    return b.addExecutable(.{ .name = b.fmt("assetc_{t}", .{kind}), .root_module = module });
+}
+
+fn hostCore(b: *Build) Error!*Build.Module {
+    return b.createModule(.{
+        .root_source_file = b.path("src/core/root.zig"),
+        .target = b.graph.host,
         .optimize = .safe,
         .imports = &.{.{ .name = "zmath", .module = (try b.dependencyLazy("zmath", .{})).module("root") }},
     });
-    const zmesh = try b.dependencyLazy("zmesh", .{ .target = host, .optimize = .fast });
-    const zstbi = try b.dependencyLazy("zstbi", .{ .target = host, .optimize = .fast });
-    const module = b.createModule(.{
-        .root_source_file = b.path("tools/assetc/main.zig"),
-        .target = host,
-        .optimize = .safe,
-        .imports = &.{
-            .{ .name = "core", .module = core },
-            .{ .name = "zmesh", .module = zmesh.module("root") },
-            .{ .name = "zstbi", .module = zstbi.module("root") },
-        },
-    });
-    module.linkLibrary(zmesh.artifact("zmesh"));
+}
+
+/// What decoding images and encoding textures needs.
+fn addImageCompiler(b: *Build, module: *Build.Module) Error!void {
+    const host = b.graph.host;
+    module.addImport("zstbi", (try b.dependencyLazy("zstbi", .{ .target = host, .optimize = .fast })).module("root"));
     module.linkLibrary(try basisLibrary(b, host, .encoder));
-    module.linkLibrary(try tinybvhLibrary(b, host));
-    module.addImport("xatlas", try xatlasModule(b, host));
+}
+
+/// What decoding sounds and encoding Opus needs.
+fn addSoundCompiler(b: *Build, module: *Build.Module) Error!void {
+    const host = b.graph.host;
     const zaudio = try b.dependencyLazy("zaudio", .{ .target = host, .optimize = .fast });
     module.addImport("zaudio", zaudio.module("root"));
     module.linkLibrary(zaudio.artifact("miniaudio"));
@@ -282,17 +313,15 @@ fn addAssetCompiler(b: *Build) Error!*Build.Step.Compile {
     // For the tests: the file reader the game uses, and a real source.
     module.addImport("ogg_opus", b.createModule(.{ .root_source_file = b.path("src/audio/OggOpus.zig"), .target = host, .optimize = .safe }));
     module.addImport("test_flac", embedFile(b, test_flac_source));
-    // The bake shares the game's code, so what it writes is what the game reads.
-    module.addImport("steam_audio_probes", b.createModule(.{
-        .root_source_file = b.path("src/steam_audio/SteamAudioProbes.zig"),
-        .target = host,
-        .optimize = .safe,
-        .imports = &.{
-            .{ .name = "core", .module = core },
-            .{ .name = "phonon", .module = try steamAudioModule(b, host) },
-        },
-    }));
-    return b.addExecutable(.{ .name = "assetc", .root_module = module });
+}
+
+/// What reading glTF and converting its textures needs.
+fn addModelCompiler(b: *Build, module: *Build.Module, core: *Build.Module) Error!void {
+    const zmesh = try b.dependencyLazy("zmesh", .{ .target = b.graph.host, .optimize = .fast });
+    module.addImport("core", core);
+    module.addImport("zmesh", zmesh.module("root"));
+    module.linkLibrary(zmesh.artifact("zmesh"));
+    try addImageCompiler(b, module);
 }
 
 /// tinybvh behind `tools/assetc/bvh_shim.cpp`, for the lightmap baker.
