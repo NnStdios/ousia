@@ -7,6 +7,7 @@ const vk = @import("vulkan");
 const Device = @import("Device.zig");
 const Frame = @import("../Frame.zig");
 const Pipeline = @import("Pipeline.zig");
+const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const Targets = @import("Targets.zig");
 
 /// Owns its pipelines; free with `free` once the GPU is done with them. Main thread only.
@@ -62,12 +63,21 @@ pub fn find(all: *const PipelineVariants, key: Key) ?Pipeline {
 pub fn get(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.Desc) Error!Pipeline {
     if (all.find(key)) |pipeline| return pipeline;
     try all.variants.ensureUnusedCapacity(builder.gpa, 1);
-    var filled = desc;
-    filled.color_format = key.color_format;
-    filled.depth_format = key.depth_format;
-    filled.blend = key.blend;
-    filled.set_layouts = &.{builder.set_layout};
-    const pipeline = try Pipeline.init(builder.device, builder.cache, filled);
+    const pipeline = try Pipeline.init(builder.device, builder.cache, filled(builder, key, desc));
     all.variants.appendAssumeCapacity(.{ .key = key, .pipeline = pipeline });
     return pipeline;
+}
+
+/// Adds what `get` would build to `warm_up`.
+pub fn warmUp(all: *const PipelineVariants, builder: Builder, key: Key, desc: Pipeline.Desc, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    if (all.find(key) == null) try warm_up.add(filled(builder, key, desc));
+}
+
+fn filled(builder: Builder, key: Key, desc: Pipeline.Desc) Pipeline.Desc {
+    var result = desc;
+    result.color_format = key.color_format;
+    result.depth_format = key.depth_format;
+    result.blend = key.blend;
+    result.set_layout = builder.set_layout;
+    return result;
 }

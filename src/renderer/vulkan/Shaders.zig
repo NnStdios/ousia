@@ -8,8 +8,8 @@ const FrameSync = @import("FrameSync.zig");
 const FullscreenPass = @import("FullscreenPass.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
+const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const QuadPass = @import("QuadPass.zig");
-const Targets = @import("Targets.zig");
 const Shader = @import("../Shader.zig");
 
 const log = core.log;
@@ -18,7 +18,7 @@ const log = core.log;
 pub const Shaders = @This();
 
 /// Creation failures; the reason is logged before returning.
-pub const Error = error{TooManyShaders} || PipelineVariants.Error;
+pub const Error = error{TooManyShaders};
 
 const Slot = struct {
     desc: Shader.Desc,
@@ -31,8 +31,6 @@ const Slot = struct {
 const Slots = zpool.Pool(Shader.index_bits, Shader.generation_bits, Shader, Slot);
 
 slots: Slots,
-/// What quads have been drawn into, which every quad shader has a pipeline for.
-quad_keys: std.ArrayList(PipelineVariants.Key) = .empty,
 warned_unusable: bool = false,
 
 pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Shaders {
@@ -44,24 +42,11 @@ pub fn deinit(shaders: *Shaders, builder: PipelineVariants.Builder) void {
     var live = shaders.slots.liveHandles();
     while (live.next()) |handle| shaders.slots.getColumnPtrAssumeLive(handle, .pipelines).free(builder);
     shaders.slots.deinit();
-    shaders.quad_keys.deinit(builder.gpa);
 }
 
-/// Creates a shader; see `Renderer.createShader`. `screen_format` is null
-/// before there is a swapchain.
-pub fn create(shaders: *Shaders, builder: PipelineVariants.Builder, desc: Shader.Desc, screen_format: ?vk.Format) Error!Shader {
-    var slot: Slot = .{ .desc = desc };
-    errdefer slot.pipelines.free(builder);
-    switch (desc.kind) {
-        .quad => for (shaders.quad_keys.items) |key| {
-            _ = try slot.pipelines.get(builder, key, pipelineDesc(desc));
-        },
-        .fullscreen => for (desc.outputs) |output| {
-            const format = Targets.vulkanFormat(output.format, screen_format orelse continue);
-            _ = try slot.pipelines.get(builder, FullscreenPass.pipelineKey(format, output.blend), pipelineDesc(desc));
-        },
-    }
-    const handle = shaders.slots.add(slot) catch {
+/// Creates a shader; see `Renderer.createShader`.
+pub fn create(shaders: *Shaders, desc: Shader.Desc) Error!Shader {
+    const handle = shaders.slots.add(.{ .desc = desc }) catch {
         log.err(.render, "cannot create shader {s}: all {d} shader slots are in use", .{ desc.name, Shader.max_count });
         return error.TooManyShaders;
     };
@@ -69,12 +54,14 @@ pub fn create(shaders: *Shaders, builder: PipelineVariants.Builder, desc: Shader
 }
 
 /// Frees a shader; see `Renderer.destroyShader`.
-pub fn destroy(shaders: *Shaders, shader: Shader, submitted: u64) void {
+pub fn destroy(shaders: *Shaders, shader: Shader, submitted: u64, warm_up: *PipelineWarmUp) void {
     if (shaders.liveKind(shader) == null) {
         log.warn(.render, "destroying shader {f}, which was already destroyed", .{shader.handle});
         return;
     }
-    log.debug(.render, "destroying shader {s}", .{shaders.slots.getColumnAssumeLive(shader.handle, .desc).name});
+    const desc = shaders.slots.getColumnAssumeLive(shader.handle, .desc);
+    log.debug(.render, "destroying shader {s}", .{desc.name});
+    warm_up.forget(desc.spirv);
     shaders.slots.getColumnPtrAssumeLive(shader.handle, .destroyed_at).* = submitted;
 }
 
@@ -90,15 +77,18 @@ pub fn collect(shaders: *Shaders, builder: PipelineVariants.Builder, submitted: 
     }
 }
 
-/// Has a pipeline for `key` made for every quad shader, now and when one is created.
-pub fn addQuadKey(shaders: *Shaders, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!void {
-    try shaders.quad_keys.append(builder.gpa, key);
+/// Adds every quad shader's pipeline for targets like `key` to `warm_up`.
+pub fn warmUpQuads(shaders: *Shaders, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     var live = shaders.slots.liveHandles();
-    while (live.next()) |handle| {
-        const desc = shaders.slots.getColumnAssumeLive(handle, .desc);
-        if (desc.kind != .quad) continue;
-        _ = try shaders.slots.getColumnPtrAssumeLive(handle, .pipelines).get(builder, key, pipelineDesc(desc));
-    }
+    while (live.next()) |handle| try shaders.warmUp(builder, .{ .handle = handle }, .quad, key, warm_up);
+}
+
+/// Adds what `pipeline` would build to `warm_up`; nothing for a shader
+/// destroyed or of another kind.
+pub fn warmUp(shaders: *Shaders, builder: PipelineVariants.Builder, shader: Shader, kind: Shader.Kind, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    if (shaders.liveKind(shader) != kind) return;
+    const desc = shaders.slots.getColumnAssumeLive(shader.handle, .desc);
+    try shaders.slots.getColumnPtrAssumeLive(shader.handle, .pipelines).warmUp(builder, key, pipelineDesc(desc), warm_up);
 }
 
 /// The pipeline drawing with `shader` into targets like `key`, built if it is

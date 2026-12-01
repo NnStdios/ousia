@@ -75,6 +75,12 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
         .min = 0,
         .max = renderer.dynamic_lights_max,
     });
+    _ = try cvars.register(.{
+        .name = "render_warm_up",
+        .description = "Compile shaders in the background while loading, so drawing something for the first time does not stutter; applies at the next start",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = true },
+    });
 }
 
 /// Applies them, where they differ from what is in effect. Cheap enough for every frame.

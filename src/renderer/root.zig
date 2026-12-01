@@ -20,6 +20,8 @@ pub const Texture = @import("Texture.zig");
 pub const Mesh = @import("Mesh.zig");
 /// A handle to a game's own shader.
 pub const Shader = @import("Shader.zig");
+/// How far `Renderer.warmUp` has come.
+pub const WarmUpProgress = @import("WarmUpProgress.zig");
 /// KTX2 textures from `assetc`, transcoded to BC7 on any thread.
 pub const ktx2 = @import("ktx2.zig");
 /// What a camera sees, for culling boxes.
@@ -36,6 +38,7 @@ test {
     _ = @import("vulkan/PhysicalDevice.zig");
     _ = @import("vulkan/Swapchain.zig");
     _ = @import("vulkan/PipelineCache.zig");
+    _ = @import("vulkan/PipelineQueue.zig");
     _ = @import("vulkan/RangeAllocator.zig");
     _ = @import("vulkan/Textures.zig");
     _ = @import("vulkan/UploadQueue.zig");

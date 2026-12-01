@@ -14,6 +14,7 @@ const GpuAllocator = @import("GpuAllocator.zig");
 const GpuTimers = @import("GpuTimers.zig");
 const Meshes = @import("Meshes.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
+const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const QuadPass = @import("QuadPass.zig");
 const ScenePasses = @import("ScenePasses.zig");
 const Shaders = @import("Shaders.zig");
@@ -140,8 +141,28 @@ pub fn deinit(recorder: *FrameRecorder) void {
 
 /// Creates a shader; see `Renderer.createShader`.
 pub fn createShader(recorder: *FrameRecorder, desc: Shader.Desc) Shaders.Error!Shader {
-    const screen_format = if (recorder.screen_format == .undefined) null else recorder.screen_format;
-    return recorder.shaders.create(recorder.gpu.builder(), desc, screen_format);
+    return recorder.shaders.create(desc);
+}
+
+/// Adds every pipeline `frame` draws with to `warm_up`.
+pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.View, screen_format: vk.Format, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    const builder = recorder.gpu.builder();
+    try recorder.plan.build(frame, view);
+    for (recorder.plan.groups.items) |group| {
+        if (group.copy) continue;
+        const key: PipelineVariants.Key = .{
+            .color_format = Targets.vulkanFormat(frame.targetInfo(group.color).desc.format, screen_format),
+            .depth_format = if (group.depth) |depth| Targets.vulkanFormat(frame.targetInfo(depth).desc.format, screen_format) else .undefined,
+        };
+        for (frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
+            if (recorder.plan.isLive(i)) switch (pass.work) {
+                .scene => try recorder.scenes.warmUp(builder, key, warm_up),
+                .quads => try recorder.quad_pass.warmUp(builder, &recorder.shaders, QuadPass.pipelineKey(key.color_format, key.depth_format), warm_up),
+                .fullscreen => |work| try recorder.shaders.warmUp(builder, work.shader, .fullscreen, FullscreenPass.pipelineKey(key.color_format, work.blend), warm_up),
+                .copy => unreachable, // a copy is a group of its own
+            };
+        }
+    }
 }
 
 /// Frees what no frame in flight uses any more and takes over frame slot

@@ -8,6 +8,7 @@ const shaders = @import("shaders");
 const FrameArena = @import("FrameArena.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
+const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const Shaders = @import("Shaders.zig");
 const Textures = @import("Textures.zig");
 const Batcher2d = @import("../Batcher2d.zig");
@@ -48,13 +49,10 @@ pub fn pipelineDesc(shader: ?Shader.Desc) Pipeline.Desc {
     };
 }
 
-/// The built-in pipeline for targets like `key`. The first one for a kind of
-/// target also builds those of every quad shader.
-pub fn pipeline(pass: *QuadPass, builder: PipelineVariants.Builder, all: *Shaders, key: PipelineVariants.Key) PipelineVariants.Error!Pipeline {
-    if (pass.pipelines.find(key)) |found| return found;
-    const built = try pass.pipelines.get(builder, key, pipelineDesc(null));
-    try all.addQuadKey(builder, key);
-    return built;
+/// Adds the built-in pipeline for targets like `key`, and every quad shader's, to `warm_up`.
+pub fn warmUp(pass: *const QuadPass, builder: PipelineVariants.Builder, all: *Shaders, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    try pass.pipelines.warmUp(builder, key, pipelineDesc(null), warm_up);
+    try all.warmUpQuads(builder, key, warm_up);
 }
 
 /// What quads are drawn into, as `color_format` and `depth_format` say.
@@ -77,7 +75,9 @@ pub fn record(
     instances: FrameArena.Piece,
     placed: scaling.Placement,
 ) PipelineVariants.Error!void {
-    const plain = try pass.pipeline(builder, all, key);
+    // So the first frame, cleared to show the window, does not wait for the pipeline.
+    if (batches.len == 0) return;
+    const plain = try pass.pipelines.get(builder, key, pipelineDesc(null));
     // Every pipeline has the same layout, so what is bound stays bound across them.
     vkd.cmdBindDescriptorSets(command_buffer, .graphics, plain.layout, 0, &.{textures.set}, null);
     vkd.cmdSetViewport(command_buffer, 0, &.{Pipeline.flippedViewport(rect2d(placed.dst))});

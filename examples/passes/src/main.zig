@@ -16,6 +16,7 @@ pub fn main(init: std.process.Init) !void {
     try app.init(init.gpa, init.io, .{
         .user_data = .{ .organisation = "ousia_examples", .name = "passes" },
         .window = .{ .title = "Passes example" },
+        .warm_up_standard = false,
     });
     defer app.deinit();
     var scene: Scene = try .init(init.gpa, &app.gfx);
@@ -26,6 +27,7 @@ pub fn main(init: std.process.Init) !void {
     var keys: Keys = .{ .switches = &effects.switches };
     try keys.register(&app);
     try app.start();
+    if (!try warmUp(&app, &effects, &scene)) return;
 
     var seconds: f32 = 0;
     while (try app.beginFrame()) |frame| {
@@ -42,6 +44,26 @@ pub fn main(init: std.process.Init) !void {
         });
         try app.endFrame(0);
     }
+}
+
+/// Compiles what the game's frames draw with, behind a loading screen a key
+/// skips. False when the game should end.
+fn warmUp(app: *App, effects: *const Effects, scene: *const Scene) !bool {
+    try effects.add(&app.passes, &app.draw_list, scene, 0);
+    try app.warmUp(&app.passes);
+    while (!app.gfx.warmUpProgress().isDone()) {
+        _ = try app.beginFrame() orelse return false;
+        for (app.events.items) |event| {
+            if (!try app.takeEvent(event) and event.kind == .key and event.kind.key.down) return true;
+        }
+        try app.beginUi();
+        const progress = app.gfx.warmUpProgress();
+        ui.widgets.box(ui.widgets.panel(&app.layout.theme, .{}))({
+            ui.widgets.label(&app.layout, app.layout.print("Preparing shaders {d} / {d}, press a key to skip", .{ progress.done, progress.total }), .body);
+        });
+        try app.endFrame(0);
+    }
+    return true;
 }
 
 /// A command per switch, bound to the number keys.

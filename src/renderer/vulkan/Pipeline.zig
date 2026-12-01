@@ -11,7 +11,7 @@ const Device = @import("Device.zig");
 const log = core.log;
 
 /// Owns the pipeline and its layout; free with `deinit` once the GPU is
-/// done with them. Main thread only.
+/// done with them.
 pub const Pipeline = @This();
 
 /// Creation failures; the reason is logged before returning.
@@ -60,8 +60,8 @@ pub const Desc = struct {
     vertex_stride: u32 = 0,
     /// Binding 0 advances once per instance instead of once per vertex.
     instanced: bool = false,
-    /// Descriptor sets the shaders read, in set-number order.
-    set_layouts: []const vk.DescriptorSetLayout = &.{},
+    /// The descriptor set the shaders read.
+    set_layout: vk.DescriptorSetLayout = .null,
     blend: Blend = .none,
     /// For the log.
     name: []const u8,
@@ -70,7 +70,7 @@ pub const Desc = struct {
 handle: vk.Pipeline,
 layout: vk.PipelineLayout,
 
-/// Builds the pipeline through `cache`, so a cached build is fast.
+/// Builds the pipeline through `cache`, so a cached build is fast. Any thread may.
 pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pipeline {
     const vkd = device.api();
     // A shader module is only read while pipelines are created.
@@ -86,8 +86,8 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
     }};
     const push_constant_count: u32 = if (desc.push_constant_size > 0) push_constants.len else 0;
     const layout = vkd.createPipelineLayout(&.{
-        .set_layout_count = @intCast(desc.set_layouts.len),
-        .p_set_layouts = desc.set_layouts.ptr,
+        .set_layout_count = 1,
+        .p_set_layouts = &.{desc.set_layout},
         .push_constant_range_count = push_constant_count,
         .p_push_constant_ranges = &push_constants,
     }, null) catch |err| return failed(desc.name, "vkCreatePipelineLayout", err);

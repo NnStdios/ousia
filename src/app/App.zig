@@ -33,13 +33,19 @@ pub const Config = struct {
     clear_color: renderer.DrawList.Color = .{ 0, 0, 0, 1 },
     /// Console lines in the game tree, run by `start` before the saved settings.
     default_config: ?[]const u8 = null,
+    /// `start` warms up the standard frame. Turn off when the game puts its
+    /// frames together itself, and give `warmUp` those.
+    warm_up_standard: bool = true,
 };
 
 /// What `init` can fail with; the reason is logged.
 pub const InitError = DataFolders.Error || Fonts.Error || core.CvarRegistry.Error || core.CommandRegistry.Error ||
     platform.Window.Error || platform.VulkanLibrary.Error || renderer.Renderer.Error || renderer.Renderer.DrawError;
 
-pub const StartError = error{DuplicateName} || std.mem.Allocator.Error;
+pub const StartError = error{DuplicateName} || renderer.Renderer.DrawError;
+
+/// What `warmUp` can fail with; the reason is logged.
+pub const WarmUpError = renderer.Renderer.DrawError;
 
 pub const EndFrameError = ui.GlyphAtlas.Error || renderer.Renderer.DrawError;
 
@@ -154,8 +160,9 @@ pub fn registerCvars(cvars: *core.CvarRegistry, defaults: video_cvars.Defaults) 
     try video_cvars.register(cvars, defaults);
 }
 
-/// Runs the default config, the saved settings, and `autoexec_path`. Call once the game's cvars and commands exist; binds made before
-/// it count as defaults too.
+/// Runs the default config, the saved settings, and `autoexec_path`, and
+/// starts compiling what the standard frame draws with. Call once the game's
+/// cvars and commands exist; binds made before it count as defaults too.
 pub fn start(app: *App) StartError!void {
     try app.commands.verifyNoShadows();
     const out = app.console.writer();
@@ -164,7 +171,15 @@ pub fn start(app: *App) StartError!void {
     if (app.saved_config) |text| user_config.apply(text, &app.commands, out);
     app.freeSavedConfig();
     if (app.folders.vfs.exists("/" ++ autoexec_path)) app.execute(autoexec_path);
+    if (app.config.warm_up_standard) try app.warmUpStandard();
     app.logStartup();
+}
+
+/// Compiles what `frame` draws with in the background, unless the player
+/// turned `render_warm_up` off; see `Renderer.warmUp`. Call after `start`.
+/// `gfx.warmUpProgress` is for a loading screen, which may be left any time.
+pub fn warmUp(app: *App, frame: *const renderer.Frame) WarmUpError!void {
+    if (app.cvars.boolean("render_warm_up")) try app.gfx.warmUp(frame);
 }
 
 /// Runs the console lines of `path` in the game tree.
@@ -247,6 +262,20 @@ pub fn saveSettings(app: *App) void {
         return;
     };
     log.debug(.app, "settings saved", .{});
+}
+
+fn warmUpStandard(app: *App) WarmUpError!void {
+    var list: renderer.DrawList = .init(app.gpa);
+    defer list.deinit();
+    list.camera = .{ .view = .identity, .fov_y = 1 };
+    var frame: renderer.Frame = .init(app.gpa);
+    defer frame.deinit();
+    frame.reset(app.config.clear_color);
+    renderer.passes.standard(&frame, &list) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidPass => unreachable, // it only draws to the screen
+    };
+    try app.warmUp(&frame);
 }
 
 fn openWindow(app: *App) InitError!void {

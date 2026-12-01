@@ -10,6 +10,7 @@ const MaterialConstants = @import("MaterialConstants.zig").MaterialConstants;
 const Meshes = @import("Meshes.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
+const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
@@ -55,9 +56,23 @@ pub const Pair = struct {
 /// The pipelines for targets like `key`, built if they are the first.
 pub fn pipelinePair(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pair {
     return .{
-        .plain = try pass.pipelines.get(builder, key, pipelineDesc(key.sceneEntry("fragmentMain"), "world")),
-        .masked = try pass.masked_pipelines.get(builder, key, pipelineDesc(key.sceneEntry("fragmentMasked"), "world masked")),
+        .plain = try pass.pipelines.get(builder, key, plainDesc(key)),
+        .masked = try pass.masked_pipelines.get(builder, key, maskedDesc(key)),
     };
+}
+
+/// Adds the pipelines for targets like `key` to `warm_up`.
+pub fn warmUp(pass: *const WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    try pass.pipelines.warmUp(builder, key, plainDesc(key), warm_up);
+    try pass.masked_pipelines.warmUp(builder, key, maskedDesc(key), warm_up);
+}
+
+fn plainDesc(key: PipelineVariants.Key) Pipeline.Desc {
+    return pipelineDesc(key.sceneEntry("fragmentMain"), "world");
+}
+
+fn maskedDesc(key: PipelineVariants.Key) Pipeline.Desc {
+    return pipelineDesc(key.sceneEntry("fragmentMasked"), "world masked");
 }
 
 fn pipelineDesc(fragment_entry: [:0]const u8, name: []const u8) Pipeline.Desc {

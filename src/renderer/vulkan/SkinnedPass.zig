@@ -14,6 +14,7 @@ const MeshParts = @import("MeshParts.zig");
 const MeshPass = @import("MeshPass.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
+const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 const Frame = @import("../Frame.zig");
@@ -54,7 +55,16 @@ pub fn deinit(pass: *SkinnedPass, builder: PipelineVariants.Builder) void {
 
 /// The pipeline for targets like `key`, built if it is the first.
 pub fn pipeline(pass: *SkinnedPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipeline {
-    return pass.pipelines.get(builder, key, .{
+    return pass.pipelines.get(builder, key, pipelineDesc(key));
+}
+
+/// Adds the pipeline for targets like `key` to `warm_up`.
+pub fn warmUp(pass: *const SkinnedPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    try pass.pipelines.warmUp(builder, key, pipelineDesc(key), warm_up);
+}
+
+fn pipelineDesc(key: PipelineVariants.Key) Pipeline.Desc {
+    return .{
         .spirv = &shaders.skinned,
         .vertex_entry = "vertexMain",
         .fragment_entry = key.sceneEntry("fragmentMain"),
@@ -65,7 +75,7 @@ pub fn pipeline(pass: *SkinnedPass, builder: PipelineVariants.Builder, key: Pipe
         .push_constant_size = @sizeOf(DrawConstants),
         .push_constant_stages = push_constant_stages,
         .name = "skinned",
-    });
+    };
 }
 
 /// Writes every skinned draw and joint matrix in `list` for this frame.

@@ -17,6 +17,7 @@ const MeshPass = @import("MeshPass.zig");
 const Meshes = @import("Meshes.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
+const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const scene_constants = @import("scene_constants.zig");
 const SkinnedPass = @import("SkinnedPass.zig");
 const SpritePass = @import("SpritePass.zig");
@@ -145,6 +146,15 @@ fn pipelinesFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pi
         .skinned = try passes.skinned_pass.pipeline(builder, key),
         .sprites = try passes.sprite_pass.pipelinePair(builder, key),
     };
+}
+
+/// Adds what `record` draws with into targets like `key` to `warm_up`.
+pub fn warmUp(passes: *const ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    // The slowest first, so the last one is not left to a single thread.
+    try passes.skinned_pass.warmUp(builder, key, warm_up);
+    try passes.mesh_pass.warmUp(builder, key, warm_up);
+    try passes.world_pass.warmUp(builder, key, warm_up);
+    try passes.sprite_pass.warmUp(builder, key, warm_up);
 }
 
 /// The whole content laid out as `layout` lays out the part it shows.

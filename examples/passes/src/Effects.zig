@@ -40,13 +40,13 @@ vignette: Shader,
 pub fn init(gfx: *renderer.Renderer) !Effects {
     return .{
         .gfx = gfx,
-        .show = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.show, .name = "show", .outputs = &.{.{ .format = .screen }} }),
-        .fog = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.fog, .name = "fog", .outputs = &.{.{ .format = .hdr, .blend = .over }} }),
-        .bright = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.bright, .name = "bright", .outputs = &.{.{ .format = .hdr }} }),
-        .blur = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.blur, .name = "blur", .outputs = &.{ .{ .format = .hdr }, .{ .format = .hdr, .blend = .add } } }),
-        .outline = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.outline, .name = "outline", .outputs = &.{.{ .format = .hdr, .blend = .over }} }),
-        .lens = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.lens, .name = "lens", .outputs = &.{.{ .format = .hdr, .blend = .over }} }),
-        .vignette = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.vignette, .name = "vignette", .outputs = &.{.{ .format = .screen }} }),
+        .show = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.show, .name = "show" }),
+        .fog = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.fog, .name = "fog" }),
+        .bright = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.bright, .name = "bright" }),
+        .blur = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.blur, .name = "blur" }),
+        .outline = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.outline, .name = "outline" }),
+        .lens = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.lens, .name = "lens" }),
+        .vignette = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shaders.vignette, .name = "vignette" }),
     };
 }
 

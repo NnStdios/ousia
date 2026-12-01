@@ -21,6 +21,7 @@ const Frame = @import("Frame.zig");
 const Mesh = @import("Mesh.zig");
 const Shader = @import("Shader.zig");
 const Texture = @import("Texture.zig");
+const WarmUpProgress = @import("WarmUpProgress.zig");
 const passes = @import("passes.zig");
 const scaling = @import("scaling.zig");
 
@@ -106,8 +107,8 @@ pub fn destroyMesh(renderer: *Renderer, mesh: Mesh) void {
 }
 
 /// Creates a shader for `DrawList.Quad.shader` or `Frame.fullscreen`; the
-/// next frame drawn can use it. Compiles it for the GPU, so call it while
-/// loading, though after the first launch it comes from the pipeline cache.
+/// next frame drawn can use it. Compiled for the GPU by `warmUp` or the first
+/// time it is drawn, whichever is first.
 pub fn createShader(renderer: *Renderer, desc: Shader.Desc) ShaderError!Shader {
     return renderer.backend.createShader(desc);
 }
@@ -129,6 +130,21 @@ pub fn draw(renderer: *Renderer, list: *const DrawList) DrawError!bool {
         error.InvalidPass => unreachable, // it only draws to the screen
     };
     return renderer.drawFrame(&renderer.standard);
+}
+
+/// Compiles everything `frame` would draw with in the background, and every
+/// quad shader when it draws quads, so drawing it later does not wait. Draws
+/// nothing; `frame` is only read during the call. Without it, or before it is
+/// done, shaders compile the first time they are drawn, which can be felt
+/// until the pipeline cache has them. Does nothing while the window has no
+/// drawable area.
+pub fn warmUp(renderer: *Renderer, frame: *const Frame) DrawError!void {
+    return renderer.backend.warmUp(frame);
+}
+
+/// How far `warmUp` has come, for a loading screen.
+pub fn warmUpProgress(renderer: *Renderer) WarmUpProgress {
+    return renderer.backend.warmUpProgress();
 }
 
 /// Draws `frame`'s passes and presents what is on the screen. Returns false

@@ -15,6 +15,7 @@ const Swapchain = @import("Swapchain.zig");
 const FrameSync = @import("FrameSync.zig");
 const GpuTimers = @import("GpuTimers.zig");
 const PipelineCache = @import("PipelineCache.zig");
+const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const FrameRecorder = @import("FrameRecorder.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const Shaders = @import("Shaders.zig");
@@ -26,6 +27,7 @@ const Shader = @import("../Shader.zig");
 const Texture = @import("../Texture.zig");
 const Mesh = @import("../Mesh.zig");
 const frame_plan = @import("../frame_plan.zig");
+const WarmUpProgress = @import("../WarmUpProgress.zig");
 const scaling = @import("../scaling.zig");
 
 const log = core.log;
@@ -70,6 +72,7 @@ surface: vk.SurfaceKHR,
 swapchain: ?Swapchain = null,
 frames: FrameSync,
 pipeline_cache: PipelineCache,
+warm_up: PipelineWarmUp,
 gpu_allocator: GpuAllocator,
 textures: Textures,
 meshes: Meshes,
@@ -114,6 +117,7 @@ pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform
         .surface = surface,
         .frames = frames,
         .pipeline_cache = pipeline_cache,
+        .warm_up = .{ .gpa = gpa, .io = storage.io, .device = &context.device, .cache = pipeline_cache.handle },
         .gpu_allocator = .init(gpa, context),
         .textures = undefined,
         .meshes = undefined,
@@ -143,6 +147,7 @@ pub fn destroy(backend: *Backend) void {
     const context = backend.context;
     const device = &context.device;
     device.api().deviceWaitIdle() catch |err| log.warn(.render, "vkDeviceWaitIdle failed during shutdown: {t}", .{err});
+    backend.warm_up.deinit();
     if (backend.storage.dir) |dir| backend.pipeline_cache.save(backend.gpa, backend.storage.io, device, dir);
     backend.recorder.deinit();
     backend.meshes.deinit(context, &backend.gpu_allocator);
@@ -190,7 +195,19 @@ pub fn createShader(backend: *Backend, desc: Shader.Desc) ShaderError!Shader {
 
 /// Frees a shader; see `Renderer.destroyShader`.
 pub fn destroyShader(backend: *Backend, shader: Shader) void {
-    backend.recorder.shaders.destroy(shader, backend.frames.submitted);
+    backend.recorder.shaders.destroy(shader, backend.frames.submitted, &backend.warm_up);
+}
+
+/// Compiles what `frame` draws with in the background; see `Renderer.warmUp`.
+pub fn warmUp(backend: *Backend, frame: *const Frame) DrawError!void {
+    const swapchain = try backend.readySwapchain() orelse return;
+    try backend.recorder.warmUp(frame, backend.viewFor(swapchain), swapchain.format, &backend.warm_up);
+    backend.warm_up.start();
+}
+
+/// How far it has come; see `Renderer.warmUpProgress`.
+pub fn warmUpProgress(backend: *Backend) WarmUpProgress {
+    return backend.warm_up.progress();
 }
 
 /// Changes how content is placed and drawn; applies from the next frame.

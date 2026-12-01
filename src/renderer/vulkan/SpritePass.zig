@@ -10,6 +10,7 @@ const shaders = @import("shaders");
 const FrameArena = @import("FrameArena.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
+const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 const Texture = @import("../Texture.zig");
@@ -87,9 +88,24 @@ pub const Pair = struct {
 };
 
 fn pipeline(pass: *SpritePass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, blend: Pipeline.Blend) PipelineVariants.Error!Pipeline {
-    var blended = key;
-    blended.blend = blend;
-    return pass.pipelines.get(builder, blended, .{
+    return pass.pipelines.get(builder, blended(key, blend), pipelineDesc(key));
+}
+
+/// Adds the pipelines for targets like `key` to `warm_up`.
+pub fn warmUp(pass: *const SpritePass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    for ([_]Pipeline.Blend{ .alpha, .additive }) |blend| {
+        try pass.pipelines.warmUp(builder, blended(key, blend), pipelineDesc(key), warm_up);
+    }
+}
+
+fn blended(key: PipelineVariants.Key, blend: Pipeline.Blend) PipelineVariants.Key {
+    var result = key;
+    result.blend = blend;
+    return result;
+}
+
+fn pipelineDesc(key: PipelineVariants.Key) Pipeline.Desc {
+    return .{
         .spirv = &shaders.sprite,
         .vertex_entry = "vertexMain",
         .fragment_entry = key.sceneEntry("fragmentMain"),
@@ -97,7 +113,7 @@ fn pipeline(pass: *SpritePass, builder: PipelineVariants.Builder, key: PipelineV
         .depth_write = false,
         .push_constant_size = @sizeOf(DrawConstants),
         .name = "sprite",
-    });
+    };
 }
 
 /// Writes `sprites`, in draw order as seen through `view`, for this frame. A

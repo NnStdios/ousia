@@ -3,7 +3,6 @@
 //! `Renderer.destroyShader` is detected. Plain data; copy it freely.
 
 const zpool = @import("zpool");
-const Frame = @import("Frame.zig");
 
 /// Create with `Renderer.createShader`, free with `Renderer.destroyShader`.
 pub const Shader = @This();
@@ -27,12 +26,6 @@ pub const Kind = enum {
     fullscreen,
 };
 
-/// How a full-screen shader will be used.
-pub const Output = struct {
-    format: Frame.Format,
-    blend: Frame.Blend = .replace,
-};
-
 /// What to create.
 pub const Desc = struct {
     /// Compiled from a Slang file that imports what its `kind` says and has a
@@ -40,9 +33,6 @@ pub const Desc = struct {
     /// Must outlive the shader; an embedded file does.
     spirv: []align(4) const u8,
     kind: Kind = .quad,
-    /// What a full-screen shader is compiled for now; any other use compiles
-    /// the first time it is drawn, which can be felt. Must outlive the shader.
-    outputs: []const Output = &.{},
     /// For the log; must outlive the shader.
     name: []const u8,
 };
