@@ -7,9 +7,9 @@ Maps are made in Blender with nothing but its built-in tools: no add-ons. Everyt
 1. Build the map in Blender and save the `.blend` as `maps/<name>.blend`.
 2. Export it with **File > Export > glTF 2.0** as `maps/<name>.glb`, beside the `.blend` (settings below).
 3. List `maps/<name>.glb` in `map_sources` in `build.zig` once.
-4. `zig build` converts it with `assetc map` into `zig-out/data/maps/<name>.oumap`, and the textures it uses and its baked lightmap into `zig-out/data/maps/<name>/`, printing any warnings, and the game loads it as the map `<name>`. Editing the GLB, or an image file it uses, reconverts it.
+4. `zig build` converts it with `assetc_map` into `zig-out/data/maps/<name>.oumap`, and the textures it uses and its baked lightmap into `zig-out/data/maps/<name>/`, printing any warnings, and the game loads it as the map `<name>`. Editing the GLB, or an image file it uses, reconverts it.
 
-Commit both the `.blend` (what you edit) and the `.glb` (what the build reads), so building never needs Blender. Re-export after every edit. To convert by hand: `assetc map maps/<name>.glb <output folder>`.
+Commit both the `.blend` (what you edit) and the `.glb` (what the build reads), so building never needs Blender. Re-export after every edit. To convert by hand: `assetc_map maps/<name>.glb <output folder>`.
 
 ### Export settings
 

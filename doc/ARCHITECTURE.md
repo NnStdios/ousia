@@ -45,21 +45,23 @@ Dependencies point downward only. `build.zig` gives each module only the imports
 | `core` | | math, log, cvars, commands, the virtual filesystem, serialization, packed formats |
 | `ecs` | | entities and sparse sets over the game's components |
 | `animation` | `core` | skeletal animation over packed models |
+| `tilemap` | `core` | a 2D grid of tiles from text, and boxes moving in it |
 | `physics` | `core` | Box3D wrapper: queries and rigid bodies |
 | `net` | `core` | transports, channels, encrypted connections |
 | `platform` | `core` | SDL3 window, input, clipboard, timing |
 | `renderer` | `core`, `platform` | Vulkan backend, 2D batcher, world and model rendering |
+| `scene2d` | `core`, `renderer`, `tilemap` | 2D camera, sprites, atlases, animations, tilemap drawing |
 | `ui` | `core`, `renderer` | Clay integration, console, text, widgets |
 | `app` | `core`, `platform`, `renderer`, `ui` | window, console, settings, fonts, and frame loop for any game |
 | `audio` | `core` | the mixer, on miniaudio |
 | `steam_audio` | `core`, `audio` | a `Spatializer` on Steam Audio |
 | `app_audio` | `core`, `platform`, `audio`, `app` | sound for an app |
 
-- `core`, `ecs`, `animation`, `physics`, and `net` never import anything that needs a screen or speakers, so a dedicated server can use them.
+- `core`, `ecs`, `animation`, `tilemap`, `physics`, and `net` never import anything that needs a screen or speakers, so a dedicated server can use them.
 - A part a game may want to leave out is a layer of its own, never an option inside another.
 - Each external dependency is wired to the one layer that owns it, in that layer's `wire` function in `build.zig`; its types stay inside.
 
-Beside `src/`: `tools/assetc` (offline asset compiler), `tools/shaderc` (Slang to SPIR-V), `tools/ContentTools.zig` (runs them over a project's content), `shaders/`, `assets/` (the bundled font, HRTF licences, test assets), and `examples/`, separate projects that depend on this one.
+Beside `src/`: `tools/assetc` (the offline asset compilers, a program per kind of source), `tools/shaderc` (Slang to SPIR-V), `tools/ContentTools.zig` (runs them over a project's content), `shaders/`, `assets/` (the bundled font, HRTF licences, test assets), and `examples/`, separate projects that depend on this one.
 
 ## Using the engine
 
@@ -70,10 +72,10 @@ Beside `src/`: `tools/assetc` (offline asset compiler), `tools/shaderc` (Slang t
   ```
   Layers below the named ones come with them. Packages only other layers use are never fetched. Leaving `.layers` out asks for every layer. The game passes its own save folder, window title, and environment prefix.
 - `app.App` is what any game needs around its own code, and is optional: the layers below work without it. The game owns its loop and calls `beginFrame`, `beginUi`, and `endFrame`; it registers its cvars and commands between `init` and `start`, and owns its tick rate (`app.TickAccumulator`). A part a game may want to leave out is a layer of its own, never an option inside `app`: `app_audio` adds sound, and `steam_audio` gives that sound a spatializer, passed as `AppAudio.Config.spatializer`. Leave an import out and its libraries are neither compiled nor linked. `examples/app` uses `app` and `app_audio`.
-- `contentTools` in `build.zig` gives a project a `ContentTools` for its own models, maps, textures, sounds, HRTFs, and shaders. Paths in it are relative to the project, and output goes to `data/`, where `core.built_data` looks. `assetc` and `shaderc` are built, and what they need fetched, on first use.
-- Test assets are attached to the layers only when this is the root project, so importing a layer never builds `assetc`. `examples/window` is the smallest project, without `app`; build both examples from their own folders after changing any of this.
+- `contentTools` in `build.zig` gives a project a `ContentTools` for its own models, maps, textures, sounds, HRTFs, and shaders. Paths in it are relative to the project, and output goes to `data/`, where `core.built_data` looks. The asset compilers (`texture`, `sound`, `model`, and `map`, a program each) and `shaderc` are built, and what each needs fetched, on first use, so a game with only textures and sounds never fetches what maps need.
+- Test assets are attached to the layers only when this is the root project, so importing a layer never builds `assetc`. `examples/window` is the smallest project, without `app`, and `examples/game2d` is a small 2D game to copy and start from; build every example from its own folder after changing any of this.
 - **Working on a game and the engine at once:** the game pins Ousia by git URL. `zig build --fork=../ousia` in the game builds on a local checkout instead, uncommitted changes included, and the pin stays as it is. Push the engine, then move the pin with `zig fetch --save=ousia git+https://git.nnstdios.com/nnra6864/ousia`.
-- Known limits: `assetc` is one program, so converting any asset fetches all it can use, Steam Audio included; and compiled shaders cannot be drawn with yet, as the renderer has no public way to add a pass.
+- **A game's own shaders** draw 2D quads: a Slang file that imports `ousia_quad` and has a `fragmentMain`, compiled by `ContentTools.addShaders`, made with `Renderer.createShader`, and named by `DrawList.Quad.shader`, which also carries four floats for it. The engine keeps the vertex stage. 3D passes cannot take one yet.
 
 ## World conventions
 
@@ -101,14 +103,14 @@ Own protocol over UDP, written in Zig, no C dependency. What a game sends over i
 
 ## Assets and maps
 
-- Source art lives in the game's repo (PNG/JPEG now, JPEG XL later, glTF, FLAC). The offline `assetc` tool converts to runtime formats (KTX2/BC7 with mips, packed models, packed maps). The runtime never links an image-source decoder or glTF parser.
+- Source art lives in the game's repo (PNG/JPEG now, JPEG XL later, glTF, FLAC). The offline `assetc` programs convert to runtime formats (KTX2/BC7 with mips, packed models, packed maps). The runtime never links an image-source decoder or glTF parser.
 - `ContentTools` runs `assetc` over the sources a game lists and installs each output, with its `<name>/` texture folder, under `data/` in the install prefix, at its source path with the packed extension. A program mounts that folder (`core.built_data`, found beside its `bin` folder) over the game tree, so a converted asset sits beside its source in the VFS; its files may be up to 256 MiB.
 - Packed files share one layout (`core/packed_sections.zig`): magic, version, one element count per section, then the sections, little-endian with no padding.
 - Packed models (`core/model_format.zig`, `.oum`) hold meshes, materials, a parents-first node tree with each node's glTF custom properties as JSON, skins, and animations, already reflected into our frame; `decode` checks every index and range.
 - Movers have their own map sections, in their own space, so the static collision mesh and the lightmap never see them.
-- `assetc map`'s acoustic stage (`tools/assetc/acoustics.zig`) resolves each material's `acoustic` name to a versioned JSON definition, beside the map first and then built in (`tools/assetc/materials/`), and traces each collision triangle's thickness with `Bvh`. Both end up as plain data in the map, so another tool could write them.
+- `assetc_map`'s acoustic stage (`tools/assetc/acoustics.zig`) resolves each material's `acoustic` name to a versioned JSON definition, beside the map first and then built in (`tools/assetc/materials/`), and traces each collision triangle's thickness with `Bvh`. Both end up as plain data in the map, so another tool could write them.
 - Packed maps (`core/map_format.zig`, `.oumap`) hold a render mesh (vertices with lightmap UVs and colours, split into surfaces by material and lightmap), a separate collision mesh, entities (class, position, rotation, custom properties as JSON), lights (baked or dynamic), lightmap references, and a light probe grid. Agon's `sim.Map` loads `/maps/<name>.oumap` through the VFS and adds the whole collision mesh to its `CollisionWorld` as one `addMesh` (`castBox` checks mesh shapes one by one, with no bounds tree across them); players start and respawn at its `player_spawn` entities in turn, skipping any a living player stands on (`World.takeSpawn`). The client draws it through the world pass: Agon's `client/MapView` uploads the render mesh once and hands the renderer a `DrawList.World` of surfaces with bounds and materials; the renderer's `vulkan/WorldPass` frustum-culls them (`renderer.Frustum`) and draws each visible one with its bindless texture through a repeating, anisotropic sampler, times its lightmap (HDR, through the clamping sampler). Lightmaps and material textures load on Agon's `client/TextureLoader`'s thread, lightmaps first; surfaces draw untextured (with a 1 m grid) until their texture arrives, and with the fixed sun and sky of `shaders/scene.slang` until their lightmap does or when they have none. Texture and lightmap paths are relative to the map file's folder.
-- `ContentTools.installSound` installs a sound unchanged, or given a bitrate has `assetc sound` (`tools/assetc/sound_import.zig`, `opus_encode.zig`) convert every FLAC and WAV to `.opus`, for builds short on space such as mobile or small downloads; MP3 and Opus sources stay as they are, as encoding lossy audio twice loses quality. It decodes the source, resamples to 48 kHz with a windowed sinc, and keeps the length exact to the sample with Ogg Opus pre-skip and end trimming, so loops stay gapless. Sounds are named without their extension, so code and modules do not change. Use a clean install prefix: an earlier build's FLAC left beside the Opus file would still be found.
+- `ContentTools.installSound` installs a sound unchanged, or given a bitrate has `assetc_sound` (`tools/assetc/sound_import.zig`, `opus_encode.zig`) convert every FLAC and WAV to `.opus`, for builds short on space such as mobile or small downloads; MP3 and Opus sources stay as they are, as encoding lossy audio twice loses quality. It decodes the source, resamples to 48 kHz with a windowed sinc, and keeps the length exact to the sample with Ogg Opus pre-skip and end trimming, so loops stay gapless. Sounds are named without their extension, so code and modules do not change. Use a clean install prefix: an earlier build's FLAC left beside the Opus file would still be found.
 - `doc/MAPS.md` and `doc/MODELS.md` are the authors' guides: Blender, no add-ons, exported as GLB.
 - Release builds read packed, memory-mapped files. Development reads loose files through the same VFS.
 
@@ -125,9 +127,9 @@ Own protocol over UDP, written in Zig, no C dependency. What a game sends over i
 - 3D: meshes are renderer-owned handles uploaded once to device-local memory. Shaders read vertices and per-frame constants through buffer device addresses (vertex pulling, no vertex input state), so a draw is push constants plus an index buffer; this is the base for GPU-driven drawing later. Depth is 32-bit float with reverse Z and an infinite far plane (`Mat4.perspective`): clear to 0, nearer is greater. The draw list carries the camera's view and field of view; the renderer adds the projection for the content's aspect.
 - The content resolution is independent of the window: the game renders at its own resolution and the renderer places the result by scale mode (native, stretch, fit with black bars, centered). Never through display mode changes or driver scaling, so it works the same in every window mode and on every OS.
 - Game code submits scenes and draw lists, never Vulkan objects. The backend is replaceable by rewriting one module.
-- Shaders are written in Slang and compiled to SPIR-V at build time by `tools/shaderc` (listed in `shader_sources` in `build.zig`, embedded in the binary). A pipeline cache is persisted to the user data folder.
+- Shaders are written in Slang and compiled to SPIR-V at build time by `tools/shaderc`, entry points keeping their names (listed in `shader_sources` in `build.zig`, embedded in the binary). A pipeline cache is persisted to the user data folder.
 - Validation layers (including sync validation) are on in debug builds.
-- 2D is one instance per quad. A backdrop (`DrawList.Backdrop`) is a step in the 2D order, not a quad: blending across the window was the biggest cost of a menu, so a dim is applied as what lies under it is drawn, and effects that read the frame get their own pass there.
+- 2D is one instance per quad, drawn by `vulkan/QuadPass`; a batch breaks only where the clip or the shader changes. Blending is premultiplied, so alpha and additive quads share a batch, and so do smooth and nearest filtering. A backdrop (`DrawList.Backdrop`) is a step in the 2D order, not a quad: blending across the window was the biggest cost of a menu, so a dim is applied as what lies under it is drawn, and effects that read the frame get their own pass there.
 
 ## Tooling
 
