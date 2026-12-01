@@ -26,7 +26,7 @@ The engine's material is **OpenPBR** (v1.1). A material gets there in one of thr
 
 Without the add-on, Blender's glTF exporter writes nothing of an **OpenPBR BSDF** node, so such a material needs a `.mtlx`; the build stops rather than draw it blank. (A Principled BSDF left white, fully metallic, and fully rough is exported as nothing too. Make one of them slightly less.)
 
-The packed model holds every input. Drawn so far are base colour and weight, metalness, roughness, the normal map, emission, and opacity as a mask, all with images repeating past their edges.
+The packed model holds every input. Drawn so far are the base, specular, and metal (with anisotropy and diffuse roughness), emission, the normal map, and opacity as a mask.
 
 ### From an OpenPBR BSDF
 
@@ -58,7 +58,7 @@ Groups, reroutes, and muted nodes are fine. Anything else stops the export and l
 | Emission | **Image Texture** into Emission Color, and/or its colour, with Emission Strength. | Unaffected by light. It does not light other surfaces. |
 | Alpha mask | Image's Alpha through a **Math** node (Greater Than, the cutoff) into Alpha. | For fences, grates, and foliage: each pixel is drawn or not. |
 | Placement | **Mapping** node (Point) before the images, the same for all of a material's. | Moves the mesh's UVs. |
-| Edges | Image Texture's Repeat, Extend, or Mirror. | Stored, not drawn yet. |
+| Edges | Image Texture's Repeat, Extend, or Mirror. | |
 
 Smooth alpha without a Math node exports as blending, which the game does not have yet: the build warns and the material draws opaque. An image on any UV map but the first is refused.
 
@@ -83,5 +83,13 @@ The add-on puts the same document in a material's `OUSIA_materials_materialx` ex
 ### Textures
 
 An image of one flat value becomes a number and costs nothing. Images of single values (roughness, metalness, weights) are packed up to four to a texture, smaller ones scaled up to the largest. Opacity goes in the base colour's alpha, so an image holding both stays one texture.
+
+Anisotropy, diffuse roughness, tinted specular, and images on base weight, specular weight, IOR, or emission luminance take a slower shader, used only by the materials that have them.
+
+**Compared with Cycles**, under one sun and an even sky, `assets/dev/openpbr_spheres.glb` in Agon is within about 1% on average on each sphere of the diffuse, specular, and metal rows, except:
+
+- Anisotropy over about 0.7 is up to 7% brighter.
+- Steep normal maps lack the dark rims Cycles shows around bumps on metal.
+- Anisotropy stretches highlights only; reflections of baked light are the same either way.
 
 **Reflections:** metals mirror the baked light around them (the map's light probes), blurred, plus sharp highlights from dynamic lights. There are no mirror reflections yet.
