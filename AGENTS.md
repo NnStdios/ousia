@@ -128,6 +128,7 @@ Renderer code that needs a GPU is verified by running it and by validation layer
 ## Design rules
 
 - **Minimal engine, everything plugs in.** A part a game may want to leave out is a layer of its own, named in `.layers`, with lazy dependencies wired only to it. Never make a lower layer need an optional one.
+- **Useful outside Ousia.** Write each system so any Zig project could use it: plain parameter structs, explicit allocators, no dependence on cvars, commands, or the log inside it. Glue to Ousia goes in a bridge beside it. Never add a new `core` import to a system where a parameter would do.
 - **Swappable.** Each subsystem and each `assetc` stage sits behind a small interface the engine owns, with plain data crossing it. Library types (SDL, Vulkan, Box3D, miniaudio) stay inside the layer that owns them. A file format a stage writes must also be producible by other tools, so no stage is mandatory.
 - **The game owns its loop and rules.** Layers read no wall-clock time that could belong to a simulation, keep no game state, and take names, folders, and settings from the game.
 - **Versioned formats.** Every on-disk or on-wire format carries a version number from its first commit.

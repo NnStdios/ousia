@@ -49,6 +49,7 @@ Bugs found in dependencies, to report to their projects. Tick an item once it is
   ```
   `b3Body_OverlapShape` has the same argument shape; `src/physics/body_cast.zig` works around both.
   Zig's IR declares `probe(ptr sret(...), i64, <2 x float>, float, ptr readonly align 1, <2 x float> noundef, float noundef, ptr)`; clang's has `ptr noundef readonly byval(%struct.Filter) align 8` last.
+- [ ] `zig fetch --save=<name> <url>` (Zig 0.17.1) over a dependency saved as `.path` writes the URL into `.path` and adds no `.hash`, so the build then looks for a folder of that name. Expected: `.url` and `.hash`. Workaround: delete the entry first.
 
 ## zaudio
 

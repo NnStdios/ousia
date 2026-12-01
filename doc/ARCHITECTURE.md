@@ -7,6 +7,7 @@ Ousia is the engine; Agon (https://git.nnstdios.com/nnstdios/agon) is the first 
 ## Goals
 
 - **A minimal engine that everything plugs into.** Physics, sound, Steam Audio, networking, and the rest are layers a game takes or leaves: what it does not name is not fetched, compiled, or linked. Every one is replaceable behind a small engine-owned interface, with plain data crossing it, and the engine never names a game, its files, or its rules.
+- **Systems that stand alone.** A project that has nothing to do with Ousia should be able to use the networking or the audio as it is. What a system needs to fit into Ousia (cvars, commands, the log, the virtual filesystem) belongs in a small bridge on Ousia's side, not inside the system. Not there yet: most layers import `core`.
 - Instant startup, snappy feel, minimal footprint.
 - Always works offline.
 - Readability and maintainability first, performance a close second.
