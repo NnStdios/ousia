@@ -1,0 +1,110 @@
+# Cvars and commands
+
+Every console variable (cvar) and command the engine itself has, and the naming
+scheme games follow for theirs. When you add, rename, or remove one, update
+this file in the same commit.
+
+## Naming scheme
+
+A name should tell a player what it does without looking it up.
+
+- **Order:** `<prefix>_<mechanic>_<quantity>_<qualifier>_<unit>`, broad to
+  narrow, so related names sort together and tab-complete as a group:
+  `sv_air_acceleration`, `sv_crouch_down_seconds`, `sv_landing_slowdown_max`.
+- **Prefix:** `sv_` for values the server owns, which connected clients
+  follow and never set themselves (movement, tick rate, port, player
+  slots); `net_` for connection settings each side has its own copy of;
+  the rest are named after what they belong to (`audio_`, `mouse_`, `window_`,
+  `content_`, `render_`, `console_`, `hud_`). Commands have no prefix.
+- **Full words:** `acceleration`, not `accel`; `crouch`, not `ducktap`. The
+  common short words `min`, `max`, and `sv` are fine.
+- **Limits go last:** `move_speed_max`, `slope_degrees_max`, `edge_friction_drop_min`.
+- **Units:** lengths are metres and speeds m/s, never written in the name.
+  Other units are a suffix: `_seconds`, `_ticks`, `_degrees`. Values that
+  scale another value end in `_multiplier`.
+- **One word per idea:** crouch (never duck), bunnyhop (never bhop), walk.
+- **On/off features** are named the way players say them: `sv_auto_bunnyhop`.
+- **Buttons** are a `+name`/`-name` pair: `+move_forward` while held, `-move_forward` on release.
+
+## Core (`core`)
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `sv_tick_rate` | 128 | Simulation ticks per second, 1 to 1000; the dedicated server reads it at start-up |
+| `sv_cheats` | off | Allow cheat cvars to leave their defaults; turning it off puts them back |
+
+`sv_tick_rate` and `sv_cheats` are registered by `CvarRegistry.registerEngineCvars`; the game decides what they mean.
+
+## Network (`net`)
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `sv_connect_requests_per_second_max` | 128 | Most connect requests answered per second from everyone; each costs two X25519 operations |
+| `net_timeout_seconds` | 10 | Silence from the other side before a connection times out |
+| `net_send_interval_max_milliseconds` | 15 | Longest gap between sent packets; an empty one keeps acks fresh while idle. At most 20, the reliable resend floor |
+| `net_disconnect_copies` | 4 | Copies of a disconnect sent, since any may be lost |
+| `net_connect_request_interval_milliseconds` | 100 | Client: wait between connect requests until the server answers |
+| `net_connect_timeout_seconds` | 5 | Client: longest wait for a server to let this client in |
+| `net_fake_loss` | 0 | Share of outgoing packets dropped (0.05 = 5%) |
+| `net_fake_duplicate` | 0 | Share of outgoing packets sent twice |
+| `net_fake_latency_milliseconds` | 0 | Delay added to every outgoing packet |
+| `net_fake_jitter_milliseconds` | 0 | Most random extra delay per packet; reorders them |
+
+A connection keeps the values it started with. The `net_fake_` cvars test a bad network by hand (cheats: need `sv_cheats 1`), and each applies to its own side's outgoing packets.
+
+## Window and rendering (`app`)
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `window_mode` | 0 | 0 windowed, 1 borderless fullscreen, 2 exclusive fullscreen |
+| `window_width` | 1280 | Windowed width, logical units |
+| `window_height` | 720 | Windowed height, logical units |
+| `content_width` | 0 | Width the game is laid out in, pixels; 0 follows the window |
+| `content_height` | 0 | Height the game is laid out in, pixels; 0 follows the window |
+| `content_scale_mode` | 1 | How content fits the window: 0 stretch, 1 fit with bars, 2 centre 1:1, 3 whole-number scale |
+| `content_scale_resolution` | 0 | 0 draws sharp at window resolution, 1 draws at the content size and scales it |
+| `content_scale_filter` | 1 | Filter for `content_scale_resolution 1`: 0 nearest, 1 linear |
+| `render_vsync` | on | Wait for the display before showing each frame (no tearing); off shows frames at once (mailbox, else immediate) |
+| `render_dynamic_lights_max` | 256 | Most dynamic lights drawn at once (0 to 1024), nearest the camera first |
+| `console_log_level` | 1 | Lowest log level the console shows: 0 debug, 1 info, 2 warn, 3 error |
+
+## Sound (`app_audio`)
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `audio_volume` | 1 | Volume of everything, 0 to 1 |
+| `audio_volume_effects` | 1 | Volume of sound effects, 0 to 1, before `audio_volume` |
+| `audio_volume_music` | 1 | Volume of music, 0 to 1, before `audio_volume` |
+| `audio_volume_voice` | 1 | Volume of speech, 0 to 1, before `audio_volume` |
+| `audio_volume_ui` | 1 | Volume of menu sounds, 0 to 1, before `audio_volume` |
+| `audio_limiter` | false | Catch peaks before they clip, adding 1 ms of delay; off, a mix past full scale clips |
+| `audio_limiter_ceiling` | 0.97 | Highest level `audio_limiter` lets through, 0 to 1, before `audio_volume` |
+| `audio_ducking_depth` | 0.5 | How far music and effects turn down for louder sounds, 0 (off) to 1 (silent) |
+| `audio_output_mode` | 0 | What you listen on: 0 headphones place sounds all around you, 1 speakers only pan them; changes sounds already playing |
+| `audio_hrtf` | empty | SOFA file shaping sound for your ears, path without extension such as `/assets/hrtf/sadie_h12`; empty for Steam Audio's built-in one |
+| `audio_occlusion` | true | Walls and doors muffle and block sounds behind them |
+| `audio_occlusion_rate_hz` | 60 | How often sounds check what covers them, per second, 15 to 240; higher costs CPU, not the audio thread |
+| `audio_reverb` | true | Rooms ring with the sounds in them, each by its size and materials; needs a map with baked sound |
+| `audio_reverb_volume` | 1 | How loud a room rings, 0 to 1 |
+| `audio_reverb_covered_share` | 0.25 | How much a sound behind a wall still rings your room, 0 to 1 of the same sound in the open, with its highs cut as a wall would |
+| `audio_pathing` | true | Sounds behind walls come round the corners they reach you by, up to two ways at once |
+| `audio_period_frames` | 128 | Frames in each block of audio, 64 to 4096, lower for less delay; applies on restart |
+
+## Commands
+
+| Command | Meaning |
+|---|---|
+| `help [name]` | List commands, or show one |
+| `cvar_list [prefix]` | List cvars and their values, optionally by prefix |
+| `echo <text>` | Print the arguments |
+| `exec <file>` | Run every line of a file as console input |
+| `bind <key> [command]` | Bind a key to a command, or show its binding |
+| `unbind <key>` | Remove a key's binding |
+| `unbind_all` | Remove every key's binding |
+| `clear` | Empty the console's scrollback |
+| `audio_play <path> [pitch]` | Play a sound once; the path has no extension, so any format serves |
+| `audio_play_music <path>` | Loop a sound on the music volume until `audio_stop` |
+| `audio_play_here <path> [radius]` | Loop a sound at the camera's position until `audio_stop`, to walk around it; `radius` is how many metres from it the sound starts to centre in the head, default 0.5, 0 for never |
+| `audio_play_orbit <path> [vertical]` | Loop a sound circling the camera until `audio_stop`, to hear it placed: around you, or with `vertical` ahead, above, behind, and below |
+| `audio_stop` | Stop every sound playing |
+| `audio_stats` | Log block size, voices heard and silent, mix cost, slowest block, late blocks, and what occlusion, paths, and the room cost per run since the last call |
