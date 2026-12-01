@@ -6,6 +6,7 @@ const std = @import("std");
 const core = @import("core");
 const xml = @import("xml.zig");
 const gltf = @import("gltf.zig");
+const gltf_import = @import("gltf_import.zig");
 const mipmaps = @import("mipmaps.zig");
 const material_textures = @import("material_textures.zig");
 const MaterialList = @import("MaterialList.zig");
@@ -1051,4 +1052,115 @@ test "names match with what MaterialX cannot hold made underscores" {
     try testing.expect(nameMatches("plain", "plain"));
     try testing.expect(!nameMatches("Red_paint", "Red paint.001"));
     try testing.expect(!nameMatches("a_b", "acb"));
+}
+
+/// `tools/blender/test_ousia.py`'s GLB, as Blender's exporter wrote it.
+const TestExport = struct {
+    imported: gltf_import.Imported,
+
+    fn init() !TestExport {
+        var diagnostics: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer diagnostics.deinit();
+        errdefer std.debug.print("{s}", .{diagnostics.written()});
+        return .{ .imported = try gltf_import.importBytes(testing.allocator, @embedFile("test/openpbr_inputs.glb"), null, &diagnostics.writer) };
+    }
+
+    fn deinit(t: *TestExport) void {
+        t.imported.model.deinit(testing.allocator);
+        t.imported.images.deinit(testing.allocator);
+    }
+
+    fn material(t: *const TestExport, name: []const u8) !Description {
+        const set: format.Set = .of(t.imported.model);
+        for (set.materials, 0..) |m, i| {
+            if (std.mem.eql(u8, set.string(m.name), name)) return .of(set, i);
+        }
+        return error.TestUnexpectedResult;
+    }
+
+    fn expectImage(t: *const TestExport, name: []const u8, color_space: mipmaps.ColorSpace, texture: u32) !void {
+        const use = t.imported.images.uses[texture];
+        try testing.expectEqualStrings(name, t.imported.images.images[use.image].stem);
+        try testing.expectEqual(color_space, use.color_space);
+    }
+
+    /// The UVs of `name`'s triangle, which are (0, 0), (1, 0), and (0, 1) where V runs up.
+    fn expectPlaced(t: *const TestExport, name: []const u8, placed: UvTransform) !void {
+        const model = t.imported.model;
+        const primitive = for (model.primitives) |primitive| {
+            if (std.mem.eql(u8, model.string(model.materials[primitive.material].name), name)) break primitive;
+        } else return error.TestUnexpectedResult;
+        const corners = [_]core.math.Vec2{ .{ .x = 0, .y = 1 }, .{ .x = 1, .y = 1 }, .{ .x = 0, .y = 0 } };
+        for (corners) |corner| {
+            const want = placed.flipped().apply(corner);
+            for (model.vertices[primitive.first_vertex..][0..primitive.vertex_count]) |vertex| {
+                if (@abs(vertex.uv.x - want.x) < 1e-5 and @abs(vertex.uv.y - want.y) < 1e-5) break;
+            } else return error.TestUnexpectedResult;
+        }
+    }
+};
+
+/// What the script sets number `name` to, or colour's red.
+fn exportedValue(name: []const u8) f32 {
+    var rank: f32 = 1;
+    for (value_inputs ++ color_inputs) |other| {
+        if (std.mem.lessThan(u8, other, name)) rank += 1;
+    }
+    return rank / 64;
+}
+
+test "every input of Blender's OpenPBR node arrives as a value" {
+    var t: TestExport = try .init();
+    defer t.deinit();
+    const d = try t.material("values");
+    for (value_inputs) |name| try testing.expectEqual(format.Value.of(exportedValue(name)), fieldOf(format.Value, &d, name).?);
+    for (color_inputs) |name| {
+        const red = exportedValue(name);
+        try testing.expectEqual(format.Color{ .value = .{ red, red / 2, red / 4 } }, fieldOf(format.Color, &d, name).?);
+    }
+    try testing.expectEqual(1, d.material.geometry_thin_walled);
+    const constants = (try t.material("constants")).material;
+    try testing.expectEqual(format.Value.of(0.375), constants.specular_roughness);
+    try testing.expectEqual(format.Color{ .value = .{ 0.25, 0.5, 0.75 } }, constants.base_color);
+}
+
+test "every input of Blender's OpenPBR node arrives as an image" {
+    var t: TestExport = try .init();
+    defer t.deinit();
+    const d = try t.material("images");
+    for (value_inputs) |name| try t.expectImage(name, .linear, fieldOf(format.Value, &d, name).?.texture);
+    for (color_inputs) |name| try t.expectImage(name, .srgb, fieldOf(format.Color, &d, name).?.texture);
+}
+
+test "normal maps, tangents, and shared images arrive from Blender" {
+    var t: TestExport = try .init();
+    defer t.deinit();
+    const geometry = try t.material("geometry");
+    try t.expectImage("normal", .linear, geometry.material.geometry_normal.texture);
+    try testing.expectEqual(0.5, geometry.material.geometry_normal.scale);
+    try t.expectImage("coat_normal", .linear, geometry.coat.normal.texture);
+    try testing.expectEqual(1, geometry.coat.normal.scale);
+    try testing.expectApproxEqAbs(0.25, geometry.material.geometry_tangent_rotation, 1e-5);
+    try testing.expectApproxEqAbs(-0.75, geometry.coat.tangent_rotation, 1e-5);
+
+    const shared = (try t.material("channels")).material;
+    const texture = shared.base_color.texture;
+    try t.expectImage("shared", .srgb, texture);
+    try testing.expectEqual(.mirror, t.imported.images.uses[texture].wrap_u);
+    try testing.expectEqual(format.Value{ .value = 1, .texture = texture, .channel = .g }, shared.specular_roughness);
+    try testing.expectEqual(format.Value{ .value = 1, .texture = texture, .channel = .b }, shared.base_metalness);
+    try testing.expectEqual(format.Value{ .value = 1, .texture = texture, .channel = .a }, shared.geometry_opacity);
+    try testing.expectEqual(.mask, shared.alpha_mode);
+    try testing.expectEqual(0.25, shared.alpha_cutoff);
+}
+
+test "Blender's Mapping nodes place UVs as in Cycles" {
+    var t: TestExport = try .init();
+    defer t.deinit();
+    // Blender turns counter-clockwise; a Texture mapping undoes a Point one.
+    const turned: UvTransform = .placed(.{ 2, 3 }, -0.5, .{ 0, 0 });
+    try t.expectPlaced("mapping_vector", turned);
+    try t.expectPlaced("mapping_point", turned.then(.placed(.{ 1, 1 }, 0, .{ 0.1, 0.2 })));
+    const back: UvTransform = .placed(.{ 1, 1 }, 0, .{ -0.1, -0.2 });
+    try t.expectPlaced("mapping_texture", back.then(.placed(.{ 1, 1 }, 0.5, .{ 0, 0 })).then(.placed(.{ 1.0 / 2.0, 1.0 / 3.0 }, 0, .{ 0, 0 })));
 }

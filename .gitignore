@@ -7,3 +7,4 @@ zig-pkg/
 /build-*/
 /docgen_tmp/
 /doc/generated/
+__pycache__/
