@@ -1,0 +1,9 @@
+.{
+    .name = .game2d_example,
+    .version = "0.0.1",
+    .dependencies = .{
+        .ousia = .{ .path = "../.." },
+    },
+    .paths = .{""},
+    .fingerprint = 0x6ebf2f4f620feb1c,
+}
