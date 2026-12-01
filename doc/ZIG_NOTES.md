@@ -166,3 +166,5 @@ When unsure about any std function, grep the std source for its definition befor
 - **A container-level table of functions whose parameter type mentions the table** (`[layers.len]T` in a struct) is a dependency loop; give the struct a slice.
 - **Slang renames a lone entry point to `main`** in SPIR-V, though it keeps the names when there are several. `tools/shaderc` sets `VulkanUseEntryPointName`; the bindings leave compiler options opaque, and the C++ value struct is nested, so 8-byte aligned.
 - **`zpool.Pool` calls `deinit()` on every column type that declares it** when a slot is removed or the pool freed, so a column whose cleanup needs an argument must name it something else (`PipelineVariants.free`).
+- **`break` or `continue` of an `inline for` under a runtime `if`** is "comptime control flow inside runtime block". Guard the body with the condition instead, or put the loop in a function and `return`.
+- **Captures may not shadow a container's functions:** `|image|` in a method of a struct that has `fn image` does not compile; name such functions `readImage`.
