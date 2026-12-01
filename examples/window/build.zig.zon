@@ -1,0 +1,9 @@
+.{
+    .name = .window_example,
+    .version = "0.0.1",
+    .dependencies = .{
+        .ousia = .{ .path = "../.." },
+    },
+    .paths = .{""},
+    .fingerprint = 0x3db9be324421558e,
+}
