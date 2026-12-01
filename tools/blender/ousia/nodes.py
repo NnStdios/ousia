@@ -34,20 +34,27 @@ class Problem(Exception):
 
 
 class Document:
-    """MaterialX of `material`, if it is made with an OpenPBR BSDF node."""
+    """MaterialX of `material`, if it is made with an OpenPBR BSDF node.
 
-    def __init__(self, material):
+    Inputs in `baked`, by name, are read from what was baked instead.
+    """
+
+    def __init__(self, material, baked=None):
         # Whether an OpenPBR BSDF node is the material's surface.
         self.found = False
+        # That node, in `inline`.
+        self.shader = None
         self.images = {}
+        self.baked = baked or {}
         # Names of the UV maps read, with "" for the one set to render.
         self.uv_maps = set()
         self.problems = []
+        # Those that go away when the input, whose name each is under, is baked.
+        self.bakeable = {}
         self.warnings = []
         self.material = material
         self.root = ElementTree.Element("materialx", version=VERSION)
         self.written = {}
-        self.input = ""
         # Groups, reroutes, muted nodes, and constant math are worked out in
         # it. Its nodes are gone once it is.
         self.inline = bpy.types.InlineShaderNodes.from_material(material)
@@ -58,6 +65,7 @@ class Document:
         shader = output.inputs["Surface"].links[0].from_node
         if shader.bl_idname == "ShaderNodeBsdfOpenPBR":
             self.found = True
+            self.shader = shader
             self.write_shader(shader)
             for name in ("Volume", "Displacement"):
                 if output.inputs[name].is_linked:
@@ -75,16 +83,19 @@ class Document:
         if bpy.data.colorspace.working_space != "Linear Rec.709":
             self.problems.append("the file's working space must be Linear Rec.709")
         surface = ElementTree.Element("open_pbr_surface", name="surface", type="surfaceshader")
-        by_name = {socket.name.lower().replace(" ", "_"): socket for socket in shader.inputs}
-        for name, socket in by_name.items():
-            # What Blender's own shaders mix by, not a part of the material.
-            if name == "weight" or not is_used(name, by_name):
-                continue
-            self.input = socket.name
+        by_name = sockets_by_name(shader)
+        for name, socket in used_inputs(shader):
             try:
-                self.write_input(surface, name, socket)
+                if name in self.baked:
+                    self.write_baked(surface, name, socket)
+                else:
+                    self.write_input(surface, name, socket)
             except (Problem, images.Unreadable) as problem:
-                self.problems.append(f"material '{self.material.name}': {socket.name}: {problem}")
+                message = f"material '{self.material.name}': {socket.name}: {problem}"
+                if can_bake(name, socket):
+                    self.bakeable[name] = message
+                else:
+                    self.problems.append(message)
         for name in ("specular", "coat"):
             anisotropy = by_name[f"{name}_roughness_anisotropy"]
             tangent = by_name["geometry_tangent" if name == "specular" else "geometry_coat_tangent"]
@@ -112,6 +123,40 @@ class Document:
             add_input(surface, name, "float", node=self.cutoff(source_node(socket)))
         else:
             self.write_value(surface, name, socket)
+
+    def write_baked(self, surface, name, socket):
+        baked = self.baked[name]
+        if baked.constant is not None:
+            if not is_direction(socket):
+                add_input(surface, name, kind_of(socket), value=numbers(baked.constant))
+            return
+        kind = {"VECTOR": "vector3", "RGBA": "color3"}.get(socket.type, "color4")
+        placement = self.uv("")
+        file = self.file(baked.image)
+
+        def build_image(element):
+            file_input = add_input(element, "file", "filename", value=file)
+            if baked.image.is_srgb:
+                file_input.set("colorspace", "srgb_texture")
+            add_input(element, "texcoord", "vector2", node=placement)
+
+        node = self.element(("image", file, kind, "periodic", placement), "image", kind, build_image)
+        if is_direction(socket):
+            node = self.element(("normalmap", node, 1), "normalmap", "vector3", lambda element: add_input(element, "in", "vector3", node=node))
+        elif socket.type != "RGBA":
+            node = self.channel(node, baked.channel)
+        if name == "geometry_opacity" and is_cutoff(source_node(socket)):
+            node = self.greater(node, 0.5)
+        if baked.scale != 1:
+            node = self.multiply(node, kind_of(socket), baked.scale)
+        add_input(surface, name, kind_of(socket), node=node)
+
+    def multiply(self, node, kind, by):
+        def build(element):
+            add_input(element, "in1", kind, node=node)
+            add_input(element, "in2", kind, value=numbers([by] * (3 if kind == "color3" else 1)))
+
+        return self.element(("multiply", node, by), "multiply", kind, build)
 
     def write_color(self, surface, name, socket):
         constant = constant_color(socket)
@@ -151,8 +196,9 @@ class Document:
         raise bake(socket)
 
     def extract(self, node, channel):
-        image = self.image(node, "color4")
+        return self.channel(self.image(node, "color4"), channel)
 
+    def channel(self, image, channel):
         def build(element):
             add_input(element, "in", "color4", node=image)
             add_input(element, "index", "integer", value=str(channel))
@@ -344,15 +390,16 @@ class Document:
         compared, limit = node.inputs[0], node.inputs[1]
         if limit.is_linked or not compared.is_linked:
             raise Problem("a Greater Than node must compare an image with a constant")
-        channel = self.image_channel(compared)
+        return self.greater(self.image_channel(compared), limit.default_value)
 
+    def greater(self, channel, limit):
         def build(element):
             add_input(element, "value1", "float", node=channel)
-            add_input(element, "value2", "float", value=numbers([limit.default_value]))
+            add_input(element, "value2", "float", value=numbers([limit]))
             add_input(element, "in1", "float", value="1")
             add_input(element, "in2", "float", value="0")
 
-        return self.element(("ifgreater", channel, limit.default_value), "ifgreater", "float", build)
+        return self.element(("ifgreater", channel, limit), "ifgreater", "float", build)
 
     def element(self, key, name, kind, build):
         """The name of the element `key` stands for, made with `build` the first time."""
@@ -369,6 +416,39 @@ def add_input(element, name, kind, value=None, node=None):
 
 def numbers(values):
     return ", ".join(f"{value:.9g}" for value in values)
+
+
+def sockets_by_name(shader):
+    return {socket.name.lower().replace(" ", "_"): socket for socket in shader.inputs}
+
+
+def used_inputs(shader):
+    """The names and sockets of the parts the material has."""
+    by_name = sockets_by_name(shader)
+    # Weight is what Blender's own shaders mix by, not a part of the material.
+    return [(name, socket) for name, socket in by_name.items() if name != "weight" and is_used(name, by_name)]
+
+
+def is_direction(socket):
+    return socket.type == "VECTOR"
+
+
+def kind_of(socket):
+    """MaterialX's type of the shader's input `socket`."""
+    return {"VECTOR": "vector3", "RGBA": "color3"}.get(socket.type, "float")
+
+
+def can_bake(name, socket):
+    return socket.is_linked and socket.type in ("VALUE", "RGBA", "VECTOR") and not name.endswith("tangent")
+
+
+def is_constant(socket):
+    """Whether `socket` is the same everywhere, or the surface's own direction."""
+    if is_direction(socket):
+        return not socket.is_linked or is_surface_normal(socket.links[0].from_socket)
+    if socket.type == "RGBA":
+        return constant_color(socket) is not None
+    return constant_value(socket) is not None
 
 
 def bake(socket):

@@ -2,6 +2,8 @@
 
 import numpy
 
+from .cache import BakedImage
+
 # How far apart an 8-bit image's channels may be for it to be grey; JPEG's
 # compression moves them a little.
 GREY_TOLERANCE = 4 / 255
@@ -25,18 +27,25 @@ class Images:
 
 
 def encode(image, export_settings):
+    if isinstance(image, BakedImage):
+        return gltf_image(image.path.read_bytes(), "image/png", image.name)
     from io_scene_gltf2.blender.exp.material.encode_image import ExportImage
-    from io_scene_gltf2.io.com import gltf2_io
-    from io_scene_gltf2.io.exp.binary_data import BinaryData
 
     mime_type = "image/jpeg" if image.file_format == "JPEG" else "image/png"
     data, _ = ExportImage.from_blender_image(image).encode(mime_type, export_settings)
+    return gltf_image(data, mime_type, image.name)
+
+
+def gltf_image(data, mime_type, name):
+    from io_scene_gltf2.io.com import gltf2_io
+    from io_scene_gltf2.io.exp.binary_data import BinaryData
+
     return gltf2_io.Image(
         buffer_view=BinaryData(data=data),
         extensions=None,
         extras=None,
         mime_type=mime_type,
-        name=image.name,
+        name=name,
         uri=None,
     )
 

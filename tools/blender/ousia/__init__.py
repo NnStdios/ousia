@@ -1,4 +1,4 @@
-"""Exports OpenPBR materials, as MaterialX in the glTF.
+"""Exports OpenPBR materials, as MaterialX in the glTF, baking what that cannot say.
 
 Blender's glTF exporter finds `glTF2ExportUserExtension` here by its name and
 calls its hooks, whose names are the exporter's too.
@@ -7,7 +7,7 @@ calls its hooks, whose names are the exporter's too.
 import bpy
 import numpy
 
-from . import images, nodes
+from . import baking, images, nodes, settings
 
 # As tools/assetc/material_source.zig reads it.
 EXTENSION_NAME = "OUSIA_materials_materialx"
@@ -29,20 +29,34 @@ class glTF2ExportUserExtension:
         self.uv_maps = {}
         self.problems = []
         self.frame = None
+        self.session = None
 
     def pre_export_hook(self, export_settings):
         self.frame = bpy.context.scene.frame_current
+        if export_settings["gltf_materials"] != "EXPORT":
+            return
+        if bpy.context.active_object is not None and bpy.context.active_object.mode != "OBJECT":
+            bpy.ops.object.mode_set(mode="OBJECT")
+        self.session = baking.Session(export_settings)
+        self.session.run()
+        self.problems += self.session.problems
 
     def gather_material_hook(self, gltf_material, material, export_settings):
         from io_scene_gltf2.io.com.gltf2_io_extensions import Extension
 
-        document = nodes.Document(material)
-        self.problems += document.problems
+        name = original(material).name_full
+        if self.session is None or name in self.session.refused or self.session.waits(original(material)):
+            return
+        gltf_material.name = self.session.names.get(material.name, gltf_material.name)
+        document = nodes.Document(material, self.session.baked.get(name))
+        problems = document.problems + list(document.bakeable.values())
+        self.problems += problems
         for warning in document.warnings:
             export_settings["log"].warning(warning, popup=True)
-        if not document.found or document.problems:
+        if not document.found or problems:
             return
-        self.uv_maps[original(material).name_full] = document.uv_maps
+        if material.name not in self.session.names:
+            self.uv_maps[name] = document.uv_maps | self.session.tile_uv_maps.get(name, set())
         carried = []
         for name, image in document.images.items():
             try:
@@ -56,6 +70,8 @@ class glTF2ExportUserExtension:
         )
 
     def gather_mesh_hook(self, gltf_mesh, mesh, blender_object, vertex_groups, modifiers, materials, export_settings):
+        if self.session is not None:
+            gltf_mesh.name = self.session.names.get(mesh.name, gltf_mesh.name)
         slots = numpy.empty(len(mesh.polygons), dtype=numpy.int32)
         mesh.polygons.foreach_get("material_index", slots)
         for slot in numpy.unique(slots):
@@ -66,7 +82,7 @@ class glTF2ExportUserExtension:
     def check_uv_maps(self, mesh, material):
         for name in sorted(self.uv_maps.get(original(material).name_full, ())):
             layers = mesh.uv_layers
-            if not layers:
+            if not layers or mesh.name in self.session.meshes_without_uvs:
                 self.problems.append(f"mesh '{mesh.name}' has no UV map, which material '{material.name}' needs")
             elif name == "" and not layers[0].active_render:
                 self.problems.append(f"mesh '{mesh.name}': set its first UV map, '{layers[0].name}', to be the one that renders (the camera icon)")
@@ -104,8 +120,8 @@ def show(problems):
 
 
 def register():
-    pass
+    settings.register()
 
 
 def unregister():
-    pass
+    settings.unregister()
