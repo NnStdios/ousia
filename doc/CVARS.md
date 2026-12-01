@@ -66,6 +66,9 @@ A connection keeps the values it started with. The `net_fake_` cvars test a bad 
 | `content_scale_filter` | 1 | Filter for `content_scale_resolution 1`: 0 nearest, 1 linear |
 | `render_vsync` | on | Wait for the display before showing each frame (no tearing); off shows frames at once (mailbox, else immediate) |
 | `render_warm_up` | on | Compile shaders in the background while loading, so drawing something for the first time does not stutter; from the next start |
+| `render_tone_mapping` | on | Ease very bright light to white, in place of cutting it off at the brightest the screen can show |
+| `render_bloom` | off | Let very bright light glow over what is around it |
+| `render_bloom_strength` | 0.5 | How bright that glow is, 0 to 4 |
 | `render_dynamic_lights_max` | 256 | Most dynamic lights drawn at once (0 to 1024), nearest the camera first |
 | `console_log_level` | 1 | Lowest log level the console shows: 0 debug, 1 info, 2 warn, 3 error |
 
