@@ -134,6 +134,12 @@ Lights are baked by default: free in the game, with soft shadows and bounced lig
 
 Players and models are lit from the same baked light through **light probes**: the build places a grid of them over the whole map by itself (nothing to place in Blender), traces the light around each one, and the game blends the nearest probes for each model, so a player under cover or in a dark corridor is not lit by the sun. Probes that land inside walls are found and ignored. Set `light_probe_spacing` (below) for a finer or coarser grid; very large maps get a coarser one automatically, with a warning.
 
+#### Reflection probes
+
+Shiny surfaces mirror the map around them through **reflection probes**: the build places one at eye height in each open space (a hall, a room, a stretch of corridor) and fits a box to the walls around it; the game captures the map from each as it loads and projects the reflection onto that box, so it lines up with the room's walls. A surface in two boxes takes the smaller's reflection, blending over each box's last metre; outside every box it mirrors only its baked light. Players, models, and movers are not in the captures.
+
+To place one by hand, add an **Empty** of display type **Cube** at size 1, give it the String property `class` set to `reflection_probe`, and scale it to the room: the probe captures from the empty's origin and reflects inside its box (rotations are not followed: the box is the scaled cube's bounds along the map's axes). The optional Float property `blend_distance` (default 1 m) is how far inside the box its reflection fades in. The build places no probe of its own inside a hand-placed box, so hand-place one where an automatic probe sits badly, such as a hall whose middle is cluttered.
+
 Outdoor maps also need light from the sky: give the scene (**Scene Properties > Custom Properties**) the property below. Blender's own World colour is not exported.
 
 ### Scene properties

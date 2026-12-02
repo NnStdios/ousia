@@ -69,6 +69,8 @@ A connection keeps the values it started with. The `net_fake_` cvars test a bad 
 | `render_tone_mapping` | on | Ease very bright light to white, in place of cutting it off at the brightest the screen can show |
 | `render_bloom` | off | Let very bright light glow over what is around it |
 | `render_bloom_strength` | 0.5 | How bright that glow is, 0 to 4 |
+| `render_reflection_probes` | on | Let shiny surfaces mirror the room around them, captured as a map loads; off mirrors only the light falling on them. Read by the game, which captures them (`renderer.ReflectionProbes`) |
+| `render_reflection_probe_size` | 128 | Pixels along each side of a reflection probe's capture (16 to 512); larger is sharper and takes more memory (about 1 MB a probe at 128, 4 MB at 256) and loading; from the next map |
 | `render_dynamic_lights_max` | 256 | Most dynamic lights drawn at once (0 to 1024), nearest the camera first |
 | `console_log_level` | 1 | Lowest log level the console shows: 0 debug, 1 info, 2 warn, 3 error |
 
