@@ -12,7 +12,7 @@ Maps are exempt: only their alpha-masked surfaces draw both sides (`doc/MAPS.md`
 
 ## Export settings
 
-**File > Export > glTF 2.0**, format GLB. Under **Data > Mesh**, tick **Tangents** on anything normal mapped: Blender's own tangents match baked normal maps exactly. Without them `assetc` works out its own, which are fine for tiling textures.
+**File > Export > glTF 2.0**, format GLB. Under **Data > Mesh**, tick **Tangents** on anything normal mapped or anisotropic: Blender's own tangents match baked normal maps exactly. Without them `assetc` works out its own, which are fine for tiling textures.
 
 ## Materials
 
@@ -40,7 +40,7 @@ These are exported as they are:
 | Any colour | **Image Texture**'s Color, as sRGB, Non-Color, or Linear Rec.709. |
 | Any number | A grey Non-Color image's Color, an image's Alpha, or one channel through **Separate Color**. Pack several into one image. |
 | Normal, coat normal | **Normal Map** (tangent space, OpenGL) with a Non-Color image. A Strength other than 1 is close to Cycles, not the same. |
-| Tangent, coat tangent | **Tangent** set to UV Map, turned by **Vector Rotate** (Axis Angle) about a **Geometry** node's Normal. Left unconnected, Cycles uses another tangent than the game, and anisotropy warns. |
+| Tangent, coat tangent | Unconnected: along the UVs, as in glTF and other engines. Cycles' own default turns about the object's Z axis instead, so to preview the game's in Cycles, connect a **Tangent** node set to UV Map. Either can be turned by **Vector Rotate** (Axis Angle) about a **Geometry** node's Normal. Read only where anisotropy is above 0. |
 | Opacity as a mask | Through a **Math** node (Greater Than, the cutoff). |
 | Placement | **Mapping** (Point, Texture, or Vector, turned about Z) and **Vector Math** with constants, on the first UV map; the same for all of a material's images. |
 | Edges | Image Texture's Repeat, Extend, or Mirror. |
@@ -58,12 +58,12 @@ Cycles bakes the inputs that are anything else, as part of the export, on the GP
 | Unique | Images for each object, on new UVs. For what differs over or between objects: Generated, Object, and Geometry coordinates, vertex colours, Ambient Occlusion (with Only Local), Bevel. |
 | Off | Never bakes; stops the export instead. |
 
-**Resolution** is of each image. Normals, bumps included, bake to a normal map; values over 1 to an image times a number; an input that comes out flat to a number; a Greater Than into opacity stays a mask.
+**Resolution** is of each image. Normals, bumps included, bake to a normal map; tangents to a direction image, as glTF's anisotropy holds it; values over 1 to an image times a number; an input that comes out flat to a number; a Greater Than into opacity stays a mask.
 
 - **Tile** bakes the square of UVs 0 to 1, at 1 m a side (which is what Bump goes by), and only the inputs that need it, plus images placed by a Mapping. It warns when the square does not repeat: make what it is made from repeat every 1 in UV, or tick **Blend Seams**, which fades each edge into the other side and softens the pattern there.
-- **Unique** gives the material's faces new UVs in the exported copy's first UV map, taken from a UV map named `Bake` if there is one (within 0..1, not overlapping), and bakes every image of the material to them at Resolution. Copies of one mesh share theirs, unless the material tells them apart. Tangents are refused, as they follow UVs: use Tile. So are curves, text, linked objects, and geometry node instances: convert, make local, or realize them. Shape keys bake as their basis, and armatures in rest pose. With **Apply Modifiers** the modified mesh is baked; without it, the mesh without modifiers.
+- **Unique** gives the material's faces new UVs in the exported copy's first UV map, taken from a UV map named `Bake` if there is one (within 0..1, not overlapping), and bakes every image of the material to them at Resolution. Copies of one mesh share theirs, unless the material tells them apart. Tangents, connected or not, bake to the direction they had on the old UVs, so anisotropy looks as before. Curves, text, linked objects, and geometry node instances are refused: convert, make local, or realize them. Shape keys bake as their basis, and armatures in rest pose. With **Apply Modifiers** the modified mesh is baked; without it, the mesh without modifiers.
 
-What depends on the view or on time cannot be baked, nor can tangents, Geometry Thin Walled, or an OpenPBR BSDF mixed with other shaders.
+A Tile follows the UVs, so it refuses tangents that do not (Radial, a Geometry node's): use Unique for those. What depends on the view or on time cannot be baked, nor can Geometry Thin Walled, or an OpenPBR BSDF mixed with other shaders.
 
 `tools/blender/test_ousia.py` tests the add-on and makes the GLB `assetc`'s tests read; run it after changing the add-on.
 
@@ -82,7 +82,7 @@ What depends on the view or on time cannot be baked, nor can tangents, Geometry 
 
 Smooth alpha without a Math node exports as blending, which the game does not have yet: the build warns and the material draws opaque. An image on any UV map but the first is refused.
 
-Lost on the way, as Blender's glTF exporter or glTF itself leaves it out: diffuse roughness, subsurface, an IOR changed with nothing else of the specular, sheen's weight, the coat's tint and IOR (1.5 is used), and an anisotropy image's direction. Metals ignore glTF's specular strength but not OpenPBR's, so a metal with it below 1 gets darker. glTF's occlusion images are ignored.
+Lost on the way, as Blender's glTF exporter or glTF itself leaves it out: diffuse roughness, subsurface, an IOR changed with nothing else of the specular, sheen's weight, and the coat's tint and IOR (1.5 is used). Metals ignore glTF's specular strength but not OpenPBR's, so a metal with it below 1 gets darker. glTF's occlusion images are ignored.
 
 ### From MaterialX
 
@@ -92,7 +92,7 @@ Version 1.38 and later, with an `open_pbr_surface` whose inputs are:
 
 - **Values**, also through `constant`, and nodegraph inputs.
 - **Images:** `image` and `tiledimage`, with `srgb_texture` or linear Rec. 709 colour, wrapping `periodic`, `clamp`, or `mirror`. `convert`, `extract`, `separate2` to `4`, and `swizzle` pick channels; `dot` is passed through. `multiply` by a constant, for numbers and colours.
-- **Normal maps:** `normalmap` in tangent space. Tangents: `tangent`, turned about the normal by `rotate3d`.
+- **Normal maps:** `normalmap` in tangent space. Tangents: `tangent`, or a direction image read through `normalmap` (red and green as glTF's anisotropy image, blue unused), turned about the normal by `rotate3d`.
 - **Masks:** `geometry_opacity` from `ifgreater` or `ifgreatereq`, giving 1 above the cutoff and 0 below.
 - **Placement**, one for the whole material: `texcoord` through `multiply`, `divide`, `add`, and `subtract` with constants, `rotate2d`, `rotate3d` about Z, and `place2d`. `rotate2d` and `rotate3d` turn clockwise, as MaterialX's own shaders do.
 
