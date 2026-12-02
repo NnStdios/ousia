@@ -112,4 +112,10 @@ Anisotropy, diffuse roughness, tinted specular, and images on base weight, specu
 - Steep normal maps lack the dark rims Cycles shows around bumps on metal.
 - Anisotropy stretches highlights only; reflections of baked light are the same either way.
 
+**Glass compared with Cycles**, in the glass rows of the same file in front of a glowing checker: tinted glass of every depth, and thin-walled glass of every weight, look the same. The differences:
+
+- Glass drawn earlier is in the screen copy that glass behind it reads, but not in its depth, so a ray bent behind a neighbouring glass shows that glass instead of what is behind it, as patches of colour near a sphere's rim.
+- A ray bent off screen, or past everything to the sky, reads the reflection probe. Outside a map, where there is none, it is flat gray, as in the upper half of rough spheres.
+- Murky glass blurs what is behind it and lightens with the light scattered forward, by OpenPBR's medium; Cycles keeps what is behind it sharp and darkens instead.
+
 **Reflections:** metals mirror the baked light around them (the map's light probes), blurred, plus sharp highlights from dynamic lights. There are no mirror reflections yet.

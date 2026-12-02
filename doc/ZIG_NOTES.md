@@ -171,3 +171,4 @@ When unsure about any std function, grep the std source for its definition befor
 - **Slang imports find a module already loaded under that name**, so `shaderc --surface` loads a game's file as `game_surface` and the engine's `import game_surface;` gets it. A function of an imported module is named `::surface`; `game_surface::surface` does not exist.
 - **vulkan-zig flag fields drop `_BIT`:** `VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT` is `.{ .cube_compatible = true }`, not `.cube_compatible_bit`. Search the generated `vk.zig` for the flag's stem when one does not compile.
 - **A cubemap's six faces are array layers 0 to 5,** so a barrier or copy into one face sets `base_array_layer` and `layer_count`; a transition of the whole cube covers all six layers, or validation reports the other faces in the old layout.
+- **`-0` as an integer literal does not compile** ("integer literal '-0' is ambiguous"), even where a float is expected; write `-0.0`.
