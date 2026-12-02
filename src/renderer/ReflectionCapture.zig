@@ -1,5 +1,6 @@
 //! Captures one reflection probe into a cubemap as passes added to a frame:
-//! the draw list's world, with only its baked light, drawn from the probe
+//! the draw list's world, with its baked light and, after the first bounce,
+//! the reflections of the last one (see `Frame.SceneLight`), drawn from the probe
 //! into six faces; level 0 kept as it is, each later level blurred for a
 //! rougher surface (`shaders/reflection_filter.slang`). It uses only
 //! `Frame` and `Renderer`, so a game can copy and change it.
@@ -82,8 +83,10 @@ pub fn targetCount(capture: *const ReflectionCapture) u32 {
 }
 
 /// Adds passes drawing `list`'s world from `position` into `cubemap`, made
-/// by `createCubemap`. `list` must stay alive until the frame is drawn.
-pub fn record(capture: *const ReflectionCapture, frame: *Frame, gfx: *const Renderer, list: *const DrawList, position: Vec3, cubemap: Texture) Frame.Error!void {
+/// by `createCubemap`, lit by `light`, which must not be `.all`. `list` must
+/// stay alive until the frame is drawn, and must not reflect `cubemap`.
+pub fn record(capture: *const ReflectionCapture, frame: *Frame, gfx: *const Renderer, list: *const DrawList, light: Frame.SceneLight, position: Vec3, cubemap: Texture) Frame.Error!void {
+    std.debug.assert(light != .all);
     const face_size: Frame.Size = .{ .pixels = .{ .width = capture.size, .height = capture.size } };
     for (face_axes, 0..) |axes, i| {
         const face: Texture.Face = @fromBackingInt(@intCast(i));
@@ -93,7 +96,7 @@ pub fn record(capture: *const ReflectionCapture, frame: *Frame, gfx: *const Rend
             .color = color,
             .camera = .{ .view = .lookTo(position, axes[0], axes[1]), .fov_y = std.math.pi / 2.0 },
             .parts = .{ .world = true },
-            .light = .baked,
+            .light = light,
             .dim = false,
             .label = "reflection capture",
         });

@@ -110,6 +110,14 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
         .max = 512,
     });
     _ = try cvars.register(.{
+        .name = "render_reflection_probe_bounces",
+        .description = "How many times reflection probes are captured as a map loads, each seeing the last one's reflections; 2 or more lets shiny things show each other's reflections, and takes twice the probes' memory",
+        .flags = .initOne(.client),
+        .default = .{ .integer = 1 },
+        .min = 1,
+        .max = renderer.ReflectionProbes.bounces_max,
+    });
+    _ = try cvars.register(.{
         .name = "render_warm_up",
         .description = "Compile shaders in the background while loading, so drawing something for the first time does not stutter; applies at the next start",
         .flags = .initOne(.client),

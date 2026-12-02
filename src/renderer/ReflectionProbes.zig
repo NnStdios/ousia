@@ -1,7 +1,10 @@
 //! A map's reflection probes: a cubemap for each, captured a few a frame
 //! (`ReflectionCapture`) until all are, and the probes a draw list reflects.
-//! Captures draw only baked light and the world, so they are taken once,
-//! as the map loads, and again only when asked.
+//! Captures draw only the world and its baked light, so they are taken once,
+//! as the map loads, and again only when asked. Each bounce after the first
+//! captures every probe again, seeing the last bounce's reflections, so
+//! shiny surfaces show each other; it captures into a second set of
+//! cubemaps, so the last finished set is drawn until the next one is done.
 
 const std = @import("std");
 const core = @import("core");
@@ -19,6 +22,10 @@ pub const ReflectionProbes = @This();
 /// Frame passes and targets left to the game's own drawing in a frame that captures.
 const frame_reserve = 32;
 
+/// Most bounces `setBounces` takes; each one past the first adds a capture
+/// of every probe as the map loads.
+pub const bounces_max = 8;
+
 /// Where a probe is; see `DrawList.ReflectionProbe`.
 pub const Placement = struct {
     position: Vec3,
@@ -31,30 +38,47 @@ pub const Placement = struct {
 
 gpa: std.mem.Allocator,
 capture: ReflectionCapture,
-/// Every probe, its cubemap created; the first `captured` are drawn.
-probes: std.ArrayList(DrawList.ReflectionProbe) = .empty,
+/// Every probe twice, alike but for their cubemaps; the second set is
+/// empty until a second bounce is captured.
+sets: [2]std.ArrayList(DrawList.ReflectionProbe) = .{ .empty, .empty },
+/// The set being captured into, whose first `captured` probes are done.
+target: u1 = 0,
 captured: usize = 0,
-/// How many of `probes` are being captured in the frame being drawn.
+/// How many of the target's probes are being captured in the frame being drawn.
 capturing: usize = 0,
+/// Bounces finished; the last one is in the set that is not `target`.
+bounces_done: u32 = 0,
+/// Bounces to capture; see `setBounces`.
+bounces: u32 = 1,
+/// What bounces after the first draw: the game's world, reflecting the last bounce.
+bounce_list: DrawList,
 
 /// Probes captured at `size` pixels a face; see `ReflectionCapture.init`.
 pub fn init(gpa: std.mem.Allocator, gfx: *Renderer, size: u32) Renderer.TextureError!ReflectionProbes {
-    return .{ .gpa = gpa, .capture = try .init(gfx, size) };
+    return .{ .gpa = gpa, .capture = try .init(gfx, size), .bounce_list = .init(gpa) };
 }
 
 /// Frees every cubemap.
 pub fn deinit(probes: *ReflectionProbes, gfx: *Renderer) void {
-    probes.clear(gfx);
-    probes.probes.deinit(probes.gpa);
+    for (&probes.sets) |*set_probes| {
+        destroyCubemaps(gfx, set_probes.items);
+        set_probes.deinit(probes.gpa);
+    }
+    probes.bounce_list.deinit();
     probes.capture.deinit(gfx);
 }
 
 /// Replaces the probes with `placements`, none captured yet.
 pub fn set(probes: *ReflectionProbes, gfx: *Renderer, placements: []const Placement) (Renderer.TextureError || std.mem.Allocator.Error)!void {
-    probes.clear(gfx);
-    try probes.probes.ensureTotalCapacity(probes.gpa, placements.len);
+    for (&probes.sets) |*set_probes| {
+        destroyCubemaps(gfx, set_probes.items);
+        set_probes.clearRetainingCapacity();
+    }
+    probes.recapture();
+    const first = &probes.sets[0];
+    try first.ensureTotalCapacity(probes.gpa, placements.len);
     for (placements) |placement| {
-        probes.probes.appendAssumeCapacity(.{
+        first.appendAssumeCapacity(.{
             .cubemap = try probes.capture.createCubemap(gfx),
             .position = placement.position,
             .box_min = placement.box_min,
@@ -67,45 +91,100 @@ pub fn set(probes: *ReflectionProbes, gfx: *Renderer, placements: []const Placem
 
 /// Captures every probe again, from the next `captureNext`.
 pub fn recapture(probes: *ReflectionProbes) void {
+    probes.target = 0;
     probes.captured = 0;
     probes.capturing = 0;
+    probes.bounces_done = 0;
 }
 
-/// Whether some probes are not captured yet.
+/// Captures `count` bounces, from 1 to `bounces_max`: at 1, shiny surfaces
+/// show each other without their reflections. More bounces are captured
+/// on from the last; fewer capture every probe again. Over 1 keeps a
+/// second cubemap for each probe.
+pub fn setBounces(probes: *ReflectionProbes, gfx: *Renderer, count: u32) void {
+    std.debug.assert(count >= 1 and count <= bounces_max);
+    if (count == probes.bounces) return;
+    probes.bounces = count;
+    if (count < probes.bounces_done) {
+        probes.recapture();
+    } else if (count == probes.bounces_done) {
+        probes.captured = 0;
+        probes.capturing = 0;
+    }
+    if (count == 1) {
+        destroyCubemaps(gfx, probes.sets[1].items);
+        probes.sets[1].clearRetainingCapacity();
+    }
+}
+
+/// Whether some bounces are not captured yet.
 pub fn isCapturing(probes: *const ReflectionProbes) bool {
-    return probes.captured < probes.probes.items.len;
+    return probes.bounces_done < probes.bounces;
 }
 
 /// Adds passes to `frame` capturing the next probes from `list`'s world,
 /// as many as fit beside the game's own passes. Those captured in the
-/// previous frame are drawn from now on.
-pub fn captureNext(probes: *ReflectionProbes, frame: *Frame, gfx: *const Renderer, list: *const DrawList) Frame.Error!void {
+/// previous frame are drawn from now on, or once their bounce is finished.
+pub fn captureNext(probes: *ReflectionProbes, frame: *Frame, gfx: *Renderer, list: *const DrawList) (Frame.Error || Renderer.TextureError || std.mem.Allocator.Error)!void {
     probes.captured += probes.capturing;
     probes.capturing = 0;
+    const probe_count = probes.sets[0].items.len;
+    if (probes.captured == probe_count) probes.finishBounce();
+    if (!probes.isCapturing()) return;
+
+    var light: Frame.SceneLight = .baked;
+    var from = list;
+    if (probes.bounces_done > 0) {
+        try probes.makeSecondSet(gfx);
+        probes.bounce_list.world = list.world;
+        probes.bounce_list.clear_color = list.clear_color;
+        probes.bounce_list.time_seconds = list.time_seconds;
+        probes.bounce_list.reflection_probes = probes.sets[probes.target ^ 1].items;
+        light = .baked_and_reflections;
+        from = &probes.bounce_list;
+    }
     const per_frame = @min(
         (Frame.passes_max - frame_reserve) / probes.capture.passCount(),
         (Frame.targets_max - frame_reserve) / probes.capture.targetCount(),
     );
-    const count = @min(per_frame, probes.probes.items.len - probes.captured);
-    for (probes.probes.items[probes.captured..][0..count]) |probe| {
-        try probes.capture.record(frame, gfx, list, probe.position, probe.cubemap);
+    const count = @min(per_frame, probe_count - probes.captured);
+    for (probes.sets[probes.target].items[probes.captured..][0..count]) |probe| {
+        try probes.capture.record(frame, gfx, from, light, probe.position, probe.cubemap);
     }
     probes.capturing = count;
-    if (probes.captured + count == probes.probes.items.len and count > 0) {
-        log.debug(.render, "reflection probes: the last {d} of {d} are being captured", .{ count, probes.probes.items.len });
+}
+
+fn finishBounce(probes: *ReflectionProbes) void {
+    probes.bounces_done += 1;
+    probes.captured = 0;
+    probes.target ^= 1;
+    if (probes.sets[0].items.len > 0) {
+        log.debug(.render, "reflection probes: bounce {d} of {d} captured", .{ probes.bounces_done, probes.bounces });
     }
 }
 
-/// The captured probes, for `DrawList.reflection_probes`; valid until the
-/// next `set`, `recapture`, or `deinit`.
-pub fn drawn(probes: *const ReflectionProbes) []const DrawList.ReflectionProbe {
-    return probes.probes.items[0..probes.captured];
+/// Gives the second set its probes, each with a cubemap of its own, unless it has them.
+fn makeSecondSet(probes: *ReflectionProbes, gfx: *Renderer) (Renderer.TextureError || std.mem.Allocator.Error)!void {
+    const second = &probes.sets[1];
+    if (second.items.len == probes.sets[0].items.len) return;
+    try second.ensureTotalCapacity(probes.gpa, probes.sets[0].items.len);
+    for (probes.sets[0].items) |probe| {
+        var copy = probe;
+        copy.cubemap = try probes.capture.createCubemap(gfx);
+        second.appendAssumeCapacity(copy);
+    }
 }
 
-fn clear(probes: *ReflectionProbes, gfx: *Renderer) void {
-    for (probes.probes.items) |probe| gfx.destroyTexture(probe.cubemap);
-    probes.probes.clearRetainingCapacity();
-    probes.recapture();
+/// The probes to draw, for `DrawList.reflection_probes`: those of the first
+/// bounce captured so far, then the last finished bounce's. Valid until the
+/// next `set`, `recapture`, `setBounces`, `captureNext`, or `deinit`.
+pub fn drawn(probes: *const ReflectionProbes) []const DrawList.ReflectionProbe {
+    if (probes.bounces_done == 0) return probes.sets[0].items[0..probes.captured];
+    return probes.sets[probes.target ^ 1].items;
+}
+
+fn destroyCubemaps(gfx: *Renderer, probes: []const DrawList.ReflectionProbe) void {
+    for (probes) |probe| gfx.destroyTexture(probe.cubemap);
 }
 
 comptime {

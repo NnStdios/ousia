@@ -96,9 +96,10 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
     }
     const projection: Mat4 = .perspective(camera.fov_y, aspect, camera.near);
     const frustum: Frustum = .fromViewProjection(camera.view.mul(projection));
-    const all_light = light == .all;
-    try passes.dynamic_lights.build(if (all_light) list.lights.items else &.{}, camera.view, .fromPerspective(projection), passes.dynamic_lights_max);
-    try passes.reflection_probes.build(if (all_light) list.reflection_probes else &.{}, textures, frustum);
+    const dynamic = light == .all;
+    const reflected = light != .baked;
+    try passes.dynamic_lights.build(if (dynamic) list.lights.items else &.{}, camera.view, .fromPerspective(projection), passes.dynamic_lights_max);
+    try passes.reflection_probes.build(if (reflected) list.reflection_probes else &.{}, textures, frustum);
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,

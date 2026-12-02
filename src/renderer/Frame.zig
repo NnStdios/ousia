@@ -104,8 +104,11 @@ pub const Parts = struct {
 pub const SceneLight = enum {
     all,
     /// Only baked light: no dynamic lights or reflection probes, as a
-    /// reflection probe's capture sees the map.
+    /// reflection probe's first capture sees the map.
     baked,
+    /// Baked light and reflection probes, no dynamic lights, as a reflection
+    /// probe's later captures see the map: shiny surfaces show each other.
+    baked_and_reflections,
 };
 
 /// Draws a draw list's 3D scene.
