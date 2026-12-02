@@ -133,6 +133,8 @@ Renderer code that needs a GPU is verified by running it and by validation layer
 - **The game owns its loop and rules.** Layers read no wall-clock time that could belong to a simulation, keep no game state, and take names, folders, and settings from the game.
 - **Versioned formats.** Every on-disk or on-wire format carries a version number from its first commit.
 - **Instant startup.** Show the window early, load lazily, no runtime shader compilation, persist caches, push slow work onto background threads.
+- **Research the newest techniques first.** Before designing any feature, look up the current state of the art and what is coming (recent papers, specs, other engines and GPUs' newest features), not only the established way. Prefer the best modern technique when it is simple enough to use; put promising ideas that do not fit the step in `ROADMAP.md`. Use the `agy` CLI (Gemini) for the broad reading and web research, and verify what the next step depends on.
+- **Specs are the target; tools are references.** Materials follow the OpenPBR specification; Cycles is a useful comparison, not the goal. Where they differ, follow the spec, list the difference in `doc/MODELS.md`, and use Cycles only to check, or for features beyond the spec.
 
 ## Workflow for each step
 
