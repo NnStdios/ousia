@@ -1,5 +1,6 @@
-//! A room with glass in it: panes behind each other with smoke and sparks
-//! between them, in front of a solid box, so each can be seen through the rest.
+//! A room with glass in it: a clear pane and a frosted one behind it, with
+//! smoke and sparks between them, a solid glass block that bends what is
+//! behind it, and a blended pane, so each can be seen through the rest.
 
 const std = @import("std");
 const core = @import("core");
@@ -19,13 +20,19 @@ pub const Looks = struct {
     wall: DrawList.Material = .{ .base_color = .gray(0.6), .grid = true },
     box: DrawList.Material = .{ .base_color = .{ .value = .{ 0.7, 0.08, 0.05 } } },
     near_pane: DrawList.Material = .{
-        .base_color = .{ .value = .{ 0.3, 0.6, 1 } },
-        .geometry_opacity = .of(0.35),
-        .specular_roughness = .of(0.05),
-        .blend = true,
+        .specular_roughness = .of(0),
+        .transmission = .{ .color = .{ .value = .{ 0.8, 0.9, 1 } }, .depth = .of(0.2) },
     },
     far_pane: DrawList.Material = .{
-        .base_color = .{ .value = .{ 0.4, 1, 0.4 } },
+        .specular_roughness = .of(0.35),
+        .transmission = .{ .color = .{ .value = .{ 0.5, 1, 0.5 } }, .depth = .of(0.1) },
+    },
+    block: DrawList.Material = .{
+        .specular_roughness = .of(0),
+        .transmission = .{ .color = .{ .value = .{ 0.85, 0.95, 1 } }, .depth = .of(1) },
+    },
+    tinted_pane: DrawList.Material = .{
+        .base_color = .{ .value = .{ 0.3, 0.6, 1 } },
         .geometry_opacity = .of(0.35),
         .specular_roughness = .of(0.05),
         .blend = true,
@@ -42,6 +49,8 @@ surfaces: [2]DrawList.World.Surface = undefined,
 box_part: [1]DrawList.Part = undefined,
 near_pane_part: [1]DrawList.Part = undefined,
 far_pane_part: [1]DrawList.Part = undefined,
+block_part: [1]DrawList.Part = undefined,
+tinted_pane_part: [1]DrawList.Part = undefined,
 
 pub fn init(gfx: *renderer.Renderer) !Scene {
     const room = try createRoom(gfx);
@@ -76,6 +85,11 @@ pub fn draw(scene: *Scene, list: *DrawList, looks: *const Looks, seconds: f32) !
     try list.drawMesh(.{ .mesh = scene.box, .transform = scaled(pane_size, .{ .x = 0, .y = 1.1, .z = 1.2 }), .parts = &scene.far_pane_part });
     scene.near_pane_part = .{.{ .first_index = 0, .index_count = box_indices, .material = &looks.near_pane, .bounds = unit_box }};
     try list.drawMesh(.{ .mesh = scene.box, .transform = scaled(pane_size, .{ .x = -0.4, .y = 1.1, .z = -0.2 }), .parts = &scene.near_pane_part });
+
+    scene.block_part = .{.{ .first_index = 0, .index_count = box_indices, .material = &looks.block, .bounds = unit_box }};
+    try list.drawMesh(.{ .mesh = scene.box, .transform = scaled(.{ .x = 0.7, .y = 0.7, .z = 0.7 }, .{ .x = 1.3, .y = 0.35, .z = 0.4 }), .parts = &scene.block_part });
+    scene.tinted_pane_part = .{.{ .first_index = 0, .index_count = box_indices, .material = &looks.tinted_pane, .bounds = unit_box }};
+    try list.drawMesh(.{ .mesh = scene.box, .transform = scaled(.{ .x = 0.9, .y = 1.2, .z = 0.04 }, .{ .x = -1.8, .y = 0.6, .z = 0.6 }), .parts = &scene.tinted_pane_part });
 
     try drawSmoke(list, seconds);
 }

@@ -1,0 +1,111 @@
+//! The parts of a material only some have, as the scene shaders read them
+//! from the frame's memory: push constants have no room for them. Written
+//! per draw, and only for materials that have one.
+
+const std = @import("std");
+const ImageSlot = @import("MaterialConstants.zig").ImageSlot;
+const Textures = @import("Textures.zig");
+const Material = @import("../Material.zig");
+
+/// Must match `Sections` in `shaders/glass.slang`. Plain data.
+pub const MaterialSections = extern struct {
+    /// Transmission's colour, and its weight.
+    transmission: [4]f32,
+    /// Transmission's scatter colour, and its anisotropy.
+    scatter: [4]f32,
+    /// Transmission's depth, dispersion scale, and Abbe number.
+    detail: [3]f32,
+    bits: Bits,
+    /// Indexed by `Images`' fields.
+    images: [8]ImageSlot,
+    glass: Glass,
+
+    /// `material`'s sections, seen through `glass`. A destroyed image reads
+    /// as absent and sets `stale`, for the caller to log once.
+    pub fn init(material: *const Material, textures: *const Textures, glass: Glass, stale: *bool) MaterialSections {
+        const transmission = material.transmission orelse Material.Transmission{ .weight = .of(0) };
+        var images: [8]ImageSlot = @splat(.{});
+        const inputs = [_]?Material.Image{
+            transmission.weight.image,
+            transmission.color.image,
+            transmission.depth.image,
+            transmission.scatter.image,
+            transmission.scatter_anisotropy.image,
+            transmission.dispersion_scale.image,
+            transmission.dispersion_abbe_number.image,
+        };
+        for (images[0..inputs.len], inputs) |*slot, image| slot.* = .of(image, textures, stale);
+        const color = transmission.color.value;
+        const scatter = transmission.scatter.value;
+        return .{
+            .transmission = .{ color[0], color[1], color[2], transmission.weight.value },
+            .scatter = .{ scatter[0], scatter[1], scatter[2], transmission.scatter_anisotropy.value },
+            .detail = .{ transmission.depth.value, transmission.dispersion_scale.value, transmission.dispersion_abbe_number.value },
+            .bits = .{
+                .thin_walled = material.thin_walled,
+                .weight_channel = channelBits(transmission.weight),
+                .depth_channel = channelBits(transmission.depth),
+                .scatter_anisotropy_channel = channelBits(transmission.scatter_anisotropy),
+                .dispersion_scale_channel = channelBits(transmission.dispersion_scale),
+                .abbe_number_channel = channelBits(transmission.dispersion_abbe_number),
+            },
+            .images = images,
+            .glass = glass,
+        };
+    }
+
+    /// Whether `material` has any section, so its draws need one written.
+    pub fn has(material: *const Material) bool {
+        return material.letsLightThrough();
+    }
+};
+
+/// What glass reads of the frame: the scene behind it, copied as it was
+/// just before, and its own back faces. Must match `Glass` in `shaders/glass.slang`.
+pub const Glass = extern struct {
+    /// Where the scene is drawn in the target, as `vk.Viewport` has it: x, y, width, height.
+    viewport: [4]f32 = .{ 0, 0, 1, 1 },
+    /// One over the target's width and height in pixels.
+    inverse_size: [2]f32 = .{ 1, 1 },
+    /// Maps the layer's normalised depth to what its depth target holds: `min + depth * scale`.
+    depth_min: f32 = 0,
+    depth_scale: f32 = 1,
+    /// Descriptor slots of the copy of the scene behind, its depth, and the
+    /// glass's back faces; 0 when there is no copy, which draws glass as a tint.
+    behind: u32 = 0,
+    behind_depth: u32 = 0,
+    back: u32 = 0,
+    /// The smallest level of `behind`.
+    behind_last_level: f32 = 0,
+    /// The pixels the glass covers, x0, y0, x1, y1: its back faces are
+    /// drawn only there.
+    rect: [4]f32 = .{ 0, 0, 0, 0 },
+};
+
+/// Must match the constants in `shaders/glass.slang`.
+const Bits = packed struct(u32) {
+    thin_walled: bool,
+    weight_channel: u2,
+    depth_channel: u2,
+    scatter_anisotropy_channel: u2,
+    dispersion_scale_channel: u2,
+    abbe_number_channel: u2,
+    padding: u21 = 0,
+};
+
+fn channelBits(value: Material.Value) u2 {
+    return @intCast(@backingInt(value.channel));
+}
+
+comptime {
+    std.debug.assert(@sizeOf(Glass) == 64);
+    std.debug.assert(@offsetOf(MaterialSections, "images") == 48 and @offsetOf(MaterialSections, "glass") == 64);
+    std.debug.assert(@sizeOf(MaterialSections) == 128);
+}
+
+test "only materials letting light through have sections" {
+    try std.testing.expect(!MaterialSections.has(&.{}));
+    try std.testing.expect(!MaterialSections.has(&.{ .blend = true }));
+    try std.testing.expect(!MaterialSections.has(&.{ .transmission = .{ .weight = .of(0) } }));
+    try std.testing.expect(MaterialSections.has(&.{ .transmission = .{} }));
+}

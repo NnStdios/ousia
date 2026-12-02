@@ -423,8 +423,20 @@ float3 dynamicLight<let detailed : bool>(Scene* scene, Surface surface, Response
 // (`reflected_light`).
 public float3 shade<let detailed : bool>(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 reflected_light)
 {
+    float unused;
+    return shadeScattering<detailed>(scene, surface, world, diffuse_light, reflected_light, 1.0, unused);
+}
+
+// `shade` with the base's diffuse light scaled by `diffuse_share`, the rest
+// of it passing through instead, as in glass. `through` is how much of the
+// light from behind gets past the surface's own reflection and the metal.
+public float3 shadeScattering<let detailed : bool>(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 reflected_light, float diffuse_share, out float through)
+{
     float3 v = normalize(scene.camera.xyz - world);
     Response response = respond<detailed>(surface, v);
+    through = response.under;
+    response.diffuse *= diffuse_share;
+    response.diffuse_albedo *= diffuse_share;
     float3 baked = response.diffuse_albedo * diffuse_light + response.specular_albedo * reflected_light;
     return (surface.emission + baked + dynamicLight<detailed>(scene, surface, response, world, v)) * scene.brightness;
 }
@@ -442,7 +454,7 @@ static const float min_light_distance_sq = 1e-4;
 static const float probe_light_ratio_max = 2.0;
 
 // Must match `luminance` in src/renderer/vulkan/ReflectionProbeList.zig.
-float luminance(float3 rgb)
+public float luminance(float3 rgb)
 {
     return dot(rgb, float3(0.2126, 0.7152, 0.0722));
 }
@@ -482,8 +494,16 @@ float probeWeight(ReflectionProbe probe, float3 world)
 // over its probe's, and `fallback` for what no probe covers.
 public float3 reflectedLight(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 fallback)
 {
-    float3 r = reflectionOf(scene, surface, world);
-    float own = luminance(diffuse_light);
+    return probeLight(scene, world, reflectionOf(scene, surface, world), surface.roughness, surface.normal, luminance(diffuse_light), fallback);
+}
+
+// The light the reflection probes hold coming toward `world` from along
+// `direction`, as blurred as `roughness` makes it, scaled by `own` light over
+// the probe's toward `normal`; `fallback` for what no probe covers. A
+// negative `own` takes the probes' light as it is.
+public float3 probeLight(Scene* scene, float3 world, float3 direction, float roughness, float3 normal, float own, float3 fallback)
+{
+    float3 r = direction;
     float3 sum = float3(0.0);
     float remaining = 1.0;
     for (uint i = 0; i < scene.reflection_probe_count && remaining > 1e-3; i++)
@@ -492,9 +512,9 @@ public float3 reflectedLight(Scene* scene, Surface surface, float3 world, float3
         float weight = probeWeight(probe, world) * remaining;
         if (weight <= 0.0)
             continue;
-        float level = surface.roughness * probe.last_level;
+        float level = roughness * probe.last_level;
         float3 mirrored = cubes[NonUniformResourceIndex(probe.cube)].SampleLevel(clamp_sampler, boxProjected(probe, world, r), level).rgb;
-        float ratio = min(own / max(probeAmbient(probe, surface.normal), 1e-4), probe_light_ratio_max);
+        float ratio = own < 0.0 ? 1.0 : min(own / max(probeAmbient(probe, normal), 1e-4), probe_light_ratio_max);
         sum += weight * ratio * mirrored;
         remaining -= weight;
     }
@@ -520,10 +540,18 @@ float3 bakedModelLight(DrawData* data, float3 n)
 // the diffuse light as it gets rougher.
 public float3 shadeModel<let detailed : bool>(DrawData* data, Scene* scene, Surface surface, float3 world)
 {
-    float3 diffuse = bakedModelLight(data, surface.normal);
-    float3 mirrored = bakedModelLight(data, reflectionOf(scene, surface, world));
-    float3 reflected = reflectedLight(scene, surface, world, diffuse, lerp(mirrored, diffuse, surface.roughness));
+    float3 diffuse;
+    float3 reflected;
+    modelLight(data, scene, surface, world, diffuse, reflected);
     return shade<detailed>(scene, surface, world, diffuse, reflected);
+}
+
+// The baked light reaching a model's `surface` at `world`, and what it mirrors.
+public void modelLight(DrawData* data, Scene* scene, Surface surface, float3 world, out float3 diffuse, out float3 reflected)
+{
+    diffuse = bakedModelLight(data, surface.normal);
+    float3 mirrored = bakedModelLight(data, reflectionOf(scene, surface, world));
+    reflected = reflectedLight(scene, surface, world, diffuse, lerp(mirrored, diffuse, surface.roughness));
 }
 
 public bool hasGrid(Material material)

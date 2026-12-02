@@ -43,6 +43,8 @@ public struct Response
     float n_dot_v;
     // The part of Smith masking only the viewer decides.
     float mask_v;
+    // What of light from under the surface gets past its specular and metal.
+    public float under;
 };
 
 static const float pi = 3.14159265;
@@ -146,14 +148,14 @@ public Response respond<let detailed : bool>(Surface surface, float3 v)
     response.grazing = dielectric_scale * (f90 - f0) + metal_scale * (1.0 - metal_f0);
     response.edge = metal_scale * edge;
     response.specular_albedo = dielectric * (1.0 - surface.metalness) * tint + metal;
-    response.diffuse = surface.base_color * ((1.0 - surface.metalness) * (1.0 - dielectric));
+    response.under = (1.0 - surface.metalness) * (1.0 - dielectric);
+    response.diffuse = surface.base_color * response.under;
     response.diffuse_albedo = response.diffuse;
     if (detailed && surface.diffuse_roughness > 0.0)
     {
-        float under = (1.0 - surface.metalness) * (1.0 - dielectric);
         float unused;
         float seen = eonAlbedo(n_dot_v, surface.diffuse_roughness);
-        response.diffuse_albedo = under * (surface.base_color * seen + eonBounced(surface.base_color, surface.diffuse_roughness, unused) * (1.0 - seen));
+        response.diffuse_albedo = response.under * (surface.base_color * seen + eonBounced(surface.base_color, surface.diffuse_roughness, unused) * (1.0 - seen));
     }
     return response;
 }

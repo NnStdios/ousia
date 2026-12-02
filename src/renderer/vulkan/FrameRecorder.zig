@@ -18,6 +18,7 @@ const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const QuadPass = @import("QuadPass.zig");
 const ScenePasses = @import("ScenePasses.zig");
 const Shaders = @import("Shaders.zig");
+const GlassPass = @import("GlassPass.zig");
 const Targets = @import("Targets.zig");
 const Textures = @import("Textures.zig");
 const Batcher2d = @import("../Batcher2d.zig");
@@ -37,7 +38,7 @@ const Target = Frame.Target;
 pub const FrameRecorder = @This();
 
 /// Failures that end rendering; the reason is logged before returning.
-pub const Error = FrameArena.Error || Targets.Error || PipelineVariants.Error;
+pub const Error = FrameArena.Error || Targets.Error || PipelineVariants.Error || ScenePasses.Error;
 
 /// What the recorder uses and the backend owns; all must outlive it.
 pub const Gpu = struct {
@@ -62,6 +63,8 @@ pub const Window = struct {
     filter: vk.Filter,
     /// Whether it can be copied to.
     accepts_blit: bool,
+    /// Whether it can be copied from, as glass drawn into it does.
+    accepts_copy: bool,
 };
 
 /// The stages that first touch the window's image: colour output when
@@ -96,7 +99,10 @@ arena: FrameArena,
 batcher: Batcher2d,
 quad_pass: QuadPass = .{},
 scenes: ScenePasses,
+glass: GlassPass,
 shaders: Shaders,
+/// Frames submitted, as `begin` was told.
+submitted: u64 = 0,
 prepared: std.ArrayList(Prepared) = .empty,
 instances: FrameArena.Piece = undefined,
 params: vk.DeviceAddress = 0,
@@ -122,6 +128,7 @@ pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
         .arena = .init(gpu.gpa, gpu.context, gpu.allocator),
         .batcher = .init(gpu.gpa),
         .scenes = scenes,
+        .glass = .init(gpu.gpa),
         .shaders = try .init(gpu.gpa),
     };
 }
@@ -133,6 +140,7 @@ pub fn deinit(recorder: *FrameRecorder) void {
     recorder.prepared.deinit(gpu.gpa);
     recorder.shaders.deinit(builder);
     recorder.scenes.deinit(builder);
+    recorder.glass.deinit(gpu.context, gpu.allocator);
     recorder.quad_pass.deinit(builder);
     recorder.batcher.deinit();
     recorder.arena.deinit();
@@ -170,6 +178,7 @@ pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.Vi
 /// `slot`, whose fence was waited for, `submitted` frames in.
 pub fn begin(recorder: *FrameRecorder, slot: usize, submitted: u64, screen_format: vk.Format) Error!void {
     recorder.screen_format = screen_format;
+    recorder.submitted = submitted;
     recorder.shaders.collect(recorder.gpu.builder(), submitted);
     try recorder.arena.reset(slot);
 }
@@ -285,17 +294,25 @@ fn recordGroup(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) 
         .depth_format = if (depth) |surface_| surface_.format else .undefined,
     };
     for (r.frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
-        if (recorder.plan.isLive(i)) try recorder.recordPass(r, pass, recorder.prepared.items[i], key, color.layout);
+        if (recorder.plan.isLive(i)) try recorder.recordPass(r, pass, recorder.prepared.items[i], key, color, depth);
     }
     r.vkd.cmdEndRendering(r.command_buffer);
 }
 
-fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, prepared: Prepared, key: PipelineVariants.Key, layout: frame_plan.Layout) Error!void {
+fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, prepared: Prepared, key: PipelineVariants.Key, color: Surface, depth: ?Surface) Error!void {
     const gpu = recorder.gpu;
+    const layout = color.layout;
     switch (pass.work) {
         .scene => |work| {
             if (prepared != .scene) return;
             recorder.nears[pass.depth.?.index] = recorder.scenes.scenes.items[prepared.scene].camera.near;
+            if (recorder.glassCanCopy(r, key, color, depth)) {
+                recorder.glass.beginScene(
+                    .{ .context = gpu.context, .allocator = gpu.allocator, .textures = gpu.textures, .submitted = recorder.submitted },
+                    .{ .color = glassAttachment(color), .depth = glassAttachment(depth.?), .extent = color.extent },
+                );
+            }
+            defer recorder.glass.endScene();
             try recorder.scenes.record(gpu.builder(), key, prepared.scene, .{
                 .vkd = r.vkd,
                 .command_buffer = r.command_buffer,
@@ -307,6 +324,8 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
                 .layout = layout,
                 .parts = work.parts,
                 .label = pass.label,
+                .glass = &recorder.glass,
+                .extent = color.extent,
             });
         },
         .quads => {
@@ -332,6 +351,18 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
         },
         .copy, .keep => unreachable, // a group of its own
     }
+}
+
+/// Whether glass drawn into `color` can copy what is behind it: not into
+/// masks, and into the window only when it can be copied from.
+fn glassCanCopy(recorder: *const FrameRecorder, r: Recording, key: PipelineVariants.Key, color: Surface, depth: ?Surface) bool {
+    _ = recorder;
+    if (key.isMask() or depth == null) return false;
+    return color.image != r.window.image or r.window.accepts_copy;
+}
+
+fn glassAttachment(surface_: Surface) GlassPass.Attachment {
+    return .{ .image = surface_.image, .view = surface_.view, .format = surface_.format, .state = surface_.state };
 }
 
 fn recordCopy(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) void {

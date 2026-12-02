@@ -4,6 +4,7 @@
 // direction, so baked light ignores normal maps; only dynamic lights show them.
 
 import scene;
+import glass;
 __exported import ousia_surface;
 
 // Must match `DrawConstants` in src/renderer/vulkan/WorldPass.zig.
@@ -14,6 +15,8 @@ struct DrawConstants
     Scene* scene;
     // What the game's shader reads; see `surfaceInput`.
     uint* shader_data;
+    // The material's sections, for glass.
+    Sections* sections;
     // Slot in `textures` of the lightmap; 0 means none.
     uint lightmap;
 };
@@ -50,14 +53,41 @@ public WorldVertex worldVertex(uint vertex_index)
     return output;
 }
 
+void worldLight(WorldVertex v, Surface surface, out float3 light, out float3 reflected)
+{
+    light = draw.lightmap == 0
+        ? sceneLight(surface.normal)
+        : textures[NonUniformResourceIndex(draw.lightmap)].Sample(clamp_sampler, v.lightmap_uv).rgb;
+    reflected = reflectedLight(draw.scene, surface, v.world, light, light);
+}
+
 float4 worldColor<let detailed : bool>(WorldVertex v, Surface surface)
 {
     float grid = hasGrid(draw.material) ? grid_strength * gridLine(v.world, surface.normal) : 0.0;
-    float3 light = draw.lightmap == 0
-        ? sceneLight(surface.normal)
-        : textures[NonUniformResourceIndex(draw.lightmap)].Sample(clamp_sampler, v.lightmap_uv).rgb;
-    float3 reflected = reflectedLight(draw.scene, surface, v.world, light, light);
+    float3 light;
+    float3 reflected;
+    worldLight(v, surface, light, reflected);
     return float4(shade<detailed>(draw.scene, surface, v.world, light, reflected) * (1.0 - grid), 1.0);
+}
+
+float4 worldGlassColor(WorldVertex v, Surface surface)
+{
+    float3 light;
+    float3 reflected;
+    worldLight(v, surface, light, reflected);
+    return glassColor<true>(draw.scene, draw.sections, surface, v.world, v.position, v.uv, light, reflected);
+}
+
+// For materials letting light through; see `Material.letsLightThrough`.
+public float4 worldGlass(WorldVertex v, bool front_face)
+{
+    return worldGlassColor(v, readBlendedSurface<true>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
+}
+
+// The back faces of glass, into `GlassTargets.back_format`.
+public float2 worldGlassBack(WorldVertex v)
+{
+    return glassBack(v.position, readOpaqueSurface<false>(draw.material, v.uv, v.color, v.normal, v.tangent, true).normal);
 }
 
 public float4 worldOpaque<let detailed : bool>(WorldVertex v, bool front_face)
@@ -100,6 +130,11 @@ public float4 shadedWorldBlended<S : ISurfaceShader, let detailed : bool>(WorldV
 {
     Surface surface = S.surface(worldInput(v, front_face));
     return blended(worldColor<detailed>(v, surface).rgb, surface.opacity);
+}
+
+public float4 shadedWorldGlass<S : ISurfaceShader>(WorldVertex v, bool front_face)
+{
+    return worldGlassColor(v, S.surface(worldInput(v, front_face)));
 }
 
 public float4 shadedWorldMask<S : ISurfaceShader>(WorldVertex v, bool front_face)

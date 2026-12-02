@@ -16,6 +16,8 @@ const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
 const Material = @import("../Material.zig");
+const GlassTargets = @import("GlassTargets.zig");
+const MeshParts = @import("MeshParts.zig");
 
 const log = core.log;
 
@@ -30,6 +32,8 @@ const DrawConstants = extern struct {
     scene: vk.DeviceAddress,
     /// What a game's shader reads; 0 without one.
     shader_data: vk.DeviceAddress,
+    /// The material's `MaterialSections`; 0 without any.
+    sections: vk.DeviceAddress,
     /// 0 when the surface has no lightmap.
     lightmap: u32,
     padding: u32 = 0,
@@ -39,7 +43,8 @@ const DrawConstants = extern struct {
 /// discard loses early depth rejection (measured at about 10% of a frame),
 /// and detailed materials because the parts of OpenPBR few materials use cost
 /// the others about as much. Transparent ones blend over the target and are
-/// drawn one at a time, far to near, by `recordOne`.
+/// drawn one at a time, far to near, by `recordOne`, glass with its back
+/// faces drawn first into `GlassTargets.back_format`.
 const Variant = enum {
     plain,
     masked,
@@ -47,8 +52,11 @@ const Variant = enum {
     detailed_masked,
     blended,
     detailed_blended,
+    glass,
+    glass_back,
 
     fn of(material: *const Material) Variant {
+        if (material.letsLightThrough()) return .glass;
         const detailed = MaterialConstants.isDetailed(material);
         if (material.isTransparent()) return if (detailed) .detailed_blended else .blended;
         const masked = material.alpha_cutoff > 0;
@@ -56,8 +64,12 @@ const Variant = enum {
         return if (masked) .masked else .plain;
     }
 
-    fn isBlended(variant: Variant) bool {
-        return variant == .blended or variant == .detailed_blended;
+    /// Drawn one at a time by `recordOne`, never by `record`.
+    fn isTransparent(variant: Variant) bool {
+        return switch (variant) {
+            .blended, .detailed_blended, .glass, .glass_back => true,
+            else => false,
+        };
     }
 
     fn fragmentEntry(variant: Variant) [:0]const u8 {
@@ -68,11 +80,17 @@ const Variant = enum {
             .detailed_masked => "fragmentDetailedMasked",
             .blended => "fragmentBlended",
             .detailed_blended => "fragmentDetailedBlended",
+            .glass => "fragmentGlass",
+            .glass_back => "fragmentGlassBack",
         };
     }
 
     fn key(variant: Variant, pass_key: PipelineVariants.Key) PipelineVariants.Key {
-        return if (variant.isBlended()) pass_key.blended() else pass_key;
+        return switch (variant) {
+            .blended, .detailed_blended, .glass => pass_key.blended(),
+            .glass_back => .{ .color_format = GlassTargets.back_format, .depth_format = pass_key.depth_format },
+            else => pass_key,
+        };
     }
 };
 
@@ -110,7 +128,7 @@ pub fn warmUp(pass: *const WorldPass, builder: PipelineVariants.Builder, key: Pi
 fn variantDesc(variant: Variant, key: PipelineVariants.Key) Pipeline.Desc {
     var desc = pipelineDesc();
     desc.fragment_entry = key.sceneEntry(variant.fragmentEntry());
-    desc.depth_write = !variant.isBlended();
+    desc.depth_write = !variant.isTransparent();
     return desc;
 }
 
@@ -141,6 +159,8 @@ const Recording = struct {
     frustum: Frustum,
     /// What the last surface was drawn with.
     bound: ?vk.Pipeline = null,
+    /// Null culls as each surface's material says.
+    cull: ?vk.CullModeFlags = null,
 };
 
 /// Records `world`'s surfaces that `frustum` may see, but the transparent
@@ -166,7 +186,7 @@ pub fn record(
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
     var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world, scene, frustum) orelse return;
     for (std.enums.values(Variant)) |variant| {
-        if (variant.isBlended()) continue;
+        if (variant.isTransparent()) continue;
         for (world.surfaces) |*surface| {
             if (surface.material.shader == null and Variant.of(surface.material) == variant) {
                 try pass.recordSurface(&recording, pipelines.get(variant), surface);
@@ -180,8 +200,8 @@ pub fn record(
     }
 }
 
-/// Records surface `index` of `world`, transparent or not, as `record` does,
-/// with the viewport and scissor already set.
+/// Records `side` of surface `index` of `world`, transparent or not, as
+/// `record` does, with the viewport and scissor already set.
 pub fn recordOne(
     pass: *WorldPass,
     pipelines: Pipelines,
@@ -194,11 +214,20 @@ pub fn recordOne(
     scene: vk.DeviceAddress,
     frustum: Frustum,
     index: u32,
+    side: MeshParts.Side,
 ) SurfaceDrawing.Error!void {
     var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world, scene, frustum) orelse return;
     const surface = &world.surfaces[index];
-    const own = try surfaces.pipeline(surface.material, .world);
-    try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material)), surface);
+    switch (side) {
+        .front => {
+            const own = try surfaces.pipeline(surface.material, .world);
+            try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material)), surface);
+        },
+        .glass_back => {
+            recording.cull = .{ .front = true };
+            try pass.recordSurface(&recording, pipelines.get(.glass_back), surface);
+        },
+    }
 }
 
 /// Binds the world's indices; null for a destroyed mesh (logged once).
@@ -240,10 +269,11 @@ fn recordSurface(pass: *WorldPass, r: *Recording, pipeline: Pipeline, surface: *
         .vertices = r.mesh.vertices,
         .scene = r.scene,
         .shader_data = try r.surfaces.data(surface.material, &stale),
+        .sections = try r.surfaces.sections(surface.material, &stale),
         .lightmap = lightmap,
     };
     if (stale) warnOnce(&pass.warned_stale_texture, "a world surface used a destroyed texture; drawing without it (logged once)");
-    r.vkd.cmdSetCullMode(r.command_buffer, MaterialConstants.cullMode(surface.material));
+    r.vkd.cmdSetCullMode(r.command_buffer, r.cull orelse MaterialConstants.cullMode(surface.material));
     r.vkd.cmdPushConstants(r.command_buffer, pipeline.layout, push_constant_stages, 0, @sizeOf(DrawConstants), &constants);
     r.vkd.cmdDrawIndexed(r.command_buffer, surface.index_count, 1, surface.first_index, 0, 0);
 }
@@ -258,5 +288,5 @@ fn warnOnce(warned: *bool, comptime message: []const u8) void {
 }
 
 comptime {
-    std.debug.assert(@offsetOf(DrawConstants, "vertices") == @sizeOf(MaterialConstants) and @offsetOf(DrawConstants, "lightmap") == @sizeOf(MaterialConstants) + 24);
+    std.debug.assert(@offsetOf(DrawConstants, "vertices") == @sizeOf(MaterialConstants) and @offsetOf(DrawConstants, "lightmap") == @sizeOf(MaterialConstants) + 32);
 }

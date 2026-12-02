@@ -4,6 +4,7 @@
 // only push constants.
 
 import scene;
+import glass;
 __exported import ousia_surface;
 
 // Must match `DrawConstants` in src/renderer/vulkan/MeshPass.zig.
@@ -15,6 +16,8 @@ struct DrawConstants
     Scene* scene;
     // What the game's shader reads; see `surfaceInput`.
     uint* shader_data;
+    // The material's sections, for glass.
+    Sections* sections;
 };
 
 [[vk::push_constant]]
@@ -67,6 +70,26 @@ public float4 meshBlended<let detailed : bool>(MeshVertex v, bool front_face)
     return blended(meshColor<detailed>(v, surface).rgb, surface.opacity);
 }
 
+float4 meshGlassColor(MeshVertex v, Surface surface)
+{
+    float3 diffuse;
+    float3 reflected;
+    modelLight(draw.data, draw.scene, surface, v.world, diffuse, reflected);
+    return glassColor<true>(draw.scene, draw.sections, surface, v.world, v.position, v.uv, diffuse, reflected);
+}
+
+// For materials letting light through; see `Material.letsLightThrough`.
+public float4 meshGlass(MeshVertex v, bool front_face)
+{
+    return meshGlassColor(v, readBlendedSurface<true>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
+}
+
+// The back faces of glass, into `GlassTargets.back_format`.
+public float2 meshGlassBack(MeshVertex v)
+{
+    return glassBack(v.position, readOpaqueSurface<false>(draw.material, v.uv, v.color, v.normal, v.tangent, true).normal);
+}
+
 // For `Frame.Format.mask` targets.
 public float4 meshMask(MeshVertex v)
 {
@@ -101,6 +124,11 @@ public float4 shadedMeshBlended<S : ISurfaceShader, let detailed : bool>(ShadedM
 {
     Surface surface = S.surface(meshInput(v, front_face));
     return blended(meshColor<detailed>(v.base, surface).rgb, surface.opacity);
+}
+
+public float4 shadedMeshGlass<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)
+{
+    return meshGlassColor(v.base, S.surface(meshInput(v, front_face)));
 }
 
 public float4 shadedMeshMask<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)

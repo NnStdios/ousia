@@ -41,6 +41,19 @@ float4 fragmentDetailedBlended(MeshVertex v, bool front_face : SV_IsFrontFace) :
     return meshBlended<true>(v, front_face);
 }
 
+// For materials letting light through; see `Material.letsLightThrough`.
+[shader("fragment")]
+float4 fragmentGlass(MeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return meshGlass(v, front_face);
+}
+
+[shader("fragment")]
+float2 fragmentGlassBack(MeshVertex v) : SV_Target
+{
+    return meshGlassBack(v);
+}
+
 [shader("fragment")]
 float4 fragmentMask(MeshVertex v) : SV_Target
 {

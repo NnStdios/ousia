@@ -3,6 +3,7 @@
 // material is pulled through buffer device addresses.
 
 import scene;
+import glass;
 __exported import ousia_surface;
 
 struct Joint
@@ -21,6 +22,8 @@ struct DrawConstants
     Scene* scene;
     // What the game's shader reads; see `surfaceInput`.
     uint* shader_data;
+    // The material's sections, for glass.
+    Sections* sections;
 };
 
 [[vk::push_constant]]
@@ -85,6 +88,26 @@ public float4 skinnedBlended<let detailed : bool>(SkinnedVertex v, bool front_fa
     return blended(skinnedColor<detailed>(v, surface).rgb, surface.opacity);
 }
 
+float4 skinnedGlassColor(SkinnedVertex v, Surface surface)
+{
+    float3 diffuse;
+    float3 reflected;
+    modelLight(draw.data, draw.scene, surface, v.world, diffuse, reflected);
+    return glassColor<true>(draw.scene, draw.sections, surface, v.world, v.position, v.uv, diffuse, reflected);
+}
+
+// For materials letting light through; see `Material.letsLightThrough`.
+public float4 skinnedGlass(SkinnedVertex v, bool front_face)
+{
+    return skinnedGlassColor(v, readBlendedSurface<true>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
+}
+
+// The back faces of glass, into `GlassTargets.back_format`.
+public float2 skinnedGlassBack(SkinnedVertex v)
+{
+    return glassBack(v.position, readOpaqueSurface<false>(draw.material, v.uv, v.color, v.normal, v.tangent, true).normal);
+}
+
 // For `Frame.Format.mask` targets.
 public float4 skinnedMask(SkinnedVertex v)
 {
@@ -119,6 +142,11 @@ public float4 shadedSkinnedBlended<S : ISurfaceShader, let detailed : bool>(Shad
 {
     Surface surface = S.surface(skinnedInput(v, front_face));
     return blended(skinnedColor<detailed>(v.base, surface).rgb, surface.opacity);
+}
+
+public float4 shadedSkinnedGlass<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)
+{
+    return skinnedGlassColor(v.base, S.surface(skinnedInput(v, front_face)));
 }
 
 public float4 shadedSkinnedMask<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)

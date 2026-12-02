@@ -36,17 +36,25 @@ pub const SurfacePipeline = enum {
     world_detailed_masked,
     world_blended,
     world_detailed_blended,
+    world_glass,
     mesh,
     mesh_detailed,
     mesh_blended,
     mesh_detailed_blended,
+    mesh_glass,
     skinned,
     skinned_detailed,
     skinned_blended,
     skinned_detailed_blended,
+    skinned_glass,
 
     /// As `material` is drawn by itself.
     pub fn of(scene_pass: ScenePass, material: *const Material) SurfacePipeline {
+        if (material.letsLightThrough()) return switch (scene_pass) {
+            .world => .world_glass,
+            .mesh => .mesh_glass,
+            .skinned => .skinned_glass,
+        };
         const detailed = MaterialConstants.isDetailed(material);
         if (material.isTransparent()) return switch (scene_pass) {
             .world => if (detailed) .world_detailed_blended else .world_blended,
@@ -64,9 +72,9 @@ pub const SurfacePipeline = enum {
 
     fn pass(which: SurfacePipeline) ScenePass {
         return switch (which) {
-            .world, .world_masked, .world_detailed, .world_detailed_masked, .world_blended, .world_detailed_blended => .world,
-            .mesh, .mesh_detailed, .mesh_blended, .mesh_detailed_blended => .mesh,
-            .skinned, .skinned_detailed, .skinned_blended, .skinned_detailed_blended => .skinned,
+            .world, .world_masked, .world_detailed, .world_detailed_masked, .world_blended, .world_detailed_blended, .world_glass => .world,
+            .mesh, .mesh_detailed, .mesh_blended, .mesh_detailed_blended, .mesh_glass => .mesh,
+            .skinned, .skinned_detailed, .skinned_blended, .skinned_detailed_blended, .skinned_glass => .skinned,
         };
     }
 
@@ -74,6 +82,7 @@ pub const SurfacePipeline = enum {
     fn isBlended(which: SurfacePipeline) bool {
         return switch (which) {
             .world_blended, .world_detailed_blended, .mesh_blended, .mesh_detailed_blended, .skinned_blended, .skinned_detailed_blended => true,
+            .world_glass, .mesh_glass, .skinned_glass => true,
             else => false,
         };
     }
@@ -87,14 +96,17 @@ pub const SurfacePipeline = enum {
             .world_detailed_masked => "worldDetailedMasked",
             .world_blended => "worldBlended",
             .world_detailed_blended => "worldDetailedBlended",
+            .world_glass => "worldGlass",
             .mesh => "meshMain",
             .mesh_detailed => "meshDetailed",
             .mesh_blended => "meshBlended",
             .mesh_detailed_blended => "meshDetailedBlended",
+            .mesh_glass => "meshGlass",
             .skinned => "skinnedMain",
             .skinned_detailed => "skinnedDetailed",
             .skinned_blended => "skinnedBlended",
             .skinned_detailed_blended => "skinnedDetailedBlended",
+            .skinned_glass => "skinnedGlass",
         };
     }
 
@@ -109,6 +121,8 @@ pub const SurfacePipeline = enum {
             .mesh_blended, .mesh_detailed_blended => .mesh_detailed_blended,
             .skinned, .skinned_detailed => .skinned_detailed,
             .skinned_blended, .skinned_detailed_blended => .skinned_detailed_blended,
+            // Glass reads everything already.
+            .world_glass, .mesh_glass, .skinned_glass => which,
         };
     }
 
@@ -324,4 +338,5 @@ test "a surface shader's details are drawn if it or the material wants them" {
     try std.testing.expectEqual(.mesh, SurfacePipeline.of(.mesh, &.{ .alpha_cutoff = 0.5 }).withDetails(plain));
     try std.testing.expectEqual(.world_blended, SurfacePipeline.of(.world, &.{ .blend = true, .alpha_cutoff = 0.5 }).withDetails(plain));
     try std.testing.expectEqual(.skinned_detailed_blended, SurfacePipeline.of(.skinned, &.{ .blend = true }).withDetails(detailed));
+    try std.testing.expectEqual(.mesh_glass, SurfacePipeline.of(.mesh, &.{ .transmission = .{} }).withDetails(detailed));
 }

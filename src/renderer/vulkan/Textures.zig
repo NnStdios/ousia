@@ -64,8 +64,12 @@ const noise_descriptor = Texture.max_count + targets_max;
 comptime {
     std.debug.assert(noise_descriptor == 4608);
 }
-/// Textures, targets, and the noise.
-const descriptor_count = noise_descriptor + 1;
+/// How many images glass reads can have a descriptor; see `GlassTargets`.
+pub const glass_images_max = 24;
+/// Where glass images' descriptors start, after the noise.
+const glass_descriptor_first = noise_descriptor + 1;
+/// Textures, targets, the noise, and glass images.
+const descriptor_count = glass_descriptor_first + glass_images_max;
 
 /// The texture-array binding in the set; must match `shaders/ousia_quad.slang`.
 const textures_binding = 0;
@@ -423,6 +427,16 @@ pub fn targetDescriptor(slot: u32) u32 {
 /// Points target slot `slot` at `view`. No frame in flight may be using it.
 pub fn writeTarget(textures: *const Textures, vkd: vk.DeviceProxy, slot: u32, view: vk.ImageView) void {
     textures.writeDescriptor(vkd, targetDescriptor(slot), view);
+}
+
+/// The descriptor-array slot of glass image slot `slot`, under `glass_images_max`.
+pub fn glassDescriptor(slot: u32) u32 {
+    return glass_descriptor_first + slot;
+}
+
+/// Points glass image slot `slot` at `view`. No frame in flight may be using it.
+pub fn writeGlass(textures: *const Textures, vkd: vk.DeviceProxy, slot: u32, view: vk.ImageView) void {
+    textures.writeDescriptor(vkd, glassDescriptor(slot), view);
 }
 
 fn liveSlot(textures: *const Textures, texture: Texture) ?Slot {

@@ -190,7 +190,8 @@ fn create(
         .array_layers = 1,
         .samples = .{ .@"1" = true },
         .tiling = .optimal,
-        .usage = if (desc.private) attachment else attachment.merge(readable),
+        // A scene's own depth is still copied from, by glass.
+        .usage = if (desc.private) attachment.merge(.{ .transfer_src = true }) else attachment.merge(readable),
         .sharing_mode = .exclusive,
         .initial_layout = .undefined,
     }, null) catch |err| return failed("creating the image", err);

@@ -115,3 +115,21 @@ float4 skinnedMask(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace) : SV
 {
     return shadedSkinnedMask<GameSurface>(v, front_face);
 }
+
+[shader("fragment")]
+float4 worldGlass(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedWorldGlass<GameSurface>(v, front_face);
+}
+
+[shader("fragment")]
+float4 meshGlass(ShadedMeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedMeshGlass<GameSurface>(v, front_face);
+}
+
+[shader("fragment")]
+float4 skinnedGlass(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedSkinnedGlass<GameSurface>(v, front_face);
+}

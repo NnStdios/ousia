@@ -5,6 +5,7 @@ const core = @import("core");
 const vk = @import("vulkan");
 const FrameArena = @import("FrameArena.zig");
 const ImageSlot = @import("MaterialConstants.zig").ImageSlot;
+const material_sections = @import("MaterialSections.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const Shaders = @import("Shaders.zig");
@@ -32,6 +33,8 @@ arena: *FrameArena,
 textures: *const Textures,
 /// The targets being drawn into.
 key: PipelineVariants.Key,
+/// What glass reads of the frame; see `material_sections.Glass`.
+glass: material_sections.Glass = .{},
 
 /// What `material` is drawn with in `pass`; null when it has no shader, or
 /// one that cannot be drawn (logged once).
@@ -50,6 +53,14 @@ pub fn data(drawing: SurfaceDrawing, material: *const Material, stale: *bool) Er
     @memcpy(piece.bytes[0..@sizeOf(SurfaceData)], std.mem.asBytes(&header));
     @memcpy(piece.bytes[@sizeOf(SurfaceData)..], surface.params);
     return piece.address;
+}
+
+/// The sections of `material` (see `MaterialSections`), written for this
+/// frame; 0 for one without. A destroyed image sets `stale`, for the caller to log once.
+pub fn sections(drawing: SurfaceDrawing, material: *const Material, stale: *bool) Error!vk.DeviceAddress {
+    if (!material_sections.MaterialSections.has(material)) return 0;
+    const written: material_sections.MaterialSections = .init(material, drawing.textures, drawing.glass, stale);
+    return (try drawing.arena.write(std.mem.asBytes(&written))).address;
 }
 
 comptime {

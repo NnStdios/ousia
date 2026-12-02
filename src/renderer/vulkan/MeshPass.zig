@@ -46,6 +46,8 @@ const DrawConstants = extern struct {
     scene: vk.DeviceAddress,
     /// What a game's shader reads, filled in per part.
     shader_data: vk.DeviceAddress = 0,
+    /// The material's `MaterialSections`, filled in per part.
+    sections: vk.DeviceAddress = 0,
 };
 
 pipelines: MeshParts.Variants = .{},
@@ -146,7 +148,7 @@ pub fn beginParts(pass: *MeshPass, vkd: vk.DeviceProxy, command_buffer: vk.Comma
     pass.parts.begin(vkd, command_buffer, pipelines, textures);
 }
 
-/// Records part `part` of mesh draw `index` of `list`, as `record` does,
+/// Records `side` of part `part` of mesh draw `index` of `list`, as `record` does,
 /// with the viewport and scissor already set for its layer.
 pub fn recordPart(
     pass: *MeshPass,
@@ -161,12 +163,13 @@ pub fn recordPart(
     scene: vk.DeviceAddress,
     index: u32,
     part: u32,
+    side: MeshParts.Side,
 ) SurfaceDrawing.Error!void {
     const draw = list.meshes.items[index];
     const mesh = pass.drawable(meshes, draw) orelse return;
     var constants: DrawConstants = .{ .material = undefined, .draw = draws + index * @sizeOf(DrawData), .vertices = mesh.vertices, .scene = scene };
     vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-    try pass.parts.drawPart(partsDrawing(vkd, command_buffer, pipelines, surfaces, textures), mesh.index_count, draw.parts.?[part], &constants);
+    try pass.parts.drawPart(partsDrawing(vkd, command_buffer, pipelines, surfaces, textures), mesh.index_count, draw.parts.?[part], side, &constants);
 }
 
 fn partsDrawing(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pipelines: MeshParts.Pipelines, surfaces: SurfaceDrawing, textures: *const Textures) MeshParts.Drawing {

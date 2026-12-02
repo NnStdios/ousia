@@ -38,6 +38,8 @@ const DrawConstants = extern struct {
     scene: vk.DeviceAddress,
     /// What a game's shader reads, filled in per part.
     shader_data: vk.DeviceAddress = 0,
+    /// The material's `MaterialSections`, filled in per part.
+    sections: vk.DeviceAddress = 0,
 };
 
 /// Where `prepare` put one list's data.
@@ -134,7 +136,7 @@ pub fn beginParts(pass: *SkinnedPass, vkd: vk.DeviceProxy, command_buffer: vk.Co
     pass.parts.begin(vkd, command_buffer, pipelines, textures);
 }
 
-/// Records part `part` of skinned draw `index` of `list`, as `record` does,
+/// Records `side` of part `part` of skinned draw `index` of `list`, as `record` does,
 /// with the viewport and scissor already set for its layer.
 pub fn recordPart(
     pass: *SkinnedPass,
@@ -149,12 +151,13 @@ pub fn recordPart(
     scene: vk.DeviceAddress,
     index: u32,
     part: u32,
+    side: MeshParts.Side,
 ) SurfaceDrawing.Error!void {
     const skinned = list.skinned.items[index];
     const mesh = pass.drawable(meshes, skinned) orelse return;
     var constants = drawConstants(prepared, scene, mesh, skinned, index);
     vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-    try pass.parts.drawPart(partsDrawing(vkd, command_buffer, pipelines, surfaces, textures), mesh.index_count, skinned.draw.parts.?[part], &constants);
+    try pass.parts.drawPart(partsDrawing(vkd, command_buffer, pipelines, surfaces, textures), mesh.index_count, skinned.draw.parts.?[part], side, &constants);
 }
 
 fn drawConstants(prepared: Prepared, scene: vk.DeviceAddress, mesh: Meshes.Drawable, skinned: DrawList.SkinnedDraw, index: usize) DrawConstants {

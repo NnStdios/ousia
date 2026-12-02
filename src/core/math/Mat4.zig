@@ -97,6 +97,12 @@ pub const Mat4 = extern struct {
         return Vec3.fromF32x4(r);
     }
 
+    /// Transforms a point into homogeneous coordinates, as a projection
+    /// does: x, y, z, and w, not yet divided by w.
+    pub fn transformPoint4(m: Mat4, p: Vec3) [4]f32 {
+        return zm.mul(zm.f32x4(p.x, p.y, p.z, 1.0), m.toZmath());
+    }
+
     /// Transforms a direction: rotation and scale apply, translation does not.
     pub fn transformDir(m: Mat4, d: Vec3) Vec3 {
         const r = zm.mul(zm.f32x4(d.x, d.y, d.z, 0.0), m.toZmath());

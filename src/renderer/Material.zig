@@ -57,6 +57,26 @@ pub const Tangent = struct {
     rotation: f32 = 0,
 };
 
+/// Light passing through the surface into what is behind it, bent and
+/// tinted, as through glass or water.
+pub const Transmission = struct {
+    /// How much of the base lets light through instead of scattering it
+    /// diffusely; 0 to 1.
+    weight: Value = .of(1),
+    /// What light has become after `depth` inside; at the surface when `depth` is 0.
+    color: Color = .gray(1),
+    /// Metres.
+    depth: Value = .of(0),
+    /// What light scattered inside becomes, as in murky water or ice.
+    scatter: Color = .gray(0),
+    /// -1 (back toward the light) to 1 (on along its way).
+    scatter_anisotropy: Value = .of(0),
+    /// How much each colour bends by its own amount, splitting white into a rainbow.
+    dispersion_scale: Value = .of(0),
+    /// Lower splits colours further; 20 to 90 for real glass.
+    dispersion_abbe_number: Value = .of(20),
+};
+
 base_weight: Value = .of(1),
 /// Multiplied by the vertex colours.
 base_color: Color = .gray(0.8),
@@ -82,6 +102,12 @@ alpha_cutoff: f32 = 0,
 /// Drawn over what is behind it by `geometry_opacity`, after everything
 /// solid and far to near, writing no depth.
 blend: bool = false,
+/// Null lets no light through; see `Transmission`. Drawn with the
+/// transparent things, as `blend` is.
+transmission: ?Transmission = null,
+/// A sheet with no inside, such as a leaf or a soap film: light passing
+/// through is tinted but not bent.
+thin_walled: bool = false,
 /// Draws back faces too, lit from their own side.
 double_sided: bool = false,
 /// Darkens 1 m grid lines, in world space, for judging distance and speed.
@@ -91,7 +117,13 @@ shader: ?SurfaceShader = null,
 
 /// Whether it is drawn with the transparent things, far to near, after everything solid.
 pub fn isTransparent(material: *const Material) bool {
-    return material.blend;
+    return material.blend or material.letsLightThrough();
+}
+
+/// Whether light passes through it, bent and tinted; see `Transmission`.
+pub fn letsLightThrough(material: *const Material) bool {
+    const transmission = material.transmission orelse return false;
+    return transmission.weight.value > 0;
 }
 
 /// White and rough, with a grid that shows no material was given.

@@ -26,12 +26,15 @@ const SpritePass = @import("SpritePass.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
 const TransparentPass = @import("TransparentPass.zig");
+const GlassPass = @import("GlassPass.zig");
 const WorldPass = @import("WorldPass.zig");
 
 const Mat4 = core.math.Mat4;
 
 /// Owns the passes; free with `deinit` once the GPU is done with them. Main thread only.
 pub const ScenePasses = @This();
+
+pub const Error = TransparentPass.Error;
 
 /// A draw list as one camera sees it, its data in the frame's memory.
 pub const Scene = struct {
@@ -48,6 +51,7 @@ pub const Scene = struct {
     sprites: SpritePass.Prepared,
     transparent: TransparentPass.Prepared,
     frustum: Frustum,
+    view_projection: Mat4,
 };
 
 /// Every pass's pipelines for one kind of target.
@@ -117,6 +121,7 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
         .skinned = try SkinnedPass.prepare(arena, list),
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),
         .transparent = transparent,
+        .view_projection = camera.view.mul(projection),
         .frustum = frustum,
     });
     return @intCast(passes.scenes.items.len - 1);
@@ -134,10 +139,14 @@ pub const Recording = struct {
     layout: frame_plan.Layout,
     parts: Frame.Parts,
     label: []const u8,
+    /// Ready for this scene when glass can read what is behind it.
+    glass: *GlassPass,
+    /// Of the colour target.
+    extent: vk.Extent2D,
 };
 
 /// Records scene `index` of `scenes` into targets like `key`.
-pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, index: u32, r: Recording) SurfaceDrawing.Error!void {
+pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, index: u32, r: Recording) Error!void {
     const pipelines = try passes.pipelinesFor(builder, key);
     const scene = &passes.scenes.items[index];
     const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = key };
@@ -159,6 +168,7 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
     if (r.parts.sprites or r.parts.transparent) {
         try passes.transparent_pass.record(scene.transparent, .{
             .world_pass = &passes.world_pass,
+            .glass = r.glass,
             .mesh_pass = &passes.mesh_pass,
             .skinned_pass = &passes.skinned_pass,
             .world_pipelines = pipelines.world,
@@ -177,8 +187,10 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
             .skinned = scene.skinned,
             .sprites = scene.sprites,
             .frustum = scene.frustum,
+            .view_projection = scene.view_projection,
             .viewport = viewport,
             .scissor = scissor,
+            .extent = r.extent,
         });
         r.timers.mark(r.vkd, r.command_buffer, r.label, "transparent");
     }

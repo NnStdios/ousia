@@ -76,6 +76,9 @@ test {
     _ = @import("vulkan/MeshParts.zig");
     _ = @import("vulkan/TransparentPass.zig");
     _ = @import("vulkan/transparent_order.zig");
+    _ = @import("vulkan/GlassPass.zig");
+    _ = @import("vulkan/GlassTargets.zig");
+    _ = @import("vulkan/MaterialSections.zig");
 }
 
 test "zpool compiles on this Zig version" {

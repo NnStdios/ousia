@@ -11,6 +11,7 @@ const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const Shaders = @import("Shaders.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
+const GlassTargets = @import("GlassTargets.zig");
 const DrawList = @import("../DrawList.zig");
 const Material = @import("../Material.zig");
 
@@ -18,21 +19,21 @@ const log = core.log;
 
 /// The pipelines of a mesh pass, alike in all but the fragment shader and
 /// blending: detailed ones for `MaterialConstants.isDetailed` materials,
-/// blended ones for transparent materials.
+/// blended ones for transparent materials, glass for those letting light
+/// through, and their back faces drawn into `GlassTargets.back_format`.
 pub const Variant = enum {
     plain,
     detailed,
     blended,
     detailed_blended,
+    glass,
+    glass_back,
 
     pub fn of(material: *const Material) Variant {
+        if (material.letsLightThrough()) return .glass;
         const detailed = MaterialConstants.isDetailed(material);
         if (material.isTransparent()) return if (detailed) .detailed_blended else .blended;
         return if (detailed) .detailed else .plain;
-    }
-
-    pub fn isBlended(variant: Variant) bool {
-        return variant == .blended or variant == .detailed_blended;
     }
 
     fn fragmentEntry(variant: Variant) [:0]const u8 {
@@ -41,16 +42,27 @@ pub const Variant = enum {
             .detailed => "fragmentDetailed",
             .blended => "fragmentBlended",
             .detailed_blended => "fragmentDetailedBlended",
+            .glass => "fragmentGlass",
+            .glass_back => "fragmentGlassBack",
         };
     }
 
-    /// `desc` and `key` as this variant draws: blended ones over the target, writing no depth.
-    fn filled(variant: Variant, desc: Pipeline.Desc, key: PipelineVariants.Key) struct { Pipeline.Desc, PipelineVariants.Key } {
+    /// `desc` and `key` as this variant draws: transparent ones over the
+    /// target and back faces into their own, writing no depth.
+    pub fn filled(variant: Variant, desc: Pipeline.Desc, key: PipelineVariants.Key) struct { Pipeline.Desc, PipelineVariants.Key } {
         var result = desc;
         result.fragment_entry = key.sceneEntry(variant.fragmentEntry());
-        if (!variant.isBlended()) return .{ result, key };
-        result.depth_write = false;
-        return .{ result, key.blended() };
+        switch (variant) {
+            .plain, .detailed => return .{ result, key },
+            .blended, .detailed_blended, .glass => {
+                result.depth_write = false;
+                return .{ result, key.blended() };
+            },
+            .glass_back => {
+                result.depth_write = false;
+                return .{ result, .{ .color_format = GlassTargets.back_format, .depth_format = key.depth_format } };
+            },
+        }
     }
 };
 
@@ -109,20 +121,24 @@ pub const Drawing = struct {
     textures: *const Textures,
 };
 
-/// `constants` points at a pass's push constants, whose `material` and
-/// `shader_data` are filled in per part. A null `parts` draws all
+/// `constants` points at a pass's push constants, whose `material`,
+/// `shader_data`, and `sections` are filled in per part. A null `parts` draws all
 /// `index_count` indices plainly. Transparent parts are left for `drawPart`.
 pub fn draw(state: *MeshParts, d: Drawing, index_count: u32, parts: ?[]const DrawList.Part, constants: anytype) SurfaceDrawing.Error!void {
     const whole = [_]DrawList.Part{.{ .first_index = 0, .index_count = index_count }};
     for (parts orelse &whole) |part| {
         if (part.material.isTransparent()) continue;
-        try state.drawPart(d, index_count, part, constants);
+        try state.drawPart(d, index_count, part, .front, constants);
     }
 }
 
+/// Which side of a part to draw: the front as its material says, or the
+/// back faces of glass into `GlassTargets.back`.
+pub const Side = enum { front, glass_back };
+
 /// Draws one part, transparent or not, as `draw` does. A part past the
 /// mesh's end is skipped, and a destroyed texture reads as absent (each logged once).
-pub fn drawPart(state: *MeshParts, d: Drawing, index_count: u32, part: DrawList.Part, constants: anytype) SurfaceDrawing.Error!void {
+pub fn drawPart(state: *MeshParts, d: Drawing, index_count: u32, part: DrawList.Part, side: Side, constants: anytype) SurfaceDrawing.Error!void {
     if (@as(u64, part.first_index) + part.index_count > index_count) {
         if (!state.warned_bad_part) log.warn(.render, "a mesh part reaches past its mesh's indices; skipping it (logged once)", .{});
         state.warned_bad_part = true;
@@ -131,17 +147,23 @@ pub fn drawPart(state: *MeshParts, d: Drawing, index_count: u32, part: DrawList.
     var stale = false;
     constants.material = .init(part.material, d.textures, &stale);
     constants.shader_data = try d.surfaces.data(part.material, &stale);
+    constants.sections = try d.surfaces.sections(part.material, &stale);
     if (stale and !state.warned_stale_texture) {
         log.warn(.render, "a mesh part used a destroyed texture; drawing without it (logged once)", .{});
         state.warned_stale_texture = true;
     }
-    const own = try d.surfaces.pipeline(part.material, d.pass);
-    const pipeline = own orelse d.pipelines.get(.of(part.material));
+    const pipeline = switch (side) {
+        .front => try d.surfaces.pipeline(part.material, d.pass) orelse d.pipelines.get(.of(part.material)),
+        .glass_back => d.pipelines.get(.glass_back),
+    };
     if (state.bound != pipeline.handle) {
         d.vkd.cmdBindPipeline(d.command_buffer, .graphics, pipeline.handle);
         state.bound = pipeline.handle;
     }
-    d.vkd.cmdSetCullMode(d.command_buffer, MaterialConstants.cullMode(part.material));
+    d.vkd.cmdSetCullMode(d.command_buffer, switch (side) {
+        .front => MaterialConstants.cullMode(part.material),
+        .glass_back => .{ .front = true },
+    });
     d.vkd.cmdPushConstants(d.command_buffer, pipeline.layout, d.stages, 0, @sizeOf(@TypeOf(constants.*)), constants);
     d.vkd.cmdDrawIndexed(d.command_buffer, part.index_count, 1, part.first_index, 0, 0);
 }
@@ -151,4 +173,5 @@ test "transparent materials draw blended, keeping their details" {
     try std.testing.expectEqual(.blended, Variant.of(&.{ .blend = true }));
     try std.testing.expectEqual(.detailed_blended, Variant.of(&.{ .blend = true, .specular_color = .gray(0.5) }));
     try std.testing.expectEqual(.detailed, Variant.of(&.{ .specular_color = .gray(0.5) }));
+    try std.testing.expectEqual(.glass, Variant.of(&.{ .blend = true, .transmission = .{} }));
 }
