@@ -1,7 +1,8 @@
 //! A room with glass in it: a clear pane and a frosted one behind it, with
 //! smoke and sparks between them, a solid glass block that bends what is
 //! behind it, a blended pane, two panes crossing each other with smoke
-//! through them, and a hollow glass box, so each can be seen through the rest.
+//! through them, a hollow glass box, a dispersive block splitting white into
+//! colours, and a murky one, so each can be seen through the rest.
 
 const std = @import("std");
 const core = @import("core");
@@ -47,6 +48,15 @@ pub const Looks = struct {
         .specular_roughness = .of(0),
         .transmission = .{ .color = .{ .value = .{ 0.75, 0.85, 1 } }, .depth = .of(0.3) },
     },
+    dispersive: DrawList.Material = .{
+        .specular_roughness = .of(0),
+        .specular_ior = .of(1.7),
+        .transmission = .{ .depth = .of(0), .dispersion_scale = .of(1), .dispersion_abbe_number = .of(12) },
+    },
+    murky: DrawList.Material = .{
+        .specular_roughness = .of(0),
+        .transmission = .{ .color = .{ .value = .{ 0.9, 0.75, 0.5 } }, .depth = .of(0.3), .scatter = .{ .value = .{ 0.5, 0.5, 0.5 } }, .scatter_anisotropy = .of(0.4) },
+    },
 };
 
 const floor_indices = 6;
@@ -68,6 +78,8 @@ block_part: [1]DrawList.Part = undefined,
 tinted_pane_part: [1]DrawList.Part = undefined,
 crossing_parts: [2][1]DrawList.Part = undefined,
 hollow_part: [1]DrawList.Part = undefined,
+dispersive_part: [1]DrawList.Part = undefined,
+murky_part: [1]DrawList.Part = undefined,
 
 pub fn init(gfx: *renderer.Renderer) !Scene {
     const room = try createRoom(gfx);
@@ -129,6 +141,12 @@ pub fn draw(scene: *Scene, list: *DrawList, looks: *const Looks, seconds: f32) !
     }
     scene.hollow_part = .{.{ .first_index = 0, .index_count = 2 * box_indices, .material = &looks.hollow, .bounds = unit_box, .convex = scene.hollow_convex }};
     try list.drawMesh(.{ .mesh = scene.hollow, .transform = scaled(.{ .x = 0.8, .y = 0.6, .z = 0.8 }, .{ .x = -1.0, .y = 0.3, .z = -1.3 }), .parts = &scene.hollow_part });
+
+    scene.dispersive_part = .{scene.boxPart(&looks.dispersive)};
+    const tilted = Mat4.fromScale(.{ .x = 0.7, .y = 0.7, .z = 0.7 }).mul(.fromQuat(.fromAxisAngle(Vec3.normalized(.{ .x = 1, .y = 1, .z = 0 }), 0.8)));
+    try list.drawMesh(.{ .mesh = scene.box, .transform = tilted.mul(.fromTranslation(.{ .x = -1.6, .y = 1.9, .z = 1.5 })), .parts = &scene.dispersive_part });
+    scene.murky_part = .{scene.boxPart(&looks.murky)};
+    try list.drawMesh(.{ .mesh = scene.box, .transform = scaled(.{ .x = 0.6, .y = 0.6, .z = 0.6 }, .{ .x = 0.9, .y = 0.3, .z = -1.6 }), .parts = &scene.murky_part });
 
     try drawSmoke(list, seconds);
 }

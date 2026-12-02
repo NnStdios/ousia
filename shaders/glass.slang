@@ -5,7 +5,10 @@
 // `internal_bounces_max` times), and is marched on against the scene's depth.
 // Where that ray leaves the screen or reaches something hidden in front of
 // the glass, the reflection probes stand in. Rough glass reads a blurrier
-// level of the copy, as wide as its spread on screen.
+// level of the copy, as wide as its spread on screen. Dispersive glass
+// follows the ray at several wavelengths, each bent by its own index, and
+// adds them up into colour. Light scattered inside a murky glass is seen as
+// a wider blur of what is behind, or of the light in front for what turns back.
 
 import scene;
 
@@ -25,6 +28,11 @@ public struct Glass
     float behind_last_level;
     // x0, y0, x1, y1 in pixels: where the back faces are.
     float4 rect;
+    // Wavelengths dispersive glass is followed at; 1 disperses nothing.
+    uint spectrum_samples;
+    uint padding0;
+    uint padding1;
+    uint padding2;
 };
 
 // Which fragments a transparent draw keeps, by depth images: slots in
@@ -60,11 +68,18 @@ public struct Sections
 static const uint bit_thin_walled = 1;
 static const uint weight_channel = 1;
 static const uint depth_channel = 3;
+static const uint scatter_anisotropy_channel = 5;
+static const uint dispersion_scale_channel = 7;
+static const uint abbe_number_channel = 9;
 
 // Indices of `Sections.images`.
 static const uint weight_image = 0;
 static const uint color_image = 1;
 static const uint depth_image = 2;
+static const uint scatter_image = 3;
+static const uint scatter_anisotropy_image = 4;
+static const uint dispersion_scale_image = 5;
+static const uint abbe_number_image = 6;
 
 // Steps marching inside the glass, and over the scene behind it.
 static const uint inside_steps = 12;
@@ -318,19 +333,30 @@ float square(float x)
     return x * x;
 }
 
-// What is seen along `ray` once out of the glass: the copy where it hits the
-// scene, blurred by `spread` metres per metre travelled, or the probes.
-float3 behindLight(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_depth, float spread, float spread_inside, float roughness)
+
+// Where a ray out of the glass meets the scene in the copy, if it does on
+// screen and behind the glass.
+struct Behind
 {
+    bool found;
+    float2 pixel;
+    // How far the ray went to it, and its distance from the camera, in metres.
+    float travelled;
+    float distance;
+};
+
+// Marches `ray` once out of the glass over the scene behind it.
+Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_depth)
+{
+    Behind none = { false, float2(0.0), 0.0, 0.0 };
     float step = behind_step_first;
     float travelled = 0.0;
     for (uint i = 0; i < behind_steps; i++)
     {
         travelled += step;
-        float3 point = ray.origin + ray.direction * travelled;
-        Projected p = project(scene, glass, point);
+        Projected p = project(scene, glass, ray.origin + ray.direction * travelled);
         if (!p.in_front || !onScreen(glass, p.pixel))
-            break;
+            return none;
         float scene_depth = behindDepthAt(glass, peel, p.pixel);
         if (p.depth <= scene_depth)
         {
@@ -357,15 +383,24 @@ float3 behindLight(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_de
             float hit_depth = behindDepthAt(glass, peel, hit.pixel);
             // What the copy shows there is in front of the glass, hiding what is behind it.
             if (hit_depth > glass_depth)
-                break;
-            float distance_to_hit = hit.near_depth_product / max(hit_depth, 1e-7);
-            float width = (spread * high + spread_inside) * scene.projection_scale.y * 0.5 * abs(glass.viewport.w) / max(distance_to_hit, 1e-4);
-            float level = clamp(log2(max(width, 1.0)), 0.0, glass.behind_last_level);
-            return textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, hit.pixel * glass.inverse_size, level).rgb;
+                return none;
+            Behind found = { true, hit.pixel, high, hit.near_depth_product / max(hit_depth, 1e-7) };
+            return found;
         }
         step *= behind_step_growth;
     }
-    return probeLight(scene, ray.origin, ray.direction, roughness, ray.direction, -1.0, sceneLight(ray.direction)) * scene.brightness;
+    return none;
+}
+
+// The light seen along `ray` at `behind`, blurred over `width` metres there,
+// or the probes' as blurred as `roughness` makes it.
+float3 behindRead(Scene* scene, Glass glass, Ray ray, Behind behind, float width, float roughness)
+{
+    if (!behind.found)
+        return probeLight(scene, ray.origin, ray.direction, roughness, ray.direction, -1.0, sceneLight(ray.direction)) * scene.brightness;
+    float pixels = width * scene.projection_scale.y * 0.5 * abs(glass.viewport.w) / max(behind.distance, 1e-4);
+    float level = clamp(log2(max(pixels, 1.0)), 0.0, glass.behind_last_level);
+    return textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, behind.pixel * glass.inverse_size, level).rgb;
 }
 
 // Beer-Lambert: `color` after `depth` metres, through `distance` of the glass.
@@ -375,6 +410,136 @@ float3 absorbed(float3 color, float depth, float distance)
         return color;
     float3 coefficient = -log(max(color, 1e-4)) / depth;
     return exp(-coefficient * distance);
+}
+
+// The inside of a glass, per metre, as OpenPBR derives it from the
+// transmission colour, depth, and scatter.
+struct Medium
+{
+    float3 absorption;
+    float3 scattering;
+    // Henyey-Greenstein's g: the mean cosine of the turn light takes scattering.
+    float anisotropy;
+};
+
+Medium mediumOf(float3 color, float depth, float3 scatter, float anisotropy)
+{
+    Medium medium = { float3(0.0), float3(0.0), anisotropy };
+    if (depth <= 0.0)
+        return medium;
+    float3 extinction = -log(max(color, 1e-4)) / depth;
+    medium.scattering = max(scatter, 0.0) / depth;
+    float3 absorption = extinction - medium.scattering;
+    medium.absorption = absorption - min(0.0, min(min(absorption.x, absorption.y), absorption.z));
+    return medium;
+}
+
+// Of light crossing `distance` of `medium`: how much goes on unturned, and
+// how much scatters on and still gets out, each per colour.
+struct Crossing
+{
+    float3 direct;
+    float3 scattered;
+};
+
+Crossing cross(Medium medium, float distance)
+{
+    float3 absorbed_only = exp(-medium.absorption * distance);
+    Crossing crossing = { absorbed_only * exp(-medium.scattering * distance), absorbed_only * (1.0 - exp(-medium.scattering * distance)) };
+    return crossing;
+}
+
+// What scattered light turns back toward where it came from, by
+// Henyey-Greenstein's `g`: half when it scatters evenly.
+float backScattered(float g)
+{
+    return saturate(0.5 * (1.0 - g));
+}
+
+// How much wider scattered light spreads than unscattered, in metres per
+// metre it goes on: as wide as it travels when it scatters evenly.
+float scatterSpread(float g)
+{
+    return 2.0 * (1.0 - max(g, 0.0));
+}
+
+// Light seen through the glass from `world` along `view`, bent into it by
+// `ior`, with what scatters inside turned forward from behind or back from
+// `front_light`. Includes leaving by the back face, not entering by the front.
+float3 seenThrough(Scene* scene, Glass glass, Peel peel, float3 world, float3 view, float3 normal, float view_inside, float glass_depth, float ior, bool thin, float3 color, float depth, Medium medium, float roughness, float3 front_light)
+{
+    Ray ray = { world, view, 0.0, 1.0 };
+    float3 bent = refract(view, normal, 1.0 / ior);
+    if (!thin && dot(bent, bent) > 0.0)
+    {
+        ray.direction = normalize(bent);
+        if (view_inside > 1e-4)
+            ray = throughInside(scene, glass, ray, ior, 3.0 * view_inside);
+    }
+    float spread = 2.0 * square(roughness) * (1.0 - 1.0 / ior);
+    Behind behind = marchBehind(scene, glass, peel, ray, glass_depth);
+    float behind_travelled = behind.found ? behind.travelled : 0.0;
+    float3 sharp = behindRead(scene, glass, ray, behind, spread * (behind_travelled + ray.inside), roughness);
+    if (thin)
+        return ray.exit_transmittance * color * sharp;
+    if (depth <= 0.0)
+        return ray.exit_transmittance * color * sharp;
+    Crossing crossing = cross(medium, ray.inside);
+    float3 light = crossing.direct * sharp;
+    if (any(crossing.scattered > 0.0))
+    {
+        float g = medium.anisotropy;
+        float wide = max(spread, scatterSpread(g));
+        float wide_roughness = max(roughness, sqrt(saturate(1.0 - max(g, 0.0))));
+        float3 diffused = behindRead(scene, glass, ray, behind, wide * (behind_travelled + ray.inside), wide_roughness);
+        float back = backScattered(g);
+        light += crossing.scattered * ((1.0 - back) * diffused + back * front_light);
+    }
+    return ray.exit_transmittance * light;
+}
+
+// The wavelengths sampled are spread evenly over this range, in nanometres.
+static const float wavelength_shortest = 400.0;
+static const float wavelength_longest = 700.0;
+// The Fraunhofer lines the Abbe number is measured at, in nanometres.
+static const float line_d = 587.6;
+static const float line_f = 486.1;
+static const float line_c = 656.3;
+
+// The index of refraction at `wavelength` nanometres of a glass with `ior`
+// at the d line and Abbe number `abbe`, by Cauchy's equation as OpenPBR has it.
+float iorAt(float ior, float abbe, float wavelength)
+{
+    float b = (ior - 1.0) / (abbe * (1.0 / square(line_f) - 1.0 / square(line_c)));
+    float a = ior - b / square(line_d);
+    return a + b / square(wavelength);
+}
+
+// The middle of sample `i` of `count` over the wavelengths sampled.
+float sampledWavelength(uint i, uint count)
+{
+    return wavelength_shortest + (float(i) + 0.5) * (wavelength_longest - wavelength_shortest) / float(count);
+}
+
+// A lobe of `wavelengthRgb`'s fit: a Gaussian with a different width each side of `middle`.
+float lobe(float wavelength, float middle, float below, float above)
+{
+    float width = wavelength < middle ? below : above;
+    return exp(-0.5 * square((wavelength - middle) / width));
+}
+
+// Linear sRGB of light of one `wavelength` in nanometres, never negative:
+// the CIE 1931 observer as Wyman, Sloan and Shirley (2013) fit it.
+float3 wavelengthRgb(float wavelength)
+{
+    float x = 1.056 * lobe(wavelength, 599.8, 37.9, 31.0) + 0.362 * lobe(wavelength, 442.0, 16.0, 26.7) - 0.065 * lobe(wavelength, 501.1, 20.4, 26.2);
+    float y = 0.821 * lobe(wavelength, 568.8, 46.9, 40.5) + 0.286 * lobe(wavelength, 530.9, 16.3, 31.1);
+    float z = 1.217 * lobe(wavelength, 437.0, 11.8, 36.0) + 0.681 * lobe(wavelength, 459.0, 26.0, 13.8);
+    float3 rgb = float3(
+        3.2406 * x - 1.5372 * y - 0.4986 * z,
+        -0.9689 * x + 1.8758 * y + 0.0415 * z,
+        0.0557 * x - 0.2040 * y + 1.0570 * z);
+    return max(rgb, 0.0);
 }
 
 // Glass at `world`, lit by `diffuse_light` and `reflected_light`, with what
@@ -400,25 +565,46 @@ public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, 
         return float4(lit * saturate(surface.opacity), coverage);
     }
 
+    float3 scatter = sections.scatter.rgb;
+    uint scatter_slot = sectionImage(sections, scatter_image);
+    if (scatter_slot != 0)
+        scatter *= sampleImage(scatter_slot, uv).rgb;
+    float anisotropy = clamp(sectionValue(sections, sections.scatter.w, scatter_anisotropy_image, scatter_anisotropy_channel, uv), -0.99, 0.99);
+    Medium medium = mediumOf(color, depth, scatter, anisotropy);
+    float dispersion = sectionValue(sections, sections.detail.y, dispersion_scale_image, dispersion_scale_channel, uv);
+    float abbe = sectionValue(sections, sections.detail.z, abbe_number_image, abbe_number_channel, uv);
+
     float3 view = normalize(world - scene.camera.xyz);
     float ior = max(surface.ior, 1.0);
-    float alpha = square(surface.roughness);
-    Ray ray = { world, view, 0.0, 1.0 };
     float glass_depth = storedToDepth(glass, position.z);
     bool thin = (sections.bits & bit_thin_walled) != 0;
-    float3 bent = refract(view, surface.normal, 1.0 / ior);
-    if (!thin && dot(bent, bent) > 0.0)
+    float4 back = backAt(glass, position.xy);
+    // How far the view ray goes inside, from how much farther the back face is.
+    float view_inside = back.x > 0.0 ? distance(world, scene.camera.xyz) * (glass_depth / back.x - 1.0) : 0.0;
+    float3 front_light = diffuse_light * scene.brightness;
+
+    bool disperses = !thin && dispersion > 0.0 && abbe > 0.0 && glass.spectrum_samples > 1 && ior > 1.0;
+    float3 seen;
+    if (!disperses)
     {
-        ray.direction = normalize(bent);
-        float4 back = backAt(glass, position.xy);
-        // How far the view ray goes inside, from how much farther the back face is.
-        float view_inside = back.x > 0.0 ? distance(world, scene.camera.xyz) * (glass_depth / back.x - 1.0) : 0.0;
-        if (view_inside > 1e-4)
-            ray = throughInside(scene, glass, ray, ior, 3.0 * view_inside);
+        seen = seenThrough(scene, glass, sections.peel, world, view, surface.normal, view_inside, glass_depth, ior, thin, color, depth, medium, surface.roughness, front_light);
     }
-    float spread = 2.0 * alpha * (1.0 - 1.0 / ior);
-    float3 transmittance = thin ? color : absorbed(color, depth, ray.inside);
-    float3 seen = behindLight(scene, glass, sections.peel, ray, glass_depth, spread, spread * ray.inside, surface.roughness);
-    float3 total = lit + share * ray.exit_transmittance * transmittance * seen;
+    else
+    {
+        float effective_abbe = abbe / dispersion;
+        float3 sum = float3(0.0);
+        float3 weights = float3(0.0);
+        for (uint i = 0; i < glass.spectrum_samples; i++)
+        {
+            float wavelength = sampledWavelength(i, glass.spectrum_samples);
+            float3 rgb = wavelengthRgb(wavelength);
+            float bent_ior = max(iorAt(ior, effective_abbe, wavelength), 1.0);
+            sum += rgb * seenThrough(scene, glass, sections.peel, world, view, surface.normal, view_inside, glass_depth, bent_ior, thin, color, depth, medium, surface.roughness, front_light);
+            weights += rgb;
+        }
+        // Each colour divided by its weights' sum, so white light stays white.
+        seen = sum / max(weights, 1e-4);
+    }
+    float3 total = lit + share * seen;
     return blended(total, surface.opacity);
 }

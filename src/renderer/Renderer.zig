@@ -212,6 +212,13 @@ pub fn setTransparentLayersMax(renderer: *Renderer, max: u32) void {
     renderer.backend.setTransparentLayersMax(max);
 }
 
+/// Follows dispersive glass at `count` wavelengths, clamped to 1 to
+/// `GlassPass.spectrum_samples_max`: more is a smoother rainbow, 1
+/// disperses nothing and is the cheapest. Applies from the next frame.
+pub fn setGlassSpectrumSamples(renderer: *Renderer, count: u32) void {
+    renderer.backend.setGlassSpectrumSamples(count);
+}
+
 /// The size draw lists are laid out in, in content pixels: the scaling's
 /// content size, or the window's drawable size when it follows the window.
 pub fn contentSize(renderer: *const Renderer) scaling.Size {

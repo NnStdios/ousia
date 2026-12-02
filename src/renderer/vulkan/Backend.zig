@@ -17,6 +17,7 @@ const GpuTimers = @import("GpuTimers.zig");
 const PipelineCache = @import("PipelineCache.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const FrameRecorder = @import("FrameRecorder.zig");
+const GlassPass = @import("GlassPass.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const Shaders = @import("Shaders.zig");
 const Textures = @import("Textures.zig");
@@ -242,6 +243,11 @@ pub fn setDynamicLightsMax(backend: *Backend, max: u32) void {
 /// Caps the transparent layers peeled; see `Renderer.setTransparentLayersMax`.
 pub fn setTransparentLayersMax(backend: *Backend, max: u32) void {
     backend.recorder.scenes.transparent_pass.layers_max = max;
+}
+
+/// Sets the wavelengths dispersive glass is followed at; see `Renderer.setGlassSpectrumSamples`.
+pub fn setGlassSpectrumSamples(backend: *Backend, count: u32) void {
+    backend.recorder.glass.spectrum_samples = std.math.clamp(count, 1, GlassPass.spectrum_samples_max);
 }
 
 /// The size draw lists are laid out in; see `Renderer.contentSize`.

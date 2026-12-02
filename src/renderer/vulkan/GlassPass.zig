@@ -114,8 +114,16 @@ const Scene = struct {
     depth_copied: bool = false,
 };
 
+/// How many wavelengths dispersive glass is followed at unless changed
+/// with `Renderer.setGlassSpectrumSamples`.
+pub const spectrum_samples_default = 8;
+/// The most wavelengths glass may be followed at.
+pub const spectrum_samples_max = 32;
+
 targets: GlassTargets,
 scene: ?Scene = null,
+/// 1 to `spectrum_samples_max`; 1 disperses nothing.
+spectrum_samples: u32 = spectrum_samples_default,
 
 pub fn init(gpa: std.mem.Allocator) GlassPass {
     return .{ .targets = .init(gpa) };
@@ -281,6 +289,7 @@ pub fn frame(pass: *const GlassPass, layer: DrawList.Layer, viewport: vk.Viewpor
         .back = Textures.glassDescriptor(set.back.slot),
         .behind_last_level = @floatFromInt(set.behind_levels - 1),
         .rect = .{ @floatFromInt(rect.x0), @floatFromInt(rect.y0), @floatFromInt(rect.x1), @floatFromInt(rect.y1) },
+        .spectrum_samples = pass.spectrum_samples,
     };
 }
 

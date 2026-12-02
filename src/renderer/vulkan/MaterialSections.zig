@@ -98,6 +98,9 @@ pub const Glass = extern struct {
     /// The pixels the glass covers, x0, y0, x1, y1: its back faces are
     /// drawn only there.
     rect: [4]f32 = .{ 0, 0, 0, 0 },
+    /// Wavelengths dispersive glass is followed at; 1 disperses nothing.
+    spectrum_samples: u32 = 1,
+    padding: [3]u32 = @splat(0),
 };
 
 /// Must match the constants in `shaders/glass.slang`.
@@ -116,9 +119,9 @@ fn channelBits(value: Material.Value) u2 {
 }
 
 comptime {
-    std.debug.assert(@sizeOf(Glass) == 64);
+    std.debug.assert(@sizeOf(Glass) == 80);
     std.debug.assert(@offsetOf(MaterialSections, "images") == 48 and @offsetOf(MaterialSections, "glass") == 64);
-    std.debug.assert(@offsetOf(MaterialSections, "peel") == 128 and @sizeOf(MaterialSections) == 144);
+    std.debug.assert(@offsetOf(MaterialSections, "peel") == 144 and @sizeOf(MaterialSections) == 160);
 }
 
 test "only transparent materials have sections" {

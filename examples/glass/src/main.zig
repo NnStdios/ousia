@@ -1,7 +1,8 @@
 //! Glass and smoke drawn far to near: two tinted panes with smoke and
 //! sparks between them, in front of a solid box, and glass that needs its
 //! layers peeled. `--peel-layers N` peels at most N of them (0 for none),
-//! and `--at SECONDS` stops the clock there, for comparing pictures.
+//! `--spectrum-samples N` follows dispersive glass at N wavelengths, and
+//! `--at SECONDS` stops the clock there, for comparing pictures.
 
 const std = @import("std");
 const App = @import("app").App;
@@ -17,6 +18,7 @@ pub fn main(init: std.process.Init) !void {
     var scene: Scene = try .init(&app.gfx);
     defer scene.deinit();
     if (try option(init.minimal.args, "--peel-layers")) |max| app.gfx.setTransparentLayersMax(@intFromFloat(max));
+    if (try option(init.minimal.args, "--spectrum-samples")) |count| app.gfx.setGlassSpectrumSamples(@intFromFloat(count));
     const stopped_at = try option(init.minimal.args, "--at");
     try app.start();
 
