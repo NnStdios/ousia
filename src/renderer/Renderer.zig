@@ -207,13 +207,22 @@ pub fn setDynamicLightsMax(renderer: *Renderer, max: u32) void {
 /// Peels at most `max` layers of transparent things that one far-to-near
 /// order cannot draw right (concave ones, ones crossing each other, and the
 /// sprites crossing them), so they are in order per pixel; past them, the
-/// rest is drawn in that order. 0 peels none, the cheapest. Applies from the next frame.
+/// rest is drawn in that order. 0 peels none, the cheapest; at most
+/// `transparent_layers_limit` in the renderer's root. Applies from the next frame.
 pub fn setTransparentLayersMax(renderer: *Renderer, max: u32) void {
     renderer.backend.setTransparentLayersMax(max);
 }
 
+/// Lets glass bend and blur what is behind it, read from a copy made before
+/// each piece (the default), or, off, only tint it by blending, copying
+/// nothing: the cheapest, as glass then draws like any transparent surface.
+/// Applies from the next frame.
+pub fn setGlassRefraction(renderer: *Renderer, on: bool) void {
+    renderer.backend.setGlassRefraction(on);
+}
+
 /// Follows dispersive glass at `count` wavelengths, clamped to 1 to
-/// `GlassPass.spectrum_samples_max`: more is a smoother rainbow, 1
+/// `glass_spectrum_samples_max` in the renderer's root: more is a smoother rainbow, 1
 /// disperses nothing and is the cheapest. Applies from the next frame.
 pub fn setGlassSpectrumSamples(renderer: *Renderer, count: u32) void {
     renderer.backend.setGlassSpectrumSamples(count);

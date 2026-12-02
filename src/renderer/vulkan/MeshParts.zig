@@ -20,7 +20,8 @@ const log = core.log;
 /// The pipelines of a mesh pass, alike in all but the fragment shader and
 /// blending: detailed ones for `MaterialConstants.isDetailed` materials,
 /// blended ones for transparent materials, glass for those letting light
-/// through, their back faces drawn into `GlassTargets.back_format`, and
+/// through (tinting what is behind when there is no copy of it), their
+/// back faces drawn into `GlassTargets.back_format`, and
 /// the depth of transparent layers peeled one at a time (see `GlassPass`).
 pub const Variant = enum {
     plain,
@@ -28,6 +29,7 @@ pub const Variant = enum {
     blended,
     detailed_blended,
     glass,
+    glass_tinted,
     glass_back,
     peel,
 
@@ -45,8 +47,19 @@ pub const Variant = enum {
             .blended => "fragmentBlended",
             .detailed_blended => "fragmentDetailedBlended",
             .glass => "fragmentGlass",
+            .glass_tinted => "fragmentGlassTinted",
             .glass_back => "fragmentGlassBack",
             .peel => "fragmentPeel",
+        };
+    }
+
+    /// As `material` is drawn on `side`.
+    pub fn onSide(material: *const Material, side: Side) Variant {
+        return switch (side) {
+            .front => .of(material),
+            .front_tinted => if (material.letsLightThrough()) .glass_tinted else .of(material),
+            .glass_back => .glass_back,
+            .peel => .peel,
         };
     }
 
@@ -61,6 +74,10 @@ pub const Variant = enum {
             .blended, .detailed_blended, .glass => {
                 result.depth_write = false;
                 return .{ result, key.blended() };
+            },
+            .glass_tinted => {
+                result.depth_write = false;
+                return .{ result, key.tinted() };
             },
             .glass_back => {
                 result.fragment_entry = variant.fragmentEntry();
@@ -141,11 +158,12 @@ pub fn draw(state: *MeshParts, d: Drawing, index_count: u32, parts: ?[]const Dra
     }
 }
 
-/// Which side of a part to draw: the front as its material says, the
-/// back faces of glass into `GlassTargets.back`, or the front's depth into
-/// a peeled layer.
+/// Which side of a part to draw: the front as its material says, or with
+/// glass tinting what is behind as there is no copy of it, the back faces of
+/// glass into `GlassTargets.back`, or the front's depth into a peeled layer.
 pub const Side = enum {
     front,
+    front_tinted,
     glass_back,
     peel,
 
@@ -154,7 +172,7 @@ pub const Side = enum {
     pub fn cullMode(side: Side, material: *const Material) vk.CullModeFlags {
         return switch (side) {
             .glass_back => .{ .front = true },
-            .front, .peel => if (material.letsLightThrough() and !material.thin_walled) .{ .back = true } else MaterialConstants.cullMode(material),
+            .front, .front_tinted, .peel => if (material.letsLightThrough() and !material.thin_walled) .{ .back = true } else MaterialConstants.cullMode(material),
         };
     }
 };
@@ -176,9 +194,8 @@ pub fn drawPart(state: *MeshParts, d: Drawing, index_count: u32, part: DrawList.
         state.warned_stale_texture = true;
     }
     const pipeline = switch (side) {
-        .front => try d.surfaces.pipeline(part.material, d.pass) orelse d.pipelines.get(.of(part.material)),
-        .glass_back => d.pipelines.get(.glass_back),
-        .peel => d.pipelines.get(.peel),
+        .front, .front_tinted => try d.surfaces.pipeline(part.material, d.pass, side == .front_tinted) orelse d.pipelines.get(.onSide(part.material, side)),
+        .glass_back, .peel => d.pipelines.get(.onSide(part.material, side)),
     };
     if (state.bound != pipeline.handle) {
         d.vkd.cmdBindPipeline(d.command_buffer, .graphics, pipeline.handle);
@@ -195,6 +212,8 @@ test "transparent materials draw blended, keeping their details" {
     try std.testing.expectEqual(.detailed_blended, Variant.of(&.{ .blend = true, .specular_color = .gray(0.5) }));
     try std.testing.expectEqual(.detailed, Variant.of(&.{ .specular_color = .gray(0.5) }));
     try std.testing.expectEqual(.glass, Variant.of(&.{ .blend = true, .transmission = .{} }));
+    try std.testing.expectEqual(.glass_tinted, Variant.onSide(&.{ .transmission = .{} }, .front_tinted));
+    try std.testing.expectEqual(.blended, Variant.onSide(&.{ .blend = true }, .front_tinted));
 }
 
 test "solid glass shows only its front faces, thin glass both sides" {

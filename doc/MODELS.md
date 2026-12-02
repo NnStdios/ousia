@@ -80,7 +80,7 @@ A Tile follows the UVs, so it refuses tangents that do not (Radial, a Geometry n
 | Placement | **Mapping** node (Point) before the images, the same for all of a material's. | Moves the mesh's UVs. |
 | Edges | Image Texture's Repeat, Extend, or Mirror. | |
 
-Smooth alpha without a Math node exports as blending, which the game does not have yet: the build warns and the material draws opaque. An image on any UV map but the first is refused.
+Smooth alpha without a Math node exports as blending: the material is drawn see-through, after everything solid, sorted far to near. An image on any UV map but the first is refused.
 
 Lost on the way, as Blender's glTF exporter or glTF itself leaves it out: diffuse roughness, subsurface, an IOR changed with nothing else of the specular, sheen's weight, and the coat's tint and IOR (1.5 is used). Metals ignore glTF's specular strength but not OpenPBR's, so a metal with it below 1 gets darker. glTF's occlusion images are ignored.
 

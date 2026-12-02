@@ -9,6 +9,8 @@
 // follows the ray at several wavelengths, each bent by its own index, and
 // adds them up into colour. Light scattered inside a murky glass is seen as
 // a wider blur of what is behind, or of the light in front for what turns back.
+// Without a copy (`Pipeline.Blend.tinted`), glass is drawn by `glassTinted`
+// instead: what is behind is tinted by blending, unbent and unblurred.
 
 import scene;
 
@@ -21,7 +23,7 @@ public struct Glass
     // A layer's depth d is stored as depth_min + d * depth_scale.
     float depth_min;
     float depth_scale;
-    // Slots in `textures`; `behind` 0 means there is no copy.
+    // Slots in `textures`.
     uint behind;
     uint behind_depth;
     uint back;
@@ -33,6 +35,10 @@ public struct Glass
     uint padding0;
     uint padding1;
     uint padding2;
+    // For glass tinting what is behind it: the box it is in, as its middle and
+    // the way from there to each face's middle. All zero for no box.
+    float4 box_center;
+    float4 box_axes[3];
 };
 
 // Which fragments a transparent draw keeps, by depth images: slots in
@@ -557,20 +563,7 @@ public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, 
     float3 lit = shadeScattering<detailed>(scene, surface, world, diffuse_light, reflected_light, 1.0 - weight, through);
     float share = weight * through;
     Glass glass = sections.glass;
-    if (glass.behind == 0)
-    {
-        // No copy to read: tint what is behind, as blending can.
-        float3 tint = absorbed(color, depth, depth);
-        float coverage = saturate(surface.opacity) * (1.0 - share * luminance(tint));
-        return float4(lit * saturate(surface.opacity), coverage);
-    }
-
-    float3 scatter = sections.scatter.rgb;
-    uint scatter_slot = sectionImage(sections, scatter_image);
-    if (scatter_slot != 0)
-        scatter *= sampleImage(scatter_slot, uv).rgb;
-    float anisotropy = clamp(sectionValue(sections, sections.scatter.w, scatter_anisotropy_image, scatter_anisotropy_channel, uv), -0.99, 0.99);
-    Medium medium = mediumOf(color, depth, scatter, anisotropy);
+    Medium medium = mediumIn(sections, color, depth, uv);
     float dispersion = sectionValue(sections, sections.detail.y, dispersion_scale_image, dispersion_scale_channel, uv);
     float abbe = sectionValue(sections, sections.detail.z, abbe_number_image, abbe_number_channel, uv);
 
@@ -607,4 +600,91 @@ public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, 
     }
     float3 total = lit + share * seen;
     return blended(total, surface.opacity);
+}
+
+// The glass's medium, by `color` and `depth` and the scatter its sections hold.
+Medium mediumIn(Sections* sections, float3 color, float depth, float2 uv)
+{
+    float3 scatter = sections.scatter.rgb;
+    uint scatter_slot = sectionImage(sections, scatter_image);
+    if (scatter_slot != 0)
+        scatter *= sampleImage(scatter_slot, uv).rgb;
+    float anisotropy = clamp(sectionValue(sections, sections.scatter.w, scatter_anisotropy_image, scatter_anisotropy_channel, uv), -0.99, 0.99);
+    return mediumOf(color, depth, scatter, anisotropy);
+}
+
+// How far `view` goes inside the glass's box from `world` on its front, as
+// if the glass filled it unbent: 0 for a flat box, `fallback` without one.
+float acrossBox(Glass glass, float3 world, float3 view, float fallback)
+{
+    float3 offset = world - glass.box_center.xyz;
+    float nearest_exit = 1e30;
+    uint flat_axes = 0;
+    for (uint i = 0; i < 3; i++)
+    {
+        float3 axis = glass.box_axes[i].xyz;
+        float length_squared = dot(axis, axis);
+        if (length_squared <= 0.0)
+        {
+            flat_axes++;
+            continue;
+        }
+        float along = dot(offset, axis) / length_squared;
+        float step = dot(view, axis) / length_squared;
+        if (abs(step) > 1e-6)
+            nearest_exit = min(nearest_exit, (sign(step) - along) / step);
+    }
+    if (flat_axes == 3)
+        return fallback;
+    return flat_axes > 0 ? 0.0 : max(nearest_exit, 0.0);
+}
+
+// What `Pipeline.Blend.tinted` blends: `color` added to the target, and the
+// target multiplied by `tint` first. Index 1 is the second output dual-source blending reads.
+public struct TintedGlass
+{
+    [[vk::location(0)]]
+    float4 color : SV_Target0;
+    [[vk::location(0), vk::index(1)]]
+    float4 tint : SV_Target1;
+}
+
+// Glass as `glassColor` draws it, but with no copy of what is behind: that
+// is tinted by blending, as if crossing `transmission_depth` of the glass,
+// with what scatters forward still let through and what turns back lit from
+// the front. Nothing is bent or blurred.
+public TintedGlass glassTinted<let detailed : bool>(Scene* scene, Sections* sections, Surface surface, float3 world, float4 position, float2 uv, float3 diffuse_light, float3 reflected_light)
+{
+    peelOut(sections, position);
+    float weight = saturate(sectionValue(sections, sections.transmission.w, weight_image, weight_channel, uv));
+    float3 color = sections.transmission.rgb;
+    uint color_slot = sectionImage(sections, color_image);
+    if (color_slot != 0)
+        color *= sampleImage(color_slot, uv).rgb;
+    float depth = sectionValue(sections, sections.detail.x, depth_image, depth_channel, uv);
+    float through;
+    float3 lit = shadeScattering<detailed>(scene, surface, world, diffuse_light, reflected_light, 1.0 - weight, through);
+    float share = weight * through;
+    bool thin = (sections.bits & bit_thin_walled) != 0;
+
+    float3 view = normalize(world - scene.camera.xyz);
+    float inside = acrossBox(sections.glass, world, view, depth);
+    float3 passed = color;
+    float3 turned_back = float3(0.0);
+    if (!thin && depth > 0.0)
+    {
+        Medium medium = mediumIn(sections, color, depth, uv);
+        Crossing crossing = cross(medium, inside);
+        float back = backScattered(medium.anisotropy);
+        passed = crossing.direct + (1.0 - back) * crossing.scattered;
+        turned_back = back * crossing.scattered * diffuse_light * scene.brightness;
+    }
+    if (!thin)
+        passed *= 1.0 - schlickExit(max(surface.ior, 1.0), 1.0);
+
+    float opacity = saturate(surface.opacity);
+    TintedGlass result;
+    result.color = float4(opacity * (lit + share * turned_back), opacity * (1.0 - share * luminance(passed)));
+    result.tint = float4((1.0 - opacity) + opacity * share * passed, 1.0);
+    return result;
 }

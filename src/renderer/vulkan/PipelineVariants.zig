@@ -32,6 +32,14 @@ pub const Key = struct {
         return result;
     }
 
+    /// As glass with no copy of what is behind is drawn into it: tinting
+    /// that by blending (`Pipeline.Blend.tinted`). Masks are only marked, as by `blended`.
+    pub fn tinted(key: Key) Key {
+        var result = key;
+        result.blend = if (key.isMask()) .premultiplied else .tinted;
+        return result;
+    }
+
     /// The entry point scenes are drawn into it with, `usual` unless it is a mask.
     pub fn sceneEntry(key: Key, usual: [:0]const u8) [:0]const u8 {
         return if (key.isMask()) "fragmentMask" else usual;

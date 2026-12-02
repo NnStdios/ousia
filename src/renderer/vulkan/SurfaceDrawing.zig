@@ -38,11 +38,13 @@ glass: material_sections.Glass = .{},
 /// Which fragments transparent draws keep; see `material_sections.Peel`.
 peel: material_sections.Peel = .{},
 
-/// What `material` is drawn with in `pass`; null when it has no shader, or
-/// one that cannot be drawn (logged once).
-pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, pass: Shaders.ScenePass) Error!?Pipeline {
+/// What `material` is drawn with in `pass`, glass `tinted` when it reads no
+/// copy of what is behind; null when it has no shader, or one that cannot
+/// be drawn (logged once).
+pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, pass: Shaders.ScenePass, tinted: bool) Error!?Pipeline {
     const surface = material.shader orelse return null;
-    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, .of(pass, material), drawing.key);
+    const which: Shaders.SurfacePipeline = .of(pass, material);
+    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (tinted) which.tinted() else which, drawing.key);
 }
 
 /// What the shader of `material` reads, written for this frame; 0 for one

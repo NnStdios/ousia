@@ -44,7 +44,8 @@ const DrawConstants = extern struct {
 /// and detailed materials because the parts of OpenPBR few materials use cost
 /// the others about as much. Transparent ones blend over the target and are
 /// drawn one at a time, far to near, by `recordOne`, glass with its back
-/// faces drawn first into `GlassTargets.back_format`, and their layers
+/// faces drawn first into `GlassTargets.back_format` (or tinting what is
+/// behind when there is no copy of it), and their layers
 /// peeled when they need ordering per pixel (see `MeshParts.Variant`).
 const Variant = enum {
     plain,
@@ -54,6 +55,7 @@ const Variant = enum {
     blended,
     detailed_blended,
     glass,
+    glass_tinted,
     glass_back,
     peel,
 
@@ -69,7 +71,7 @@ const Variant = enum {
     /// Drawn one at a time by `recordOne`, never by `record`.
     fn isTransparent(variant: Variant) bool {
         return switch (variant) {
-            .blended, .detailed_blended, .glass, .glass_back, .peel => true,
+            .blended, .detailed_blended, .glass, .glass_tinted, .glass_back, .peel => true,
             else => false,
         };
     }
@@ -83,6 +85,7 @@ const Variant = enum {
             .blended => "fragmentBlended",
             .detailed_blended => "fragmentDetailedBlended",
             .glass => "fragmentGlass",
+            .glass_tinted => "fragmentGlassTinted",
             .glass_back => "fragmentGlassBack",
             .peel => "fragmentPeel",
         };
@@ -91,6 +94,7 @@ const Variant = enum {
     fn key(variant: Variant, pass_key: PipelineVariants.Key) PipelineVariants.Key {
         return switch (variant) {
             .blended, .detailed_blended, .glass => pass_key.blended(),
+            .glass_tinted => pass_key.tinted(),
             .glass_back => .{ .color_format = GlassTargets.back_format, .depth_format = pass_key.depth_format },
             .peel => .{ .color_format = .undefined, .depth_format = pass_key.depth_format },
             else => pass_key,
@@ -208,7 +212,7 @@ pub fn record(
     }
     for (world.surfaces) |*surface| {
         if (surface.material.shader == null or surface.material.isTransparent()) continue;
-        const own = try surfaces.pipeline(surface.material, .world);
+        const own = try surfaces.pipeline(surface.material, .world, false);
         try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material)), surface);
     }
 }
@@ -233,7 +237,8 @@ pub fn recordOne(
     const surface = &world.surfaces[index];
     recording.cull = side.cullMode(surface.material);
     const pipeline = switch (side) {
-        .front => try surfaces.pipeline(surface.material, .world) orelse pipelines.get(.of(surface.material)),
+        .front => try surfaces.pipeline(surface.material, .world, false) orelse pipelines.get(.of(surface.material)),
+        .front_tinted => try surfaces.pipeline(surface.material, .world, true) orelse pipelines.get(if (surface.material.letsLightThrough()) .glass_tinted else .of(surface.material)),
         .glass_back => pipelines.get(.glass_back),
         .peel => pipelines.get(.peel),
     };

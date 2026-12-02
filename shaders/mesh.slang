@@ -1,6 +1,7 @@
 // Meshes drawn with the engine's own shading; see `mesh_pass`.
 
 import mesh_pass;
+import glass;
 
 [shader("vertex")]
 MeshVertex vertexMain(uint vertex_index : SV_VulkanVertexID)
@@ -46,6 +47,13 @@ float4 fragmentDetailedBlended(MeshVertex v, bool front_face : SV_IsFrontFace) :
 float4 fragmentGlass(MeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return meshGlass(v, front_face);
+}
+
+// As `fragmentGlass`, with no copy of what is behind; see `glassTinted`.
+[shader("fragment")]
+TintedGlass fragmentGlassTinted(MeshVertex v, bool front_face : SV_IsFrontFace)
+{
+    return meshGlassTinted(v, front_face);
 }
 
 [shader("fragment")]

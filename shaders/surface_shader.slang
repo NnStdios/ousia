@@ -5,6 +5,7 @@ import game_surface;
 import mesh_pass;
 import skinned_pass;
 import world_pass;
+import glass;
 
 struct GameSurface : ISurfaceShader
 {
@@ -123,13 +124,31 @@ float4 worldGlass(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 }
 
 [shader("fragment")]
+TintedGlass worldGlassTinted(WorldVertex v, bool front_face : SV_IsFrontFace)
+{
+    return shadedWorldGlassTinted<GameSurface>(v, front_face);
+}
+
+[shader("fragment")]
 float4 meshGlass(ShadedMeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return shadedMeshGlass<GameSurface>(v, front_face);
 }
 
 [shader("fragment")]
+TintedGlass meshGlassTinted(ShadedMeshVertex v, bool front_face : SV_IsFrontFace)
+{
+    return shadedMeshGlassTinted<GameSurface>(v, front_face);
+}
+
+[shader("fragment")]
 float4 skinnedGlass(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return shadedSkinnedGlass<GameSurface>(v, front_face);
+}
+
+[shader("fragment")]
+TintedGlass skinnedGlassTinted(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace)
+{
+    return shadedSkinnedGlassTinted<GameSurface>(v, front_face);
 }

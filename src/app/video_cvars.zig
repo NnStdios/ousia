@@ -118,6 +118,28 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
         .max = renderer.ReflectionProbes.bounces_max,
     });
     _ = try cvars.register(.{
+        .name = "render_glass_refraction",
+        .description = "Let glass bend and blur what is behind it; off only tints it, which is cheaper with much glass in view",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = true },
+    });
+    _ = try cvars.register(.{
+        .name = "render_glass_spectrum_samples",
+        .description = "Colours light through dispersive glass is split into; more is a smoother rainbow, 1 splits none and is the cheapest",
+        .flags = .initOne(.client),
+        .default = .{ .integer = renderer.glass_spectrum_samples_default },
+        .min = 1,
+        .max = renderer.glass_spectrum_samples_max,
+    });
+    _ = try cvars.register(.{
+        .name = "render_transparent_layers_max",
+        .description = "Layers of crossing or hollow transparent things sorted per pixel, so they overlap right; 0 sorts only whole things and is the cheapest",
+        .flags = .initOne(.client),
+        .default = .{ .integer = renderer.transparent_layers_default },
+        .min = 0,
+        .max = renderer.transparent_layers_limit,
+    });
+    _ = try cvars.register(.{
         .name = "render_warm_up",
         .description = "Compile shaders in the background while loading, so drawing something for the first time does not stutter; applies at the next start",
         .flags = .initOne(.client),
@@ -131,6 +153,9 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
     gfx.setScaling(scalingFromCvars(cvars));
     gfx.setVsync(cvars.boolean("render_vsync"));
     gfx.setDynamicLightsMax(@intCast(cvars.integer("render_dynamic_lights_max")));
+    gfx.setGlassRefraction(cvars.boolean("render_glass_refraction"));
+    gfx.setGlassSpectrumSamples(@intCast(cvars.integer("render_glass_spectrum_samples")));
+    gfx.setTransparentLayersMax(@intCast(cvars.integer("render_transparent_layers_max")));
     applyLook(cvars, gfx);
 }
 

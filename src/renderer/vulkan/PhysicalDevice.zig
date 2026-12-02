@@ -36,6 +36,8 @@ pub const Candidate = struct {
     texture_compression_bc: bool,
     /// Anisotropic texture filtering, which every desktop GPU has.
     sampler_anisotropy: bool,
+    /// Blending by a second output of the fragment shader, which every desktop GPU has.
+    dual_source_blend: bool,
     swapchain: bool,
     families: []const Family,
 
@@ -55,6 +57,7 @@ pub const Rejection = enum {
     no_buffer_device_address,
     no_texture_compression_bc,
     no_sampler_anisotropy,
+    no_dual_source_blend,
     no_swapchain,
     no_graphics_queue,
     no_present_queue,
@@ -69,6 +72,7 @@ pub const Rejection = enum {
             .no_buffer_device_address => "no buffer device addresses",
             .no_texture_compression_bc => "no BC texture compression",
             .no_sampler_anisotropy => "no anisotropic filtering",
+            .no_dual_source_blend => "no dual-source blending",
             .no_swapchain => "no VK_KHR_swapchain",
             .no_graphics_queue => "no graphics queue",
             .no_present_queue => "no queue can present to the window",
@@ -136,6 +140,7 @@ pub fn evaluate(candidate: Candidate) Verdict {
     if (!candidate.buffer_device_address) return .{ .rejected = .no_buffer_device_address };
     if (!candidate.texture_compression_bc) return .{ .rejected = .no_texture_compression_bc };
     if (!candidate.sampler_anisotropy) return .{ .rejected = .no_sampler_anisotropy };
+    if (!candidate.dual_source_blend) return .{ .rejected = .no_dual_source_blend };
     if (!candidate.swapchain) return .{ .rejected = .no_swapchain };
 
     var graphics: ?u32 = null;
@@ -210,6 +215,7 @@ fn describe(
         .buffer_device_address = buffer_device_address.buffer_device_address == .true,
         .texture_compression_bc = features.features.texture_compression_bc == .true,
         .sampler_anisotropy = features.features.sampler_anisotropy == .true,
+        .dual_source_blend = features.features.dual_src_blend == .true,
         .swapchain = swapchain,
         .families = families,
     };
@@ -252,6 +258,7 @@ fn testCandidate(kind: vk.PhysicalDeviceType, families: []const Candidate.Family
         .buffer_device_address = true,
         .texture_compression_bc = true,
         .sampler_anisotropy = true,
+        .dual_source_blend = true,
         .swapchain = true,
         .families = families,
     };

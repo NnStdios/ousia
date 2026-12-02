@@ -73,6 +73,9 @@ A connection keeps the values it started with. The `net_fake_` cvars test a bad 
 | `render_reflection_probe_size` | 128 | Pixels along each side of a reflection probe's capture (16 to 512); larger is sharper and takes more memory (about 1 MB a probe at 128, 4 MB at 256) and loading; from the next map |
 | `render_reflection_probe_bounces` | 1 | How many times reflection probes are captured as a map loads (1 to 8), each capture seeing the last one's reflections; 2 or more lets shiny things show each other's reflections, keeps a second cubemap per probe, and adds a capture of every probe per bounce. Read by the game (`ReflectionProbes.setBounces`) |
 | `render_dynamic_lights_max` | 256 | Most dynamic lights drawn at once (0 to 1024), nearest the camera first |
+| `render_glass_refraction` | on | Let glass bend and blur what is behind it, from a copy of the screen made before each piece; off only tints what is behind (dual-source blending, no copies, no back faces), the cheapest with much glass in view |
+| `render_glass_spectrum_samples` | 8 | Colours light through dispersive glass is split into (1 to 32); more is a smoother rainbow and costs about that many reads of what is behind; 1 splits none |
+| `render_transparent_layers_max` | 4 | Layers of hollow or crossing transparent things (and the sprites among them) sorted per pixel by depth peeling (0 to 16); each redraws the group once; 0 sorts only whole things, far to near, the cheapest |
 | `console_log_level` | 1 | Lowest log level the console shows: 0 debug, 1 info, 2 warn, 3 error |
 
 ## Sound (`app_audio`)

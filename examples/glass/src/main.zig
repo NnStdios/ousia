@@ -1,8 +1,9 @@
 //! Glass and smoke drawn far to near: two tinted panes with smoke and
 //! sparks between them, in front of a solid box, and glass that needs its
 //! layers peeled. `--peel-layers N` peels at most N of them (0 for none),
-//! `--spectrum-samples N` follows dispersive glass at N wavelengths, and
-//! `--at SECONDS` stops the clock there, for comparing pictures.
+//! `--spectrum-samples N` follows dispersive glass at N wavelengths,
+//! `--no-refraction` only tints what is behind glass, and `--at SECONDS`
+//! stops the clock there, for comparing pictures. Each sets its cvar.
 
 const std = @import("std");
 const App = @import("app").App;
@@ -17,10 +18,11 @@ pub fn main(init: std.process.Init) !void {
     defer app.deinit();
     var scene: Scene = try .init(&app.gfx);
     defer scene.deinit();
-    if (try option(init.minimal.args, "--peel-layers")) |max| app.gfx.setTransparentLayersMax(@intFromFloat(max));
-    if (try option(init.minimal.args, "--spectrum-samples")) |count| app.gfx.setGlassSpectrumSamples(@intFromFloat(count));
     const stopped_at = try option(init.minimal.args, "--at");
     try app.start();
+    if (try option(init.minimal.args, "--peel-layers")) |max| try app.cvars.set("render_transparent_layers_max", .{ .integer = @intFromFloat(max) });
+    if (try option(init.minimal.args, "--spectrum-samples")) |count| try app.cvars.set("render_glass_spectrum_samples", .{ .integer = @intFromFloat(count) });
+    if (flag(init.minimal.args, "--no-refraction")) try app.cvars.set("render_glass_refraction", .{ .boolean = false });
 
     const looks: Scene.Looks = .{};
     while (try app.beginFrame()) |_| {
@@ -30,6 +32,13 @@ pub fn main(init: std.process.Init) !void {
         try app.beginUi();
         try app.endFrame(0);
     }
+}
+
+/// Whether `name` was given.
+fn flag(args: std.process.Args, name: []const u8) bool {
+    var it = args.iterate();
+    while (it.next()) |arg| if (std.mem.eql(u8, arg, name)) return true;
+    return false;
 }
 
 /// The number after `name`, if it was given.

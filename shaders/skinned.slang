@@ -1,6 +1,7 @@
 // Skinned meshes drawn with the engine's own shading; see `skinned_pass`.
 
 import skinned_pass;
+import glass;
 
 [shader("vertex")]
 SkinnedVertex vertexMain(uint vertex_index : SV_VulkanVertexID)
@@ -46,6 +47,13 @@ float4 fragmentDetailedBlended(SkinnedVertex v, bool front_face : SV_IsFrontFace
 float4 fragmentGlass(SkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return skinnedGlass(v, front_face);
+}
+
+// As `fragmentGlass`, with no copy of what is behind; see `glassTinted`.
+[shader("fragment")]
+TintedGlass fragmentGlassTinted(SkinnedVertex v, bool front_face : SV_IsFrontFace)
+{
+    return skinnedGlassTinted(v, front_face);
 }
 
 [shader("fragment")]

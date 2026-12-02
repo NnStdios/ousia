@@ -6,6 +6,10 @@ const std = @import("std");
 const ImageSlot = @import("MaterialConstants.zig").ImageSlot;
 const Textures = @import("Textures.zig");
 const Material = @import("../Material.zig");
+const core = @import("core");
+
+const Aabb = core.math.Aabb;
+const Mat4 = core.math.Mat4;
 
 /// Must match `Sections` in `shaders/glass.slang`. Plain data.
 pub const MaterialSections = extern struct {
@@ -101,6 +105,30 @@ pub const Glass = extern struct {
     /// Wavelengths dispersive glass is followed at; 1 disperses nothing.
     spectrum_samples: u32 = 1,
     padding: [3]u32 = @splat(0),
+    /// What the glass is in, for glass tinting what is behind it with no
+    /// copy: how far a view ray crosses it stands in for its back faces.
+    box: Box = .{},
+};
+
+/// A box in the world, turned any way. Must match `Glass` in `shaders/glass.slang`.
+pub const Box = extern struct {
+    /// Its middle; the last is unused.
+    center: [4]f32 = @splat(0),
+    /// From its middle to the middle of a face, along each of its axes; the
+    /// last of each is unused. All zero for no box.
+    axes: [3][4]f32 = @splat(@splat(0)),
+
+    /// `box` placed by `transform`.
+    pub fn of(box: Aabb, transform: Mat4) Box {
+        const center = transform.transformPoint(box.min.add(box.max).scale(0.5));
+        const half = box.max.sub(box.min).scale(0.5);
+        const halves = [3]f32{ half.x, half.y, half.z };
+        var result: Box = .{ .center = .{ center.x, center.y, center.z, 0 } };
+        for (&result.axes, halves, 0..) |*axis, length, row| {
+            for (0..3) |column| axis[column] = transform.m[row * 4 + column] * length;
+        }
+        return result;
+    }
 };
 
 /// Must match the constants in `shaders/glass.slang`.
@@ -119,9 +147,20 @@ fn channelBits(value: Material.Value) u2 {
 }
 
 comptime {
-    std.debug.assert(@sizeOf(Glass) == 80);
+    std.debug.assert(@sizeOf(Glass) == 144 and @offsetOf(Glass, "box") == 80);
     std.debug.assert(@offsetOf(MaterialSections, "images") == 48 and @offsetOf(MaterialSections, "glass") == 64);
-    std.debug.assert(@offsetOf(MaterialSections, "peel") == 144 and @sizeOf(MaterialSections) == 160);
+    std.debug.assert(@offsetOf(MaterialSections, "peel") == 208 and @sizeOf(MaterialSections) == 224);
+}
+
+test "a placed box's axes reach its faces, turned and scaled with it" {
+    const box: Aabb = .{ .min = .{ .x = 1, .y = -1, .z = -2 }, .max = .{ .x = 3, .y = 1, .z = 2 } };
+    // A quarter turn about +y, doubled, then moved 10 along +x.
+    const transform: Mat4 = .{ .m = .{ 0, 0, -2, 0, 0, 2, 0, 0, 2, 0, 0, 0, 10, 0, 0, 1 } };
+    const placed: Box = .of(box, transform);
+    try std.testing.expectEqualSlices(f32, &.{ 10, 0, -4, 0 }, &placed.center);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 0, -2, 0 }, &placed.axes[0]);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 2, 0, 0 }, &placed.axes[1]);
+    try std.testing.expectEqualSlices(f32, &.{ 4, 0, 0, 0 }, &placed.axes[2]);
 }
 
 test "only transparent materials have sections" {

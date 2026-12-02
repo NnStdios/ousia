@@ -4,7 +4,8 @@
 //! Groups of things one order cannot get right are drawn layer by layer,
 //! far to near: each layer's depth is peeled first, then the group's sprites
 //! behind it are drawn, then the layer itself, as glass reading what is
-//! behind it so far.
+//! behind it so far. With refraction off, or where nothing can be copied,
+//! glass tints what is behind it by blending instead, and nothing is copied.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -39,6 +40,8 @@ pub const TransparentPass = @This();
 
 /// How many layers of a group are peeled unless `layers_max` is changed.
 pub const layers_max_default = 4;
+/// The most `layers_max` may be: each layer redraws its group.
+pub const layers_limit = 16;
 
 /// One scene's share of the draw order.
 pub const Prepared = struct {
@@ -56,6 +59,9 @@ scratch: transparent_order.Scratch = .{},
 /// The most layers of a group peeled; past them, the rest is drawn in the
 /// list's order. 0 peels none.
 layers_max: u32 = layers_max_default,
+/// Whether glass bends and blurs a copy of what is behind it; off tints
+/// what is behind by blending, copying nothing.
+refraction: bool = true,
 
 pub fn deinit(pass: *TransparentPass, gpa: std.mem.Allocator) void {
     pass.items.deinit(gpa);
@@ -129,7 +135,12 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, r: Recording) Er
     if (items.len == 0) return;
     const groups = pass.groups.items[prepared.first_group..][0..prepared.group_count];
     r.vkd.cmdSetScissor(r.command_buffer, 0, &.{r.scissor});
-    var d: Drawing = .{ .r = r, .items = items, .peeled = r.glass.canCopy() and r.parts.transparent };
+    var d: Drawing = .{
+        .r = r,
+        .items = items,
+        .peeled = r.glass.canCopy() and r.parts.transparent,
+        .bends = r.glass.canCopy() and pass.refraction,
+    };
     var i: usize = 0;
     while (i < items.len) {
         const item = items[i];
@@ -157,6 +168,8 @@ const Drawing = struct {
     items: []const Item,
     /// Whether groups are peeled.
     peeled: bool,
+    /// Whether glass reads a copy of what is behind it, or tints it.
+    bends: bool,
     state: State = .{},
     /// Of the next sprite item.
     sprite_instance: u32 = 0,
@@ -165,13 +178,13 @@ const Drawing = struct {
         return d.peeled and item.group != transparent_order.no_group;
     }
 
-    /// Draws surface `item` by itself, kept to `peel`: glass after a copy of
-    /// what is behind it and its back faces.
+    /// Draws surface `item` by itself, kept to `peel`: glass that bends
+    /// after a copy of what is behind it and its back faces.
     fn alone(d: *Drawing, item: Item, peel: Peel) Error!void {
         const r = d.r;
         const rect = itemRect(r, item);
         var surfaces = r.surfaces;
-        if (materialOf(r.list, item).letsLightThrough() and r.glass.canCopy()) {
+        if (materialOf(r.list, item).letsLightThrough() and d.bends) {
             try r.glass.pause(r.vkd, r.command_buffer);
             r.glass.refresh(r.vkd, r.command_buffer);
             r.glass.beginBack(r.vkd, r.command_buffer, rect);
@@ -181,10 +194,16 @@ const Drawing = struct {
             r.glass.proceed(r.vkd, r.command_buffer);
             d.state = .{};
             surfaces.glass = r.glass.frame(item.layer, depth.layerViewport(r.viewport, item.layer), rect);
+        } else {
+            surfaces.glass = tintedGlass(r, item);
         }
         surfaces.peel = peel;
-        try d.surface(surfaces, item, .front);
+        try d.surface(surfaces, item, d.frontSide());
         r.glass.drew(rect);
+    }
+
+    fn frontSide(d: *const Drawing) MeshParts.Side {
+        return if (d.bends) .front else .front_tinted;
     }
 
     /// Draws group `id`, `the_group`, whose first item is `first`, layer by
@@ -192,6 +211,7 @@ const Drawing = struct {
     fn group(d: *Drawing, the_group: Group, id: u32, first: usize) Error!void {
         const r = d.r;
         const rect = d.groupRect(id, first);
+        const glass_reads = the_group.glass and d.bends;
         var layer: u32 = 0;
         var farther: u32 = 0;
         while (layer < the_group.layers) : (layer += 1) {
@@ -207,20 +227,20 @@ const Drawing = struct {
                 d.state = .{};
                 d.groupSprites(id, first, .{ .farther = farther, .nearer = nearer });
                 r.glass.drew(rect);
-                if (the_group.glass) try r.glass.pause(r.vkd, r.command_buffer);
+                if (glass_reads) try r.glass.pause(r.vkd, r.command_buffer);
             }
-            if (the_group.glass) {
+            if (glass_reads) {
                 r.glass.refresh(r.vkd, r.command_buffer);
                 r.glass.beginBack(r.vkd, r.command_buffer, rect);
                 d.state = .{};
                 try d.members(id, first, .glass_back, .{ .nearer = nearer, .scene = r.glass.sceneDepthSlot() }, .{}, true);
                 r.glass.endBack(r.vkd, r.command_buffer);
             }
-            if (!the_group.sprites or the_group.glass) r.glass.proceed(r.vkd, r.command_buffer);
+            if (!the_group.sprites or glass_reads) r.glass.proceed(r.vkd, r.command_buffer);
             d.state = .{};
             const layer_of = d.items[first].layer;
-            const glass = r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), rect);
-            try d.members(id, first, .front, .{ .farther = farther, .layer = nearer }, glass, false);
+            const glass: material_sections.Glass = if (glass_reads) r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), rect) else .{};
+            try d.members(id, first, d.frontSide(), .{ .farther = farther, .layer = nearer }, glass, false);
             r.glass.drew(rect);
             farther = nearer;
         }
@@ -238,6 +258,7 @@ const Drawing = struct {
         for (d.items[first..]) |item| {
             if (item.group != id or item.kind == .sprite or !isDrawn(item, d.r.parts)) continue;
             if (only_glass and !materialOf(d.r.list, item).letsLightThrough()) continue;
+            if (side == .front_tinted) surfaces.glass = tintedGlass(d.r, item);
             try d.surface(surfaces, item, side);
         }
     }
@@ -333,18 +354,29 @@ fn materialOf(list: *const DrawList, item: Item) *const DrawList.Material {
     };
 }
 
-/// The pixels `item` may cover; all of them when its part has no bounds.
-fn itemRect(r: Recording, item: Item) GlassPass.Rect {
-    const placed: struct { box: Aabb, transform: Mat4 } = switch (item.kind) {
+/// The bounds of surface `item` and what places them; null when its part has none.
+fn placedBounds(r: Recording, item: Item) ?struct { box: Aabb, transform: Mat4 } {
+    return switch (item.kind) {
         .world => .{ .box = r.list.world.?.surfaces[item.index].bounds, .transform = .identity },
         .mesh, .skinned => placed: {
             const draw = if (item.kind == .mesh) r.list.meshes.items[item.index] else r.list.skinned.items[item.index].draw;
-            const box = draw.parts.?[item.part].bounds orelse return .whole(r.extent);
+            const box = draw.parts.?[item.part].bounds orelse return null;
             break :placed .{ .box = box, .transform = draw.transform };
         },
         .sprite => unreachable, // see `spriteRect`
     };
+}
+
+/// The pixels `item` may cover; all of them when its part has no bounds.
+fn itemRect(r: Recording, item: Item) GlassPass.Rect {
+    const placed = placedBounds(r, item) orelse return .whole(r.extent);
     return GlassPass.pixelRect(placed.box, placed.transform, r.view_projection, depth.layerViewport(r.viewport, item.layer), r.extent);
+}
+
+/// What glass `item` reads when it tints what is behind it: only its box.
+fn tintedGlass(r: Recording, item: Item) material_sections.Glass {
+    const placed = placedBounds(r, item) orelse return .{};
+    return .{ .box = .of(placed.box, placed.transform) };
 }
 
 /// The pixels `sprite` may cover, turned any way.
@@ -396,7 +428,7 @@ test "a run of sprites ends at another blend, kind, or a group" {
         .{ .kind = .sprite, .index = 3, .depth = 0, .group = 0 },
     };
     const r: Recording = undefined;
-    var d: Drawing = .{ .r = r, .items = &items, .peeled = true };
+    var d: Drawing = .{ .r = r, .items = &items, .peeled = true, .bends = true };
     d.r.list = &list;
     try std.testing.expectEqual(2, d.spriteRun(0));
     try std.testing.expectEqual(1, d.spriteRun(2));

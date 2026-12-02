@@ -63,9 +63,6 @@ pub const MaterialSource = struct {
             break :beside try materialx.read(&source.beside.?, element, name, source.collector);
         } else try gltf_material.convert(source.collector, material);
         description.material.double_sided = gltf_material.sides(material);
-        if (description.material.alpha_mode == .blend) {
-            try diagnostics.print("material '{s}': alpha blending is not supported yet; it draws opaque\n", .{name});
-        }
         return description;
     }
 
@@ -202,10 +199,10 @@ test "a damaged or newer extension is refused" {
     }
 }
 
-test "alpha blending warns and stays blend" {
+test "alpha blending stays blend, quietly" {
     var t: TestSource = undefined;
     try t.init("{\"name\":\"glass\",\"alphaMode\":\"BLEND\",\"pbrMetallicRoughness\":{}}", null);
     defer t.deinit();
     try testing.expectEqual(.blend, (try t.describe()).material.alpha_mode);
-    try testing.expect(std.mem.indexOf(u8, t.diagnostics.written(), "material 'glass'") != null);
+    try testing.expectEqual(0, t.diagnostics.written().len);
 }

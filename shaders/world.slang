@@ -1,6 +1,7 @@
 // The world drawn with the engine's own shading; see `world_pass`.
 
 import world_pass;
+import glass;
 
 [shader("vertex")]
 WorldVertex vertexMain(uint vertex_index : SV_VulkanVertexID)
@@ -51,6 +52,13 @@ float4 fragmentDetailedBlended(WorldVertex v, bool front_face : SV_IsFrontFace) 
 float4 fragmentGlass(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return worldGlass(v, front_face);
+}
+
+// As `fragmentGlass`, with no copy of what is behind; see `glassTinted`.
+[shader("fragment")]
+TintedGlass fragmentGlassTinted(WorldVertex v, bool front_face : SV_IsFrontFace)
+{
+    return worldGlassTinted(v, front_face);
 }
 
 [shader("fragment")]

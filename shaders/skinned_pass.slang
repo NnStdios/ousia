@@ -97,10 +97,24 @@ float4 skinnedGlassColor(SkinnedVertex v, Surface surface)
     return glassColor<true>(draw.scene, draw.sections, surface, v.world, v.position, v.uv, diffuse, reflected);
 }
 
+TintedGlass skinnedGlassTintedColor(SkinnedVertex v, Surface surface)
+{
+    float3 diffuse;
+    float3 reflected;
+    modelLight(draw.data, draw.scene, surface, v.world, diffuse, reflected);
+    return glassTinted<true>(draw.scene, draw.sections, surface, v.world, v.position, v.uv, diffuse, reflected);
+}
+
 // For materials letting light through; see `Material.letsLightThrough`.
 public float4 skinnedGlass(SkinnedVertex v, bool front_face)
 {
     return skinnedGlassColor(v, readBlendedSurface<true>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
+}
+
+// As `skinnedGlass`, with no copy of what is behind; see `glassTinted`.
+public TintedGlass skinnedGlassTinted(SkinnedVertex v, bool front_face)
+{
+    return skinnedGlassTintedColor(v, readBlendedSurface<true>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
 // The back faces of glass, into `GlassTargets.back_format`.
@@ -155,6 +169,11 @@ public float4 shadedSkinnedBlended<S : ISurfaceShader, let detailed : bool>(Shad
 public float4 shadedSkinnedGlass<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)
 {
     return skinnedGlassColor(v.base, S.surface(skinnedInput(v, front_face)));
+}
+
+public TintedGlass shadedSkinnedGlassTinted<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)
+{
+    return skinnedGlassTintedColor(v.base, S.surface(skinnedInput(v, front_face)));
 }
 
 public float4 shadedSkinnedMask<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)

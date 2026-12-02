@@ -27,6 +27,10 @@ pub const Blend = enum {
     premultiplied,
     /// Adds the output, scaled by its alpha, leaving the target's alpha.
     additive,
+    /// Adds the output's colour to the target's, multiplied per channel by
+    /// the shader's second output (location 0, index 1): glass tinting what
+    /// is behind it without a copy. Alpha as `premultiplied`.
+    tinted,
 };
 
 /// What to build.
@@ -111,8 +115,15 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
     };
     const blend_attachments = [_]vk.PipelineColorBlendAttachmentState{.{
         .blend_enable = if (desc.blend == .none) .false else .true,
-        .src_color_blend_factor = if (desc.blend == .premultiplied) .one else .src_alpha,
-        .dst_color_blend_factor = if (desc.blend == .additive) .one else .one_minus_src_alpha,
+        .src_color_blend_factor = switch (desc.blend) {
+            .premultiplied, .tinted => .one,
+            .none, .alpha, .additive => .src_alpha,
+        },
+        .dst_color_blend_factor = switch (desc.blend) {
+            .additive => .one,
+            .tinted => .src1_color,
+            .none, .alpha, .premultiplied => .one_minus_src_alpha,
+        },
         .color_blend_op = .add,
         .src_alpha_blend_factor = if (desc.blend == .additive) .zero else .one,
         .dst_alpha_blend_factor = if (desc.blend == .additive) .one else .one_minus_src_alpha,

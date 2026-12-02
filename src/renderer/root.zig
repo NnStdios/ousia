@@ -34,6 +34,14 @@ pub const ktx2 = @import("ktx2.zig");
 pub const Frustum = @import("Frustum.zig");
 /// The most dynamic lights the renderer draws at once, whatever `Renderer.setDynamicLightsMax` asks for.
 pub const dynamic_lights_max = @import("DynamicLights.zig").lights_max;
+/// How many transparent layers are peeled unless `Renderer.setTransparentLayersMax` changes it.
+pub const transparent_layers_default = @import("vulkan/TransparentPass.zig").layers_max_default;
+/// The most transparent layers `Renderer.setTransparentLayersMax` peels, whatever it asks for.
+pub const transparent_layers_limit = @import("vulkan/TransparentPass.zig").layers_limit;
+/// How many wavelengths dispersive glass is followed at unless `Renderer.setGlassSpectrumSamples` changes it.
+pub const glass_spectrum_samples_default = @import("vulkan/GlassPass.zig").spectrum_samples_default;
+/// The most wavelengths `Renderer.setGlassSpectrumSamples` takes.
+pub const glass_spectrum_samples_max = @import("vulkan/GlassPass.zig").spectrum_samples_max;
 /// Content size and scale modes: how the game's content maps onto the window.
 pub const scaling = @import("scaling.zig");
 
