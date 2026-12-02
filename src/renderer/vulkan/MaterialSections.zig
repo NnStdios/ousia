@@ -19,10 +19,11 @@ pub const MaterialSections = extern struct {
     /// Indexed by `Images`' fields.
     images: [8]ImageSlot,
     glass: Glass,
+    peel: Peel,
 
-    /// `material`'s sections, seen through `glass`. A destroyed image reads
-    /// as absent and sets `stale`, for the caller to log once.
-    pub fn init(material: *const Material, textures: *const Textures, glass: Glass, stale: *bool) MaterialSections {
+    /// `material`'s sections, seen through `glass` and kept to `peel`. A
+    /// destroyed image reads as absent and sets `stale`, for the caller to log once.
+    pub fn init(material: *const Material, textures: *const Textures, glass: Glass, peel: Peel, stale: *bool) MaterialSections {
         const transmission = material.transmission orelse Material.Transmission{ .weight = .of(0) };
         var images: [8]ImageSlot = @splat(.{});
         const inputs = [_]?Material.Image{
@@ -51,13 +52,30 @@ pub const MaterialSections = extern struct {
             },
             .images = images,
             .glass = glass,
+            .peel = peel,
         };
     }
 
-    /// Whether `material` has any section, so its draws need one written.
+    /// Whether draws of `material` need sections written: transparent
+    /// ones all do, so their shaders never check for none.
     pub fn has(material: *const Material) bool {
-        return material.letsLightThrough();
+        return material.isTransparent();
     }
+};
+
+/// Which of a transparent draw's fragments are drawn, by depth images of
+/// the scene and of layers peeled from it (see `GlassPass`): each a
+/// descriptor slot, 0 for none. Must match `Peel` in `shaders/glass.slang`.
+pub const Peel = extern struct {
+    /// Only fragments nearer than this one's are drawn.
+    farther: u32 = 0,
+    /// Only fragments farther than this one's are drawn.
+    nearer: u32 = 0,
+    /// Only fragments at this one's depth are drawn.
+    layer: u32 = 0,
+    /// Only fragments not hidden by this one's depth are drawn, for draws
+    /// into targets without the scene's depth.
+    scene: u32 = 0,
 };
 
 /// What glass reads of the frame: the scene behind it, copied as it was
@@ -100,12 +118,12 @@ fn channelBits(value: Material.Value) u2 {
 comptime {
     std.debug.assert(@sizeOf(Glass) == 64);
     std.debug.assert(@offsetOf(MaterialSections, "images") == 48 and @offsetOf(MaterialSections, "glass") == 64);
-    std.debug.assert(@sizeOf(MaterialSections) == 128);
+    std.debug.assert(@offsetOf(MaterialSections, "peel") == 128 and @sizeOf(MaterialSections) == 144);
 }
 
-test "only materials letting light through have sections" {
+test "only transparent materials have sections" {
     try std.testing.expect(!MaterialSections.has(&.{}));
-    try std.testing.expect(!MaterialSections.has(&.{ .blend = true }));
     try std.testing.expect(!MaterialSections.has(&.{ .transmission = .{ .weight = .of(0) } }));
+    try std.testing.expect(MaterialSections.has(&.{ .blend = true }));
     try std.testing.expect(MaterialSections.has(&.{ .transmission = .{} }));
 }

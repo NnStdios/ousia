@@ -239,6 +239,11 @@ pub fn setDynamicLightsMax(backend: *Backend, max: u32) void {
     backend.recorder.scenes.dynamic_lights_max = @min(max, DynamicLights.lights_max);
 }
 
+/// Caps the transparent layers peeled; see `Renderer.setTransparentLayersMax`.
+pub fn setTransparentLayersMax(backend: *Backend, max: u32) void {
+    backend.recorder.scenes.transparent_pass.layers_max = max;
+}
+
 /// The size draw lists are laid out in; see `Renderer.contentSize`.
 pub fn contentSize(backend: *const Backend) scaling.Size {
     return backend.content_scaling.contentSize(windowSize(backend.window));

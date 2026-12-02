@@ -35,6 +35,8 @@ textures: *const Textures,
 key: PipelineVariants.Key,
 /// What glass reads of the frame; see `material_sections.Glass`.
 glass: material_sections.Glass = .{},
+/// Which fragments transparent draws keep; see `material_sections.Peel`.
+peel: material_sections.Peel = .{},
 
 /// What `material` is drawn with in `pass`; null when it has no shader, or
 /// one that cannot be drawn (logged once).
@@ -59,7 +61,7 @@ pub fn data(drawing: SurfaceDrawing, material: *const Material, stale: *bool) Er
 /// frame; 0 for one without. A destroyed image sets `stale`, for the caller to log once.
 pub fn sections(drawing: SurfaceDrawing, material: *const Material, stale: *bool) Error!vk.DeviceAddress {
     if (!material_sections.MaterialSections.has(material)) return 0;
-    const written: material_sections.MaterialSections = .init(material, drawing.textures, drawing.glass, stale);
+    const written: material_sections.MaterialSections = .init(material, drawing.textures, drawing.glass, drawing.peel, stale);
     return (try drawing.arena.write(std.mem.asBytes(&written))).address;
 }
 

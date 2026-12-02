@@ -8,6 +8,7 @@ const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const barrier = @import("barrier.zig");
+const depth = @import("depth.zig");
 const Context = @import("Context.zig");
 const GlassTargets = @import("GlassTargets.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
@@ -145,8 +146,9 @@ pub fn drew(pass: *GlassPass, rect: Rect) void {
     scene.dirty = scene.dirty.merged(rect);
 }
 
-/// Pauses the scene's drawing and brings the copy behind up to date. Draw
-/// the glass's back faces after `beginBack`, then call `endBack` and `proceed`.
+/// Pauses the scene's drawing, making the glass images if they are the
+/// first. Then `refresh`, peel layers with `beginPeel`, draw back faces with
+/// `beginBack`, and go on with `proceed`.
 pub fn pause(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer) GlassTargets.Error!void {
     const scene = &(pass.scene orelse unreachable); // callers check `canCopy`
     vkd.cmdEndRendering(command_buffer);
@@ -154,40 +156,77 @@ pub fn pause(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBu
         const gpu = scene.gpu;
         scene.set = try pass.targets.get(gpu.context, gpu.allocator, gpu.textures, scene.rendering.extent, scene.rendering.color.format, gpu.submitted);
     }
-    const set = scene.set.?;
     if (!scene.depth_copied) {
-        copyDepth(vkd, command_buffer, scene.rendering, set);
+        copyDepth(vkd, command_buffer, scene.rendering, scene.set.?);
         scene.depth_copied = true;
     }
+}
+
+/// Brings the copy behind up to date with what was drawn since; paused only.
+pub fn refresh(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer) void {
+    const scene = &pass.scene.?;
     const dirty = scene.dirty.clamped(scene.rendering.extent);
-    if (!dirty.isEmpty()) copyBehind(vkd, command_buffer, scene.rendering, set, dirty);
+    if (!dirty.isEmpty()) copyBehind(vkd, command_buffer, scene.rendering, scene.set.?, dirty);
     scene.dirty = .empty;
 }
 
-/// Begins drawing back faces into the glass's back-face image, cleared in
-/// `rect`, tested against the scene's depth.
+/// Begins drawing back faces into the glass's back-face image, the nearest
+/// kept, both cleared in `rect`; paused only. They are tested against the
+/// scene's depth by their shader, through `Peel.scene`.
 pub fn beginBack(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, rect: Rect) void {
     const scene = &pass.scene.?;
     const set = scene.set.?;
     use(vkd, command_buffer, set.back.handle, &set.back.state, .{ .color = true }, State.color, 1);
-    use(vkd, command_buffer, scene.rendering.depth.image, scene.rendering.depth.state, .{ .depth = true }, State.depth, 1);
+    use(vkd, command_buffer, set.back_depth.handle, &set.back_depth.state, .{ .depth = true }, State.depth, 1);
     const color_attachments = [_]vk.RenderingAttachmentInfo{attachment(set.back.view, .color_attachment_optimal)};
-    const depth_attachment = attachment(scene.rendering.depth.view, .depth_attachment_optimal);
-    vkd.cmdBeginRendering(command_buffer, &.{
-        .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = scene.rendering.extent },
-        .layer_count = 1,
-        .view_mask = 0,
-        .color_attachment_count = color_attachments.len,
-        .p_color_attachments = &color_attachments,
-        .p_depth_attachment = &depth_attachment,
-    });
+    const depth_attachment = attachment(set.back_depth.view, .depth_attachment_optimal);
+    beginRendering(vkd, command_buffer, scene.rendering.extent, &color_attachments, &depth_attachment);
     const area = rect.clamped(scene.rendering.extent);
     if (area.isEmpty()) return;
-    vkd.cmdClearAttachments(command_buffer, &.{.{
-        .aspect_mask = .{ .color = true },
-        .color_attachment = 0,
-        .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } },
-    }}, &.{.{ .rect = .{ .offset = .{ .x = area.x0, .y = area.y0 }, .extent = .{ .width = @intCast(area.x1 - area.x0), .height = @intCast(area.y1 - area.y0) } }, .base_array_layer = 0, .layer_count = 1 }});
+    vkd.cmdClearAttachments(command_buffer, &.{
+        .{ .aspect_mask = .{ .color = true }, .color_attachment = 0, .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } } },
+        .{ .aspect_mask = .{ .depth = true }, .color_attachment = 0, .clear_value = .{ .depth_stencil = .{ .depth = depth.clear_depth, .stencil = 0 } } },
+    }, &.{clearRect(area)});
+}
+
+/// Which of the two peel images a layer is peeled into: they take turns.
+pub const PeelImage = u1;
+
+/// Begins peeling a layer into peel image `which`, cleared in `rect` to
+/// none, keeping the farthest depth drawn; paused only. Draws there read
+/// the other one, the layer peeled before, through `Peel.farther`.
+pub fn beginPeel(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, which: PeelImage, rect: Rect) void {
+    const scene = &pass.scene.?;
+    const image = &scene.set.?.peel[which];
+    use(vkd, command_buffer, image.handle, &image.state, .{ .depth = true }, State.depth, 1);
+    const depth_attachment = attachment(image.view, .depth_attachment_optimal);
+    beginRendering(vkd, command_buffer, scene.rendering.extent, &.{}, &depth_attachment);
+    const area = rect.clamped(scene.rendering.extent);
+    if (area.isEmpty()) return;
+    vkd.cmdClearAttachments(command_buffer, &.{
+        .{ .aspect_mask = .{ .depth = true }, .color_attachment = 0, .clear_value = .{ .depth_stencil = .{ .depth = no_layer, .stencil = 0 } } },
+    }, &.{clearRect(area)});
+}
+
+/// Ends peeling into `which`, which draws then read.
+pub fn endPeel(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, which: PeelImage) void {
+    const image = &pass.scene.?.set.?.peel[which];
+    vkd.cmdEndRendering(command_buffer);
+    use(vkd, command_buffer, image.handle, &image.state, .{ .depth = true }, State.sampled, 1);
+}
+
+/// The depth a peel image holds where no layer was found: the nearest
+/// there is, so nothing is nearer and everything is farther.
+pub const no_layer: f32 = 1;
+
+/// The descriptor slot of peel image `which`, for `MaterialSections.Peel`.
+pub fn peelSlot(pass: *const GlassPass, which: PeelImage) u32 {
+    return Textures.glassDescriptor(pass.scene.?.set.?.peel[which].slot);
+}
+
+/// The descriptor slot of the copy of the scene's depth, for `MaterialSections.Peel.scene`.
+pub fn sceneDepthSlot(pass: *const GlassPass) u32 {
+    return Textures.glassDescriptor(pass.scene.?.set.?.behind_depth.slot);
 }
 
 /// Ends drawing back faces, which glass then reads.
@@ -204,14 +243,26 @@ pub fn proceed(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.Command
     use(vkd, command_buffer, rendering.depth.image, rendering.depth.state, .{ .depth = true }, State.depth, 1);
     const color_attachments = [_]vk.RenderingAttachmentInfo{attachment(rendering.color.view, .color_attachment_optimal)};
     const depth_attachment = attachment(rendering.depth.view, .depth_attachment_optimal);
+    beginRendering(vkd, command_buffer, rendering.extent, &color_attachments, &depth_attachment);
+}
+
+fn beginRendering(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, extent: vk.Extent2D, color_attachments: []const vk.RenderingAttachmentInfo, depth_attachment: *const vk.RenderingAttachmentInfo) void {
     vkd.cmdBeginRendering(command_buffer, &.{
-        .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = rendering.extent },
+        .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = extent },
         .layer_count = 1,
         .view_mask = 0,
-        .color_attachment_count = color_attachments.len,
-        .p_color_attachments = &color_attachments,
-        .p_depth_attachment = &depth_attachment,
+        .color_attachment_count = @intCast(color_attachments.len),
+        .p_color_attachments = color_attachments.ptr,
+        .p_depth_attachment = depth_attachment,
     });
+}
+
+fn clearRect(area: Rect) vk.ClearRect {
+    return .{
+        .rect = .{ .offset = .{ .x = area.x0, .y = area.y0 }, .extent = .{ .width = @intCast(area.x1 - area.x0), .height = @intCast(area.y1 - area.y0) } },
+        .base_array_layer = 0,
+        .layer_count = 1,
+    };
 }
 
 /// What glass in `layer`, covering `rect`, reads of the frame, drawn into `viewport`.
@@ -236,7 +287,7 @@ pub fn frame(pass: *const GlassPass, layer: DrawList.Layer, viewport: vk.Viewpor
 /// The depth range of `layer`, as `depth.layerViewport` narrows it.
 fn layerRange(layer: DrawList.Layer) struct { min: f32, max: f32 } {
     const full: vk.Viewport = .{ .x = 0, .y = 0, .width = 1, .height = 1, .min_depth = 0, .max_depth = 1 };
-    const narrowed = @import("depth.zig").layerViewport(full, layer);
+    const narrowed = depth.layerViewport(full, layer);
     return .{ .min = narrowed.min_depth, .max = narrowed.max_depth };
 }
 

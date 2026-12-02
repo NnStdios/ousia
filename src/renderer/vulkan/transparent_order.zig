@@ -1,17 +1,24 @@
 //! The order transparent things are drawn in: blended world surfaces, mesh
 //! and skinned parts, and sprites in one list, far to near, so each is
-//! drawn over everything behind it.
+//! drawn over everything behind it. Things that one such order cannot get
+//! right everywhere (concave surfaces, surfaces crossing each other, and
+//! sprites crossing them) are put in groups, whose layers are peeled one at
+//! a time so they are in order per pixel.
 
 const std = @import("std");
 const core = @import("core");
 const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
+const Material = @import("../Material.zig");
 
 const Aabb = core.math.Aabb;
 const Mat4 = core.math.Mat4;
 const Vec3 = core.math.Vec3;
 
 pub const Kind = enum(u8) { world, mesh, skinned, sprite };
+
+/// `Item.group` of things drawn by themselves.
+pub const no_group = std.math.maxInt(u32);
 
 /// One transparent thing in the draw order.
 pub const Item = struct {
@@ -23,6 +30,8 @@ pub const Item = struct {
     part: u32 = 0,
     /// Distance along the view direction, m.
     depth: f32,
+    /// Of the scene's groups (see `group`), or `no_group`.
+    group: u32 = no_group,
 
     /// Far to near, held things after the rest; ties keep the list's order,
     /// so equal depths do not swap from frame to frame.
@@ -75,6 +84,280 @@ fn center(box: Aabb) Vec3 {
 /// View space has +Z forward.
 fn depthOf(view: Mat4, point: Vec3) f32 {
     return view.transformPoint(point).z;
+}
+
+/// Transparent things drawn together, their layers peeled one at a time
+/// far to near, so they are in order per pixel.
+pub const Group = struct {
+    /// Of the scene's items, the first in the group: where it is drawn.
+    first: u32,
+    /// How many layers to peel, at most the most asked for.
+    layers: u32,
+    /// Whether more layers may be left once `layers` are peeled: they are
+    /// drawn after, nearest last, in the list's order.
+    rest: bool,
+    /// Whether some of its surfaces let light through.
+    glass: bool,
+    /// Whether sprites cross it, drawn between its layers.
+    sprites: bool,
+};
+
+/// What `group` works with; reused from frame to frame. Free with `deinit`.
+pub const Scratch = struct {
+    reaches: std.ArrayList(Reach) = .empty,
+    /// Of each group, at its root.
+    joined: std.ArrayList(Reach) = .empty,
+    parents: std.ArrayList(u32) = .empty,
+    counts: std.ArrayList(Counts) = .empty,
+
+    pub fn deinit(scratch: *Scratch, gpa: std.mem.Allocator) void {
+        scratch.reaches.deinit(gpa);
+        scratch.joined.deinit(gpa);
+        scratch.parents.deinit(gpa);
+        scratch.counts.deinit(gpa);
+    }
+
+    fn root(scratch: *Scratch, index: u32) u32 {
+        var node = index;
+        while (scratch.parents.items[node] != node) {
+            const parent = scratch.parents.items[node];
+            scratch.parents.items[node] = scratch.parents.items[parent];
+            node = parent;
+        }
+        return node;
+    }
+
+    /// Joins `other`'s group to `into`'s, both roots.
+    fn join(scratch: *Scratch, into: u32, other: u32) void {
+        scratch.parents.items[other] = into;
+        scratch.joined.items[into] = scratch.joined.items[into].merged(scratch.joined.items[other]);
+    }
+};
+
+/// What a group holds, gathered at its root.
+const Counts = struct {
+    surfaces: u32 = 0,
+    sprites: u32 = 0,
+    /// Front faces a line of sight may cross, summed and capped.
+    layers: u32 = 0,
+    concave: bool = false,
+    glass: bool = false,
+    id: u32 = no_group,
+
+    fn peeled(counts: Counts) bool {
+        if (counts.surfaces == 0) return false;
+        return counts.surfaces > 1 or counts.layers > 1 or counts.sprites > 0;
+    }
+};
+
+/// Where a thing may be: a box in normalised device x and y, and a range of
+/// view depth in metres.
+const Reach = struct {
+    low: [2]f32,
+    high: [2]f32,
+    near: f32,
+    far: f32,
+
+    const everywhere: Reach = .{
+        .low = @splat(-std.math.inf(f32)),
+        .high = @splat(std.math.inf(f32)),
+        .near = -std.math.inf(f32),
+        .far = std.math.inf(f32),
+    };
+
+    /// About a pixel of a large target, for the edge pixels a triangle touches.
+    const margin = 2e-3;
+
+    fn overlaps(a: Reach, b: Reach) bool {
+        for (0..2) |axis| {
+            if (a.low[axis] > b.high[axis] + margin or b.low[axis] > a.high[axis] + margin) return false;
+        }
+        return a.near <= b.far and b.near <= a.far;
+    }
+
+    fn merged(a: Reach, b: Reach) Reach {
+        return .{
+            .low = .{ @min(a.low[0], b.low[0]), @min(a.low[1], b.low[1]) },
+            .high = .{ @max(a.high[0], b.high[0]), @max(a.high[1], b.high[1]) },
+            .near = @min(a.near, b.near),
+            .far = @max(a.far, b.far),
+        };
+    }
+
+    /// Of `box` placed by `transform`, as `view` and `view_projection` see it.
+    fn of(box: Aabb, transform: Mat4, view: Mat4, view_projection: Mat4) Reach {
+        var reach: Reach = .{ .low = @splat(std.math.inf(f32)), .high = @splat(-std.math.inf(f32)), .near = std.math.inf(f32), .far = -std.math.inf(f32) };
+        var behind_camera = false;
+        for (0..8) |corner| {
+            const p = transform.transformPoint(.{
+                .x = if (corner & 1 == 0) box.min.x else box.max.x,
+                .y = if (corner & 2 == 0) box.min.y else box.max.y,
+                .z = if (corner & 4 == 0) box.min.z else box.max.z,
+            });
+            const z = depthOf(view, p);
+            reach.near = @min(reach.near, z);
+            reach.far = @max(reach.far, z);
+            const clip = view_projection.transformPoint4(p);
+            if (clip[3] <= 1e-4) {
+                behind_camera = true;
+                continue;
+            }
+            for (0..2) |axis| {
+                reach.low[axis] = @min(reach.low[axis], clip[axis] / clip[3]);
+                reach.high[axis] = @max(reach.high[axis], clip[axis] / clip[3]);
+            }
+        }
+        if (behind_camera) {
+            reach.low = everywhere.low;
+            reach.high = everywhere.high;
+        }
+        return reach;
+    }
+};
+
+/// Puts the things of `items` (`collect`ed from `list`) that need their
+/// layers peeled into groups, appended to `groups`: surfaces that may be
+/// seen through themselves, those that cross others on screen and in depth,
+/// and sprites crossing them. At most `layers_max` layers are peeled; 0 peels none.
+pub fn group(
+    gpa: std.mem.Allocator,
+    items: []Item,
+    groups: *std.ArrayList(Group),
+    scratch: *Scratch,
+    list: *const DrawList,
+    view: Mat4,
+    view_projection: Mat4,
+    layers_max: u32,
+) std.mem.Allocator.Error!void {
+    if (layers_max == 0 or items.len == 0) return;
+    try scratch.reaches.resize(gpa, items.len);
+    try scratch.joined.resize(gpa, items.len);
+    try scratch.parents.resize(gpa, items.len);
+    try scratch.counts.resize(gpa, items.len);
+    for (items, scratch.reaches.items, scratch.parents.items, 0..) |item, *reach, *parent, i| {
+        reach.* = reachOf(list, item, view, view_projection);
+        parent.* = @intCast(i);
+    }
+    @memcpy(scratch.joined.items, scratch.reaches.items);
+    while (true) {
+        joinSurfaces(items, scratch);
+        if (!joinSprites(items, scratch)) break;
+    }
+    @memset(scratch.counts.items, .{});
+    for (items, 0..) |item, i| {
+        const counts = &scratch.counts.items[scratch.root(@intCast(i))];
+        if (item.kind == .sprite) {
+            counts.sprites += 1;
+            continue;
+        }
+        const material = materialOf(list, item);
+        counts.surfaces += 1;
+        counts.glass = counts.glass or material.letsLightThrough();
+        const convex = isConvex(list, item);
+        counts.concave = counts.concave or !convex;
+        counts.layers = @min(counts.layers + if (convex) faceLayers(material) else layers_max, layers_max + 1);
+    }
+    for (items, 0..) |*item, i| {
+        const counts = &scratch.counts.items[scratch.root(@intCast(i))];
+        if (!counts.peeled()) continue;
+        if (counts.id == no_group) {
+            counts.id = @intCast(groups.items.len);
+            try groups.append(gpa, .{
+                .first = @intCast(i),
+                .layers = @min(counts.layers, layers_max),
+                .rest = counts.concave or counts.layers > layers_max,
+                .glass = counts.glass,
+                .sprites = counts.sprites > 0,
+            });
+        }
+        item.group = counts.id;
+    }
+}
+
+/// Joins surfaces whose groups overlap until none do.
+fn joinSurfaces(items: []const Item, scratch: *Scratch) void {
+    var joined_any = true;
+    while (joined_any) {
+        joined_any = false;
+        for (items, 0..) |a, i| {
+            if (a.kind == .sprite) continue;
+            for (items[i + 1 ..], i + 1..) |b, j| {
+                if (b.kind == .sprite or a.layer != b.layer) continue;
+                const root_a = scratch.root(@intCast(i));
+                const root_b = scratch.root(@intCast(j));
+                if (root_a == root_b or !scratch.joined.items[root_a].overlaps(scratch.joined.items[root_b])) continue;
+                scratch.join(root_a, root_b);
+                joined_any = true;
+            }
+        }
+    }
+}
+
+/// Puts each sprite in the groups of the surfaces it overlaps; whether that
+/// joined two groups, which may now overlap others. A sprite does not widen
+/// its group: sprites are ordered among themselves by their middles.
+fn joinSprites(items: []const Item, scratch: *Scratch) bool {
+    var joined_groups = false;
+    for (items, 0..) |sprite, i| {
+        if (sprite.kind != .sprite) continue;
+        for (items, 0..) |surface, j| {
+            if (surface.kind == .sprite or surface.layer != sprite.layer) continue;
+            const surface_root = scratch.root(@intCast(j));
+            if (!scratch.joined.items[surface_root].overlaps(scratch.reaches.items[i])) continue;
+            const sprite_root = scratch.root(@intCast(i));
+            if (sprite_root == surface_root) continue;
+            if (sprite_root == i) {
+                scratch.parents.items[i] = surface_root;
+            } else {
+                scratch.join(sprite_root, surface_root);
+                joined_groups = true;
+            }
+        }
+    }
+    return joined_groups;
+}
+
+/// Front faces of a convex surface with `material` a line of sight may
+/// cross: two when both sides are drawn.
+fn faceLayers(material: *const Material) u32 {
+    const front_only = material.letsLightThrough() and !material.thin_walled;
+    return if (material.double_sided and !front_only) 2 else 1;
+}
+
+fn materialOf(list: *const DrawList, item: Item) *const Material {
+    return switch (item.kind) {
+        .world => list.world.?.surfaces[item.index].material,
+        .mesh => list.meshes.items[item.index].parts.?[item.part].material,
+        .skinned => list.skinned.items[item.index].draw.parts.?[item.part].material,
+        .sprite => unreachable, // sprites have no material
+    };
+}
+
+fn isConvex(list: *const DrawList, item: Item) bool {
+    return switch (item.kind) {
+        .world => list.world.?.surfaces[item.index].convex,
+        .mesh => list.meshes.items[item.index].parts.?[item.part].convex,
+        .skinned => list.skinned.items[item.index].draw.parts.?[item.part].convex,
+        .sprite => unreachable, // sprites are not surfaces
+    };
+}
+
+fn reachOf(list: *const DrawList, item: Item, view: Mat4, view_projection: Mat4) Reach {
+    return switch (item.kind) {
+        .world => .of(list.world.?.surfaces[item.index].bounds, .identity, view, view_projection),
+        .mesh, .skinned => reach: {
+            const draw = if (item.kind == .mesh) list.meshes.items[item.index] else list.skinned.items[item.index].draw;
+            const box = draw.parts.?[item.part].bounds orelse break :reach .everywhere;
+            break :reach .of(box, draw.transform, view, view_projection);
+        },
+        .sprite => .of(spriteBox(list.sprites.items[item.index]), .identity, view, view_projection),
+    };
+}
+
+/// A box holding `sprite` turned any way.
+pub fn spriteBox(sprite: DrawList.Sprite) Aabb {
+    const radius = 0.5 * @sqrt(sprite.size[0] * sprite.size[0] + sprite.size[1] * sprite.size[1]);
+    return .fromCenterHalf(sprite.position, .{ .x = radius, .y = radius, .z = radius });
 }
 
 const testing = std.testing;
@@ -193,4 +476,145 @@ test "world surfaces out of view or solid are left out" {
     try testing.expectEqual(1, items.items.len);
     try testing.expectEqual(Kind.world, items.items[0].kind);
     try testing.expectEqual(0, items.items[0].index);
+}
+
+fn groupTest(list: *const DrawList, items: *std.ArrayList(Item), groups: *std.ArrayList(Group), layers_max: u32) !void {
+    var scratch: Scratch = .{};
+    defer scratch.deinit(testing.allocator);
+    try collect(testing.allocator, items, list, looking_along_z, testFrustum(looking_along_z));
+    const view_projection = looking_along_z.mul(.perspective(1.5, 1, 0.1));
+    try group(testing.allocator, items.items, groups, &scratch, list, looking_along_z, view_projection, layers_max);
+}
+
+/// A thin pane facing the camera at `x`, from `z` to `z + depth`.
+fn pane(x: f32, z: f32, depth: f32) Aabb {
+    return .{ .min = .{ .x = x - 0.5, .y = -0.5, .z = z }, .max = .{ .x = x + 0.5, .y = 0.5, .z = z + depth } };
+}
+
+test "panes crossing on screen and in depth are peeled together" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const parts = [_]DrawList.Part{
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .convex = true },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(0.3, 5, 2), .convex = true },
+    };
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(testing.allocator);
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(testing.allocator);
+    try groupTest(&list, &items, &groups, 4);
+
+    try testing.expectEqual(1, groups.items.len);
+    try testing.expectEqual(2, groups.items[0].layers);
+    try testing.expect(!groups.items[0].rest);
+    try testing.expectEqual(0, groups.items[0].first);
+    for (items.items) |item| try testing.expectEqual(0, item.group);
+}
+
+test "panes apart on screen, or one wholly behind the other, are drawn alone" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const parts = [_]DrawList.Part{
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(-3, 6, 0.1), .convex = true },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(3, 6, 0.1), .convex = true },
+        .{ .first_index = 6, .index_count = 3, .material = &glass, .bounds = pane(6, 12, 0.1), .convex = true },
+    };
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(testing.allocator);
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(testing.allocator);
+    try groupTest(&list, &items, &groups, 4);
+
+    try testing.expectEqual(0, groups.items.len);
+    for (items.items) |item| try testing.expectEqual(no_group, item.group);
+}
+
+test "a concave surface alone is peeled as deep as allowed, the rest after" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2) }};
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(testing.allocator);
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(testing.allocator);
+    try groupTest(&list, &items, &groups, 3);
+
+    try testing.expectEqual(1, groups.items.len);
+    try testing.expectEqual(3, groups.items[0].layers);
+    try testing.expect(groups.items[0].rest);
+}
+
+test "a convex surface showing both sides has two layers" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const both_sides: DrawList.Material = .{ .blend = true, .double_sided = true };
+    const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &both_sides, .bounds = pane(0, 4, 2), .convex = true }};
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(testing.allocator);
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(testing.allocator);
+    try groupTest(&list, &items, &groups, 4);
+
+    try testing.expectEqual(1, groups.items.len);
+    try testing.expectEqual(2, groups.items[0].layers);
+    try testing.expect(!groups.items[0].rest);
+}
+
+test "a sprite crossing a pane is drawn between its layers; one far from it is not" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .convex = true }};
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+    try list.drawSprite(.{ .position = .{ .x = 0, .y = 0, .z = 5 }, .size = .{ 1, 1 } });
+    try list.drawSprite(.{ .position = .{ .x = 0, .y = 0, .z = 20 }, .size = .{ 1, 1 } });
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(testing.allocator);
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(testing.allocator);
+    try groupTest(&list, &items, &groups, 4);
+
+    try testing.expectEqual(1, groups.items.len);
+    try testing.expectEqual(1, groups.items[0].layers);
+    try testing.expect(groups.items[0].sprites);
+    try testing.expectEqual(no_group, items.items[0].group);
+    try testing.expectEqual(0, items.items[1].group);
+    try testing.expectEqual(0, items.items[2].group);
+}
+
+test "a sprite crossing two groups joins them" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const parts = [_]DrawList.Part{
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(-1, 4, 2), .convex = true },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(1, 4, 2), .convex = true },
+    };
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+    try list.drawSprite(.{ .position = .{ .x = 0, .y = 0, .z = 5 }, .size = .{ 1, 1 } });
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(testing.allocator);
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(testing.allocator);
+    try groupTest(&list, &items, &groups, 4);
+
+    try testing.expectEqual(1, groups.items.len);
+    try testing.expectEqual(2, groups.items[0].layers);
+    for (items.items) |item| try testing.expectEqual(0, item.group);
+}
+
+test "no layers allowed peels nothing" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2) }};
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(testing.allocator);
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(testing.allocator);
+    try groupTest(&list, &items, &groups, 0);
+
+    try testing.expectEqual(0, groups.items.len);
 }

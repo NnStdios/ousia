@@ -44,7 +44,8 @@ const DrawConstants = extern struct {
 /// and detailed materials because the parts of OpenPBR few materials use cost
 /// the others about as much. Transparent ones blend over the target and are
 /// drawn one at a time, far to near, by `recordOne`, glass with its back
-/// faces drawn first into `GlassTargets.back_format`.
+/// faces drawn first into `GlassTargets.back_format`, and their layers
+/// peeled when they need ordering per pixel (see `MeshParts.Variant`).
 const Variant = enum {
     plain,
     masked,
@@ -54,6 +55,7 @@ const Variant = enum {
     detailed_blended,
     glass,
     glass_back,
+    peel,
 
     fn of(material: *const Material) Variant {
         if (material.letsLightThrough()) return .glass;
@@ -67,7 +69,7 @@ const Variant = enum {
     /// Drawn one at a time by `recordOne`, never by `record`.
     fn isTransparent(variant: Variant) bool {
         return switch (variant) {
-            .blended, .detailed_blended, .glass, .glass_back => true,
+            .blended, .detailed_blended, .glass, .glass_back, .peel => true,
             else => false,
         };
     }
@@ -82,6 +84,7 @@ const Variant = enum {
             .detailed_blended => "fragmentDetailedBlended",
             .glass => "fragmentGlass",
             .glass_back => "fragmentGlassBack",
+            .peel => "fragmentPeel",
         };
     }
 
@@ -89,6 +92,7 @@ const Variant = enum {
         return switch (variant) {
             .blended, .detailed_blended, .glass => pass_key.blended(),
             .glass_back => .{ .color_format = GlassTargets.back_format, .depth_format = pass_key.depth_format },
+            .peel => .{ .color_format = .undefined, .depth_format = pass_key.depth_format },
             else => pass_key,
         };
     }
@@ -129,6 +133,15 @@ fn variantDesc(variant: Variant, key: PipelineVariants.Key) Pipeline.Desc {
     var desc = pipelineDesc();
     desc.fragment_entry = key.sceneEntry(variant.fragmentEntry());
     desc.depth_write = !variant.isTransparent();
+    switch (variant) {
+        // Into targets of their own, keeping the nearest back face and the farthest layer.
+        .glass_back, .peel => {
+            desc.fragment_entry = variant.fragmentEntry();
+            desc.depth_write = true;
+            desc.depth_farthest = variant == .peel;
+        },
+        else => {},
+    }
     return desc;
 }
 
@@ -218,16 +231,13 @@ pub fn recordOne(
 ) SurfaceDrawing.Error!void {
     var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world, scene, frustum) orelse return;
     const surface = &world.surfaces[index];
-    switch (side) {
-        .front => {
-            const own = try surfaces.pipeline(surface.material, .world);
-            try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material)), surface);
-        },
-        .glass_back => {
-            recording.cull = .{ .front = true };
-            try pass.recordSurface(&recording, pipelines.get(.glass_back), surface);
-        },
-    }
+    recording.cull = side.cullMode(surface.material);
+    const pipeline = switch (side) {
+        .front => try surfaces.pipeline(surface.material, .world) orelse pipelines.get(.of(surface.material)),
+        .glass_back => pipelines.get(.glass_back),
+        .peel => pipelines.get(.peel),
+    };
+    try pass.recordSurface(&recording, pipeline, surface);
 }
 
 /// Binds the world's indices; null for a destroyed mesh (logged once).

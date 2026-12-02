@@ -65,7 +65,7 @@ comptime {
     std.debug.assert(noise_descriptor == 4608);
 }
 /// How many images glass reads can have a descriptor; see `GlassTargets`.
-pub const glass_images_max = 24;
+pub const glass_images_max = 48;
 /// Where glass images' descriptors start, after the noise.
 const glass_descriptor_first = noise_descriptor + 1;
 /// Textures, targets, the noise, and glass images.

@@ -204,6 +204,14 @@ pub fn setDynamicLightsMax(renderer: *Renderer, max: u32) void {
     renderer.backend.setDynamicLightsMax(max);
 }
 
+/// Peels at most `max` layers of transparent things that one far-to-near
+/// order cannot draw right (concave ones, ones crossing each other, and the
+/// sprites crossing them), so they are in order per pixel; past them, the
+/// rest is drawn in that order. 0 peels none, the cheapest. Applies from the next frame.
+pub fn setTransparentLayersMax(renderer: *Renderer, max: u32) void {
+    renderer.backend.setTransparentLayersMax(max);
+}
+
 /// The size draw lists are laid out in, in content pixels: the scaling's
 /// content size, or the window's drawable size when it follows the window.
 pub fn contentSize(renderer: *const Renderer) scaling.Size {

@@ -38,7 +38,12 @@ const GpuSprite = extern struct {
 const DrawConstants = extern struct {
     sprites: vk.DeviceAddress,
     scene: vk.DeviceAddress,
+    peel_farther: u32,
+    peel_nearer: u32,
 };
+
+/// The fragment stage reads which fragments are drawn.
+const push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true, .fragment = true };
 
 /// Where `prepare` put one view's sprites, in draw order.
 pub const Prepared = struct {
@@ -93,6 +98,7 @@ fn pipelineDesc(key: PipelineVariants.Key) Pipeline.Desc {
         .depth_test = true,
         .depth_write = false,
         .push_constant_size = @sizeOf(DrawConstants),
+        .push_constant_stages = push_constant_stages,
         .name = "sprite",
     };
 }
@@ -130,9 +136,17 @@ fn textureSlot(pass: *SpritePass, textures: *const Textures, texture: ?Texture) 
     };
 }
 
+/// Which fragments of sprites are drawn: those between two layers peeled
+/// from the transparent things they cross (see `GlassPass.beginPeel`), each
+/// a descriptor slot, 0 for no bound.
+pub const Between = struct {
+    farther: u32 = 0,
+    nearer: u32 = 0,
+};
+
 /// Records `count` sprites from instance `first` of `prepared` (from
-/// `prepare`), all of `blend`, with the scene at `scene`. The viewport and
-/// scissor must be set.
+/// `prepare`), all of `blend`, with the scene at `scene`, only their
+/// fragments `between`. The viewport and scissor must be set.
 pub fn recordRun(
     pipelines: Pair,
     vkd: vk.DeviceProxy,
@@ -143,15 +157,16 @@ pub fn recordRun(
     blend: Sprite.Blend,
     first: u32,
     count: u32,
+    between: Between,
 ) void {
     const pipeline_ = switch (blend) {
         .alpha => pipelines.alpha,
         .additive => pipelines.additive,
     };
-    const constants: DrawConstants = .{ .sprites = prepared.sprites, .scene = scene };
+    const constants: DrawConstants = .{ .sprites = prepared.sprites, .scene = scene, .peel_farther = between.farther, .peel_nearer = between.nearer };
     vkd.cmdBindPipeline(command_buffer, .graphics, pipeline_.handle);
     vkd.cmdBindDescriptorSets(command_buffer, .graphics, pipeline_.layout, 0, &.{textures.set}, null);
-    vkd.cmdPushConstants(command_buffer, pipeline_.layout, .{ .vertex = true }, 0, @sizeOf(DrawConstants), &constants);
+    vkd.cmdPushConstants(command_buffer, pipeline_.layout, push_constant_stages, 0, @sizeOf(DrawConstants), &constants);
     vkd.cmdDraw(command_buffer, quad_vertices, count, 0, first);
 }
 

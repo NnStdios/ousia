@@ -3,6 +3,7 @@
 // Textures are bindless, so every sprite of a blend mode is one draw.
 
 import scene;
+import glass;
 
 // Must match `SpritePass.GpuSprite` in src/renderer/vulkan/SpritePass.zig.
 struct Sprite
@@ -24,6 +25,10 @@ struct DrawConstants
 {
     Sprite* sprites;
     Scene* scene;
+    // Which of their fragments are drawn, between two layers peeled from
+    // the transparent things they cross; see `Peel`.
+    uint peel_farther;
+    uint peel_nearer;
 };
 
 [[vk::push_constant]]
@@ -65,15 +70,23 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID, uint instance_ind
     return output;
 }
 
+float4 spriteColor(VertexOutput input)
+{
+    return textures[NonUniformResourceIndex(input.texture)].Sample(clamp_sampler, input.uv) * input.color;
+}
+
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target
 {
-    return textures[NonUniformResourceIndex(input.texture)].Sample(clamp_sampler, input.uv) * input.color;
+    Peel peel = { draw.peel_farther, draw.peel_nearer, 0, 0 };
+    if (!peelKeeps(peel, input.position))
+        discard;
+    return spriteColor(input);
 }
 
 // For `Frame.Format.mask` targets: as much of 1 as the sprite covers.
 [shader("fragment")]
 float4 fragmentMask(VertexOutput input) : SV_Target
 {
-    return float4(float3(1.0), fragmentMain(input).a);
+    return float4(float3(1.0), spriteColor(input).a);
 }

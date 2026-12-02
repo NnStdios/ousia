@@ -152,6 +152,10 @@ pub const Part = struct {
     /// Mesh-space box holding the part's triangles, which transparent parts
     /// are sorted by; null sorts it by the mesh's origin.
     bounds: ?Aabb = null,
+    /// No line of sight crosses the part's front faces twice (`Mesh.indexedConvex`),
+    /// so a transparent part alone needs no peeling into layers to be drawn
+    /// in order. False is always right, and costs more.
+    convex: bool = false,
 };
 
 /// Where a mesh sits in the 3D scene's depth.
@@ -230,6 +234,8 @@ pub const World = struct {
         bounds: Aabb,
         /// Read when the list is drawn, so it must stay alive until then.
         material: *const Material = &.default,
+        /// As `Part.convex`.
+        convex: bool = false,
         /// The light reaching the surface (linear, HDR), sampled with the
         /// mesh's `lightmap_uv`; null lights it with a fixed sun and sky.
         lightmap: ?Texture = null,

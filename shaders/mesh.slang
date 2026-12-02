@@ -55,6 +55,12 @@ float2 fragmentGlassBack(MeshVertex v) : SV_Target
 }
 
 [shader("fragment")]
+void fragmentPeel(MeshVertex v)
+{
+    meshPeel(v);
+}
+
+[shader("fragment")]
 float4 fragmentMask(MeshVertex v) : SV_Target
 {
     return meshMask(v);

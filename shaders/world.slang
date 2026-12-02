@@ -60,6 +60,12 @@ float2 fragmentGlassBack(WorldVertex v) : SV_Target
 }
 
 [shader("fragment")]
+void fragmentPeel(WorldVertex v)
+{
+    worldPeel(v);
+}
+
+[shader("fragment")]
 float4 fragmentMask(WorldVertex v) : SV_Target
 {
     return worldMask(v);

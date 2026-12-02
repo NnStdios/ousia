@@ -20,7 +20,8 @@ const log = core.log;
 /// The pipelines of a mesh pass, alike in all but the fragment shader and
 /// blending: detailed ones for `MaterialConstants.isDetailed` materials,
 /// blended ones for transparent materials, glass for those letting light
-/// through, and their back faces drawn into `GlassTargets.back_format`.
+/// through, their back faces drawn into `GlassTargets.back_format`, and
+/// the depth of transparent layers peeled one at a time (see `GlassPass`).
 pub const Variant = enum {
     plain,
     detailed,
@@ -28,6 +29,7 @@ pub const Variant = enum {
     detailed_blended,
     glass,
     glass_back,
+    peel,
 
     pub fn of(material: *const Material) Variant {
         if (material.letsLightThrough()) return .glass;
@@ -44,11 +46,13 @@ pub const Variant = enum {
             .detailed_blended => "fragmentDetailedBlended",
             .glass => "fragmentGlass",
             .glass_back => "fragmentGlassBack",
+            .peel => "fragmentPeel",
         };
     }
 
     /// `desc` and `key` as this variant draws: transparent ones over the
-    /// target and back faces into their own, writing no depth.
+    /// target writing no depth, back faces into their own target keeping
+    /// the nearest, and peeled layers into a depth target keeping the farthest.
     pub fn filled(variant: Variant, desc: Pipeline.Desc, key: PipelineVariants.Key) struct { Pipeline.Desc, PipelineVariants.Key } {
         var result = desc;
         result.fragment_entry = key.sceneEntry(variant.fragmentEntry());
@@ -59,8 +63,13 @@ pub const Variant = enum {
                 return .{ result, key.blended() };
             },
             .glass_back => {
-                result.depth_write = false;
+                result.fragment_entry = variant.fragmentEntry();
                 return .{ result, .{ .color_format = GlassTargets.back_format, .depth_format = key.depth_format } };
+            },
+            .peel => {
+                result.fragment_entry = variant.fragmentEntry();
+                result.depth_farthest = true;
+                return .{ result, .{ .color_format = .undefined, .depth_format = key.depth_format } };
             },
         }
     }
@@ -132,9 +141,23 @@ pub fn draw(state: *MeshParts, d: Drawing, index_count: u32, parts: ?[]const Dra
     }
 }
 
-/// Which side of a part to draw: the front as its material says, or the
-/// back faces of glass into `GlassTargets.back`.
-pub const Side = enum { front, glass_back };
+/// Which side of a part to draw: the front as its material says, the
+/// back faces of glass into `GlassTargets.back`, or the front's depth into
+/// a peeled layer.
+pub const Side = enum {
+    front,
+    glass_back,
+    peel,
+
+    /// The faces `material` is drawn with on this side. Glass that is not
+    /// thin-walled shows only its front faces; its back faces are where light leaves.
+    pub fn cullMode(side: Side, material: *const Material) vk.CullModeFlags {
+        return switch (side) {
+            .glass_back => .{ .front = true },
+            .front, .peel => if (material.letsLightThrough() and !material.thin_walled) .{ .back = true } else MaterialConstants.cullMode(material),
+        };
+    }
+};
 
 /// Draws one part, transparent or not, as `draw` does. A part past the
 /// mesh's end is skipped, and a destroyed texture reads as absent (each logged once).
@@ -155,15 +178,13 @@ pub fn drawPart(state: *MeshParts, d: Drawing, index_count: u32, part: DrawList.
     const pipeline = switch (side) {
         .front => try d.surfaces.pipeline(part.material, d.pass) orelse d.pipelines.get(.of(part.material)),
         .glass_back => d.pipelines.get(.glass_back),
+        .peel => d.pipelines.get(.peel),
     };
     if (state.bound != pipeline.handle) {
         d.vkd.cmdBindPipeline(d.command_buffer, .graphics, pipeline.handle);
         state.bound = pipeline.handle;
     }
-    d.vkd.cmdSetCullMode(d.command_buffer, switch (side) {
-        .front => MaterialConstants.cullMode(part.material),
-        .glass_back => .{ .front = true },
-    });
+    d.vkd.cmdSetCullMode(d.command_buffer, side.cullMode(part.material));
     d.vkd.cmdPushConstants(d.command_buffer, pipeline.layout, d.stages, 0, @sizeOf(@TypeOf(constants.*)), constants);
     d.vkd.cmdDrawIndexed(d.command_buffer, part.index_count, 1, part.first_index, 0, 0);
 }
@@ -174,4 +195,12 @@ test "transparent materials draw blended, keeping their details" {
     try std.testing.expectEqual(.detailed_blended, Variant.of(&.{ .blend = true, .specular_color = .gray(0.5) }));
     try std.testing.expectEqual(.detailed, Variant.of(&.{ .specular_color = .gray(0.5) }));
     try std.testing.expectEqual(.glass, Variant.of(&.{ .blend = true, .transmission = .{} }));
+}
+
+test "solid glass shows only its front faces, thin glass both sides" {
+    const solid_glass: Material = .{ .transmission = .{}, .double_sided = true };
+    const thin_glass: Material = .{ .transmission = .{}, .double_sided = true, .thin_walled = true };
+    try std.testing.expectEqual(vk.CullModeFlags{ .back = true }, Side.front.cullMode(&solid_glass));
+    try std.testing.expectEqual(vk.CullModeFlags{}, Side.peel.cullMode(&thin_glass));
+    try std.testing.expectEqual(vk.CullModeFlags{ .front = true }, Side.glass_back.cullMode(&thin_glass));
 }

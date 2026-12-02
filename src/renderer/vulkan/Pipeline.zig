@@ -37,6 +37,7 @@ pub const Desc = struct {
     fragment_spirv: ?[]align(4) const u8 = null,
     vertex_entry: [:0]const u8,
     fragment_entry: [:0]const u8,
+    /// `.undefined` when rendering has no colour attachment.
     color_format: vk.Format = .undefined,
     /// The depth attachment's format, or `.undefined` when rendering has none.
     depth_format: vk.Format = .undefined,
@@ -44,6 +45,8 @@ pub const Desc = struct {
     depth_test: bool = false,
     /// Also writes depth when `depth_test` is on.
     depth_write: bool = true,
+    /// Keeps the farther of two depths in place of the nearer.
+    depth_farthest: bool = false,
     /// Which winding, as seen on screen with +Y up, faces the camera; the back is culled.
     front_face: vk.FrontFace = .counter_clockwise,
     /// Which side is not drawn, unless `dynamic_cull_mode`.
@@ -98,9 +101,10 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
         .{ .stage = .{ .fragment = true }, .module = fragment_module, .p_name = desc.fragment_entry },
     };
     const color_formats = [_]vk.Format{desc.color_format};
+    const color_count: u32 = if (desc.color_format == .undefined) 0 else color_formats.len;
     const rendering: vk.PipelineRenderingCreateInfo = .{
         .view_mask = 0,
-        .color_attachment_count = color_formats.len,
+        .color_attachment_count = color_count,
         .p_color_attachment_formats = &color_formats,
         .depth_attachment_format = desc.depth_format,
         .stencil_attachment_format = .undefined,
@@ -157,7 +161,7 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
         .p_depth_stencil_state = &.{
             .depth_test_enable = if (desc.depth_test) .true else .false,
             .depth_write_enable = if (desc.depth_test and desc.depth_write) .true else .false,
-            .depth_compare_op = .greater_or_equal,
+            .depth_compare_op = if (desc.depth_farthest) .less_or_equal else .greater_or_equal,
             .depth_bounds_test_enable = .false,
             .stencil_test_enable = .false,
             .front = no_stencil,
@@ -168,7 +172,7 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
         .p_color_blend_state = &.{
             .logic_op_enable = .false,
             .logic_op = .copy,
-            .attachment_count = blend_attachments.len,
+            .attachment_count = color_count,
             .p_attachments = &blend_attachments,
             .blend_constants = @splat(0),
         },

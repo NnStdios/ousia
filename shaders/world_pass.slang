@@ -15,7 +15,7 @@ struct DrawConstants
     Scene* scene;
     // What the game's shader reads; see `surfaceInput`.
     uint* shader_data;
-    // The material's sections, for glass.
+    // The material's sections, written for every transparent one.
     Sections* sections;
     // Slot in `textures` of the lightmap; 0 means none.
     uint lightmap;
@@ -87,7 +87,13 @@ public float4 worldGlass(WorldVertex v, bool front_face)
 // The back faces of glass, into `GlassTargets.back_format`.
 public float2 worldGlassBack(WorldVertex v)
 {
-    return glassBack(v.position, readOpaqueSurface<false>(draw.material, v.uv, v.color, v.normal, v.tangent, true).normal);
+    return glassBack(draw.sections, v.position, readOpaqueSurface<false>(draw.material, v.uv, v.color, v.normal, v.tangent, true).normal);
+}
+
+// The depth of a layer peeled from transparent things; see `GlassPass.beginPeel`.
+public void worldPeel(WorldVertex v)
+{
+    peelOut(draw.sections, v.position);
 }
 
 public float4 worldOpaque<let detailed : bool>(WorldVertex v, bool front_face)
@@ -102,6 +108,7 @@ public float4 worldMasked<let detailed : bool>(WorldVertex v, bool front_face)
 
 public float4 worldBlended<let detailed : bool>(WorldVertex v, bool front_face)
 {
+    peelOut(draw.sections, v.position);
     Surface surface = readBlendedSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face);
     return blended(worldColor<detailed>(v, surface).rgb, surface.opacity);
 }
@@ -128,6 +135,7 @@ public float4 shadedWorld<S : ISurfaceShader, let detailed : bool, let masked : 
 
 public float4 shadedWorldBlended<S : ISurfaceShader, let detailed : bool>(WorldVertex v, bool front_face)
 {
+    peelOut(draw.sections, v.position);
     Surface surface = S.surface(worldInput(v, front_face));
     return blended(worldColor<detailed>(v, surface).rgb, surface.opacity);
 }

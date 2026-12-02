@@ -83,6 +83,33 @@ pub fn indexedBounds(vertices: anytype, indices: []const u32) ?Aabb {
     return box;
 }
 
+/// The most triangle-vertex pairs `indexedConvex` compares before taking a
+/// part as not convex, which is always safe: it keeps loading quick.
+pub const convex_checks_max = 1 << 22;
+
+/// Whether no line of sight crosses the front faces of the triangles
+/// `indices` names twice, as `DrawList.Part.convex` takes it: every vertex
+/// is on or behind every triangle's plane, its front being the side
+/// `Desc` draws. A flat part is convex. Arguments as `indexedBounds` takes them.
+pub fn indexedConvex(vertices: anytype, indices: []const u32) bool {
+    const box = indexedBounds(vertices, indices) orelse return true;
+    if ((indices.len / 3) * indices.len > convex_checks_max) return false;
+    // Rounding in the file and in this sum, scaled to the part.
+    const tolerance = 1e-4 * box.max.sub(box.min).length();
+    var i: usize = 0;
+    while (i + 3 <= indices.len) : (i += 3) {
+        const a = vertices[indices[i]].position;
+        const out = vertices[indices[i + 1]].position.sub(a).cross(vertices[indices[i + 2]].position.sub(a));
+        const area = out.length();
+        if (area <= 1e-12) continue;
+        const normal = out.scale(1 / area);
+        for (indices) |index| {
+            if (vertices[index].position.sub(a).dot(normal) > tolerance) return false;
+        }
+    }
+    return true;
+}
+
 comptime {
     std.debug.assert(@sizeOf(Vertex) == 64);
     std.debug.assert(@offsetOf(Vertex, "normal") == 16 and @offsetOf(Vertex, "uv") == 32 and @offsetOf(Vertex, "lightmap_uv") == 40);
@@ -104,4 +131,33 @@ test "indexed bounds hold only the vertices named" {
     try std.testing.expectEqual(Vec3{ .x = -1, .y = 0, .z = -2 }, box.min);
     try std.testing.expectEqual(Vec3{ .x = 1, .y = 5, .z = 3 }, box.max);
     try std.testing.expectEqual(null, indexedBounds(&vertices, &.{}));
+}
+
+test "a closed box and a flat pane are convex, a bowl is not" {
+    const at = struct {
+        fn vertex(x: f32, y: f32, z: f32) Vertex {
+            return .{ .position = .{ .x = x, .y = y, .z = z }, .color = .{ 255, 255, 255, 255 }, .normal = .{ .x = 0, .y = 1, .z = 0 } };
+        }
+    };
+    var corners: [8]Vertex = undefined;
+    for (&corners, 0..) |*corner, i| {
+        corner.* = at.vertex(if (i & 1 == 0) -1 else 1, if (i & 2 == 0) -1 else 1, if (i & 4 == 0) -1 else 1);
+    }
+    // Each face wound so its front is outside.
+    const box = [_]u32{
+        0, 2, 1, 1, 2, 3, // -z
+        4, 5, 6, 5, 7, 6, // +z
+        0, 1, 4, 1, 5, 4, // -y
+        2, 6, 3, 3, 6, 7, // +y
+        0, 4, 2, 2, 4, 6, // -x
+        1, 3, 5, 3, 7, 5, // +x
+    };
+    try std.testing.expect(indexedConvex(&corners, &box));
+    try std.testing.expect(indexedConvex(&corners, box[0..6]));
+    // Its inside, seen from within: the far wall shows behind the near one.
+    var inside: [box.len]u32 = undefined;
+    for (0..box.len / 3) |t| inside[t * 3 ..][0..3].* = .{ box[t * 3], box[t * 3 + 2], box[t * 3 + 1] };
+    try std.testing.expect(!indexedConvex(&corners, &inside));
+    // Two faces of an open box, fronts inward: a bowl.
+    try std.testing.expect(!indexedConvex(&corners, inside[0..12]));
 }

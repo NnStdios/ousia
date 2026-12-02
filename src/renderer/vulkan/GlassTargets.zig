@@ -1,7 +1,9 @@
 //! The images glass reads, one set per size and format of target: a copy
 //! of the scene behind the glass with smaller, blurrier levels, a copy of the
-//! scene's depth, and the glass's own back faces. A set is made when glass
-//! is first drawn into such a target and freed once none was for a few frames.
+//! scene's depth, the glass's own back faces and their depth, and the depths
+//! of two layers peeled from transparent things that need ordering per
+//! pixel. A set is made when the first such thing is drawn into such a
+//! target and freed once none was for a few frames.
 
 const std = @import("std");
 const core = @import("core");
@@ -28,7 +30,7 @@ pub const back_format: vk.Format = .r32g32_sfloat;
 const behind_levels_max = 10;
 
 /// Images in a set.
-const images_per_set = 3;
+const images_per_set = 6;
 /// Enough that a set missing from a frame or two is not made again.
 const unused_frames_max = 8;
 
@@ -50,6 +52,10 @@ pub const Set = struct {
     behind: Image,
     behind_depth: Image,
     back: Image,
+    /// Keeps the nearest back face.
+    back_depth: Image,
+    /// Each layer is peeled into one while the last one peeled is read from the other.
+    peel: [2]Image,
     behind_levels: u32,
     /// Frames submitted when it was last part of one.
     used_at: u64,
@@ -118,26 +124,36 @@ fn create(targets: *const GlassTargets, context: *const Context, allocator: *Gpu
     errdefer destroyImage(context, allocator, &behind);
     var behind_depth = try createImage(context, allocator, extent, depth.format, 1, sampled.merge(.{ .transfer_dst = true }), .{ .depth = true }, slots[1]);
     errdefer destroyImage(context, allocator, &behind_depth);
-    const back = try createImage(context, allocator, extent, back_format, 1, sampled.merge(.{ .color_attachment = true }), .{ .color = true }, slots[2]);
-    const vkd = context.device.api();
-    for ([_]*const Image{ &behind, &behind_depth, &back }) |image| textures.writeGlass(vkd, image.slot, image.view);
-    log.debug(.render, "glass images {d}x{d}", .{ extent.width, extent.height });
-    return .{
+    var back = try createImage(context, allocator, extent, back_format, 1, sampled.merge(.{ .color_attachment = true }), .{ .color = true }, slots[2]);
+    errdefer destroyImage(context, allocator, &back);
+    const depth_attachment = sampled.merge(.{ .depth_stencil_attachment = true });
+    var back_depth = try createImage(context, allocator, extent, depth.format, 1, depth_attachment, .{ .depth = true }, slots[3]);
+    errdefer destroyImage(context, allocator, &back_depth);
+    var peel_first = try createImage(context, allocator, extent, depth.format, 1, depth_attachment, .{ .depth = true }, slots[4]);
+    errdefer destroyImage(context, allocator, &peel_first);
+    const peel_second = try createImage(context, allocator, extent, depth.format, 1, depth_attachment, .{ .depth = true }, slots[5]);
+    var set: Set = .{
         .extent = extent,
         .color_format = color_format,
         .behind = behind,
         .behind_depth = behind_depth,
         .back = back,
+        .back_depth = back_depth,
+        .peel = .{ peel_first, peel_second },
         .behind_levels = levels,
         .used_at = 0,
     };
+    const vkd = context.device.api();
+    for (images(&set)) |image| textures.writeGlass(vkd, image.slot, image.view);
+    log.debug(.render, "glass images {d}x{d}", .{ extent.width, extent.height });
+    return set;
 }
 
 /// A set's worth of free descriptor slots, or null when there are not enough.
 fn freeSlots(targets: *const GlassTargets) ?[images_per_set]u32 {
     var used: std.StaticBitSet(Textures.glass_images_max) = .empty;
-    for (targets.sets.items) |set| {
-        for ([_]u32{ set.behind.slot, set.behind_depth.slot, set.back.slot }) |slot| used.set(slot);
+    for (targets.sets.items) |*set| {
+        for (images(set)) |image| used.set(image.slot);
     }
     var free: [images_per_set]u32 = undefined;
     var found: usize = 0;
@@ -187,8 +203,13 @@ fn createImage(
     return .{ .handle = handle, .view = view, .allocation = allocation, .slot = slot };
 }
 
+/// Every image of `set`, a `*Set` or `*const Set`.
+fn images(set: anytype) [images_per_set]@TypeOf(&set.behind) {
+    return .{ &set.behind, &set.behind_depth, &set.back, &set.back_depth, &set.peel[0], &set.peel[1] };
+}
+
 fn destroySet(context: *const Context, allocator: *GpuAllocator, set: *Set) void {
-    for ([_]*Image{ &set.behind, &set.behind_depth, &set.back }) |image| destroyImage(context, allocator, image);
+    for (images(set)) |image| destroyImage(context, allocator, image);
 }
 
 fn destroyImage(context: *const Context, allocator: *GpuAllocator, image: *Image) void {

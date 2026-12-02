@@ -55,6 +55,12 @@ float2 fragmentGlassBack(SkinnedVertex v) : SV_Target
 }
 
 [shader("fragment")]
+void fragmentPeel(SkinnedVertex v)
+{
+    skinnedPeel(v);
+}
+
+[shader("fragment")]
 float4 fragmentMask(SkinnedVertex v) : SV_Target
 {
     return skinnedMask(v);

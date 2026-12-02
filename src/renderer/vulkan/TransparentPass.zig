@@ -1,6 +1,10 @@
 //! Draws a scene's transparent things in `transparent_order`'s order, each
 //! by the pass that draws its kind, after everything solid. Glass is drawn
 //! after `GlassPass` copied what is behind it and drew its back faces.
+//! Groups of things one order cannot get right are drawn layer by layer,
+//! far to near: each layer's depth is peeled first, then the group's sprites
+//! behind it are drawn, then the layer itself, as glass reading what is
+//! behind it so far.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -11,6 +15,7 @@ const DrawList = @import("../DrawList.zig");
 const Frame = @import("../Frame.zig");
 const Frustum = @import("../Frustum.zig");
 const core = @import("core");
+const material_sections = @import("MaterialSections.zig");
 const Meshes = @import("Meshes.zig");
 const MeshParts = @import("MeshParts.zig");
 const MeshPass = @import("MeshPass.zig");
@@ -22,6 +27,8 @@ const transparent_order = @import("transparent_order.zig");
 const WorldPass = @import("WorldPass.zig");
 
 const Item = transparent_order.Item;
+const Group = transparent_order.Group;
+const Peel = material_sections.Peel;
 const Aabb = core.math.Aabb;
 const Mat4 = core.math.Mat4;
 
@@ -30,29 +37,51 @@ pub const Error = SurfaceDrawing.Error || GlassTargets.Error;
 /// Owns the frame's draw order; free with `deinit`. Main thread only.
 pub const TransparentPass = @This();
 
+/// How many layers of a group are peeled unless `layers_max` is changed.
+pub const layers_max_default = 4;
+
 /// One scene's share of the draw order.
 pub const Prepared = struct {
     first: u32,
     count: u32,
+    first_group: u32,
+    group_count: u32,
 };
 
 /// The draw order of every scene this frame, each a run of its own.
 items: std.ArrayList(Item) = .empty,
+/// The groups of every scene this frame, each a run of its own.
+groups: std.ArrayList(Group) = .empty,
+scratch: transparent_order.Scratch = .{},
+/// The most layers of a group peeled; past them, the rest is drawn in the
+/// list's order. 0 peels none.
+layers_max: u32 = layers_max_default,
 
 pub fn deinit(pass: *TransparentPass, gpa: std.mem.Allocator) void {
     pass.items.deinit(gpa);
+    pass.groups.deinit(gpa);
+    pass.scratch.deinit(gpa);
 }
 
 /// Forgets the last frame's scenes.
 pub fn reset(pass: *TransparentPass) void {
     pass.items.clearRetainingCapacity();
+    pass.groups.clearRetainingCapacity();
 }
 
-/// Orders the transparent things of `list` as `view` sees them, for `record`.
-pub fn prepare(pass: *TransparentPass, gpa: std.mem.Allocator, list: *const DrawList, view: Mat4, frustum: Frustum) std.mem.Allocator.Error!Prepared {
+/// Orders and groups the transparent things of `list` as `view` and
+/// `view_projection` see them, for `record`.
+pub fn prepare(pass: *TransparentPass, gpa: std.mem.Allocator, list: *const DrawList, view: Mat4, view_projection: Mat4, frustum: Frustum) std.mem.Allocator.Error!Prepared {
     const first = pass.items.items.len;
+    const first_group = pass.groups.items.len;
     try transparent_order.collect(gpa, &pass.items, list, view, frustum);
-    return .{ .first = @intCast(first), .count = @intCast(pass.items.items.len - first) };
+    try transparent_order.group(gpa, pass.items.items[first..], &pass.groups, &pass.scratch, list, view, view_projection, pass.layers_max);
+    return .{
+        .first = @intCast(first),
+        .count = @intCast(pass.items.items.len - first),
+        .first_group = @intCast(first_group),
+        .group_count = @intCast(pass.groups.items.len - first_group),
+    };
 }
 
 /// The order `prepared` holds.
@@ -92,57 +121,208 @@ pub const Recording = struct {
 };
 
 /// Records what `prepared` orders and `r.parts` asks for: sprites with
-/// `sprites`, and transparent surfaces with `transparent` and their kind's part.
+/// `sprites`, and transparent surfaces with `transparent` and their kind's
+/// part. Groups are peeled where glass can read what is behind it and their
+/// surfaces are drawn, and drawn in the list's order elsewhere, as masks need no more.
 pub fn record(pass: *const TransparentPass, prepared: Prepared, r: Recording) Error!void {
     const items = pass.order(prepared);
     if (items.len == 0) return;
+    const groups = pass.groups.items[prepared.first_group..][0..prepared.group_count];
     r.vkd.cmdSetScissor(r.command_buffer, 0, &.{r.scissor});
-    var state: State = .{};
-    var sprite_instance: u32 = 0;
+    var d: Drawing = .{ .r = r, .items = items, .peeled = r.glass.canCopy() and r.parts.transparent };
     var i: usize = 0;
     while (i < items.len) {
         const item = items[i];
+        if (d.isGrouped(item)) {
+            if (groups[item.group].first == i) try d.group(groups[item.group], item.group, i);
+            if (item.kind == .sprite) d.sprite_instance += 1;
+            i += 1;
+            continue;
+        }
         if (item.kind == .sprite) {
-            const blend = r.list.sprites.items[item.index].blend;
-            const count = spriteRun(items[i..], r.list, blend);
-            if (r.parts.sprites) {
-                state.use(r, .sprite, .scene);
-                SpritePass.recordRun(r.sprite_pipelines, r.vkd, r.command_buffer, r.textures, r.sprites, r.scene, blend, sprite_instance, count);
-                for (items[i..][0..count]) |sprite| r.glass.drew(spriteRect(r, r.list.sprites.items[sprite.index]));
-            }
-            sprite_instance += count;
+            const count = d.spriteRun(i);
+            d.sprites(i, d.sprite_instance, count, .{});
+            d.sprite_instance += count;
             i += count;
             continue;
         }
         i += 1;
-        if (!isDrawn(item, r.parts)) continue;
+        if (isDrawn(item, r.parts)) try d.alone(item, .{});
+    }
+}
+
+/// A recording under way.
+const Drawing = struct {
+    r: Recording,
+    items: []const Item,
+    /// Whether groups are peeled.
+    peeled: bool,
+    state: State = .{},
+    /// Of the next sprite item.
+    sprite_instance: u32 = 0,
+
+    fn isGrouped(d: *const Drawing, item: Item) bool {
+        return d.peeled and item.group != transparent_order.no_group;
+    }
+
+    /// Draws surface `item` by itself, kept to `peel`: glass after a copy of
+    /// what is behind it and its back faces.
+    fn alone(d: *Drawing, item: Item, peel: Peel) Error!void {
+        const r = d.r;
         const rect = itemRect(r, item);
         var surfaces = r.surfaces;
         if (materialOf(r.list, item).letsLightThrough() and r.glass.canCopy()) {
             try r.glass.pause(r.vkd, r.command_buffer);
+            r.glass.refresh(r.vkd, r.command_buffer);
             r.glass.beginBack(r.vkd, r.command_buffer, rect);
-            state = .{};
-            state.use(r, item.kind, item.layer);
-            try recordItem(r, surfaces, item, .glass_back);
+            surfaces.peel = .{ .scene = r.glass.sceneDepthSlot() };
+            try d.surface(surfaces, item, .glass_back);
             r.glass.endBack(r.vkd, r.command_buffer);
             r.glass.proceed(r.vkd, r.command_buffer);
-            state = .{};
+            d.state = .{};
             surfaces.glass = r.glass.frame(item.layer, depth.layerViewport(r.viewport, item.layer), rect);
         }
-        state.use(r, item.kind, item.layer);
-        try recordItem(r, surfaces, item, .front);
+        surfaces.peel = peel;
+        try d.surface(surfaces, item, .front);
         r.glass.drew(rect);
     }
-}
 
-fn recordItem(r: Recording, surfaces: SurfaceDrawing, item: Item, side: MeshParts.Side) SurfaceDrawing.Error!void {
-    switch (item.kind) {
-        .world => try r.world_pass.recordOne(r.world_pipelines, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, r.list.world.?, r.scene, r.frustum, item.index, side),
-        .mesh => try r.mesh_pass.recordPart(r.mesh_pipelines, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, r.list, r.draws, r.scene, item.index, item.part, side),
-        .skinned => try r.skinned_pass.recordPart(r.skinned_pipelines, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, r.list, r.skinned, r.scene, item.index, item.part, side),
-        .sprite => unreachable, // drawn in runs
+    /// Draws group `id`, `the_group`, whose first item is `first`, layer by
+    /// layer far to near; then what is nearer than its last layer.
+    fn group(d: *Drawing, the_group: Group, id: u32, first: usize) Error!void {
+        const r = d.r;
+        const rect = d.groupRect(id, first);
+        var layer: u32 = 0;
+        var farther: u32 = 0;
+        while (layer < the_group.layers) : (layer += 1) {
+            const which: GlassPass.PeelImage = @intCast(layer % 2);
+            try r.glass.pause(r.vkd, r.command_buffer);
+            r.glass.beginPeel(r.vkd, r.command_buffer, which, rect);
+            d.state = .{};
+            try d.members(id, first, .peel, .{ .farther = farther, .scene = r.glass.sceneDepthSlot() }, .{}, false);
+            r.glass.endPeel(r.vkd, r.command_buffer, which);
+            const nearer = r.glass.peelSlot(which);
+            if (the_group.sprites) {
+                r.glass.proceed(r.vkd, r.command_buffer);
+                d.state = .{};
+                d.groupSprites(id, first, .{ .farther = farther, .nearer = nearer });
+                r.glass.drew(rect);
+                if (the_group.glass) try r.glass.pause(r.vkd, r.command_buffer);
+            }
+            if (the_group.glass) {
+                r.glass.refresh(r.vkd, r.command_buffer);
+                r.glass.beginBack(r.vkd, r.command_buffer, rect);
+                d.state = .{};
+                try d.members(id, first, .glass_back, .{ .nearer = nearer, .scene = r.glass.sceneDepthSlot() }, .{}, true);
+                r.glass.endBack(r.vkd, r.command_buffer);
+            }
+            if (!the_group.sprites or the_group.glass) r.glass.proceed(r.vkd, r.command_buffer);
+            d.state = .{};
+            const layer_of = d.items[first].layer;
+            const glass = r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), rect);
+            try d.members(id, first, .front, .{ .farther = farther, .layer = nearer }, glass, false);
+            r.glass.drew(rect);
+            farther = nearer;
+        }
+        d.groupSprites(id, first, .{ .farther = farther });
+        if (the_group.rest) try d.rest(id, first, farther);
+        r.glass.drew(rect);
     }
-}
+
+    /// Draws `side` of the surfaces of group `id` from item `first` on, kept
+    /// to `peel` and reading `glass`, only those letting light through when `only_glass`.
+    fn members(d: *Drawing, id: u32, first: usize, side: MeshParts.Side, peel: Peel, glass: material_sections.Glass, only_glass: bool) Error!void {
+        var surfaces = d.r.surfaces;
+        surfaces.peel = peel;
+        surfaces.glass = glass;
+        for (d.items[first..]) |item| {
+            if (item.group != id or item.kind == .sprite or !isDrawn(item, d.r.parts)) continue;
+            if (only_glass and !materialOf(d.r.list, item).letsLightThrough()) continue;
+            try d.surface(surfaces, item, side);
+        }
+    }
+
+    /// Draws the surfaces of group `id` nearer than the layer in `farther`,
+    /// each by itself in the list's order.
+    fn rest(d: *Drawing, id: u32, first: usize, farther: u32) Error!void {
+        for (d.items[first..]) |item| {
+            if (item.group != id or item.kind == .sprite or !isDrawn(item, d.r.parts)) continue;
+            try d.alone(item, .{ .farther = farther });
+        }
+    }
+
+    /// Draws the sprites of group `id` from item `first` on, only their
+    /// fragments `between`, in runs of one blend.
+    fn groupSprites(d: *Drawing, id: u32, first: usize, between: SpritePass.Between) void {
+        if (!d.r.parts.sprites) return;
+        var instance = d.sprite_instance;
+        var run_first: u32 = 0;
+        var run_count: u32 = 0;
+        var run_blend: DrawList.Sprite.Blend = .alpha;
+        for (d.items[first..]) |item| {
+            if (item.kind != .sprite) continue;
+            defer instance += 1;
+            if (item.group != id) continue;
+            const blend = d.r.list.sprites.items[item.index].blend;
+            if (run_count > 0 and run_first + run_count == instance and run_blend == blend) {
+                run_count += 1;
+                continue;
+            }
+            if (run_count > 0) d.spriteDraw(run_first, run_count, run_blend, between);
+            run_first = instance;
+            run_count = 1;
+            run_blend = blend;
+        }
+        if (run_count > 0) d.spriteDraw(run_first, run_count, run_blend, between);
+    }
+
+    /// Draws the run of `count` sprite items from item `first`, instance
+    /// `instance` on, only their fragments `between`.
+    fn sprites(d: *Drawing, first: usize, instance: u32, count: u32, between: SpritePass.Between) void {
+        if (!d.r.parts.sprites) return;
+        d.spriteDraw(instance, count, d.r.list.sprites.items[d.items[first].index].blend, between);
+        for (d.items[first..][0..count]) |sprite| d.r.glass.drew(spriteRect(d.r, d.r.list.sprites.items[sprite.index]));
+    }
+
+    fn spriteDraw(d: *Drawing, instance: u32, count: u32, blend: DrawList.Sprite.Blend, between: SpritePass.Between) void {
+        const r = d.r;
+        d.state.use(r, .sprite, .scene);
+        SpritePass.recordRun(r.sprite_pipelines, r.vkd, r.command_buffer, r.textures, r.sprites, r.scene, blend, instance, count, between);
+    }
+
+    /// How many sprite items from `first` draw as one: of one blend, and in no group.
+    fn spriteRun(d: *const Drawing, first: usize) u32 {
+        const blend = d.r.list.sprites.items[d.items[first].index].blend;
+        var count: u32 = 0;
+        for (d.items[first..]) |item| {
+            if (item.kind != .sprite or d.isGrouped(item) or d.r.list.sprites.items[item.index].blend != blend) break;
+            count += 1;
+        }
+        return count;
+    }
+
+    fn surface(d: *Drawing, surfaces: SurfaceDrawing, item: Item, side: MeshParts.Side) SurfaceDrawing.Error!void {
+        const r = d.r;
+        d.state.use(r, item.kind, item.layer);
+        switch (item.kind) {
+            .world => try r.world_pass.recordOne(r.world_pipelines, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, r.list.world.?, r.scene, r.frustum, item.index, side),
+            .mesh => try r.mesh_pass.recordPart(r.mesh_pipelines, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, r.list, r.draws, r.scene, item.index, item.part, side),
+            .skinned => try r.skinned_pass.recordPart(r.skinned_pipelines, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, r.list, r.skinned, r.scene, item.index, item.part, side),
+            .sprite => unreachable, // drawn in runs
+        }
+    }
+
+    /// The pixels group `id` may cover, its first item `first`.
+    fn groupRect(d: *const Drawing, id: u32, first: usize) GlassPass.Rect {
+        var rect: GlassPass.Rect = .empty;
+        for (d.items[first..]) |item| {
+            if (item.group != id) continue;
+            const covered = if (item.kind == .sprite) spriteRect(d.r, d.r.list.sprites.items[item.index]) else itemRect(d.r, item);
+            rect = rect.merged(covered);
+        }
+        return rect;
+    }
+};
 
 fn materialOf(list: *const DrawList, item: Item) *const DrawList.Material {
     return switch (item.kind) {
@@ -169,19 +349,7 @@ fn itemRect(r: Recording, item: Item) GlassPass.Rect {
 
 /// The pixels `sprite` may cover, turned any way.
 fn spriteRect(r: Recording, sprite: DrawList.Sprite) GlassPass.Rect {
-    const radius = 0.5 * @sqrt(sprite.size[0] * sprite.size[0] + sprite.size[1] * sprite.size[1]);
-    const box: Aabb = .fromCenterHalf(sprite.position, .{ .x = radius, .y = radius, .z = radius });
-    return GlassPass.pixelRect(box, .identity, r.view_projection, r.viewport, r.extent);
-}
-
-/// How many sprites of `blend` lead `items`, which draw as one.
-fn spriteRun(items: []const Item, list: *const DrawList, blend: DrawList.Sprite.Blend) u32 {
-    var count: u32 = 0;
-    for (items) |item| {
-        if (item.kind != .sprite or list.sprites.items[item.index].blend != blend) break;
-        count += 1;
-    }
-    return count;
+    return GlassPass.pixelRect(transparent_order.spriteBox(sprite), .identity, r.view_projection, r.viewport, r.extent);
 }
 
 fn isDrawn(item: Item, parts: Frame.Parts) bool {
@@ -214,19 +382,25 @@ const State = struct {
     }
 };
 
-test "a run of sprites ends at another blend or kind" {
+test "a run of sprites ends at another blend, kind, or a group" {
     var list: DrawList = .init(std.testing.allocator);
     defer list.deinit();
-    try list.drawSprite(.{ .position = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ 1, 1 } });
-    try list.drawSprite(.{ .position = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ 1, 1 } });
+    for (0..4) |_| try list.drawSprite(.{ .position = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ 1, 1 } });
     try list.drawSprite(.{ .position = .{ .x = 0, .y = 0, .z = 0 }, .size = .{ 1, 1 }, .blend = .additive });
     const items = [_]Item{
-        .{ .kind = .sprite, .index = 0, .depth = 3 },
-        .{ .kind = .sprite, .index = 1, .depth = 2 },
+        .{ .kind = .sprite, .index = 0, .depth = 5 },
+        .{ .kind = .sprite, .index = 1, .depth = 4 },
+        .{ .kind = .sprite, .index = 4, .depth = 3 },
+        .{ .kind = .mesh, .index = 0, .depth = 2 },
         .{ .kind = .sprite, .index = 2, .depth = 1 },
-        .{ .kind = .mesh, .index = 0, .depth = 0 },
+        .{ .kind = .sprite, .index = 3, .depth = 0, .group = 0 },
     };
-    try std.testing.expectEqual(2, spriteRun(&items, &list, .alpha));
-    try std.testing.expectEqual(1, spriteRun(items[2..], &list, .additive));
-    try std.testing.expectEqual(0, spriteRun(items[3..], &list, .alpha));
+    const r: Recording = undefined;
+    var d: Drawing = .{ .r = r, .items = &items, .peeled = true };
+    d.r.list = &list;
+    try std.testing.expectEqual(2, d.spriteRun(0));
+    try std.testing.expectEqual(1, d.spriteRun(2));
+    try std.testing.expectEqual(1, d.spriteRun(4));
+    d.peeled = false;
+    try std.testing.expectEqual(2, d.spriteRun(4));
 }

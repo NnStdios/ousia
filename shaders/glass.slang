@@ -27,6 +27,20 @@ public struct Glass
     float4 rect;
 };
 
+// Which fragments a transparent draw keeps, by depth images: slots in
+// `textures`, 0 for none. Must match `Peel` in src/renderer/vulkan/MaterialSections.zig.
+public struct Peel
+{
+    // Only fragments nearer than this are kept.
+    public uint farther;
+    // Only fragments farther than this are kept.
+    public uint nearer;
+    // Only fragments at this depth are kept.
+    public uint layer;
+    // Only fragments not hidden by the scene's depth are kept.
+    public uint scene;
+};
+
 // Must match `MaterialSections` in src/renderer/vulkan/MaterialSections.zig.
 public struct Sections
 {
@@ -39,6 +53,7 @@ public struct Sections
     uint bits;
     uint images[4];
     Glass glass;
+    Peel peel;
 };
 
 // Must match `Bits` in src/renderer/vulkan/MaterialSections.zig.
@@ -66,6 +81,43 @@ static const float behind_step_growth = 1.45;
 static const float hit_thickness = 0.08;
 // The quantisation of `encodeNormal`: 12 bits an axis.
 static const float normal_steps = 4095.0;
+// What a peel image holds where no layer was found; see `GlassPass.no_layer`.
+static const float no_layer = 1.0;
+// How far apart, as a share of their depth, two fragments may be and still
+// be taken as the same layer: the pipelines peeling and drawing it may
+// place it a rounding apart.
+static const float peel_tolerance = 1e-5;
+
+float depthImageAt(uint slot, float2 pixel)
+{
+    return textures[NonUniformResourceIndex(slot)].Load(int3(int2(pixel), 0)).r;
+}
+
+// Whether `peel` keeps a fragment at `position`.
+public bool peelKeeps(Peel peel, float4 position)
+{
+    float z = position.z;
+    if (peel.scene != 0 && z < depthImageAt(peel.scene, position.xy))
+        return false;
+    if (peel.farther != 0 && z <= depthImageAt(peel.farther, position.xy) * (1.0 + peel_tolerance))
+        return false;
+    if (peel.nearer != 0 && z >= depthImageAt(peel.nearer, position.xy))
+        return false;
+    if (peel.layer != 0)
+    {
+        float layer = depthImageAt(peel.layer, position.xy);
+        if (abs(z - layer) > layer * peel_tolerance)
+            return false;
+    }
+    return true;
+}
+
+// Discards a fragment at `position` that the draw's peel leaves out.
+public void peelOut(Sections* sections, float4 position)
+{
+    if (!peelKeeps(sections.peel, position))
+        discard;
+}
 
 uint sectionImage(Sections* sections, uint which)
 {
@@ -112,8 +164,9 @@ float3 decodeNormal(float packed)
 
 // What a back face writes to `GlassTargets.back_format`: its stored depth
 // and outward normal. A stored depth of 0, the far plane, is no back face.
-public float2 glassBack(float4 position, float3 outward)
+public float2 glassBack(Sections* sections, float4 position, float3 outward)
 {
+    peelOut(sections, position);
     return float2(position.z, encodeNormal(normalize(outward)));
 }
 
@@ -155,7 +208,7 @@ float storedToDepth(Glass glass, float stored)
 // The glass's back face at `pixel`: x its normalised depth (0 for none), yzw its outward normal.
 float4 backAt(Glass glass, float2 pixel)
 {
-    if (any(pixel < glass.rect.xy) || any(pixel >= glass.rect.zw))
+    if (!inRect(glass, pixel))
         return float4(0.0);
     float2 texel = textures[NonUniformResourceIndex(glass.back)].Load(int3(int2(pixel), 0)).rg;
     if (texel.x <= 0.0)
@@ -163,9 +216,23 @@ float4 backAt(Glass glass, float2 pixel)
     return float4(storedToDepth(glass, texel.x), decodeNormal(texel.y));
 }
 
-float behindDepthAt(Glass glass, float2 pixel)
+bool inRect(Glass glass, float2 pixel)
 {
-    return storedToDepth(glass, textures[NonUniformResourceIndex(glass.behind_depth)].Load(int3(int2(pixel), 0)).r);
+    return all(pixel >= glass.rect.xy) && all(pixel < glass.rect.zw);
+}
+
+// The nearest of the scene's depth and the layer peeled just before this
+// one, which is in the copy too.
+float behindDepthAt(Glass glass, Peel peel, float2 pixel)
+{
+    float stored = depthImageAt(glass.behind_depth, pixel);
+    if (peel.farther != 0 && inRect(glass, pixel))
+    {
+        float layer = depthImageAt(peel.farther, pixel);
+        if (layer < no_layer)
+            stored = max(stored, layer);
+    }
+    return storedToDepth(glass, stored);
 }
 
 // A ray through the glass, where it got to, and how far it went inside.
@@ -253,7 +320,7 @@ float square(float x)
 
 // What is seen along `ray` once out of the glass: the copy where it hits the
 // scene, blurred by `spread` metres per metre travelled, or the probes.
-float3 behindLight(Scene* scene, Glass glass, Ray ray, float glass_depth, float spread, float spread_inside, float roughness)
+float3 behindLight(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_depth, float spread, float spread_inside, float roughness)
 {
     float step = behind_step_first;
     float travelled = 0.0;
@@ -264,7 +331,7 @@ float3 behindLight(Scene* scene, Glass glass, Ray ray, float glass_depth, float 
         Projected p = project(scene, glass, point);
         if (!p.in_front || !onScreen(glass, p.pixel))
             break;
-        float scene_depth = behindDepthAt(glass, p.pixel);
+        float scene_depth = behindDepthAt(glass, peel, p.pixel);
         if (p.depth <= scene_depth)
         {
             // In front of the scene again: passed behind something there?
@@ -281,13 +348,13 @@ float3 behindLight(Scene* scene, Glass glass, Ray ray, float glass_depth, float 
             {
                 float middle = 0.5 * (low + high);
                 Projected m = project(scene, glass, ray.origin + ray.direction * middle);
-                if (m.depth <= behindDepthAt(glass, m.pixel))
+                if (m.depth <= behindDepthAt(glass, peel, m.pixel))
                     high = middle;
                 else
                     low = middle;
             }
             Projected hit = project(scene, glass, ray.origin + ray.direction * high);
-            float hit_depth = behindDepthAt(glass, hit.pixel);
+            float hit_depth = behindDepthAt(glass, peel, hit.pixel);
             // What the copy shows there is in front of the glass, hiding what is behind it.
             if (hit_depth > glass_depth)
                 break;
@@ -314,6 +381,7 @@ float3 absorbed(float3 color, float depth, float distance)
 // is behind it seen through. Premultiplied by its opacity.
 public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, Surface surface, float3 world, float4 position, float2 uv, float3 diffuse_light, float3 reflected_light)
 {
+    peelOut(sections, position);
     float weight = saturate(sectionValue(sections, sections.transmission.w, weight_image, weight_channel, uv));
     float3 color = sections.transmission.rgb;
     uint color_slot = sectionImage(sections, color_image);
@@ -350,7 +418,7 @@ public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, 
     }
     float spread = 2.0 * alpha * (1.0 - 1.0 / ior);
     float3 transmittance = thin ? color : absorbed(color, depth, ray.inside);
-    float3 seen = behindLight(scene, glass, ray, glass_depth, spread, spread * ray.inside, surface.roughness);
+    float3 seen = behindLight(scene, glass, sections.peel, ray, glass_depth, spread, spread * ray.inside, surface.roughness);
     float3 total = lit + share * ray.exit_transmittance * transmittance * seen;
     return blended(total, surface.opacity);
 }

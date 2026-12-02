@@ -104,12 +104,13 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
         if (scene.list == list and scene.aspect == aspect and scene.brightness == brightness and scene.light == light and std.meta.eql(scene.camera, camera)) return @intCast(i);
     }
     const projection: Mat4 = .perspective(camera.fov_y, aspect, camera.near);
-    const frustum: Frustum = .fromViewProjection(camera.view.mul(projection));
+    const view_projection = camera.view.mul(projection);
+    const frustum: Frustum = .fromViewProjection(view_projection);
     const dynamic = light == .all;
     const reflected = light != .baked;
     try passes.dynamic_lights.build(if (dynamic) list.lights.items else &.{}, camera.view, .fromPerspective(projection), passes.dynamic_lights_max);
     try passes.reflection_probes.build(if (reflected) list.reflection_probes else &.{}, textures, frustum);
-    const transparent = try passes.transparent_pass.prepare(passes.gpa, list, camera.view, frustum);
+    const transparent = try passes.transparent_pass.prepare(passes.gpa, list, camera.view, view_projection, frustum);
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,
@@ -121,7 +122,7 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
         .skinned = try SkinnedPass.prepare(arena, list),
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),
         .transparent = transparent,
-        .view_projection = camera.view.mul(projection),
+        .view_projection = view_projection,
         .frustum = frustum,
     });
     return @intCast(passes.scenes.items.len - 1);

@@ -22,7 +22,7 @@ struct DrawConstants
     Scene* scene;
     // What the game's shader reads; see `surfaceInput`.
     uint* shader_data;
-    // The material's sections, for glass.
+    // The material's sections, written for every transparent one.
     Sections* sections;
 };
 
@@ -84,6 +84,7 @@ public float4 skinnedLit<let detailed : bool>(SkinnedVertex v, bool front_face)
 
 public float4 skinnedBlended<let detailed : bool>(SkinnedVertex v, bool front_face)
 {
+    peelOut(draw.sections, v.position);
     Surface surface = readBlendedSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face);
     return blended(skinnedColor<detailed>(v, surface).rgb, surface.opacity);
 }
@@ -105,7 +106,13 @@ public float4 skinnedGlass(SkinnedVertex v, bool front_face)
 // The back faces of glass, into `GlassTargets.back_format`.
 public float2 skinnedGlassBack(SkinnedVertex v)
 {
-    return glassBack(v.position, readOpaqueSurface<false>(draw.material, v.uv, v.color, v.normal, v.tangent, true).normal);
+    return glassBack(draw.sections, v.position, readOpaqueSurface<false>(draw.material, v.uv, v.color, v.normal, v.tangent, true).normal);
+}
+
+// The depth of a layer peeled from transparent things; see `GlassPass.beginPeel`.
+public void skinnedPeel(SkinnedVertex v)
+{
+    peelOut(draw.sections, v.position);
 }
 
 // For `Frame.Format.mask` targets.
@@ -140,6 +147,7 @@ public float4 shadedSkinned<S : ISurfaceShader, let detailed : bool>(ShadedSkinn
 
 public float4 shadedSkinnedBlended<S : ISurfaceShader, let detailed : bool>(ShadedSkinnedVertex v, bool front_face)
 {
+    peelOut(draw.sections, v.base.position);
     Surface surface = S.surface(skinnedInput(v, front_face));
     return blended(skinnedColor<detailed>(v.base, surface).rgb, surface.opacity);
 }
