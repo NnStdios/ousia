@@ -8,6 +8,7 @@ const zpool = @import("zpool");
 const math = @import("core").math;
 const Vec2 = math.Vec2;
 const Vec3 = math.Vec3;
+const Aabb = math.Aabb;
 
 /// Create with `Renderer.createMesh`, free with `Renderer.destroyMesh`.
 pub const Mesh = @This();
@@ -68,6 +69,20 @@ pub fn rgb(hex: u24) [4]u8 {
     return .{ @truncate(hex >> 16), @truncate(hex >> 8), @truncate(hex), 255 };
 }
 
+/// The box holding the vertices `indices` name, as `DrawList.Part.bounds`
+/// takes it; null for none. `vertices` is a slice of `Vertex` or anything
+/// else with a `position: Vec3`, and every index must be inside it.
+pub fn indexedBounds(vertices: anytype, indices: []const u32) ?Aabb {
+    if (indices.len == 0) return null;
+    const first = vertices[indices[0]].position;
+    var box: Aabb = .{ .min = first, .max = first };
+    for (indices[1..]) |index| {
+        const p = vertices[index].position;
+        box = box.merged(.{ .min = p, .max = p });
+    }
+    return box;
+}
+
 comptime {
     std.debug.assert(@sizeOf(Vertex) == 64);
     std.debug.assert(@offsetOf(Vertex, "normal") == 16 and @offsetOf(Vertex, "uv") == 32 and @offsetOf(Vertex, "lightmap_uv") == 40);
@@ -76,4 +91,17 @@ comptime {
 
 test "rgb puts red first" {
     try std.testing.expectEqual([4]u8{ 0x12, 0x34, 0x56, 0xff }, rgb(0x123456));
+}
+
+test "indexed bounds hold only the vertices named" {
+    const at = struct {
+        fn vertex(x: f32, y: f32, z: f32) Vertex {
+            return .{ .position = .{ .x = x, .y = y, .z = z }, .color = .{ 255, 255, 255, 255 }, .normal = .{ .x = 0, .y = 1, .z = 0 } };
+        }
+    };
+    const vertices = [_]Vertex{ at.vertex(1, 2, 3), at.vertex(-1, 5, 0), at.vertex(100, 100, 100), at.vertex(0, 0, -2) };
+    const box = indexedBounds(&vertices, &.{ 0, 1, 3, 1 }).?;
+    try std.testing.expectEqual(Vec3{ .x = -1, .y = 0, .z = -2 }, box.min);
+    try std.testing.expectEqual(Vec3{ .x = 1, .y = 5, .z = 3 }, box.max);
+    try std.testing.expectEqual(null, indexedBounds(&vertices, &.{}));
 }

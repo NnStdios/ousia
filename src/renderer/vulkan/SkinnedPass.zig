@@ -57,7 +57,7 @@ pub fn deinit(pass: *SkinnedPass, builder: PipelineVariants.Builder) void {
 }
 
 /// The pipelines for targets like `key`, built if they are the first.
-pub fn pipelinePair(pass: *SkinnedPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!MeshParts.Pair {
+pub fn pipelinesFor(pass: *SkinnedPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!MeshParts.Pipelines {
     return pass.pipelines.get(builder, key, pipelineDesc());
 }
 
@@ -91,13 +91,14 @@ pub fn prepare(arena: *FrameArena, list: *const DrawList) FrameArena.Error!Prepa
     return .{ .draws = piece.address, .joints = joints.address };
 }
 
-/// Records every skinned mesh of `list` in the layers of `parts` with the data at `prepared` and the
+/// Records every skinned mesh of `list` in the layers of `parts`, but their
+/// transparent parts (see `recordPart`), with the data at `prepared` and the
 /// scene at `scene`, drawn into `viewport`, each in its layer's share of
 /// the depth range, and clipped to `scissor`.
 /// Destroyed and unskinned meshes are skipped (logged once).
 pub fn record(
     pass: *SkinnedPass,
-    pipelines: MeshParts.Pair,
+    pipelines: MeshParts.Pipelines,
     surfaces: SurfaceDrawing,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
@@ -113,6 +114,7 @@ pub fn record(
     if (list.skinned.items.len == 0) return;
     pass.parts.begin(vkd, command_buffer, pipelines, textures);
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
+    const drawing = partsDrawing(vkd, command_buffer, pipelines, surfaces, textures);
     var layer: ?DrawList.Layer = null;
     for (list.skinned.items, 0..) |skinned, i| {
         if (!parts.hasLayer(skinned.draw.layer)) continue;
@@ -121,17 +123,53 @@ pub fn record(
             layer = skinned.draw.layer;
             vkd.cmdSetViewport(command_buffer, 0, &.{depth.layerViewport(viewport, skinned.draw.layer)});
         }
-        var constants: DrawConstants = .{
-            .material = undefined,
-            .draw = prepared.draws + i * @sizeOf(DrawData),
-            .vertices = mesh.vertices,
-            .skin = mesh.skin,
-            .joints = prepared.joints + @as(u64, skinned.first_joint) * @sizeOf(Mat4),
-            .scene = scene,
-        };
+        var constants = drawConstants(prepared, scene, mesh, skinned, i);
         vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-        try pass.parts.draw(vkd, command_buffer, pipelines, surfaces, .skinned, push_constant_stages, textures, mesh.index_count, skinned.draw.parts, &constants);
+        try pass.parts.draw(drawing, mesh.index_count, skinned.draw.parts, &constants);
     }
+}
+
+/// Begins drawing parts one at a time with `recordPart`, after any other pass's drawing.
+pub fn beginParts(pass: *SkinnedPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pipelines: MeshParts.Pipelines, textures: *const Textures) void {
+    pass.parts.begin(vkd, command_buffer, pipelines, textures);
+}
+
+/// Records part `part` of skinned draw `index` of `list`, as `record` does,
+/// with the viewport and scissor already set for its layer.
+pub fn recordPart(
+    pass: *SkinnedPass,
+    pipelines: MeshParts.Pipelines,
+    surfaces: SurfaceDrawing,
+    vkd: vk.DeviceProxy,
+    command_buffer: vk.CommandBuffer,
+    meshes: *const Meshes,
+    textures: *const Textures,
+    list: *const DrawList,
+    prepared: Prepared,
+    scene: vk.DeviceAddress,
+    index: u32,
+    part: u32,
+) SurfaceDrawing.Error!void {
+    const skinned = list.skinned.items[index];
+    const mesh = pass.drawable(meshes, skinned) orelse return;
+    var constants = drawConstants(prepared, scene, mesh, skinned, index);
+    vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
+    try pass.parts.drawPart(partsDrawing(vkd, command_buffer, pipelines, surfaces, textures), mesh.index_count, skinned.draw.parts.?[part], &constants);
+}
+
+fn drawConstants(prepared: Prepared, scene: vk.DeviceAddress, mesh: Meshes.Drawable, skinned: DrawList.SkinnedDraw, index: usize) DrawConstants {
+    return .{
+        .material = undefined,
+        .draw = prepared.draws + index * @sizeOf(DrawData),
+        .vertices = mesh.vertices,
+        .skin = mesh.skin,
+        .joints = prepared.joints + @as(u64, skinned.first_joint) * @sizeOf(Mat4),
+        .scene = scene,
+    };
+}
+
+fn partsDrawing(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pipelines: MeshParts.Pipelines, surfaces: SurfaceDrawing, textures: *const Textures) MeshParts.Drawing {
+    return .{ .vkd = vkd, .command_buffer = command_buffer, .pipelines = pipelines, .surfaces = surfaces, .pass = .skinned, .stages = push_constant_stages, .textures = textures };
 }
 
 fn drawable(pass: *SkinnedPass, meshes: *const Meshes, skinned: DrawList.SkinnedDraw) ?Meshes.Drawable {

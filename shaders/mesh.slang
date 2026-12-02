@@ -28,6 +28,19 @@ float4 fragmentDetailed(MeshVertex v, bool front_face : SV_IsFrontFace) : SV_Tar
     return meshLit<true>(v, front_face);
 }
 
+// For materials that blend; see `Material.isTransparent`.
+[shader("fragment")]
+float4 fragmentBlended(MeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return meshBlended<false>(v, front_face);
+}
+
+[shader("fragment")]
+float4 fragmentDetailedBlended(MeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return meshBlended<true>(v, front_face);
+}
+
 [shader("fragment")]
 float4 fragmentMask(MeshVertex v) : SV_Target
 {

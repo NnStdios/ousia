@@ -59,7 +59,7 @@ pub fn deinit(pass: *MeshPass, builder: PipelineVariants.Builder) void {
 }
 
 /// The pipelines for targets like `key`, built if they are the first.
-pub fn pipelinePair(pass: *MeshPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!MeshParts.Pair {
+pub fn pipelinesFor(pass: *MeshPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!MeshParts.Pipelines {
     return pass.pipelines.get(builder, key, pipelineDesc());
 }
 
@@ -103,13 +103,14 @@ pub fn drawData(draw: DrawList.MeshDraw) DrawData {
     return data;
 }
 
-/// Records every mesh of `list` in the layers of `parts`, part by part, with its draw data at
+/// Records every mesh of `list` in the layers of `parts`, part by part but
+/// the transparent ones (see `recordPart`), with its draw data at
 /// `draws` (from `prepare`) and the scene at `scene` (from `scene_constants.write`),
 /// drawn into `viewport`, each in its layer's share of the depth range,
 /// and clipped to `scissor`. Destroyed meshes are skipped (logged once).
 pub fn record(
     pass: *MeshPass,
-    pipelines: MeshParts.Pair,
+    pipelines: MeshParts.Pipelines,
     surfaces: SurfaceDrawing,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
@@ -125,24 +126,62 @@ pub fn record(
     if (list.meshes.items.len == 0) return;
     pass.parts.begin(vkd, command_buffer, pipelines, textures);
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
+    const drawing = partsDrawing(vkd, command_buffer, pipelines, surfaces, textures);
     var layer: ?DrawList.Layer = null;
     for (list.meshes.items, 0..) |draw, i| {
         if (!parts.hasLayer(draw.layer)) continue;
-        const mesh = meshes.get(draw.mesh) orelse {
-            if (!pass.warned_stale_mesh) {
-                log.warn(.render, "a draw list used destroyed mesh {f}; skipping it (logged once)", .{draw.mesh.handle});
-                pass.warned_stale_mesh = true;
-            }
-            continue;
-        };
+        const mesh = pass.drawable(meshes, draw) orelse continue;
         if (layer != draw.layer) {
             layer = draw.layer;
             vkd.cmdSetViewport(command_buffer, 0, &.{depth.layerViewport(viewport, draw.layer)});
         }
         var constants: DrawConstants = .{ .material = undefined, .draw = draws + i * @sizeOf(DrawData), .vertices = mesh.vertices, .scene = scene };
         vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-        try pass.parts.draw(vkd, command_buffer, pipelines, surfaces, .mesh, push_constant_stages, textures, mesh.index_count, draw.parts, &constants);
+        try pass.parts.draw(drawing, mesh.index_count, draw.parts, &constants);
     }
+}
+
+/// Begins drawing parts one at a time with `recordPart`, after any other pass's drawing.
+pub fn beginParts(pass: *MeshPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pipelines: MeshParts.Pipelines, textures: *const Textures) void {
+    pass.parts.begin(vkd, command_buffer, pipelines, textures);
+}
+
+/// Records part `part` of mesh draw `index` of `list`, as `record` does,
+/// with the viewport and scissor already set for its layer.
+pub fn recordPart(
+    pass: *MeshPass,
+    pipelines: MeshParts.Pipelines,
+    surfaces: SurfaceDrawing,
+    vkd: vk.DeviceProxy,
+    command_buffer: vk.CommandBuffer,
+    meshes: *const Meshes,
+    textures: *const Textures,
+    list: *const DrawList,
+    draws: vk.DeviceAddress,
+    scene: vk.DeviceAddress,
+    index: u32,
+    part: u32,
+) SurfaceDrawing.Error!void {
+    const draw = list.meshes.items[index];
+    const mesh = pass.drawable(meshes, draw) orelse return;
+    var constants: DrawConstants = .{ .material = undefined, .draw = draws + index * @sizeOf(DrawData), .vertices = mesh.vertices, .scene = scene };
+    vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
+    try pass.parts.drawPart(partsDrawing(vkd, command_buffer, pipelines, surfaces, textures), mesh.index_count, draw.parts.?[part], &constants);
+}
+
+fn partsDrawing(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pipelines: MeshParts.Pipelines, surfaces: SurfaceDrawing, textures: *const Textures) MeshParts.Drawing {
+    return .{ .vkd = vkd, .command_buffer = command_buffer, .pipelines = pipelines, .surfaces = surfaces, .pass = .mesh, .stages = push_constant_stages, .textures = textures };
+}
+
+/// `draw`'s mesh, or null for a destroyed one (logged once).
+fn drawable(pass: *MeshPass, meshes: *const Meshes, draw: DrawList.MeshDraw) ?Meshes.Drawable {
+    return meshes.get(draw.mesh) orelse {
+        if (!pass.warned_stale_mesh) {
+            log.warn(.render, "a draw list used destroyed mesh {f}; skipping it (logged once)", .{draw.mesh.handle});
+            pass.warned_stale_mesh = true;
+        }
+        return null;
+    };
 }
 
 /// The fragment stage reads the material, the draw's light, and the scene's dynamic lights.

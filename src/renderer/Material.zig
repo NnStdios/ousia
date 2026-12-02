@@ -73,18 +73,26 @@ specular_roughness_anisotropy: Value = .of(0),
 /// Nits; a value of 1 shows `emission_color` as it is.
 emission_luminance: Value = .of(0),
 emission_color: Color = .gray(1),
-/// Compared with `alpha_cutoff`.
+/// Compared with `alpha_cutoff`, or how much of what is behind it the surface covers with `blend`.
 geometry_opacity: Value = .of(1),
 geometry_normal: Normal = .{},
 geometry_tangent: Tangent = .{},
 /// Pixels with opacity below this are not drawn; 0 draws them all.
 alpha_cutoff: f32 = 0,
+/// Drawn over what is behind it by `geometry_opacity`, after everything
+/// solid and far to near, writing no depth.
+blend: bool = false,
 /// Draws back faces too, lit from their own side.
 double_sided: bool = false,
 /// Darkens 1 m grid lines, in world space, for judging distance and speed.
 grid: bool = false,
 /// Changes all of the above per pixel, as the game's own shader says.
 shader: ?SurfaceShader = null,
+
+/// Whether it is drawn with the transparent things, far to near, after everything solid.
+pub fn isTransparent(material: *const Material) bool {
+    return material.blend;
+}
 
 /// White and rough, with a grid that shows no material was given.
 pub const default: Material = .{ .base_color = .gray(1), .specular_roughness = .of(1), .grid = true };

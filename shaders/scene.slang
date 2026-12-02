@@ -276,6 +276,23 @@ public Surface readSurface<let detailed : bool>(Material material, float2 uv, fl
     return readRest<detailed>(material, base.rgb, uv, normal, tangent, front_face);
 }
 
+// Reads all of `material` with its opacity, discarding nothing, for surfaces
+// drawn over what is behind them.
+public Surface readBlendedSurface<let detailed : bool>(Material material, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
+{
+    float4 base = baseColor(material, uv, vertex_color);
+    Surface surface = readRest<detailed>(material, base.rgb, uv, normal, tangent, front_face);
+    surface.opacity = base.a;
+    return surface;
+}
+
+// `color` covering `opacity` of what is behind it, premultiplied, as blended pipelines take it.
+public float4 blended(float3 color, float opacity)
+{
+    float coverage = saturate(opacity);
+    return float4(color * coverage, coverage);
+}
+
 // What a pass into a `Frame.Format.mask` target writes: 1 wherever the surface is.
 public float4 maskSurface(Material material, float2 uv, float4 vertex_color)
 {

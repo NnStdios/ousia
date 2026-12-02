@@ -34,14 +34,25 @@ pub const SurfacePipeline = enum {
     world_masked,
     world_detailed,
     world_detailed_masked,
+    world_blended,
+    world_detailed_blended,
     mesh,
     mesh_detailed,
+    mesh_blended,
+    mesh_detailed_blended,
     skinned,
     skinned_detailed,
+    skinned_blended,
+    skinned_detailed_blended,
 
     /// As `material` is drawn by itself.
     pub fn of(scene_pass: ScenePass, material: *const Material) SurfacePipeline {
         const detailed = MaterialConstants.isDetailed(material);
+        if (material.isTransparent()) return switch (scene_pass) {
+            .world => if (detailed) .world_detailed_blended else .world_blended,
+            .mesh => if (detailed) .mesh_detailed_blended else .mesh_blended,
+            .skinned => if (detailed) .skinned_detailed_blended else .skinned_blended,
+        };
         return switch (scene_pass) {
             .world => if (material.alpha_cutoff > 0)
                 if (detailed) .world_detailed_masked else .world_masked
@@ -53,9 +64,17 @@ pub const SurfacePipeline = enum {
 
     fn pass(which: SurfacePipeline) ScenePass {
         return switch (which) {
-            .world, .world_masked, .world_detailed, .world_detailed_masked => .world,
-            .mesh, .mesh_detailed => .mesh,
-            .skinned, .skinned_detailed => .skinned,
+            .world, .world_masked, .world_detailed, .world_detailed_masked, .world_blended, .world_detailed_blended => .world,
+            .mesh, .mesh_detailed, .mesh_blended, .mesh_detailed_blended => .mesh,
+            .skinned, .skinned_detailed, .skinned_blended, .skinned_detailed_blended => .skinned,
+        };
+    }
+
+    /// Drawn over the target, writing no depth.
+    fn isBlended(which: SurfacePipeline) bool {
+        return switch (which) {
+            .world_blended, .world_detailed_blended, .mesh_blended, .mesh_detailed_blended, .skinned_blended, .skinned_detailed_blended => true,
+            else => false,
         };
     }
 
@@ -66,10 +85,16 @@ pub const SurfacePipeline = enum {
             .world_masked => "worldMasked",
             .world_detailed => "worldDetailed",
             .world_detailed_masked => "worldDetailedMasked",
+            .world_blended => "worldBlended",
+            .world_detailed_blended => "worldDetailedBlended",
             .mesh => "meshMain",
             .mesh_detailed => "meshDetailed",
+            .mesh_blended => "meshBlended",
+            .mesh_detailed_blended => "meshDetailedBlended",
             .skinned => "skinnedMain",
             .skinned_detailed => "skinnedDetailed",
+            .skinned_blended => "skinnedBlended",
+            .skinned_detailed_blended => "skinnedDetailedBlended",
         };
     }
 
@@ -79,9 +104,17 @@ pub const SurfacePipeline = enum {
         return switch (which) {
             .world, .world_detailed => .world_detailed,
             .world_masked, .world_detailed_masked => .world_detailed_masked,
+            .world_blended, .world_detailed_blended => .world_detailed_blended,
             .mesh, .mesh_detailed => .mesh_detailed,
+            .mesh_blended, .mesh_detailed_blended => .mesh_detailed_blended,
             .skinned, .skinned_detailed => .skinned_detailed,
+            .skinned_blended, .skinned_detailed_blended => .skinned_detailed_blended,
         };
+    }
+
+    /// The targets it draws into, given those of the pass.
+    fn keyFor(which: SurfacePipeline, key: PipelineVariants.Key) PipelineVariants.Key {
+        return if (which.isBlended()) key.blended() else key;
     }
 };
 
@@ -183,7 +216,7 @@ pub fn warmUpSurfaces(shaders: *Shaders, builder: PipelineVariants.Builder, key:
         const desc = shaders.slots.getColumnAssumeLive(handle, .desc);
         for (std.enums.values(SurfacePipeline)) |which| {
             if (which != which.withDetails(desc)) continue;
-            try shaders.slots.getColumnPtrAssumeLive(handle, .surface_pipelines).getPtr(which).warmUp(builder, key, surfaceDesc(desc, which, key), warm_up);
+            try shaders.slots.getColumnPtrAssumeLive(handle, .surface_pipelines).getPtr(which).warmUp(builder, which.keyFor(key), surfaceDesc(desc, which, key), warm_up);
         }
     }
 }
@@ -194,7 +227,7 @@ pub fn surfacePipeline(shaders: *Shaders, builder: PipelineVariants.Builder, sha
     if (!shaders.isUsable(shader, .surface)) return null;
     const desc = shaders.slots.getColumnAssumeLive(shader.handle, .desc);
     const which = wanted.withDetails(desc);
-    return try shaders.slots.getColumnPtrAssumeLive(shader.handle, .surface_pipelines).getPtr(which).get(builder, key, surfaceDesc(desc, which, key));
+    return try shaders.slots.getColumnPtrAssumeLive(shader.handle, .surface_pipelines).getPtr(which).get(builder, which.keyFor(key), surfaceDesc(desc, which, key));
 }
 
 fn isUsable(shaders: *Shaders, shader: Shader, kind: Shader.Kind) bool {
@@ -233,6 +266,7 @@ fn surfaceDesc(desc: Shader.Desc, which: SurfacePipeline, key: PipelineVariants.
         .mesh, .skinned => "vertexShaded",
     };
     result.fragment_spirv = desc.spirv;
+    result.depth_write = !which.isBlended();
     result.fragment_entry = if (!key.isMask()) which.fragmentEntry() else switch (which.pass()) {
         .world => "worldMask",
         .mesh => "meshMask",
@@ -288,4 +322,6 @@ test "a surface shader's details are drawn if it or the material wants them" {
     try std.testing.expectEqual(.world_detailed_masked, SurfacePipeline.of(.world, &anisotropic).withDetails(plain));
     try std.testing.expectEqual(.skinned_detailed, SurfacePipeline.of(.skinned, &anisotropic).withDetails(plain));
     try std.testing.expectEqual(.mesh, SurfacePipeline.of(.mesh, &.{ .alpha_cutoff = 0.5 }).withDetails(plain));
+    try std.testing.expectEqual(.world_blended, SurfacePipeline.of(.world, &.{ .blend = true, .alpha_cutoff = 0.5 }).withDetails(plain));
+    try std.testing.expectEqual(.skinned_detailed_blended, SurfacePipeline.of(.skinned, &.{ .blend = true }).withDetails(detailed));
 }

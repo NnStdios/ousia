@@ -39,6 +39,18 @@ float4 worldDetailedMasked(WorldVertex v, bool front_face : SV_IsFrontFace) : SV
 }
 
 [shader("fragment")]
+float4 worldBlended(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedWorldBlended<GameSurface, false>(v, front_face);
+}
+
+[shader("fragment")]
+float4 worldDetailedBlended(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedWorldBlended<GameSurface, true>(v, front_face);
+}
+
+[shader("fragment")]
 float4 worldMask(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return shadedWorldMask<GameSurface>(v, front_face);
@@ -57,6 +69,18 @@ float4 meshDetailed(ShadedMeshVertex v, bool front_face : SV_IsFrontFace) : SV_T
 }
 
 [shader("fragment")]
+float4 meshBlended(ShadedMeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedMeshBlended<GameSurface, false>(v, front_face);
+}
+
+[shader("fragment")]
+float4 meshDetailedBlended(ShadedMeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedMeshBlended<GameSurface, true>(v, front_face);
+}
+
+[shader("fragment")]
 float4 meshMask(ShadedMeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return shadedMeshMask<GameSurface>(v, front_face);
@@ -72,6 +96,18 @@ float4 skinnedMain(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace) : SV
 float4 skinnedDetailed(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return shadedSkinned<GameSurface, true>(v, front_face);
+}
+
+[shader("fragment")]
+float4 skinnedBlended(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedSkinnedBlended<GameSurface, false>(v, front_face);
+}
+
+[shader("fragment")]
+float4 skinnedDetailedBlended(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedSkinnedBlended<GameSurface, true>(v, front_face);
 }
 
 [shader("fragment")]

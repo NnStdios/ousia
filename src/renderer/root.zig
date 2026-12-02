@@ -73,6 +73,9 @@ test {
     _ = @import("DynamicLights.zig");
     _ = @import("noise_image.zig");
     _ = @import("vulkan/Shaders.zig");
+    _ = @import("vulkan/MeshParts.zig");
+    _ = @import("vulkan/TransparentPass.zig");
+    _ = @import("vulkan/transparent_order.zig");
 }
 
 test "zpool compiles on this Zig version" {

@@ -33,6 +33,19 @@ float4 fragmentDetailedMasked(WorldVertex v, bool front_face : SV_IsFrontFace) :
     return worldMasked<true>(v, front_face);
 }
 
+// For materials that blend; see `Material.isTransparent`.
+[shader("fragment")]
+float4 fragmentBlended(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return worldBlended<false>(v, front_face);
+}
+
+[shader("fragment")]
+float4 fragmentDetailedBlended(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return worldBlended<true>(v, front_face);
+}
+
 [shader("fragment")]
 float4 fragmentMask(WorldVertex v) : SV_Target
 {

@@ -61,6 +61,12 @@ public float4 meshLit<let detailed : bool>(MeshVertex v, bool front_face)
     return meshColor<detailed>(v, readSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
+public float4 meshBlended<let detailed : bool>(MeshVertex v, bool front_face)
+{
+    Surface surface = readBlendedSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face);
+    return blended(meshColor<detailed>(v, surface).rgb, surface.opacity);
+}
+
 // For `Frame.Format.mask` targets.
 public float4 meshMask(MeshVertex v)
 {
@@ -89,6 +95,12 @@ public float4 shadedMesh<S : ISurfaceShader, let detailed : bool>(ShadedMeshVert
     Surface surface = S.surface(meshInput(v, front_face));
     cutOut(draw.material, surface.opacity);
     return meshColor<detailed>(v.base, surface);
+}
+
+public float4 shadedMeshBlended<S : ISurfaceShader, let detailed : bool>(ShadedMeshVertex v, bool front_face)
+{
+    Surface surface = S.surface(meshInput(v, front_face));
+    return blended(meshColor<detailed>(v.base, surface).rgb, surface.opacity);
 }
 
 public float4 shadedMeshMask<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)

@@ -1,5 +1,5 @@
-//! Draws 3D scenes: the world, meshes, skinned meshes, and sprites of a draw
-//! list as one camera sees them.
+//! Draws 3D scenes: the world, meshes, and skinned meshes of a draw list as
+//! one camera sees them, then its transparent surfaces and sprites far to near.
 
 const std = @import("std");
 const core = @import("core");
@@ -25,6 +25,7 @@ const SkinnedPass = @import("SkinnedPass.zig");
 const SpritePass = @import("SpritePass.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
+const TransparentPass = @import("TransparentPass.zig");
 const WorldPass = @import("WorldPass.zig");
 
 const Mat4 = core.math.Mat4;
@@ -45,14 +46,15 @@ pub const Scene = struct {
     draws: vk.DeviceAddress,
     skinned: SkinnedPass.Prepared,
     sprites: SpritePass.Prepared,
+    transparent: TransparentPass.Prepared,
     frustum: Frustum,
 };
 
 /// Every pass's pipelines for one kind of target.
 const Pipelines = struct {
     world: WorldPass.Pipelines,
-    mesh: MeshParts.Pair,
-    skinned: MeshParts.Pair,
+    mesh: MeshParts.Pipelines,
+    skinned: MeshParts.Pipelines,
     sprites: SpritePass.Pair,
 };
 
@@ -61,6 +63,7 @@ mesh_pass: MeshPass = .{},
 skinned_pass: SkinnedPass = .{},
 sprite_pass: SpritePass = .{},
 world_pass: WorldPass = .{},
+transparent_pass: TransparentPass = .{},
 dynamic_lights: DynamicLights,
 reflection_probes: ReflectionProbeList,
 /// The most dynamic lights drawn at once; see `Renderer.setDynamicLightsMax`.
@@ -77,6 +80,7 @@ pub fn deinit(passes: *ScenePasses, builder: PipelineVariants.Builder) void {
     passes.skinned_pass.deinit(builder);
     passes.sprite_pass.deinit(builder);
     passes.world_pass.deinit(builder);
+    passes.transparent_pass.deinit(passes.gpa);
     passes.dynamic_lights.deinit();
     passes.reflection_probes.deinit();
     passes.scenes.deinit(passes.gpa);
@@ -85,6 +89,7 @@ pub fn deinit(passes: *ScenePasses, builder: PipelineVariants.Builder) void {
 /// Forgets the last frame's scenes.
 pub fn reset(passes: *ScenePasses) void {
     passes.scenes.clearRetainingCapacity();
+    passes.transparent_pass.reset();
 }
 
 /// The index in `scenes` of `list` seen from `camera`, scaled by
@@ -100,6 +105,7 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
     const reflected = light != .baked;
     try passes.dynamic_lights.build(if (dynamic) list.lights.items else &.{}, camera.view, .fromPerspective(projection), passes.dynamic_lights_max);
     try passes.reflection_probes.build(if (reflected) list.reflection_probes else &.{}, textures, frustum);
+    const transparent = try passes.transparent_pass.prepare(passes.gpa, list, camera.view, frustum);
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,
@@ -109,7 +115,8 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
         .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, brightness, @floatCast(list.time_seconds)),
         .draws = try MeshPass.prepare(arena, list),
         .skinned = try SkinnedPass.prepare(arena, list),
-        .sprites = try passes.sprite_pass.prepare(passes.gpa, arena, textures, list.sprites.items, camera.view),
+        .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),
+        .transparent = transparent,
         .frustum = frustum,
     });
     return @intCast(passes.scenes.items.len - 1);
@@ -149,9 +156,31 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
         try passes.skinned_pass.record(pipelines.skinned, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, r.parts, scene.skinned, scene.constants, viewport, scissor);
         r.timers.mark(r.vkd, r.command_buffer, r.label, "skinned");
     }
-    if (r.parts.sprites) {
-        SpritePass.record(pipelines.sprites, r.vkd, r.command_buffer, r.textures, scene.sprites, scene.constants, scene_viewport, scissor);
-        r.timers.mark(r.vkd, r.command_buffer, r.label, "sprites");
+    if (r.parts.sprites or r.parts.transparent) {
+        try passes.transparent_pass.record(scene.transparent, .{
+            .world_pass = &passes.world_pass,
+            .mesh_pass = &passes.mesh_pass,
+            .skinned_pass = &passes.skinned_pass,
+            .world_pipelines = pipelines.world,
+            .mesh_pipelines = pipelines.mesh,
+            .skinned_pipelines = pipelines.skinned,
+            .sprite_pipelines = pipelines.sprites,
+            .surfaces = surfaces,
+            .vkd = r.vkd,
+            .command_buffer = r.command_buffer,
+            .meshes = r.meshes,
+            .textures = r.textures,
+            .list = scene.list,
+            .parts = r.parts,
+            .scene = scene.constants,
+            .draws = scene.draws,
+            .skinned = scene.skinned,
+            .sprites = scene.sprites,
+            .frustum = scene.frustum,
+            .viewport = viewport,
+            .scissor = scissor,
+        });
+        r.timers.mark(r.vkd, r.command_buffer, r.label, "transparent");
     }
 }
 
@@ -159,8 +188,8 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
 fn pipelinesFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipelines {
     return .{
         .world = try passes.world_pass.pipelinesFor(builder, key),
-        .mesh = try passes.mesh_pass.pipelinePair(builder, key),
-        .skinned = try passes.skinned_pass.pipelinePair(builder, key),
+        .mesh = try passes.mesh_pass.pipelinesFor(builder, key),
+        .skinned = try passes.skinned_pass.pipelinesFor(builder, key),
         .sprites = try passes.sprite_pass.pipelinePair(builder, key),
     };
 }

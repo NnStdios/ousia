@@ -84,8 +84,11 @@ pub const Parts = struct {
     /// Meshes and skinned meshes in the `held` layer.
     held: bool = false,
     sprites: bool = false,
+    /// Of the world, meshes, and held meshes above, those whose material is
+    /// transparent (`Material.isTransparent`), drawn with the sprites far to near.
+    transparent: bool = false,
 
-    pub const all: Parts = .{ .world = true, .meshes = true, .held = true, .sprites = true };
+    pub const all: Parts = .{ .world = true, .meshes = true, .held = true, .sprites = true, .transparent = true };
     /// Everything that hides what is behind it.
     pub const solid: Parts = .{ .world = true, .meshes = true, .held = true };
     pub const only_sprites: Parts = .{ .sprites = true };

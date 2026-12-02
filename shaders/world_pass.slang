@@ -70,6 +70,12 @@ public float4 worldMasked<let detailed : bool>(WorldVertex v, bool front_face)
     return worldColor<detailed>(v, readSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
+public float4 worldBlended<let detailed : bool>(WorldVertex v, bool front_face)
+{
+    Surface surface = readBlendedSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face);
+    return blended(worldColor<detailed>(v, surface).rgb, surface.opacity);
+}
+
 // For `Frame.Format.mask` targets.
 public float4 worldMask(WorldVertex v)
 {
@@ -88,6 +94,12 @@ public float4 shadedWorld<S : ISurfaceShader, let detailed : bool, let masked : 
     if (masked)
         cutOut(draw.material, surface.opacity);
     return worldColor<detailed>(v, surface);
+}
+
+public float4 shadedWorldBlended<S : ISurfaceShader, let detailed : bool>(WorldVertex v, bool front_face)
+{
+    Surface surface = S.surface(worldInput(v, front_face));
+    return blended(worldColor<detailed>(v, surface).rgb, surface.opacity);
 }
 
 public float4 shadedWorldMask<S : ISurfaceShader>(WorldVertex v, bool front_face)

@@ -1,0 +1,9 @@
+.{
+    .name = .glass_example,
+    .version = "0.0.1",
+    .dependencies = .{
+        .ousia = .{ .path = "../.." },
+    },
+    .fingerprint = 0x6b2096f5e0863916,
+    .paths = .{""},
+}

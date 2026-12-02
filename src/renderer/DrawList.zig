@@ -149,6 +149,9 @@ pub const Part = struct {
     index_count: u32,
     /// Read when the list is drawn, so it must stay alive until then.
     material: *const Material = &.default,
+    /// Mesh-space box holding the part's triangles, which transparent parts
+    /// are sorted by; null sorts it by the mesh's origin.
+    bounds: ?Aabb = null,
 };
 
 /// Where a mesh sits in the 3D scene's depth.
@@ -203,9 +206,9 @@ pub const Sprite = struct {
 
     /// How a sprite combines with what is behind it.
     pub const Blend = enum {
-        /// Over it by alpha, for smoke; drawn far to near.
+        /// Over it by alpha, for smoke.
         alpha,
-        /// Adds light to it, for fire and flashes; drawn after every `alpha` sprite.
+        /// Adds light to it, for fire and flashes.
         additive,
     };
 };
@@ -292,8 +295,9 @@ meshes: std.ArrayList(MeshDraw) = .empty,
 skinned: std.ArrayList(SkinnedDraw) = .empty,
 /// The joint matrices of every entry of `skinned`.
 joints: std.ArrayList(Mat4) = .empty,
-/// The 3D scene's sprites, depth-tested after everything solid; the
-/// renderer orders them, so their order here does not matter.
+/// The 3D scene's sprites, depth-tested after everything solid and drawn
+/// far to near with transparent surfaces; the renderer orders them, so
+/// their order here does not matter.
 sprites: std.ArrayList(Sprite) = .empty,
 /// Reflected by the world and meshes inside their boxes; see
 /// `ReflectionProbe`. Must stay alive until the list is drawn; `reset` leaves it.

@@ -79,6 +79,12 @@ public float4 skinnedLit<let detailed : bool>(SkinnedVertex v, bool front_face)
     return skinnedColor<detailed>(v, readSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
+public float4 skinnedBlended<let detailed : bool>(SkinnedVertex v, bool front_face)
+{
+    Surface surface = readBlendedSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face);
+    return blended(skinnedColor<detailed>(v, surface).rgb, surface.opacity);
+}
+
 // For `Frame.Format.mask` targets.
 public float4 skinnedMask(SkinnedVertex v)
 {
@@ -107,6 +113,12 @@ public float4 shadedSkinned<S : ISurfaceShader, let detailed : bool>(ShadedSkinn
     Surface surface = S.surface(skinnedInput(v, front_face));
     cutOut(draw.material, surface.opacity);
     return skinnedColor<detailed>(v.base, surface);
+}
+
+public float4 shadedSkinnedBlended<S : ISurfaceShader, let detailed : bool>(ShadedSkinnedVertex v, bool front_face)
+{
+    Surface surface = S.surface(skinnedInput(v, front_face));
+    return blended(skinnedColor<detailed>(v.base, surface).rgb, surface.opacity);
 }
 
 public float4 shadedSkinnedMask<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)

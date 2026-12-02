@@ -25,6 +25,13 @@ pub const Key = struct {
         return key.color_format == Targets.vulkanFormat(.mask, .undefined);
     }
 
+    /// As transparent surfaces are drawn into it: premultiplied over what is there.
+    pub fn blended(key: Key) Key {
+        var result = key;
+        result.blend = .premultiplied;
+        return result;
+    }
+
     /// The entry point scenes are drawn into it with, `usual` unless it is a mask.
     pub fn sceneEntry(key: Key, usual: [:0]const u8) [:0]const u8 {
         return if (key.isMask()) "fragmentMask" else usual;

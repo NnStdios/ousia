@@ -28,6 +28,19 @@ float4 fragmentDetailed(SkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_
     return skinnedLit<true>(v, front_face);
 }
 
+// For materials that blend; see `Material.isTransparent`.
+[shader("fragment")]
+float4 fragmentBlended(SkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return skinnedBlended<false>(v, front_face);
+}
+
+[shader("fragment")]
+float4 fragmentDetailedBlended(SkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return skinnedBlended<true>(v, front_face);
+}
+
 [shader("fragment")]
 float4 fragmentMask(SkinnedVertex v) : SV_Target
 {

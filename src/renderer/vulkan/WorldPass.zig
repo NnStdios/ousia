@@ -38,17 +38,26 @@ const DrawConstants = extern struct {
 /// Surfaces with an alpha cutoff are drawn apart because a shader that can
 /// discard loses early depth rejection (measured at about 10% of a frame),
 /// and detailed materials because the parts of OpenPBR few materials use cost
-/// the others about as much.
+/// the others about as much. Transparent ones blend over the target and are
+/// drawn one at a time, far to near, by `recordOne`.
 const Variant = enum {
     plain,
     masked,
     detailed,
     detailed_masked,
+    blended,
+    detailed_blended,
 
     fn of(material: *const Material) Variant {
+        const detailed = MaterialConstants.isDetailed(material);
+        if (material.isTransparent()) return if (detailed) .detailed_blended else .blended;
         const masked = material.alpha_cutoff > 0;
-        if (MaterialConstants.isDetailed(material)) return if (masked) .detailed_masked else .detailed;
+        if (detailed) return if (masked) .detailed_masked else .detailed;
         return if (masked) .masked else .plain;
+    }
+
+    fn isBlended(variant: Variant) bool {
+        return variant == .blended or variant == .detailed_blended;
     }
 
     fn fragmentEntry(variant: Variant) [:0]const u8 {
@@ -57,7 +66,13 @@ const Variant = enum {
             .masked => "fragmentMasked",
             .detailed => "fragmentDetailed",
             .detailed_masked => "fragmentDetailedMasked",
+            .blended => "fragmentBlended",
+            .detailed_blended => "fragmentDetailedBlended",
         };
+    }
+
+    fn key(variant: Variant, pass_key: PipelineVariants.Key) PipelineVariants.Key {
+        return if (variant.isBlended()) pass_key.blended() else pass_key;
     }
 };
 
@@ -80,7 +95,7 @@ pub const Pipelines = std.EnumArray(Variant, Pipeline);
 pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipelines {
     var pipelines: Pipelines = undefined;
     for (std.enums.values(Variant)) |variant| {
-        pipelines.set(variant, try pass.variants.getPtr(variant).get(builder, key, variantDesc(variant, key)));
+        pipelines.set(variant, try pass.variants.getPtr(variant).get(builder, variant.key(key), variantDesc(variant, key)));
     }
     return pipelines;
 }
@@ -88,13 +103,14 @@ pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: Pi
 /// Adds the pipelines for targets like `key` to `warm_up`.
 pub fn warmUp(pass: *const WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     for (std.enums.values(Variant)) |variant| {
-        try pass.variants.getPtrConst(variant).warmUp(builder, key, variantDesc(variant, key), warm_up);
+        try pass.variants.getPtrConst(variant).warmUp(builder, variant.key(key), variantDesc(variant, key), warm_up);
     }
 }
 
 fn variantDesc(variant: Variant, key: PipelineVariants.Key) Pipeline.Desc {
     var desc = pipelineDesc();
     desc.fragment_entry = key.sceneEntry(variant.fragmentEntry());
+    desc.depth_write = !variant.isBlended();
     return desc;
 }
 
@@ -127,7 +143,8 @@ const Recording = struct {
     bound: ?vk.Pipeline = null,
 };
 
-/// Records `world`'s surfaces that `frustum` may see, with the scene at
+/// Records `world`'s surfaces that `frustum` may see, but the transparent
+/// ones (see `recordOne`), with the scene at
 /// `scene` (from `scene_constants.write`), drawn into `viewport` and clipped to
 /// `scissor`. A destroyed mesh draws nothing, a destroyed texture or shader is
 /// left out, and a destroyed lightmap draws with the fixed light (each logged once).
@@ -145,14 +162,53 @@ pub fn record(
     viewport: vk.Viewport,
     scissor: vk.Rect2D,
 ) SurfaceDrawing.Error!void {
-    const mesh = meshes.get(world.mesh) orelse {
-        warnOnce(&pass.warned_stale_mesh, "a draw list's world used a destroyed mesh; skipping it (logged once)");
-        return;
-    };
     vkd.cmdSetViewport(command_buffer, 0, &.{viewport});
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
+    var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world, scene, frustum) orelse return;
+    for (std.enums.values(Variant)) |variant| {
+        if (variant.isBlended()) continue;
+        for (world.surfaces) |*surface| {
+            if (surface.material.shader == null and Variant.of(surface.material) == variant) {
+                try pass.recordSurface(&recording, pipelines.get(variant), surface);
+            }
+        }
+    }
+    for (world.surfaces) |*surface| {
+        if (surface.material.shader == null or surface.material.isTransparent()) continue;
+        const own = try surfaces.pipeline(surface.material, .world);
+        try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material)), surface);
+    }
+}
+
+/// Records surface `index` of `world`, transparent or not, as `record` does,
+/// with the viewport and scissor already set.
+pub fn recordOne(
+    pass: *WorldPass,
+    pipelines: Pipelines,
+    surfaces: SurfaceDrawing,
+    vkd: vk.DeviceProxy,
+    command_buffer: vk.CommandBuffer,
+    meshes: *const Meshes,
+    textures: *const Textures,
+    world: DrawList.World,
+    scene: vk.DeviceAddress,
+    frustum: Frustum,
+    index: u32,
+) SurfaceDrawing.Error!void {
+    var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world, scene, frustum) orelse return;
+    const surface = &world.surfaces[index];
+    const own = try surfaces.pipeline(surface.material, .world);
+    try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material)), surface);
+}
+
+/// Binds the world's indices; null for a destroyed mesh (logged once).
+fn begin(pass: *WorldPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, meshes: *const Meshes, textures: *const Textures, surfaces: SurfaceDrawing, world: DrawList.World, scene: vk.DeviceAddress, frustum: Frustum) ?Recording {
+    const mesh = meshes.get(world.mesh) orelse {
+        warnOnce(&pass.warned_stale_mesh, "a draw list's world used a destroyed mesh; skipping it (logged once)");
+        return null;
+    };
     vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-    var recording: Recording = .{
+    return .{
         .vkd = vkd,
         .command_buffer = command_buffer,
         .mesh = mesh,
@@ -161,18 +217,6 @@ pub fn record(
         .scene = scene,
         .frustum = frustum,
     };
-    for (std.enums.values(Variant)) |variant| {
-        for (world.surfaces) |*surface| {
-            if (surface.material.shader == null and Variant.of(surface.material) == variant) {
-                try pass.recordSurface(&recording, pipelines.get(variant), surface);
-            }
-        }
-    }
-    for (world.surfaces) |*surface| {
-        if (surface.material.shader == null) continue;
-        const own = try surfaces.pipeline(surface.material, .world);
-        try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material)), surface);
-    }
 }
 
 fn recordSurface(pass: *WorldPass, r: *Recording, pipeline: Pipeline, surface: *const DrawList.World.Surface) SurfaceDrawing.Error!void {

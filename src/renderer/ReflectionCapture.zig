@@ -95,7 +95,7 @@ pub fn record(capture: *const ReflectionCapture, frame: *Frame, gfx: *const Rend
             .list = list,
             .color = color,
             .camera = .{ .view = .lookTo(position, axes[0], axes[1]), .fov_y = std.math.pi / 2.0 },
-            .parts = .{ .world = true },
+            .parts = .{ .world = true, .transparent = true },
             .light = light,
             .dim = false,
             .label = "reflection capture",
