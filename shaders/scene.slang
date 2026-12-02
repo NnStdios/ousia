@@ -59,7 +59,22 @@ public struct ClusterRange
     public uint count;
 };
 
-// Must match `Scene` in src/renderer/vulkan/SceneConstants.zig.
+// Must match `ReflectionProbeList.GpuProbe` in src/renderer/vulkan/ReflectionProbeList.zig.
+public struct ReflectionProbe
+{
+    public float3 position;
+    public float blend_distance;
+    public float3 box_min;
+    // Its slot in `cubes`.
+    public uint cube;
+    public float3 box_max;
+    public float last_level;
+    // The luminance of the light at `position`, per ambient cube direction.
+    public float ambient[6];
+    float2 padding;
+};
+
+// Must match `Scene` in src/renderer/vulkan/scene_constants.zig.
 public struct Scene
 {
     public float4x4 view_projection;
@@ -80,6 +95,9 @@ public struct Scene
     public float brightness;
     // Seconds; see `DrawList.time_seconds`.
     public float time;
+    // Smallest box first.
+    public ReflectionProbe* reflection_probes;
+    public uint reflection_probe_count;
 };
 
 // Must match `MaterialConstants` in src/renderer/vulkan/MaterialConstants.zig,
@@ -131,6 +149,8 @@ public Texture2D textures[];
 public SamplerState clamp_sampler;
 [[vk::binding(2, 0)]]
 public SamplerState material_samplers[9];
+[[vk::binding(4, 0)]]
+public TextureCube cubes[];
 
 // Must match `Textures.noise_descriptor` in src/renderer/vulkan/Textures.zig.
 public static const uint noise_slot = 4608;
@@ -400,6 +420,70 @@ float3 reflectionOf(Scene* scene, Surface surface, float3 world)
 
 static const float min_light_distance_sq = 1e-4;
 
+// How much brighter than its probe's capture a reflection may be made by the
+// surface's own light; more would make noise in a capture glare.
+static const float probe_light_ratio_max = 2.0;
+
+// Must match `luminance` in src/renderer/vulkan/ReflectionProbeList.zig.
+float luminance(float3 rgb)
+{
+    return dot(rgb, float3(0.2126, 0.7152, 0.0722));
+}
+
+// The probe's light on a surface facing `n`, weighted as `ambientLight`.
+float probeAmbient(ReflectionProbe probe, float3 n)
+{
+    float3 weights = n * n;
+    uint3 faces = select(n >= 0.0, uint3(0, 2, 4), uint3(1, 3, 5));
+    return weights.x * probe.ambient[faces.x] + weights.y * probe.ambient[faces.y] + weights.z * probe.ambient[faces.z];
+}
+
+// Where the ray from `world` along `r` leaves the probe's box, as a direction
+// from the probe, so the reflection lands on the room's walls (box projection).
+float3 boxProjected(ReflectionProbe probe, float3 world, float3 r)
+{
+    float3 safe_r = select(abs(r) < 1e-6, 1e-6, r);
+    float3 to_max = (probe.box_max - world) / safe_r;
+    float3 to_min = (probe.box_min - world) / safe_r;
+    float3 exits = max(to_max, to_min);
+    float t = min(min(exits.x, exits.y), exits.z);
+    return world + r * t - probe.position;
+}
+
+// 0 outside the probe's box, rising to 1 its blend distance inside.
+float probeWeight(ReflectionProbe probe, float3 world)
+{
+    float3 inside = min(world - probe.box_min, probe.box_max - world);
+    float depth = min(min(inside.x, inside.y), inside.z);
+    if (depth <= 0.0)
+        return 0.0;
+    return probe.blend_distance > 0.0 ? saturate(depth / probe.blend_distance) : 1.0;
+}
+
+// The light `surface` at `world` mirrors: the reflection probes it is in,
+// smallest box first, each scaled by the surface's own light (`diffuse_light`)
+// over its probe's, and `fallback` for what no probe covers.
+public float3 reflectedLight(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 fallback)
+{
+    float3 r = reflectionOf(scene, surface, world);
+    float own = luminance(diffuse_light);
+    float3 sum = float3(0.0);
+    float remaining = 1.0;
+    for (uint i = 0; i < scene.reflection_probe_count && remaining > 1e-3; i++)
+    {
+        ReflectionProbe probe = scene.reflection_probes[i];
+        float weight = probeWeight(probe, world) * remaining;
+        if (weight <= 0.0)
+            continue;
+        float level = surface.roughness * probe.last_level;
+        float3 mirrored = cubes[NonUniformResourceIndex(probe.cube)].SampleLevel(clamp_sampler, boxProjected(probe, world, r), level).rgb;
+        float ratio = min(own / max(probeAmbient(probe, surface.normal), 1e-4), probe_light_ratio_max);
+        sum += weight * ratio * mirrored;
+        remaining -= weight;
+    }
+    return sum + remaining * fallback;
+}
+
 // The ambient cube's light on a surface facing `n` (unit length): each
 // face weighted by the squared normal component pointing at it.
 float3 ambientLight(DrawData* data, float3 n)
@@ -414,14 +498,15 @@ float3 bakedModelLight(DrawData* data, float3 n)
     return data.has_ambient != 0 ? ambientLight(data, n) : sceneLight(n);
 }
 
-// The final colour of a model's `surface` at `world`. It has no sharp
-// reflections: the ambient cube stands in for what it mirrors, blending
-// toward the diffuse light as it gets rougher.
+// The final colour of a model's `surface` at `world`. Outside reflection
+// probes, the ambient cube stands in for what it mirrors, blending toward
+// the diffuse light as it gets rougher.
 public float3 shadeModel<let detailed : bool>(DrawData* data, Scene* scene, Surface surface, float3 world)
 {
     float3 diffuse = bakedModelLight(data, surface.normal);
     float3 mirrored = bakedModelLight(data, reflectionOf(scene, surface, world));
-    return shade<detailed>(scene, surface, world, diffuse, lerp(mirrored, diffuse, surface.roughness));
+    float3 reflected = reflectedLight(scene, surface, world, diffuse, lerp(mirrored, diffuse, surface.roughness));
+    return shade<detailed>(scene, surface, world, diffuse, reflected);
 }
 
 public bool hasGrid(Material material)

@@ -18,6 +18,7 @@ const Meshes = @import("Meshes.zig");
 const MeshParts = @import("MeshParts.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
+const ReflectionProbeList = @import("ReflectionProbeList.zig");
 const scene_constants = @import("scene_constants.zig");
 const Shaders = @import("Shaders.zig");
 const SkinnedPass = @import("SkinnedPass.zig");
@@ -37,6 +38,7 @@ pub const Scene = struct {
     camera: DrawList.Camera,
     aspect: f32,
     brightness: f32,
+    light: Frame.SceneLight,
     /// The scene constants.
     constants: vk.DeviceAddress,
     /// The mesh draws' data, from `MeshPass.prepare`.
@@ -60,13 +62,14 @@ skinned_pass: SkinnedPass = .{},
 sprite_pass: SpritePass = .{},
 world_pass: WorldPass = .{},
 dynamic_lights: DynamicLights,
+reflection_probes: ReflectionProbeList,
 /// The most dynamic lights drawn at once; see `Renderer.setDynamicLightsMax`.
 dynamic_lights_max: u32 = DynamicLights.lights_max,
 /// The frame's scenes, so one drawn in several passes is prepared once.
 scenes: std.ArrayList(Scene) = .empty,
 
 pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!ScenePasses {
-    return .{ .gpa = gpa, .dynamic_lights = try .init(gpa) };
+    return .{ .gpa = gpa, .dynamic_lights = try .init(gpa), .reflection_probes = .init(gpa) };
 }
 
 pub fn deinit(passes: *ScenePasses, builder: PipelineVariants.Builder) void {
@@ -75,6 +78,7 @@ pub fn deinit(passes: *ScenePasses, builder: PipelineVariants.Builder) void {
     passes.sprite_pass.deinit(builder);
     passes.world_pass.deinit(builder);
     passes.dynamic_lights.deinit();
+    passes.reflection_probes.deinit();
     passes.scenes.deinit(passes.gpa);
 }
 
@@ -83,24 +87,29 @@ pub fn reset(passes: *ScenePasses) void {
     passes.scenes.clearRetainingCapacity();
 }
 
-/// The index in `scenes` of `list` seen from `camera` and scaled by `brightness`, written for this frame if it was not yet.
-pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textures, list: *const DrawList, camera: DrawList.Camera, content: scaling.Size, brightness: f32) FrameArena.Error!u32 {
+/// The index in `scenes` of `list` seen from `camera`, scaled by
+/// `brightness`, and lit by `light`, written for this frame if it was not yet.
+pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textures, list: *const DrawList, camera: DrawList.Camera, content: scaling.Size, brightness: f32, light: Frame.SceneLight) FrameArena.Error!u32 {
     const aspect = @as(f32, @floatFromInt(content.width)) / @as(f32, @floatFromInt(content.height));
     for (passes.scenes.items, 0..) |*scene, i| {
-        if (scene.list == list and scene.aspect == aspect and scene.brightness == brightness and std.meta.eql(scene.camera, camera)) return @intCast(i);
+        if (scene.list == list and scene.aspect == aspect and scene.brightness == brightness and scene.light == light and std.meta.eql(scene.camera, camera)) return @intCast(i);
     }
     const projection: Mat4 = .perspective(camera.fov_y, aspect, camera.near);
-    try passes.dynamic_lights.build(list.lights.items, camera.view, .fromPerspective(projection), passes.dynamic_lights_max);
+    const frustum: Frustum = .fromViewProjection(camera.view.mul(projection));
+    const all_light = light == .all;
+    try passes.dynamic_lights.build(if (all_light) list.lights.items else &.{}, camera.view, .fromPerspective(projection), passes.dynamic_lights_max);
+    try passes.reflection_probes.build(if (all_light) list.reflection_probes else &.{}, textures, frustum);
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,
         .aspect = aspect,
         .brightness = brightness,
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, brightness, @floatCast(list.time_seconds)),
+        .light = light,
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, brightness, @floatCast(list.time_seconds)),
         .draws = try MeshPass.prepare(arena, list),
         .skinned = try SkinnedPass.prepare(arena, list),
         .sprites = try passes.sprite_pass.prepare(passes.gpa, arena, textures, list.sprites.items, camera.view),
-        .frustum = .fromViewProjection(camera.view.mul(projection)),
+        .frustum = frustum,
     });
     return @intCast(passes.scenes.items.len - 1);
 }

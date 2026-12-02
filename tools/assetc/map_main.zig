@@ -74,4 +74,5 @@ test {
     _ = @import("Bvh.zig");
     _ = @import("lightmap_bake.zig");
     _ = @import("lightmap_uv.zig");
+    _ = @import("reflection_probe_place.zig");
 }

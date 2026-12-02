@@ -20,6 +20,10 @@ pub const Texture = @import("Texture.zig");
 pub const Mesh = @import("Mesh.zig");
 /// A handle to a game's own shader.
 pub const Shader = @import("Shader.zig");
+/// Captures one reflection probe into a cubemap, as frame passes.
+pub const ReflectionCapture = @import("ReflectionCapture.zig");
+/// A map's reflection probes, captured a few a frame.
+pub const ReflectionProbes = @import("ReflectionProbes.zig");
 /// A game's shader on a `DrawList.Material`.
 pub const SurfaceShader = @import("SurfaceShader.zig");
 /// How far `Renderer.warmUp` has come.
@@ -56,8 +60,11 @@ test {
     _ = @import("vulkan/Targets.zig");
     _ = @import("vulkan/FrameRecorder.zig");
     _ = @import("vulkan/scene_constants.zig");
+    _ = @import("vulkan/ReflectionProbeList.zig");
     _ = &Frame;
     _ = &passes;
+    _ = &ReflectionCapture;
+    std.testing.refAllDecls(ReflectionProbes);
     _ = @import("frame_plan.zig");
     _ = @import("Batcher2d.zig");
     _ = &scaling;

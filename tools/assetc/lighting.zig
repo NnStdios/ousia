@@ -3,7 +3,8 @@
 //! `Mode`): baked here, baked by another tool, or none. Each source is its
 //! own file with the same shape (a float RGBA image for the atlas the map's
 //! lightmap UVs span), so another baker plugs in as one more `Mode`. The
-//! probes are traced here against whichever lightmap the map got.
+//! probes are traced here against whichever lightmap the map got, and
+//! reflection probes are placed where the map has none by hand.
 
 const std = @import("std");
 const core = @import("core");
@@ -13,6 +14,7 @@ const RayScene = @import("RayScene.zig");
 const lightmap_bake = @import("lightmap_bake.zig");
 const lightmap_uv = @import("lightmap_uv.zig");
 const probe_bake = @import("probe_bake.zig");
+const reflection_probe_place = @import("reflection_probe_place.zig");
 const srgbToLinear = @import("mipmaps.zig").srgbToLinear;
 const format = core.map_format;
 const Map = format.Map;
@@ -25,7 +27,7 @@ pub const Mode = enum {
     /// Baked by another tool: the image `Settings.lightmap_image`, on the
     /// lightmap UVs the meshes carry (their second UV map).
     external,
-    /// No lightmap or probes; the game lights the map with its fixed fallback light.
+    /// No lightmap, light probes, or reflection probes; the game lights the map with its fixed fallback light.
     none,
 };
 
@@ -44,6 +46,7 @@ pub const Settings = struct {
     padding: u32 = 2,
     bake: lightmap_bake.Params = .{},
     probes: probe_bake.Params = .{},
+    reflection_probes: reflection_probe_place.Params = .{},
 };
 
 /// What the stage read besides the map, and its output.
@@ -116,6 +119,7 @@ pub fn apply(
     const ktx2 = try basis.encodeHdr(allocator, image.texels, image.width, image.height);
     errdefer allocator.free(ktx2);
     if (probes) |p| try storeProbes(allocator, map, p);
+    try placeReflectionProbes(allocator, map, &rays, settings.reflection_probes);
     try pointSurfacesAt(allocator, map, lightmap_path);
     return .{ .ktx2 = ktx2, .inputs = inputs };
 }
@@ -150,6 +154,23 @@ fn storeProbes(allocator: std.mem.Allocator, map: *Map, probes: probe_bake.Resul
     allocator.free(map.probes);
     map.probe_grids = grids;
     map.probes = probes.probes;
+}
+
+/// Adds automatically placed reflection probes after `map`'s hand-placed ones.
+fn placeReflectionProbes(allocator: std.mem.Allocator, map: *Map, rays: *const RayScene, params: reflection_probe_place.Params) error{OutOfMemory}!void {
+    const positions = try allocator.alloc(core.math.Vec3, map.vertices.len);
+    defer allocator.free(positions);
+    for (positions, map.vertices) |*p, v| p.* = v.position;
+    const placed = try reflection_probe_place.place(allocator, .{
+        .positions = positions,
+        .triangles = rays.triangles,
+        .bvh = &rays.bvh,
+        .placed = map.reflection_probes,
+    }, params);
+    defer allocator.free(placed);
+    const all = try std.mem.concat(allocator, format.ReflectionProbe, &.{ map.reflection_probes, placed });
+    allocator.free(map.reflection_probes);
+    map.reflection_probes = all;
 }
 
 /// A lightmap image from another baker: Radiance HDR (`.hdr`) as stored,

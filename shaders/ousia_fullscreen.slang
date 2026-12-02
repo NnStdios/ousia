@@ -33,6 +33,8 @@ ConstantBuffer<FullscreenConstants> fullscreen;
 Texture2D textures[];
 [[vk::binding(1, 0)]]
 SamplerState clamp_sampler;
+[[vk::binding(4, 0)]]
+TextureCube cubes[];
 
 // Must match `held_depth_min` in src/renderer/vulkan/depth.zig.
 static const float held_depth_min = 0.5;
@@ -73,6 +75,13 @@ public float4 readTargetPixel(uint index, float2 uv)
 {
     float2 size = readSize(index);
     return textures[fullscreen.reads[index]].Load(int3(int2(clamp(uv * size, 0.0, size - 1.0)), 0));
+}
+
+// Cubemap `slot` (`Texture.handle.index()` of a `Renderer.createCubemap`
+// one a frame has kept faces in) along `direction`, at mip `level`.
+public float4 readCube(uint slot, float3 direction, float level)
+{
+    return cubes[NonUniformResourceIndex(slot)].SampleLevel(clamp_sampler, direction, level);
 }
 
 // How far in front of the camera the surface in depth target `index` is at

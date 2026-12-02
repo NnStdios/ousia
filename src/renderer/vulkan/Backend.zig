@@ -168,6 +168,11 @@ pub fn createTexture(backend: *Backend, desc: Texture.Desc) TextureError!Texture
     return backend.textures.create(backend.context, &backend.gpu_allocator, desc);
 }
 
+/// Creates a cubemap; see `Renderer.createCubemap`.
+pub fn createCubemap(backend: *Backend, desc: Texture.CubeDesc) TextureError!Texture {
+    return backend.textures.createCube(backend.context, &backend.gpu_allocator, desc);
+}
+
 /// Replaces part of a texture; see `Renderer.updateTexture`.
 pub fn updateTexture(backend: *Backend, texture: Texture, region: Texture.Region, pixels: []const u8) TextureUpdateError!void {
     return backend.textures.update(texture, region, pixels);

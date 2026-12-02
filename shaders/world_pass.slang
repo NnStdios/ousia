@@ -56,7 +56,8 @@ float4 worldColor<let detailed : bool>(WorldVertex v, Surface surface)
     float3 light = draw.lightmap == 0
         ? sceneLight(surface.normal)
         : textures[NonUniformResourceIndex(draw.lightmap)].Sample(clamp_sampler, v.lightmap_uv).rgb;
-    return float4(shade<detailed>(draw.scene, surface, v.world, light, light) * (1.0 - grid), 1.0);
+    float3 reflected = reflectedLight(draw.scene, surface, v.world, light, light);
+    return float4(shade<detailed>(draw.scene, surface, v.world, light, reflected) * (1.0 - grid), 1.0);
 }
 
 public float4 worldOpaque<let detailed : bool>(WorldVertex v, bool front_face)

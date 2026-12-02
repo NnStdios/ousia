@@ -5,6 +5,7 @@
 const std = @import("std");
 const DrawList = @import("DrawList.zig");
 const Frame = @import("Frame.zig");
+const Texture = @import("Texture.zig");
 const Shader = @import("Shader.zig");
 const scaling = @import("scaling.zig");
 
@@ -76,6 +77,8 @@ pub const Group = struct {
     depth_store: bool,
     /// Copies its pass's read target into `color`; the loads and stores mean nothing.
     copy: bool,
+    /// Copies `color` into a cubemap (`Frame.KeepPass`); the loads and stores mean nothing.
+    keep: bool = false,
 };
 
 /// What an image must be like; targets with equal ones can share it.
@@ -164,7 +167,7 @@ pub const Plan = struct {
             i -= 1;
             const pass = &frame.passes.items[i];
             const depth_needed = if (pass.depth) |depth| uses[depth.index].needed else false;
-            const is_live = uses[pass.output.index].needed or depth_needed;
+            const is_live = pass.keeps() or uses[pass.output.index].needed or depth_needed;
             plan.live.items[i] = is_live;
             if (!is_live) continue;
             uses[pass.output.index].needed = !pass.overwrites();
@@ -214,13 +217,14 @@ pub const Plan = struct {
                 .color_store = true,
                 .depth_store = true,
                 .copy = pass.work == .copy,
+                .keep = pass.work == .keep,
             });
         }
     }
 
     /// Whether `pass` can be drawn in the same rendering as `last`.
     fn joins(last: *const Group, pass: *const Frame.Pass, frame: *const Frame) bool {
-        if (last.copy or pass.work == .copy or last.color != pass.output) return false;
+        if (last.copy or last.keep or pass.work == .copy or pass.work == .keep or last.color != pass.output) return false;
         if (last.depth) |depth| {
             if (pass.depth) |other| if (other != depth) return false;
             // Kept out of renderings with depth, so a full-screen shader needs one pipeline less.
@@ -457,6 +461,23 @@ test "targets that are not needed at once share an image, and others never do" {
     try testing.expectEqual(f.plan.imageOf(a), f.plan.imageOf(c));
     try testing.expectEqual(3, f.plan.images.items.len);
     try testing.expectEqual(scaling.Size{ .width = 800, .height = 450 }, f.plan.images.items[f.plan.imageOf(half).?].size);
+}
+
+test "a pass kept in a cubemap is drawn though nothing in the frame reads it" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    const face = try f.frame.target(.{ .size = .{ .pixels = .{ .width = 64, .height = 64 } } });
+    const unused = try f.frame.target(.{});
+    const cube: Texture = .{ .handle = .{ .id = 5 } };
+    try f.scene(face, null);
+    try f.frame.keep(.{ .from = face, .into = cube, .face = .negative_z });
+    try f.scene(unused, null);
+    try f.quads(.screen);
+    try f.plan.build(&f.frame, plain_view);
+    try testing.expectEqualSlices(bool, &.{ true, true, false, true }, f.plan.live.items);
+    try testing.expectEqual(3, f.plan.groups.items.len);
+    try testing.expect(f.plan.groups.items[1].keep and !f.plan.groups.items[1].copy);
+    try testing.expectEqual(face, f.plan.groups.items[1].color);
 }
 
 test "reading a target between two draws into it splits them" {

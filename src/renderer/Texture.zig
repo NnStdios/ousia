@@ -34,11 +34,13 @@ pub const Format = enum {
     bc7_unorm,
     /// Linear HDR colour (lightmaps) as BC6H blocks, unsigned: RGB, no alpha.
     bc6h_ufloat,
+    /// Linear HDR colour with alpha in half floats, as `Frame.Format.hdr` targets hold it.
+    rgba16_float,
 
     /// Pixels along each side of one block: 4 for block-compressed formats, else 1.
     pub fn blockDimension(format: Format) u32 {
         return switch (format) {
-            .rgba8_srgb, .rgba8_unorm, .r8_coverage => 1,
+            .rgba8_srgb, .rgba8_unorm, .r8_coverage, .rgba16_float => 1,
             .bc7_srgb, .bc7_unorm, .bc6h_ufloat => 4,
         };
     }
@@ -48,6 +50,7 @@ pub const Format = enum {
         return switch (format) {
             .rgba8_srgb, .rgba8_unorm => 4,
             .r8_coverage => 1,
+            .rgba16_float => 8,
             .bc7_srgb, .bc7_unorm, .bc6h_ufloat => 16,
         };
     }
@@ -84,7 +87,27 @@ pub const Desc = struct {
     name: []const u8,
 };
 
+/// A cubemap whose faces frames draw: its pixels come from `Frame.keep`,
+/// never from uploads, and it is `Format.rgba16_float`. Shaders sample it
+/// from the cube array by its slot, the same index a 2D texture would have.
+pub const CubeDesc = struct {
+    /// Pixels along each side of a face at level 0.
+    size: u32,
+    /// Mip levels, each half the size of the one before; at most `levelsOf(size)`.
+    level_count: u32,
+    /// For the log.
+    name: []const u8,
+};
+
+/// Faces of a cube, in the order Vulkan and shaders number them.
+pub const Face = enum(u3) { positive_x, negative_x, positive_y, negative_y, positive_z, negative_z };
+
 handle: Handle,
+
+/// How many mip levels a full chain of `size` pixels has, down to 1.
+pub fn levelsOf(size: u32) u32 {
+    return std.math.log2_int(u32, @max(size, 1)) + 1;
+}
 
 /// The width or height of mip `level` for a base size of `size` pixels.
 pub fn levelSize(size: u32, level: u32) u32 {
@@ -96,6 +119,12 @@ test "byteLength counts partial edge blocks whole" {
     try std.testing.expectEqual(@as(usize, 2 * 1 * 16), Format.bc7_srgb.byteLength(5, 3));
     try std.testing.expectEqual(@as(usize, 16), Format.bc7_unorm.byteLength(1, 1));
     try std.testing.expectEqual(@as(usize, 64 * 64 * 16), Format.bc7_unorm.byteLength(256, 256));
+}
+
+test "levelsOf counts a full chain down to one pixel" {
+    try std.testing.expectEqual(@as(u32, 1), levelsOf(1));
+    try std.testing.expectEqual(@as(u32, 8), levelsOf(128));
+    try std.testing.expectEqual(@as(u32, 8), levelsOf(129));
 }
 
 test "levelSize halves per level and stops at one" {

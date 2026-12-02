@@ -233,6 +233,27 @@ pub const World = struct {
     };
 };
 
+/// A cubemap of the surroundings of `position`, which surfaces inside its
+/// box reflect, projected onto the box's walls. Where boxes overlap, the
+/// smaller one's reflection is in front; outside every box, surfaces reflect
+/// their baked light as before.
+pub const ReflectionProbe = struct {
+    /// From `Renderer.createCubemap`, its level 0 the sharp surroundings and
+    /// each later level blurred for rougher surfaces; skipped until a frame
+    /// has kept its faces. Must stay alive until the list is drawn.
+    cubemap: Texture,
+    position: Vec3,
+    /// World-space; `position` lies inside it.
+    box_min: Vec3,
+    box_max: Vec3,
+    /// How far inside the box its reflection fades in, m.
+    blend_distance: f32,
+    /// The light at `position` as `MeshDraw.ambient` holds it, the light the
+    /// cubemap was captured in. Reflections are scaled by a surface's own
+    /// light over this, so a probe in a bright spot does not light dark corners.
+    ambient: AmbientCube,
+};
+
 /// A light drawn live each frame, added to the baked light of everything
 /// within `range`. It casts no shadows yet, so it shines through walls.
 pub const Light = struct {
@@ -274,6 +295,9 @@ joints: std.ArrayList(Mat4) = .empty,
 /// The 3D scene's sprites, depth-tested after everything solid; the
 /// renderer orders them, so their order here does not matter.
 sprites: std.ArrayList(Sprite) = .empty,
+/// Reflected by the world and meshes inside their boxes; see
+/// `ReflectionProbe`. Must stay alive until the list is drawn; `reset` leaves it.
+reflection_probes: []const ReflectionProbe = &.{},
 /// Light the world and meshes; the renderer draws at most its cap of
 /// them (see `Renderer.setDynamicLightsMax`), nearest the camera first.
 lights: std.ArrayList(Light) = .empty,

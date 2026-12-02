@@ -96,6 +96,20 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
         .max = 4,
     });
     _ = try cvars.register(.{
+        .name = "render_reflection_probes",
+        .description = "Let shiny surfaces mirror the room around them, captured as a map loads; off mirrors only the light falling on them",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = true },
+    });
+    _ = try cvars.register(.{
+        .name = "render_reflection_probe_size",
+        .description = "Pixels along each side of a reflection probe's capture; larger is sharper and takes more memory and loading; applies at the next map",
+        .flags = .initOne(.client),
+        .default = .{ .integer = 128 },
+        .min = 16,
+        .max = 512,
+    });
+    _ = try cvars.register(.{
         .name = "render_warm_up",
         .description = "Compile shaders in the background while loading, so drawing something for the first time does not stutter; applies at the next start",
         .flags = .initOne(.client),

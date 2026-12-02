@@ -29,6 +29,7 @@ pub const Shaders = struct {
     tone_map: Shader,
     bloom_down: Shader,
     bloom_up: Shader,
+    reflection_filter: Shader,
 
     /// They are freed with `gfx`.
     pub fn create(gfx: *Renderer) Renderer.ShaderError!Shaders {
@@ -36,6 +37,7 @@ pub const Shaders = struct {
             .tone_map = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.tone_map, .name = "tone_map" }),
             .bloom_down = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.bloom_down, .name = "bloom_down" }),
             .bloom_up = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.bloom_up, .name = "bloom_up" }),
+            .reflection_filter = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.reflection_filter, .name = "reflection_filter" }),
         };
     }
 };

@@ -88,6 +88,13 @@ pub fn createTexture(renderer: *Renderer, desc: Texture.Desc) TextureError!Textu
     return renderer.backend.createTexture(desc);
 }
 
+/// Creates a cubemap for frames to draw with `Frame.keep`; see
+/// `Texture.CubeDesc`. Nothing samples it until a frame has kept a face in it.
+/// Free it with `destroyTexture`.
+pub fn createCubemap(renderer: *Renderer, desc: Texture.CubeDesc) TextureError!Texture {
+    return renderer.backend.createCubemap(desc);
+}
+
 /// Replaces `region` of `texture` with `pixels` (tightly packed rows in the
 /// texture's format). Copied during the call; the next drawn frame shows
 /// it. Updates of one texture apply in call order.

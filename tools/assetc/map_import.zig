@@ -46,6 +46,12 @@ const mover_platform_wait_seconds = 1;
 /// Custom property of a mesh collided with but not drawn.
 const no_render_property = "no_render";
 const dynamic_property = "dynamic";
+/// The `class` of an empty placing a reflection probe by hand; see `doc/MAPS.md`.
+const reflection_probe_class = "reflection_probe";
+/// Custom property of a reflection probe's empty: its `ReflectionProbe.blend_distance`, m.
+const reflection_blend_property = "blend_distance";
+/// A hand-placed reflection probe's blend distance when it does not say.
+const reflection_blend_default = 1;
 
 /// Render triangles are grouped into cubes this many metres wide, by their
 /// centre: smaller culls more finely, larger costs fewer draws.
@@ -143,6 +149,7 @@ const Builder = struct {
     collision_materials: std.ArrayList(u32) = .empty,
     entities: std.ArrayList(format.Entity) = .empty,
     lights: std.ArrayList(format.Light) = .empty,
+    reflection_probes: std.ArrayList(format.ReflectionProbe) = .empty,
     movers: std.ArrayList(format.Mover) = .empty,
     mover_vertices: std.ArrayList(format.Vertex) = .empty,
     mover_indices: std.ArrayList(u32) = .empty,
@@ -175,6 +182,7 @@ const Builder = struct {
         builder.collision_materials.deinit(allocator);
         builder.entities.deinit(allocator);
         builder.lights.deinit(allocator);
+        builder.reflection_probes.deinit(allocator);
         builder.movers.deinit(allocator);
         builder.mover_vertices.deinit(allocator);
         builder.mover_indices.deinit(allocator);
@@ -231,6 +239,7 @@ const Builder = struct {
         try builder.materials.moveTo(allocator, &map);
         map.entities = try builder.entities.toOwnedSlice(allocator);
         map.lights = try builder.lights.toOwnedSlice(allocator);
+        map.reflection_probes = try builder.reflection_probes.toOwnedSlice(allocator);
         map.movers = try builder.movers.toOwnedSlice(allocator);
         map.mover_vertices = try builder.mover_vertices.toOwnedSlice(allocator);
         map.mover_indices = try builder.mover_indices.toOwnedSlice(allocator);
@@ -288,6 +297,7 @@ const Builder = struct {
 
         if (properties.class) |class| {
             if (std.meta.stringToEnum(format.MoverKind, class)) |kind| return builder.addMover(node, name, kind, parsed.?.value, extras);
+            if (std.mem.eql(u8, class, reflection_probe_class)) return builder.addReflectionProbe(node, name, parsed.?.value);
             if (node.mesh != null) try builder.diagnostics.print("node '{s}': an entity's mesh is not part of the map and was dropped\n", .{name});
             return builder.addEntity(node, name, class, extras);
         }
@@ -322,6 +332,39 @@ const Builder = struct {
             .position = gltf.reflectPoint(world[12..15].*),
             .rotation = rotation.normalized(),
             .properties = try builder.string(extras),
+        });
+    }
+
+    /// An empty of the reflection probe class: the probe sits at its origin,
+    /// and its box is the world-space bounds of the empty's -1..1 cube.
+    fn addReflectionProbe(builder: *Builder, node: *const cgltf.Node, name: []const u8, properties: std.json.Value) Error!void {
+        if (node.mesh != null) return fail(builder.diagnostics, "node '{s}': a reflection probe must be an empty, not a mesh", .{name});
+        const world = node.transformWorld();
+        var low: [3]f32 = @splat(std.math.inf(f32));
+        var high: [3]f32 = @splat(-std.math.inf(f32));
+        for (0..8) |corner| {
+            const local = [3]f32{ cornerSign(corner, 0), cornerSign(corner, 1), cornerSign(corner, 2) };
+            for (0..3) |axis| {
+                const v = world[axis] * local[0] + world[4 + axis] * local[1] + world[8 + axis] * local[2] + world[12 + axis];
+                low[axis] = @min(low[axis], v);
+                high[axis] = @max(high[axis], v);
+            }
+        }
+        const a = gltf.reflectPoint(low);
+        const b = gltf.reflectPoint(high);
+        const blend_distance = if (properties.object.get(reflection_blend_property)) |value| switch (value) {
+            .integer => |n| @as(f32, @floatFromInt(n)),
+            .float => |n| @as(f32, @floatCast(n)),
+            else => return fail(builder.diagnostics, "node '{s}': '" ++ reflection_blend_property ++ "' must be a number", .{name}),
+        } else reflection_blend_default;
+        if (!(blend_distance >= 0) or !std.math.isFinite(blend_distance)) {
+            return fail(builder.diagnostics, "node '{s}': '" ++ reflection_blend_property ++ "' must be 0 or more", .{name});
+        }
+        try builder.reflection_probes.append(builder.allocator, .{
+            .position = gltf.reflectPoint(world[12..15].*),
+            .box_min = .{ .x = @min(a.x, b.x), .y = a.y, .z = a.z },
+            .box_max = .{ .x = @max(a.x, b.x), .y = b.y, .z = b.z },
+            .blend_distance = blend_distance,
         });
     }
 
@@ -631,6 +674,11 @@ fn readProperties(name: []const u8, extras: ?std.json.Value, is_mesh: bool, diag
         }
     }
     return properties;
+}
+
+/// -1 or 1: the side of the -1..1 cube that `corner` (0 to 7) is on along `axis`.
+fn cornerSign(corner: usize, axis: u2) f32 {
+    return if ((corner >> axis) & 1 == 0) -1 else 1;
 }
 
 /// A checkbox property's state. Blender makes new properties as the number
@@ -1025,6 +1073,37 @@ test "a node with a class is an entity, facing and placed through its parents" {
     // glTF +Z turned 90 deg about +Y is glTF +X, which is our -X.
     try expectVec3(.{ .x = -1, .y = 6, .z = 0 }, entity.position);
     try expectVec3(.{ .x = -1, .y = 0, .z = 0 }, entity.rotation.rotate(.{ .x = 0, .y = 0, .z = 1 }));
+}
+
+test "an empty of the reflection probe class places a probe with its scaled cube as the box" {
+    var diagnostics: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer diagnostics.deinit();
+    var map = try importTestMap(
+        \\{"name":"floor","mesh":0},
+        \\{"name":"hall","translation":[2,3,0],"scale":[4,3,2],"extras":{"class":"reflection_probe","blend_distance":0.5}}
+    , &diagnostics);
+    defer map.deinit(testing.allocator);
+
+    try testing.expectEqual(0, map.entities.len);
+    try testing.expectEqual(1, map.reflection_probes.len);
+    const probe = map.reflection_probes[0];
+    try expectVec3(.{ .x = -2, .y = 3, .z = 0 }, probe.position);
+    try expectVec3(.{ .x = -6, .y = 0, .z = -2 }, probe.box_min);
+    try expectVec3(.{ .x = 2, .y = 6, .z = 2 }, probe.box_max);
+    try testing.expectEqual(0.5, probe.blend_distance);
+}
+
+test "a reflection probe on a mesh or with a negative blend distance is refused" {
+    var diagnostics: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer diagnostics.deinit();
+    try testing.expectError(error.InvalidGltf, importTestMap(
+        \\{"name":"floor","mesh":0},
+        \\{"name":"probe","mesh":0,"extras":{"class":"reflection_probe"}}
+    , &diagnostics));
+    try testing.expectError(error.InvalidGltf, importTestMap(
+        \\{"name":"floor","mesh":0},
+        \\{"name":"probe","extras":{"class":"reflection_probe","blend_distance":-1}}
+    , &diagnostics));
 }
 
 test "misused custom properties are refused or warned about" {

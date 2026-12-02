@@ -1,6 +1,6 @@
 //! The packed map format the game loads: a render mesh, a separate
-//! collision mesh, entities, lights, lightmap references, and light
-//! probes for what moves through the map, and movers, already in
+//! collision mesh, entities, lights, lightmap references, light probes
+//! for what moves through the map, reflection probes, and movers, already in
 //! our left-handed world frame. The layout is `packed_sections`'s, one
 //! section per `Map` field; references between sections are indices, so
 //! the data is pointer-free, and `decode` checks every one.
@@ -18,7 +18,7 @@ const Pose = math.Pose;
 pub const magic = "OUMP".*;
 
 /// Bumped whenever the layout changes; `decode` refuses any other version.
-pub const version: u16 = 11;
+pub const version: u16 = 12;
 
 /// File extension of packed maps.
 pub const extension = ".oumap";
@@ -175,6 +175,18 @@ pub const Probe = extern struct {
     place: ProbePlace = .open,
 };
 
+/// A point whose surroundings are captured into a cubemap, which surfaces
+/// inside `box_min..box_max` reflect. The box is the room around it, so
+/// reflections are projected onto its walls; `position` lies inside it.
+pub const ReflectionProbe = extern struct {
+    position: Vec3,
+    box_min: Vec3,
+    box_max: Vec3,
+    /// How far inside the box its reflection fades in, m; neighbouring
+    /// probes blend across it.
+    blend_distance: f32,
+};
+
 /// A whole map. Slices are owned by whoever built it; a decoded one by
 /// the allocator passed to `decode`, freed with `deinit`.
 pub const Map = struct {
@@ -205,6 +217,7 @@ pub const Map = struct {
     /// None, or one grid for `probes`.
     probe_grids: []const ProbeGrid = &.{},
     probes: []const Probe = &.{},
+    reflection_probes: []const ReflectionProbe = &.{},
     movers: []const Mover = &.{},
     mover_vertices: []const Vertex = &.{},
     mover_indices: []const u32 = &.{},
@@ -270,7 +283,17 @@ pub fn validate(map: Map) bool {
     for (map.lights) |light| if (light.mode == .dynamic and light.kind == .directional) return false;
     if (map.movers.len > std.math.maxInt(u16)) return false;
     for (map.movers) |mover| if (!validMover(map, mover)) return false;
+    for (map.reflection_probes) |probe| if (!validReflectionProbe(probe)) return false;
     return validProbes(map);
+}
+
+fn validReflectionProbe(probe: ReflectionProbe) bool {
+    if (!(probe.blend_distance >= 0) or !std.math.isFinite(probe.blend_distance)) return false;
+    for ([_]f32{ probe.position.x, probe.position.y, probe.position.z }, [_]f32{ probe.box_min.x, probe.box_min.y, probe.box_min.z }, [_]f32{ probe.box_max.x, probe.box_max.y, probe.box_max.z }) |p, low, high| {
+        if (!std.math.isFinite(low) or !std.math.isFinite(high)) return false;
+        if (!(low <= p and p <= high)) return false;
+    }
+    return true;
 }
 
 fn validMover(map: Map, mover: Mover) bool {
@@ -348,6 +371,7 @@ const sample: Map = .{
         .{ .light = .{ .{ 0.5, 0.25, 1 }, .{ 0, 0, 0 }, .{ 2, 2, 2 }, .{ 0.1, 0.1, 0.1 }, .{ 0, 1, 0 }, .{ 1, 0, 0 } } },
         .{ .light = @splat(@splat(0)), .place = .inside_geometry },
     },
+    .reflection_probes = &.{.{ .position = .{ .x = 0, .y = 1.5, .z = 0 }, .box_min = .{ .x = -1, .y = 0, .z = -1 }, .box_max = .{ .x = 1, .y = 3, .z = 1 }, .blend_distance = 0.5 }},
 };
 
 fn expectMapsEqual(expected: Map, actual: Map) !void {
@@ -432,6 +456,22 @@ test "a mover survives the round trip, and one reaching out of its mesh is refus
     try testing.expect(!validate(map));
 }
 
+test "a reflection probe outside its box or with a broken box is refused" {
+    var probe = sample.reflection_probes[0];
+    var map: Map = .{ .reflection_probes = (&probe)[0..1] };
+    try testing.expect(validate(map));
+    probe.position.y = 4;
+    try testing.expect(!validate(map));
+    probe.position.y = 1;
+    probe.box_max.x = std.math.nan(f32);
+    try testing.expect(!validate(map));
+    probe.box_max.x = 1;
+    probe.blend_distance = -1;
+    try testing.expect(!validate(map));
+    map.reflection_probes = &.{};
+    try testing.expect(validate(map));
+}
+
 test "a map with the wrong magic or version is refused" {
     const bytes = try encode(testing.allocator, sample);
     defer testing.allocator.free(bytes);
@@ -447,7 +487,7 @@ test "a map with the wrong magic or version is refused" {
 test "an unknown probe place is refused" {
     const bytes = try encode(testing.allocator, sample);
     defer testing.allocator.free(bytes);
-    std.mem.writeInt(u16, bytes[bytes.len - 2 ..][0..2], 5, .little);
+    std.mem.writeInt(u16, bytes[bytes.len - packed_sections.packedSize(ReflectionProbe) - 2 ..][0..2], 5, .little);
     try testing.expectError(error.InvalidData, decode(testing.allocator, bytes));
 }
 
@@ -541,7 +581,7 @@ test "probes must match their grid" {
 
 /// Where the last light starts in an encoded `sample`.
 fn lastLightOffset(bytes: []const u8) usize {
-    return bytes.len - packed_sections.packedSize(Light) - packed_sections.packedSize(ProbeGrid) - 2 * packed_sections.packedSize(Probe);
+    return bytes.len - packed_sections.packedSize(Light) - packed_sections.packedSize(ProbeGrid) - 2 * packed_sections.packedSize(Probe) - packed_sections.packedSize(ReflectionProbe);
 }
 
 test "an unknown light kind is refused" {

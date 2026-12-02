@@ -109,6 +109,7 @@ barriers: BarrierBatch = .{},
 /// Each set once its problem was logged.
 warned_stale_texture: bool = false,
 warned_no_blit: bool = false,
+warned_bad_keep: bool = false,
 
 /// A recorder with nothing built yet.
 pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
@@ -149,7 +150,7 @@ pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.Vi
     const builder = recorder.gpu.builder();
     try recorder.plan.build(frame, view);
     for (recorder.plan.groups.items) |group| {
-        if (group.copy) continue;
+        if (group.copy or group.keep) continue;
         const key: PipelineVariants.Key = .{
             .color_format = Targets.vulkanFormat(frame.targetInfo(group.color).desc.format, screen_format),
             .depth_format = if (group.depth) |depth| Targets.vulkanFormat(frame.targetInfo(depth).desc.format, screen_format) else .undefined,
@@ -159,7 +160,7 @@ pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.Vi
                 .scene => try recorder.scenes.warmUp(builder, &recorder.shaders, key, warm_up),
                 .quads => try recorder.quad_pass.warmUp(builder, &recorder.shaders, QuadPass.pipelineKey(key.color_format, key.depth_format), warm_up),
                 .fullscreen => |work| try recorder.shaders.warmUp(builder, work.shader, .fullscreen, FullscreenPass.pipelineKey(key.color_format, work.blend), warm_up),
-                .copy => unreachable, // a copy is a group of its own
+                .copy, .keep => unreachable, // a group of its own
             };
         }
     }
@@ -201,7 +202,7 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
         const work = pass.work.scene;
         const camera = work.camera orelse work.list.camera orelse continue;
         const content = view.layout(frame.targetInfo(pass.output).desc.size).content;
-        prepared.* = .{ .scene = try recorder.scenes.prepare(&recorder.arena, gpu.textures, work.list, camera, content, if (work.dim) work.list.sceneBrightness() else 1) };
+        prepared.* = .{ .scene = try recorder.scenes.prepare(&recorder.arena, gpu.textures, work.list, camera, content, if (work.dim) work.list.sceneBrightness() else 1, work.light) };
     }
     try recorder.targets.ready(gpu.context, gpu.allocator, gpu.textures, recorder.plan.images.items, recorder.screen_format, submitted);
 }
@@ -214,7 +215,13 @@ pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame:
     var screen_drawn = false;
     for (recorder.plan.groups.items) |group| {
         if (group.color == Target.screen) screen_drawn = true;
-        if (group.copy) recorder.recordCopy(r, group) else try recorder.recordGroup(r, group);
+        if (group.copy) {
+            recorder.recordCopy(r, group);
+        } else if (group.keep) {
+            recorder.recordKeep(r, group);
+        } else {
+            try recorder.recordGroup(r, group);
+        }
     }
     if (recorder.plan.own_screen and screen_drawn and window.accepts_blit) {
         recorder.recordBlit(r);
@@ -323,7 +330,7 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
             FullscreenPass.record(pipeline, r.vkd, r.command_buffer, gpu.textures.set, constants, area);
             r.timers.mark(r.vkd, r.command_buffer, pass.label, "");
         },
-        .copy => unreachable, // a copy is a group of its own
+        .copy, .keep => unreachable, // a group of its own
     }
 }
 
@@ -353,6 +360,114 @@ fn recordCopy(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) v
         .p_regions = &regions,
     });
     r.timers.mark(r.vkd, r.command_buffer, pass.label, "");
+}
+
+/// Copies a target into a cubemap's face and level, and fills its smaller
+/// levels by halving when asked. The whole cube is shader-readable again after.
+fn recordKeep(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) void {
+    const pass = &r.frame.passes.items[group.first];
+    const work = pass.work.keep;
+    const source = pass.reads[0];
+    const from = recorder.targets.get(recorder.plan.imageOf(source).?);
+    const cube = recorder.gpu.textures.cubeTarget(work.into) orelse return recorder.warnBadKeep(pass.label, "its texture is not a live cubemap");
+    if (work.level >= cube.level_count) return recorder.warnBadKeep(pass.label, "the cubemap has no such level");
+    const size = Texture.levelSize(cube.size, work.level);
+    if (from.desc.size.width != size or from.desc.size.height != size) return recorder.warnBadKeep(pass.label, "the target is not the size of that level");
+
+    recorder.useTarget(source, .copy_from, false);
+    recorder.barriers.flush(r.vkd, r.command_buffer);
+    const face: u32 = @backingInt(work.face);
+    const all_levels = cube.level_count;
+    barrier.transition(r.vkd, r.command_buffer, cube.image, .{
+        .src_stage_mask = .{ .fragment_shader = true, .all_transfer = true },
+        .src_access_mask = .{ .transfer_write = true },
+        .dst_stage_mask = .{ .all_transfer = true },
+        .dst_access_mask = .{ .transfer_write = true, .transfer_read = true },
+        .old_layout = if (cube.written.*) .shader_read_only_optimal else .undefined,
+        .new_layout = .transfer_dst_optimal,
+        .level_count = all_levels,
+        .layer_count = 6,
+    });
+    const regions = [_]vk.ImageCopy2{.{
+        .src_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 },
+        .src_offset = .{ .x = 0, .y = 0, .z = 0 },
+        .dst_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = work.level, .base_array_layer = face, .layer_count = 1 },
+        .dst_offset = .{ .x = 0, .y = 0, .z = 0 },
+        .extent = .{ .width = size, .height = size, .depth = 1 },
+    }};
+    r.vkd.cmdCopyImage2(r.command_buffer, &.{
+        .src_image = from.handle,
+        .src_image_layout = .transfer_src_optimal,
+        .dst_image = cube.image,
+        .dst_image_layout = .transfer_dst_optimal,
+        .region_count = regions.len,
+        .p_regions = &regions,
+    });
+    if (work.fill_smaller_levels) {
+        var level = work.level + 1;
+        while (level < all_levels) : (level += 1) recordHalving(r, cube.image, cube.size, face, level);
+        // The halved-from levels are back in the transfer-destination layout of the rest.
+        const halved = all_levels - 1 - work.level;
+        if (halved > 0) barrier.transition(r.vkd, r.command_buffer, cube.image, .{
+            .src_stage_mask = .{ .all_transfer = true },
+            .dst_stage_mask = .{ .all_transfer = true },
+            .old_layout = .transfer_src_optimal,
+            .new_layout = .transfer_dst_optimal,
+            .base_level = work.level,
+            .level_count = halved,
+            .base_layer = face,
+        });
+    }
+    barrier.transition(r.vkd, r.command_buffer, cube.image, .{
+        .src_stage_mask = .{ .all_transfer = true },
+        .src_access_mask = .{ .transfer_write = true },
+        .dst_stage_mask = .{ .fragment_shader = true },
+        .dst_access_mask = .{ .shader_sampled_read = true },
+        .old_layout = .transfer_dst_optimal,
+        .new_layout = .shader_read_only_optimal,
+        .level_count = all_levels,
+        .layer_count = 6,
+    });
+    cube.written.* = true;
+    r.timers.mark(r.vkd, r.command_buffer, pass.label, "");
+}
+
+/// Blits level `level - 1` of a cube's `face` down into `level`, leaving the
+/// source in the transfer-source layout.
+fn recordHalving(r: Recording, image: vk.Image, size: u32, face: u32, level: u32) void {
+    barrier.transition(r.vkd, r.command_buffer, image, .{
+        .src_stage_mask = .{ .all_transfer = true },
+        .src_access_mask = .{ .transfer_write = true },
+        .dst_stage_mask = .{ .all_transfer = true },
+        .dst_access_mask = .{ .transfer_read = true },
+        .old_layout = .transfer_dst_optimal,
+        .new_layout = .transfer_src_optimal,
+        .base_level = level - 1,
+        .base_layer = face,
+    });
+    const larger: i32 = @intCast(Texture.levelSize(size, level - 1));
+    const smaller: i32 = @intCast(Texture.levelSize(size, level));
+    const regions = [_]vk.ImageBlit2{.{
+        .src_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = level - 1, .base_array_layer = face, .layer_count = 1 },
+        .src_offsets = .{ .{ .x = 0, .y = 0, .z = 0 }, .{ .x = larger, .y = larger, .z = 1 } },
+        .dst_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = level, .base_array_layer = face, .layer_count = 1 },
+        .dst_offsets = .{ .{ .x = 0, .y = 0, .z = 0 }, .{ .x = smaller, .y = smaller, .z = 1 } },
+    }};
+    r.vkd.cmdBlitImage2(r.command_buffer, &.{
+        .src_image = image,
+        .src_image_layout = .transfer_src_optimal,
+        .dst_image = image,
+        .dst_image_layout = .transfer_dst_optimal,
+        .region_count = regions.len,
+        .p_regions = &regions,
+        .filter = .linear,
+    });
+}
+
+fn warnBadKeep(recorder: *FrameRecorder, label: []const u8, why: []const u8) void {
+    if (recorder.warned_bad_keep) return;
+    log.warn(.render, "{s}: not kept, as {s} (logged once)", .{ label, why });
+    recorder.warned_bad_keep = true;
 }
 
 /// Copies the screen's own image to its place in the window, over black bars.

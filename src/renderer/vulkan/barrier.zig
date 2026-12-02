@@ -11,7 +11,11 @@ pub const Transition = struct {
     old_layout: vk.ImageLayout,
     new_layout: vk.ImageLayout,
     /// Mip levels covered; the default is the single base level.
+    base_level: u32 = 0,
     level_count: u32 = 1,
+    /// Array layers (cube faces) covered; the default is the first.
+    base_layer: u32 = 0,
+    layer_count: u32 = 1,
     aspect: vk.ImageAspectFlags = .{ .color = true },
 };
 
@@ -29,10 +33,10 @@ pub fn image(handle: vk.Image, t: Transition) vk.ImageMemoryBarrier2 {
         .image = handle,
         .subresource_range = .{
             .aspect_mask = t.aspect,
-            .base_mip_level = 0,
+            .base_mip_level = t.base_level,
             .level_count = t.level_count,
-            .base_array_layer = 0,
-            .layer_count = 1,
+            .base_array_layer = t.base_layer,
+            .layer_count = t.layer_count,
         },
     };
 }

@@ -13,6 +13,7 @@ const std = @import("std");
 const core = @import("core");
 const DrawList = @import("DrawList.zig");
 const Shader = @import("Shader.zig");
+const Texture = @import("Texture.zig");
 const scaling = @import("scaling.zig");
 
 const log = core.log;
@@ -99,6 +100,14 @@ pub const Parts = struct {
     }
 };
 
+/// Which light a scene pass draws.
+pub const SceneLight = enum {
+    all,
+    /// Only baked light: no dynamic lights or reflection probes, as a
+    /// reflection probe's capture sees the map.
+    baked,
+};
+
 /// Draws a draw list's 3D scene.
 pub const ScenePass = struct {
     /// Read when the frame is drawn, so it must stay alive until then.
@@ -110,6 +119,7 @@ pub const ScenePass = struct {
     /// Null is the list's own.
     camera: ?DrawList.Camera = null,
     parts: Parts = .all,
+    light: SceneLight = .all,
     /// Darkens it as the list's dims say; see `DrawList.Backdrop`. Turn off
     /// when a later pass darkens the whole target.
     dim: bool = true,
@@ -161,6 +171,21 @@ pub const FullscreenPass = struct {
     label: []const u8 = "effect",
 };
 
+/// Copies a target into one face and level of a cubemap
+/// (`Renderer.createCubemap`), where it stays across frames.
+pub const KeepPass = struct {
+    /// An `hdr` target exactly the size of that level; when it is not, the
+    /// pass is logged and skipped.
+    from: Target,
+    into: Texture,
+    face: Texture.Face,
+    level: u32 = 0,
+    /// Also fills the face's smaller levels, each a filtered half of the one before.
+    fill_smaller_levels: bool = false,
+    /// For the profile; must outlive the renderer, so use a literal.
+    label: []const u8 = "keep",
+};
+
 /// A recorded pass. For the renderer.
 pub const Pass = struct {
     label: []const u8,
@@ -172,11 +197,20 @@ pub const Pass = struct {
     work: Work,
 
     pub const Work = union(enum) {
-        scene: struct { list: *const DrawList, camera: ?DrawList.Camera, parts: Parts, dim: bool },
+        scene: struct { list: *const DrawList, camera: ?DrawList.Camera, parts: Parts, light: SceneLight, dim: bool },
         quads: *const DrawList,
         fullscreen: Fullscreen,
         /// Copies the one read target.
         copy,
+        /// Copies the one read target, which is also the output, into a cubemap.
+        keep: Keep,
+    };
+
+    pub const Keep = struct {
+        into: Texture,
+        face: Texture.Face,
+        level: u32,
+        fill_smaller_levels: bool,
     };
 
     pub const Fullscreen = struct {
@@ -198,7 +232,13 @@ pub const Pass = struct {
             .scene, .quads => false,
             .fullscreen => |work| work.blend == .replace and work.area == null,
             .copy => true,
+            .keep => false,
         };
+    }
+
+    /// Whether it changes something outside the frame, so it is drawn whatever reads its output.
+    pub fn keeps(pass: *const Pass) bool {
+        return pass.work == .keep;
     }
 };
 
@@ -272,7 +312,7 @@ pub fn scene(frame: *Frame, pass: ScenePass) Error!void {
         .label = pass.label,
         .output = pass.color,
         .depth = depth,
-        .work = .{ .scene = .{ .list = pass.list, .camera = pass.camera, .parts = pass.parts, .dim = pass.dim } },
+        .work = .{ .scene = .{ .list = pass.list, .camera = pass.camera, .parts = pass.parts, .light = pass.light, .dim = pass.dim } },
     });
 }
 
@@ -317,6 +357,21 @@ pub fn copy(frame: *Frame, source: Target) Error!Target {
     added.output = try frame.addTarget(.{ .desc = (try frame.info(label, source)).desc });
     try frame.add(added);
     return added.output;
+}
+
+/// Copies a target into a cubemap; see `KeepPass`. Always drawn, though
+/// nothing in the frame reads it.
+pub fn keep(frame: *Frame, pass: KeepPass) Error!void {
+    const from = try frame.info(pass.label, pass.from);
+    if (from.desc.format != .hdr) return invalid("{s}: keeps a {t} target; only hdr ones go into cubemaps", .{ pass.label, from.desc.format });
+    if (from.desc.size != .pixels) return invalid("{s}: keeps a target sized by scale; give it a size in pixels", .{pass.label});
+    var added: Pass = .{
+        .label = pass.label,
+        .output = pass.from,
+        .work = .{ .keep = .{ .into = pass.into, .face = pass.face, .level = pass.level, .fill_smaller_levels = pass.fill_smaller_levels } },
+    };
+    try frame.addRead(&added, pass.from);
+    try frame.add(added);
 }
 
 /// The info of a live target. For the renderer.
@@ -423,6 +478,24 @@ test "parameters are copied, each block aligned" {
         for (bytes) |byte| try testing.expectEqual(value, byte);
         try testing.expectEqual(5, bytes.len);
     }
+}
+
+test "only hdr targets sized in pixels can be kept in a cubemap" {
+    var frame: Frame = .init(testing.allocator);
+    defer frame.deinit();
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const cube: Texture = .{ .handle = .{ .id = 5 } };
+    const scaled = try frame.target(.{});
+    const color = try frame.target(.{ .format = .color, .size = .{ .pixels = .{ .width = 8, .height = 8 } } });
+    const face = try frame.target(.{ .size = .{ .pixels = .{ .width = 8, .height = 8 } } });
+    try testing.expectError(error.InvalidPass, frame.keep(.{ .from = face, .into = cube, .face = .positive_x }));
+    try frame.quads(.{ .list = &list, .into = scaled });
+    try frame.quads(.{ .list = &list, .into = color });
+    try frame.quads(.{ .list = &list, .into = face });
+    try testing.expectError(error.InvalidPass, frame.keep(.{ .from = scaled, .into = cube, .face = .positive_x }));
+    try testing.expectError(error.InvalidPass, frame.keep(.{ .from = color, .into = cube, .face = .positive_x }));
+    try frame.keep(.{ .from = face, .into = cube, .face = .positive_x, .level = 2 });
 }
 
 test "an area outside the target is refused" {

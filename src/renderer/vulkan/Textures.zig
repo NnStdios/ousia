@@ -2,6 +2,8 @@
 //! of all of them, and a texture's handle index is its slot in that array,
 //! so shaders pick a texture by index and nothing rebinds per texture.
 //! Slot 0 is always a 1x1 white texture, which solid quads sample.
+//! Cubemaps sit in an array of their own at the same slots, so a slot is
+//! either a 2D texture or a cube, and shaders know which they want.
 //! After the textures come the slots of frame targets (`Targets`).
 //! Beside the array sit samplers: one clamping for 2D, one clamping that
 //! magnifies to sharp squares, for pixel art, and one with anisotropic
@@ -44,6 +46,10 @@ const Slot = struct {
     height: u32,
     format: Texture.Format,
     level_count: u32,
+    /// 6 for a cubemap, else 1.
+    layer_count: u32 = 1,
+    /// False for a cubemap no frame has written yet, which nothing may sample.
+    written: bool = true,
     /// Frames submitted when it was destroyed; set while it waits to be freed.
     destroyed_at: ?u64 = null,
 };
@@ -69,6 +75,8 @@ const sampler_binding = 1;
 const material_samplers_binding = 2;
 /// The nearest sampler's binding in the set; must match `shaders/ousia_quad.slang`.
 const nearest_sampler_binding = 3;
+/// The cubemap-array binding in the set; must match `shaders/scene.slang` and `shaders/ousia_fullscreen.slang`.
+const cubes_binding = 4;
 /// The most anisotropic filtering used; GPUs cap it at 16 anyway.
 const anisotropy_max = 16;
 
@@ -113,7 +121,7 @@ pub fn init(gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllo
     const set_layout = try createSetLayout(vkd, &sampler, &material_samplers, &nearest_sampler);
     errdefer vkd.destroyDescriptorSetLayout(set_layout, null);
     const pool_sizes = [_]vk.DescriptorPoolSize{
-        .{ .type = .sampled_image, .descriptor_count = descriptor_count },
+        .{ .type = .sampled_image, .descriptor_count = descriptor_count + Texture.max_count },
         .{ .type = .sampler, .descriptor_count = 2 + material_sampler_count },
     };
     const descriptor_pool = vkd.createDescriptorPool(&.{
@@ -226,6 +234,99 @@ pub fn create(textures: *Textures, context: *const Context, allocator: *GpuAlloc
     return .{ .handle = handle };
 }
 
+/// Creates an unwritten cubemap for frames to draw; see `Texture.CubeDesc`.
+pub fn createCube(textures: *Textures, context: *const Context, allocator: *GpuAllocator, desc: Texture.CubeDesc) Error!Texture {
+    if (desc.size == 0 or desc.level_count == 0 or desc.level_count > Texture.levelsOf(desc.size)) {
+        log.err(.render, "cubemap {s}: invalid size {d} with {d} levels", .{ desc.name, desc.size, desc.level_count });
+        return error.TextureCreateFailed;
+    }
+    const vkd = context.device.api();
+    const format = vulkanFormat(.rgba16_float);
+    const image = vkd.createImage(&.{
+        .flags = .{ .cube_compatible = true },
+        .image_type = .@"2d",
+        .format = format,
+        .extent = .{ .width = desc.size, .height = desc.size, .depth = 1 },
+        .mip_levels = desc.level_count,
+        .array_layers = 6,
+        .samples = .{ .@"1" = true },
+        .tiling = .optimal,
+        .usage = .{ .sampled = true, .transfer_dst = true, .transfer_src = true },
+        .sharing_mode = .exclusive,
+        .initial_layout = .undefined,
+    }, null) catch |err| return failed("creating a cubemap image", err);
+    errdefer vkd.destroyImage(image, null);
+    const allocation = try allocator.alloc(vkd.getImageMemoryRequirements(image), .device_local);
+    errdefer allocator.free(allocation);
+    vkd.bindImageMemory(image, allocation.memory, allocation.offset) catch |err| return failed("binding cubemap memory", err);
+    const view = vkd.createImageView(&.{
+        .image = image,
+        .view_type = .cube,
+        .format = format,
+        .components = swizzle(.rgba16_float),
+        .subresource_range = .{
+            .aspect_mask = .{ .color = true },
+            .base_mip_level = 0,
+            .level_count = desc.level_count,
+            .base_array_layer = 0,
+            .layer_count = 6,
+        },
+    }, null) catch |err| return failed("creating a cubemap view", err);
+    errdefer vkd.destroyImageView(view, null);
+    const handle = textures.slots.add(.{
+        .image = image,
+        .view = view,
+        .allocation = allocation,
+        .width = desc.size,
+        .height = desc.size,
+        .format = .rgba16_float,
+        .level_count = desc.level_count,
+        .layer_count = 6,
+        .written = false,
+    }) catch {
+        log.err(.render, "cannot create cubemap {s}: all {d} texture slots are in use", .{ desc.name, Texture.max_count });
+        return error.TooManyTextures;
+    };
+    textures.writeDescriptorAt(vkd, cubes_binding, handle.index(), view);
+    log.debug(.render, "cubemap {s}: {d} px, {d} levels, slot {d}", .{ desc.name, desc.size, desc.level_count, handle.index() });
+    return .{ .handle = handle };
+}
+
+/// How many mip levels live `texture` has, or null for a destroyed one.
+pub fn levelCount(textures: *const Textures, texture: Texture) ?u32 {
+    const slot = textures.liveSlot(texture) orelse return null;
+    return slot.level_count;
+}
+
+/// What `Frame.keep` writes into: a live cubemap's image.
+pub const CubeTarget = struct {
+    image: vk.Image,
+    size: u32,
+    level_count: u32,
+    /// Whether a frame wrote it before; set it once one has.
+    written: *bool,
+};
+
+/// The image of `texture` if it is a live cubemap.
+pub fn cubeTarget(textures: *Textures, texture: Texture) ?CubeTarget {
+    const slot = textures.slots.getColumnsIfLive(texture.handle) orelse return null;
+    if (slot.destroyed_at != null or slot.layer_count != 6) return null;
+    return .{
+        .image = slot.image,
+        .size = slot.width,
+        .level_count = slot.level_count,
+        .written = textures.slots.getColumnPtrAssumeLive(texture.handle, .written),
+    };
+}
+
+/// The cube-array slot to sample for `texture`, or null when it is not a
+/// live cubemap a frame has written.
+pub fn cubeIndex(textures: *const Textures, texture: Texture) ?u32 {
+    const slot = textures.slots.getColumnsIfLive(texture.handle) orelse return null;
+    if (slot.destroyed_at != null or slot.layer_count != 6 or !slot.written) return null;
+    return texture.handle.index();
+}
+
 /// Creates the noise surface shaders read, unless it was before. `gpa` is
 /// only used during the call.
 pub fn createNoise(textures: *Textures, gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllocator) Error!void {
@@ -301,7 +402,7 @@ pub fn record(textures: *Textures, context: *const Context, allocator: *GpuAlloc
 }
 
 /// The descriptor-array slot to sample for `texture`: the white texture
-/// for null, and null for a handle that is destroyed.
+/// for null, and null for a handle that is destroyed or a cubemap.
 pub fn descriptorIndex(textures: *const Textures, texture: ?Texture) ?u32 {
     return slotIndex(&textures.slots, texture);
 }
@@ -332,7 +433,7 @@ fn liveSlot(textures: *const Textures, texture: Texture) ?Slot {
 fn slotIndex(slots: *const Slots, texture: ?Texture) ?u32 {
     const handle = (texture orelse return 0).handle;
     const slot = slots.getColumnsIfLive(handle) orelse return null;
-    if (slot.destroyed_at != null) return null;
+    if (slot.destroyed_at != null or slot.layer_count != 1) return null;
     return handle.index();
 }
 
@@ -343,6 +444,10 @@ fn destroySlot(vkd: vk.DeviceProxy, allocator: *GpuAllocator, slot: Slot) void {
 }
 
 fn writeDescriptor(textures: *const Textures, vkd: vk.DeviceProxy, index: u32, view: vk.ImageView) void {
+    textures.writeDescriptorAt(vkd, textures_binding, index, view);
+}
+
+fn writeDescriptorAt(textures: *const Textures, vkd: vk.DeviceProxy, binding: u32, index: u32, view: vk.ImageView) void {
     const image_info = [_]vk.DescriptorImageInfo{.{
         .sampler = .null,
         .image_view = view,
@@ -350,7 +455,7 @@ fn writeDescriptor(textures: *const Textures, vkd: vk.DeviceProxy, index: u32, v
     }};
     vkd.updateDescriptorSets(&.{.{
         .dst_set = textures.set,
-        .dst_binding = textures_binding,
+        .dst_binding = binding,
         .dst_array_element = index,
         .descriptor_count = image_info.len,
         .descriptor_type = .sampled_image,
@@ -424,6 +529,12 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_sam
             .stage_flags = .{ .fragment = true },
             .p_immutable_samplers = @ptrCast(nearest_sampler),
         },
+        .{
+            .binding = cubes_binding,
+            .descriptor_type = .sampled_image,
+            .descriptor_count = Texture.max_count,
+            .stage_flags = .{ .fragment = true },
+        },
     };
     // Slots are written while frames that sample other slots are in flight,
     // and slots never written are never sampled.
@@ -432,6 +543,7 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_sam
         .{},
         .{},
         .{},
+        .{ .update_after_bind = true, .update_unused_while_pending = true, .partially_bound = true },
     };
     const flags_info: vk.DescriptorSetLayoutBindingFlagsCreateInfo = .{
         .binding_count = binding_flags.len,
@@ -448,6 +560,10 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_sam
 /// Checks that `region` lies inside its level and `len` bytes fill it.
 /// Block-compressed textures cannot be updated.
 fn checkRegion(slot: Slot, region: Texture.Region, len: usize) UpdateError!void {
+    if (slot.layer_count != 1) {
+        log.err(.render, "texture update of a cubemap, which only frames write", .{});
+        return error.InvalidTextureUpdate;
+    }
     if (slot.format.blockDimension() != 1) {
         log.err(.render, "texture update of a block-compressed {t} texture", .{slot.format});
         return error.InvalidTextureUpdate;
@@ -493,12 +609,13 @@ fn vulkanFormat(format: Texture.Format) vk.Format {
         .bc7_srgb => .bc7_srgb_block,
         .bc7_unorm => .bc7_unorm_block,
         .bc6h_ufloat => .bc6h_ufloat_block,
+        .rgba16_float => .r16g16b16a16_sfloat,
     };
 }
 
 fn swizzle(format: Texture.Format) vk.ComponentMapping {
     return switch (format) {
-        .rgba8_srgb, .rgba8_unorm, .bc7_srgb, .bc7_unorm, .bc6h_ufloat => .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
+        .rgba8_srgb, .rgba8_unorm, .bc7_srgb, .bc7_unorm, .bc6h_ufloat, .rgba16_float => .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
         .r8_coverage => .{ .r = .one, .g = .one, .b = .one, .a = .r },
     };
 }
