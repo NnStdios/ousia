@@ -355,13 +355,16 @@ fn materialOf(list: *const DrawList, item: Item) *const DrawList.Material {
 }
 
 /// The bounds of surface `item` and what places them; null when its part has none.
-fn placedBounds(r: Recording, item: Item) ?struct { box: Aabb, transform: Mat4 } {
+fn placedBounds(r: Recording, item: Item) ?struct { box: Aabb, oriented: ?DrawList.OrientedBox, transform: Mat4 } {
     return switch (item.kind) {
-        .world => .{ .box = r.list.world.?.surfaces[item.index].bounds, .transform = .identity },
+        .world => world: {
+            const surface = r.list.world.?.surfaces[item.index];
+            break :world .{ .box = surface.bounds, .oriented = surface.oriented_bounds, .transform = .identity };
+        },
         .mesh, .skinned => placed: {
             const draw = if (item.kind == .mesh) r.list.meshes.items[item.index] else r.list.skinned.items[item.index].draw;
-            const box = draw.parts.?[item.part].bounds orelse return null;
-            break :placed .{ .box = box, .transform = draw.transform };
+            const part = draw.parts.?[item.part];
+            break :placed .{ .box = part.bounds orelse return null, .oriented = part.oriented_bounds, .transform = draw.transform };
         },
         .sprite => unreachable, // see `spriteRect`
     };
@@ -373,10 +376,11 @@ fn itemRect(r: Recording, item: Item) GlassPass.Rect {
     return GlassPass.pixelRect(placed.box, placed.transform, r.view_projection, depth.layerViewport(r.viewport, item.layer), r.extent);
 }
 
-/// What glass `item` reads when it tints what is behind it: only its box.
+/// What glass `item` reads when it tints what is behind it: only its box,
+/// the tightest one it has.
 fn tintedGlass(r: Recording, item: Item) material_sections.Glass {
     const placed = placedBounds(r, item) orelse return .{};
-    return .{ .box = .of(placed.box, placed.transform) };
+    return .{ .box = .ofOriented(placed.oriented orelse .ofAabb(placed.box), placed.transform) };
 }
 
 /// The pixels `sprite` may cover, turned any way.

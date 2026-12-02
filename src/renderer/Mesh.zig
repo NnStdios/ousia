@@ -9,6 +9,7 @@ const math = @import("core").math;
 const Vec2 = math.Vec2;
 const Vec3 = math.Vec3;
 const Aabb = math.Aabb;
+const OrientedBox = @import("DrawList.zig").OrientedBox;
 
 /// Create with `Renderer.createMesh`, free with `Renderer.destroyMesh`.
 pub const Mesh = @This();
@@ -110,6 +111,129 @@ pub fn indexedConvex(vertices: anytype, indices: []const u32) bool {
     return true;
 }
 
+/// The smallest box holding the vertices `indices` names, turned with one
+/// of its triangles' faces and edges or with the axes, as
+/// `DrawList.Part.oriented_bounds` takes it; null for none. Exact for
+/// boxes and panes turned any way. Past `convex_checks_max`, the axes'
+/// box. Arguments as `indexedBounds` takes them.
+pub fn indexedOrientedBounds(vertices: anytype, indices: []const u32) ?OrientedBox {
+    const bounds = indexedBounds(vertices, indices) orelse return null;
+    var best: OrientedBox = .ofAabb(bounds);
+    if ((indices.len / 3) * indices.len > convex_checks_max) return best;
+    var best_volume = volume(best);
+    var i: usize = 0;
+    while (i + 3 <= indices.len) : (i += 3) {
+        const a = vertices[indices[i]].position;
+        const edge = vertices[indices[i + 1]].position.sub(a);
+        const out = edge.cross(vertices[indices[i + 2]].position.sub(a));
+        if (out.length() <= 1e-12 or edge.length() <= 1e-6) continue;
+        const normal = out.normalized();
+        const along = edge.normalized();
+        const candidate = fitBox(vertices, indices, .{ along, normal.cross(along), normal });
+        const candidate_volume = volume(candidate);
+        if (candidate_volume < best_volume) {
+            best = candidate;
+            best_volume = candidate_volume;
+        }
+    }
+    return best;
+}
+
+/// The box with unit `axes` holding the vertices `indices` names.
+fn fitBox(vertices: anytype, indices: []const u32, axes: [3]Vec3) OrientedBox {
+    var low: [3]f32 = @splat(std.math.inf(f32));
+    var high: [3]f32 = @splat(-std.math.inf(f32));
+    for (indices) |index| {
+        const position = vertices[index].position;
+        for (axes, &low, &high) |axis, *l, *h| {
+            const along = position.dot(axis);
+            l.* = @min(l.*, along);
+            h.* = @max(h.*, along);
+        }
+    }
+    var box: OrientedBox = .{ .center = .{ .x = 0, .y = 0, .z = 0 }, .half_axes = undefined };
+    for (axes, low, high, &box.half_axes) |axis, l, h, *half| {
+        box.center = box.center.add(axis.scale((l + h) / 2));
+        half.* = axis.scale((h - l) / 2);
+    }
+    return box;
+}
+
+fn volume(box: OrientedBox) f32 {
+    return box.half_axes[0].length() * box.half_axes[1].length() * box.half_axes[2].length();
+}
+
+/// Reorders the triangles `indices` names so that each piece, triangles
+/// joined through corners at the same position (meshes split vertices along
+/// seams), is one run, and returns each run's index count, in order. Draw
+/// the pieces of a transparent part apart, so each is sorted and boxed on its
+/// own. Arguments as `indexedBounds` takes them; the caller owns the result.
+pub fn groupPieces(gpa: std.mem.Allocator, vertices: anytype, indices: []u32) error{OutOfMemory}![]u32 {
+    const triangle_count: u32 = @intCast(indices.len / 3);
+    const parents = try gpa.alloc(u32, triangle_count);
+    defer gpa.free(parents);
+    for (parents, 0..) |*parent, triangle| parent.* = @intCast(triangle);
+    var corners: std.AutoHashMapUnmanaged([3]u32, u32) = .empty;
+    defer corners.deinit(gpa);
+    try corners.ensureTotalCapacity(gpa, triangle_count * 3);
+    for (indices[0 .. triangle_count * 3], 0..) |index, corner| {
+        const position = vertices[index].position;
+        // Adding 0 turns -0 into 0, so both join.
+        const key: [3]u32 = .{ @bitCast(position.x + 0), @bitCast(position.y + 0), @bitCast(position.z + 0) };
+        const triangle: u32 = @intCast(corner / 3);
+        const entry = corners.getOrPutAssumeCapacity(key);
+        if (entry.found_existing) join(parents, entry.value_ptr.*, triangle) else entry.value_ptr.* = triangle;
+    }
+
+    const none = std.math.maxInt(u32);
+    const root_pieces = try gpa.alloc(u32, triangle_count);
+    defer gpa.free(root_pieces);
+    @memset(root_pieces, none);
+    const triangle_pieces = try gpa.alloc(u32, triangle_count);
+    defer gpa.free(triangle_pieces);
+    var counts: std.ArrayList(u32) = .empty;
+    errdefer counts.deinit(gpa);
+    for (triangle_pieces, 0..) |*piece, triangle| {
+        const root = find(parents, @intCast(triangle));
+        if (root_pieces[root] == none) {
+            root_pieces[root] = @intCast(counts.items.len);
+            try counts.append(gpa, 0);
+        }
+        piece.* = root_pieces[root];
+        counts.items[piece.*] += 3;
+    }
+
+    const starts = root_pieces[0..counts.items.len];
+    var start: u32 = 0;
+    for (starts, counts.items) |*piece_start, count| {
+        piece_start.* = start;
+        start += count;
+    }
+    const before = try gpa.dupe(u32, indices[0 .. triangle_count * 3]);
+    defer gpa.free(before);
+    for (triangle_pieces, 0..) |piece, triangle| {
+        indices[starts[piece]..][0..3].* = before[triangle * 3 ..][0..3].*;
+        starts[piece] += 3;
+    }
+    return counts.toOwnedSlice(gpa);
+}
+
+/// The triangle standing for `triangle`'s piece in `parents`.
+fn find(parents: []u32, triangle: u32) u32 {
+    var at = triangle;
+    while (parents[at] != at) {
+        parents[at] = parents[parents[at]];
+        at = parents[at];
+    }
+    return at;
+}
+
+fn join(parents: []u32, a: u32, b: u32) void {
+    const root_a = find(parents, a);
+    const root_b = find(parents, b);
+    parents[@max(root_a, root_b)] = @min(root_a, root_b);
+}
+
 comptime {
     std.debug.assert(@sizeOf(Vertex) == 64);
     std.debug.assert(@offsetOf(Vertex, "normal") == 16 and @offsetOf(Vertex, "uv") == 32 and @offsetOf(Vertex, "lightmap_uv") == 40);
@@ -160,4 +284,54 @@ test "a closed box and a flat pane are convex, a bowl is not" {
     try std.testing.expect(!indexedConvex(&corners, &inside));
     // Two faces of an open box, fronts inward: a bowl.
     try std.testing.expect(!indexedConvex(&corners, inside[0..12]));
+}
+
+test "pieces apart are grouped into runs, and seams and -0 do not split one" {
+    const at = struct {
+        fn vertex(x: f32, y: f32, z: f32) Vertex {
+            return .{ .position = .{ .x = x, .y = y, .z = z }, .color = .{ 255, 255, 255, 255 }, .normal = .{ .x = 0, .y = 1, .z = 0 } };
+        }
+    };
+    const vertices = [_]Vertex{
+        // A quad at z = 0, its second triangle on vertices of its own as across a seam.
+        at.vertex(0, 0, 0),    at.vertex(1, 0, 0), at.vertex(0, 1, 0),
+        at.vertex(1, 0, -0.0), at.vertex(1, 1, 0), at.vertex(0, 1, 0),
+        // A triangle 5 m away.
+        at.vertex(0, 0, 5),    at.vertex(1, 0, 5), at.vertex(0, 1, 5),
+    };
+    var indices = [_]u32{ 0, 1, 2, 6, 7, 8, 3, 4, 5 };
+    const counts = try groupPieces(std.testing.allocator, &vertices, &indices);
+    defer std.testing.allocator.free(counts);
+    try std.testing.expectEqualSlices(u32, &.{ 6, 3 }, counts);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8 }, &indices);
+
+    const none = try groupPieces(std.testing.allocator, &vertices, &.{});
+    defer std.testing.allocator.free(none);
+    try std.testing.expectEqual(0, none.len);
+}
+
+test "a pane turned about its up axis gets a box as thin as it, not its axes' box" {
+    const at = struct {
+        fn vertex(x: f32, y: f32, z: f32) Vertex {
+            return .{ .position = .{ .x = x, .y = y, .z = z }, .color = .{ 255, 255, 255, 255 }, .normal = .{ .x = 0, .y = 1, .z = 0 } };
+        }
+    };
+    // A 2 m by 1 m pane 0.1 m thick, turned 45 deg: its corners at +/-1 along (1, 0, 1) / sqrt(2), +/-0.05 along (1, 0, -1) / sqrt(2).
+    const s = std.math.sqrt1_2;
+    var corners: [8]Vertex = undefined;
+    for (&corners, 0..) |*corner, i| {
+        const wide: f32 = if (i & 1 == 0) -1 else 1;
+        const thick: f32 = if (i & 4 == 0) -0.05 else 0.05;
+        corner.* = at.vertex(s * (wide + thick), if (i & 2 == 0) 0 else 1, s * (wide - thick));
+    }
+    const box = [_]u32{ 0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5 };
+    const fitted = indexedOrientedBounds(&corners, &box).?;
+    var halves: [3]f32 = undefined;
+    for (fitted.half_axes, &halves) |axis, *half| half.* = axis.length();
+    std.mem.sort(f32, &halves, {}, std.sort.asc(f32));
+    try std.testing.expectApproxEqAbs(0.05, halves[0], 1e-5);
+    try std.testing.expectApproxEqAbs(0.5, halves[1], 1e-5);
+    try std.testing.expectApproxEqAbs(1, halves[2], 1e-5);
+    try std.testing.expectApproxEqAbs(0, fitted.center.sub(.{ .x = 0, .y = 0.5, .z = 0 }).length(), 1e-5);
+    try std.testing.expectEqual(null, indexedOrientedBounds(&corners, &.{}));
 }

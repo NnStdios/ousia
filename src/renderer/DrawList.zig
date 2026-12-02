@@ -141,6 +141,22 @@ pub const AmbientCube = [6][3]f32;
 /// How a surface looks.
 pub const Material = @import("Material.zig");
 
+/// A box turned any way, as `Mesh.indexedOrientedBounds` fits one.
+pub const OrientedBox = struct {
+    center: Vec3,
+    /// From `center` to the middle of a face, along each of its axes; zero along an axis it is flat on.
+    half_axes: [3]Vec3,
+
+    /// `box` as one, turned with the axes.
+    pub fn ofAabb(box: Aabb) OrientedBox {
+        const half = box.max.sub(box.min).scale(0.5);
+        return .{
+            .center = box.min.add(half),
+            .half_axes = .{ .{ .x = half.x, .y = 0, .z = 0 }, .{ .x = 0, .y = half.y, .z = 0 }, .{ .x = 0, .y = 0, .z = half.z } },
+        };
+    }
+};
+
 /// Triangles of a mesh drawn with one material.
 pub const Part = struct {
     /// The mesh's indices `first_index..first_index + index_count`, a whole
@@ -156,6 +172,10 @@ pub const Part = struct {
     /// so a transparent part alone needs no peeling into layers to be drawn
     /// in order. False is always right, and costs more.
     convex: bool = false,
+    /// The part's tightest box, turned with it, in the space of `bounds`:
+    /// glass that only tints what is behind it measures how far a view
+    /// crosses it with this, or with `bounds` when null.
+    oriented_bounds: ?OrientedBox = null,
 };
 
 /// Where a mesh sits in the 3D scene's depth.
@@ -236,6 +256,8 @@ pub const World = struct {
         material: *const Material = &.default,
         /// As `Part.convex`.
         convex: bool = false,
+        /// As `Part.oriented_bounds`.
+        oriented_bounds: ?OrientedBox = null,
         /// The light reaching the surface (linear, HDR), sampled with the
         /// mesh's `lightmap_uv`; null lights it with a fixed sun and sky.
         lightmap: ?Texture = null,

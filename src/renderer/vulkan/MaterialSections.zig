@@ -10,6 +10,7 @@ const core = @import("core");
 
 const Aabb = core.math.Aabb;
 const Mat4 = core.math.Mat4;
+const OrientedBox = @import("../DrawList.zig").OrientedBox;
 
 /// Must match `Sections` in `shaders/glass.slang`. Plain data.
 pub const MaterialSections = extern struct {
@@ -120,12 +121,16 @@ pub const Box = extern struct {
 
     /// `box` placed by `transform`.
     pub fn of(box: Aabb, transform: Mat4) Box {
-        const center = transform.transformPoint(box.min.add(box.max).scale(0.5));
-        const half = box.max.sub(box.min).scale(0.5);
-        const halves = [3]f32{ half.x, half.y, half.z };
+        return .ofOriented(.ofAabb(box), transform);
+    }
+
+    /// `box` placed by `transform`.
+    pub fn ofOriented(box: OrientedBox, transform: Mat4) Box {
+        const center = transform.transformPoint(box.center);
         var result: Box = .{ .center = .{ center.x, center.y, center.z, 0 } };
-        for (&result.axes, halves, 0..) |*axis, length, row| {
-            for (0..3) |column| axis[column] = transform.m[row * 4 + column] * length;
+        for (&result.axes, box.half_axes) |*axis, half| {
+            const placed = transform.transformDir(half);
+            axis.* = .{ placed.x, placed.y, placed.z, 0 };
         }
         return result;
     }
