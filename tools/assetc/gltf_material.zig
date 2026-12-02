@@ -109,9 +109,8 @@ const Converter = struct {
     fn anisotropy(converter: *Converter) Error!void {
         const from = converter.material.anisotropy;
         const out = &converter.description.material;
-        out.geometry_tangent_rotation = from.anisotropy_rotation;
+        out.geometry_tangent = .{ .texture = try converter.use(from.anisotropy_texture, .linear), .rotation = from.anisotropy_rotation };
         if (from.anisotropy_texture.texture != null or out.specular_roughness.texture != format.none) {
-            if (from.anisotropy_texture.texture != null) try converter.warn("the direction in its anisotropy image was dropped");
             out.specular_roughness_anisotropy = try converter.value(from.anisotropy_strength, from.anisotropy_texture, .b);
             return;
         }
@@ -410,7 +409,19 @@ test "constant anisotropy keeps the highlight's two widths" {
     const along = squared * @sqrt(2 / (1 + across_share * across_share));
     try testing.expectApproxEqAbs(0.25 + 0.75 * 0.36, along, 1e-5);
     try testing.expectApproxEqAbs(0.25, along * across_share, 1e-5);
-    try testing.expectEqual(0.7, m.geometry_tangent_rotation);
+    try testing.expectEqual(format.Tangent{ .rotation = 0.7 }, m.geometry_tangent);
+}
+
+test "an anisotropy image gives the direction in red and green, and the strength in blue" {
+    var converted: Converted = undefined;
+    try converted.init(
+        \\{"extensions":{"KHR_materials_anisotropy":{"anisotropyStrength":0.5,"anisotropyRotation":0.25,"anisotropyTexture":{"index":2}}}}
+    );
+    defer converted.deinit();
+    const m = (try converted.convertFirst()).material;
+    try converted.expectFile("rough.png", .linear, m.geometry_tangent.texture);
+    try testing.expectEqual(0.25, m.geometry_tangent.rotation);
+    try testing.expectEqual(format.Value{ .value = 0.5, .texture = m.geometry_tangent.texture, .channel = .b }, m.specular_roughness_anisotropy);
 }
 
 test "a material with neither the core block nor anything else is refused as empty" {

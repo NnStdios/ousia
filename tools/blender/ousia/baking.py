@@ -121,10 +121,13 @@ class Session:
 
     def plan_tile(self, material, document):
         sockets = {}
+        problems = []
         for name, socket in nodes.used_inputs(document.shader):
-            if name in document.bakeable or (is_image_input(name, socket) and is_placed(socket)):
+            if nodes.is_tangent(name) and name in document.bakeable:
+                problems.append(f"{socket.name}: a Tile follows the UVs, and this tangent does not; disconnect it, connect a Tangent node set to UV Map, or set the material to Unique")
+            elif name in document.bakeable or (is_image_input(socket) and is_placed(socket)):
                 sockets[name] = socket
-        problems = self.input_problems(material, sockets)
+        problems += self.input_problems(material, sockets)
         for name, socket in sockets.items():
             found = Dependencies([socket])
             for label in dict.fromkeys(found.object_nodes + found.mesh_nodes):
@@ -147,10 +150,8 @@ class Session:
             problems.append(f"'{obj.name}' is linked from another file, so it cannot be baked; make it local, or set the material to Tile")
         elif makes_instances:
             problems.append(f"'{obj.name}' makes instances, so it cannot be baked; realize them, or set the material to Tile")
-        sockets = {name: socket for name, socket in nodes.used_inputs(document.shader) if is_image_input(name, socket)}
-        for name, socket in nodes.used_inputs(document.shader):
-            if name.endswith("tangent") and socket.is_linked:
-                problems.append(f"{socket.name}: a Unique bake makes new UVs, which tangents would follow; set the material to Tile")
+        # Tangents too, as they would follow the new UVs.
+        sockets = {name: socket for name, socket in nodes.used_inputs(document.shader) if is_image_input(socket) or nodes.is_tangent(name)}
         problems += self.input_problems(material, sockets)
         job = Job(sockets)
         if job.dependencies.reads_generated and obj is not None and unique.moves_generated(obj, self.export_settings):
@@ -275,9 +276,9 @@ class Session:
         return baked
 
 
-def is_image_input(name, socket):
+def is_image_input(socket):
     """Whether `socket` is something a bake can make an image of."""
-    return nodes.can_bake(name, socket) and not nodes.is_constant(socket)
+    return nodes.can_bake(socket) and not nodes.is_constant(socket)
 
 
 def is_placed(socket):

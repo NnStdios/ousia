@@ -1,7 +1,11 @@
 """Bakes of one surface's inputs, as arrays of numbers, with Cycles."""
 
+import math
+
 import bpy
 import numpy
+
+from . import nodes
 
 SAMPLES = 16
 # Where nodes trace rays of their own.
@@ -64,7 +68,12 @@ class BakeMaterial:
 
     def source(self, name):
         socket = next(socket for socket in self.shader.inputs if input_name(socket) == name)
-        return socket.links[0].from_socket
+        if socket.is_linked:
+            return socket.links[0].from_socket
+        # Only a tangent is baked unconnected: the game's, along the UVs that render.
+        tangent = self.tree.nodes.new("ShaderNodeTangent")
+        tangent.direction_type = "UV_MAP"
+        return tangent.outputs[0]
 
     def show_numbers(self, names):
         for i, socket in enumerate(self.numbers.inputs):
@@ -160,7 +169,8 @@ class Stage:
             for name in inputs.colors:
                 bake_material.show_color(name)
                 yield [name], self.run(image, "EMIT")
-            for name in inputs.normals:
+            # A tangent bakes as a normal would, in the tangent space of the new UVs.
+            for name in inputs.normals + inputs.tangents:
                 bake_material.show_normal(name)
                 yield [name], self.run(image, "NORMAL")
         finally:
@@ -180,7 +190,15 @@ class Inputs:
     def __init__(self, sockets):
         self.numbers = [name for name, socket in sockets.items() if socket.type == "VALUE"]
         self.colors = [name for name, socket in sockets.items() if socket.type == "RGBA"]
-        self.normals = [name for name, socket in sockets.items() if socket.type == "VECTOR"]
+        self.normals = [name for name, socket in sockets.items() if socket.type == "VECTOR" and not nodes.is_tangent(name)]
+        self.tangents = [name for name in sockets if nodes.is_tangent(name)]
+
+    def kind(self, name):
+        """What `store` makes of input `name`."""
+        for kind in ("numbers", "colors", "normals", "tangents"):
+            if name in getattr(self, kind):
+                return kind
+        raise KeyError(name)
 
 
 def filled(pixels):
@@ -203,11 +221,13 @@ def halved(level):
     return level[0::2, 0::2] + level[1::2, 0::2] + level[0::2, 1::2] + level[1::2, 1::2]
 
 
-def store(entry, names, colors, is_color, is_normal):
-    """Adds the arrays of `colors` that `names` were baked to."""
-    if is_normal:
+def store(entry, names, colors, kind):
+    """Adds the arrays of `colors` that `names`, of `Inputs.kind`, were baked to."""
+    if kind == "normals":
         store_normal(entry, names[0], colors)
-    elif is_color:
+    elif kind == "tangents":
+        store_tangent(entry, names[0], colors)
+    elif kind == "colors":
         values, scale = in_range(names[0], colors)
         encoded = to_bytes(to_srgb(values))
         if is_flat(encoded):
@@ -243,6 +263,25 @@ def store_normal(entry, name, colors):
         return
     file = f"{name}.png"
     entry.images[file] = encoded
+    entry.add_image(name, file)
+
+
+def store_tangent(entry, name, colors):
+    """As a direction in the image's red and green, or the angle all of it has from +U."""
+    directions = colors[:, :, :2] * 2 - 1
+    lengths = numpy.linalg.norm(directions, axis=2, keepdims=True)
+    # A normal bake clears what no face covers to (0, 0, 1), which has no direction; the faces' fill it in.
+    known = (lengths > 0.5).astype(numpy.float32)
+    weighted = numpy.dstack([directions / numpy.maximum(lengths, 1e-6) * known, numpy.zeros_like(known), known])
+    directions = filled(weighted)[:, :, :2]
+    directions /= numpy.maximum(numpy.linalg.norm(directions, axis=2, keepdims=True), 1e-6)
+    encoded = to_bytes(directions * 0.5 + 0.5)
+    if is_flat(encoded):
+        mean = directions.mean(axis=(0, 1))
+        entry.add_constant(name, [math.atan2(mean[1], mean[0])])
+        return
+    file = f"{name}.png"
+    entry.images[file] = numpy.dstack([encoded, numpy.full(encoded.shape[:2], 128, dtype=numpy.uint8)])
     entry.add_image(name, file)
 
 

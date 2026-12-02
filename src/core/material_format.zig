@@ -58,6 +58,17 @@ pub const Normal = extern struct {
     scale: f32 = 1,
 };
 
+/// The direction anisotropy stretches highlights along: the mesh's tangent,
+/// toward +U, turned by a texture and then by `rotation`.
+pub const Tangent = extern struct {
+    /// Turns the mesh's tangent to its red and green, the direction in
+    /// tangent space (+U and +Y up the image) as `0.5 + 0.5 * x`, as glTF's
+    /// anisotropy images hold it; `none` leaves it.
+    texture: u32 = none,
+    /// Radians, counter-clockwise as seen from outside.
+    rotation: f32 = 0,
+};
+
 /// How a surface changes sound, at 400 Hz, 2.5 kHz, and 15 kHz. The defaults
 /// are a generic solid. Fractions, 0 to 1.
 pub const Acoustic = extern struct {
@@ -115,8 +126,8 @@ pub const Coat = extern struct {
     darkening: Value = .of(1),
     /// OpenPBR's `geometry_coat_normal`.
     normal: Normal = .{},
-    /// As `Material.geometry_tangent_rotation`, for `geometry_coat_tangent`.
-    tangent_rotation: f32 = 0,
+    /// OpenPBR's `geometry_coat_tangent`.
+    tangent: Tangent = .{},
 };
 
 /// A layer thin enough to colour reflections, as of oil on water.
@@ -145,9 +156,7 @@ pub const Material = extern struct {
     /// Of the base colour's texture, its alpha, when both have the same wrap modes.
     geometry_opacity: Value = .of(1),
     geometry_normal: Normal = .{},
-    /// `geometry_tangent` as a turn from the mesh's tangent: radians,
-    /// counter-clockwise as seen from outside.
-    geometry_tangent_rotation: f32 = 0,
+    geometry_tangent: Tangent = .{},
     /// 1 for a sheet with no inside, such as a leaf.
     geometry_thin_walled: u32 = 0,
     /// Indices into the sections of the same names, `none` when unused.
@@ -222,6 +231,7 @@ pub const Set = struct {
                 Value => std.math.isFinite(field.value) and packed_sections.optionalInRange(field.texture, set.textures.len),
                 Color => std.math.isFinite(field.value[0] + field.value[1] + field.value[2]) and packed_sections.optionalInRange(field.texture, set.textures.len),
                 Normal => std.math.isFinite(field.scale) and packed_sections.optionalInRange(field.texture, set.textures.len),
+                Tangent => std.math.isFinite(field.rotation) and packed_sections.optionalInRange(field.texture, set.textures.len),
                 f32 => std.math.isFinite(field),
                 else => true,
             };
@@ -249,5 +259,6 @@ test "indices and numbers out of range are refused" {
     bad.specular_ior.value = std.math.nan(f32);
     try testing.expect(!(Set{ .materials = &.{bad}, .textures = &textures, .coats = &coats }).valid());
     try testing.expect(!(Set{ .coats = &.{.{ .normal = .{ .texture = 3 } }} }).valid());
+    try testing.expect(!(Set{ .materials = &.{.{ .geometry_tangent = .{ .texture = 0 } }} }).valid());
     try testing.expect(!(Set{ .textures = &.{.{ .path = .{ .offset = 0, .len = 1 } }} }).valid());
 }

@@ -46,6 +46,7 @@ pub const MaterialConstants = extern struct {
         slots.set(.ior, material.specular_ior.image);
         slots.set(.anisotropy, material.specular_roughness_anisotropy.image);
         slots.set(.emission_luminance, material.emission_luminance.image);
+        slots.set(.tangent, material.geometry_tangent.image);
         return .{
             .base_color = halves(.{ base[0] * weight, base[1] * weight, base[2] * weight, material.geometry_opacity.value }),
             .emission = halves(.{ glow[0] * luminance, glow[1] * luminance, glow[2] * luminance, material.geometry_normal.scale }),
@@ -54,8 +55,8 @@ pub const MaterialConstants = extern struct {
             .detail = halves(.{
                 material.specular_roughness_anisotropy.value,
                 material.alpha_cutoff,
-                @cos(material.geometry_tangent_rotation),
-                @sin(material.geometry_tangent_rotation),
+                @cos(material.geometry_tangent.rotation),
+                @sin(material.geometry_tangent.rotation),
             }),
             .bits = .{
                 .grid = material.grid,
@@ -124,8 +125,7 @@ const Images = enum {
     ior,
     anisotropy,
     emission_luminance,
-    /// Fills the last word.
-    unused,
+    tangent,
 
     const first_uncommon: Images = .base_weight;
 };

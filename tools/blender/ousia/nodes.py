@@ -24,6 +24,12 @@ PART_WEIGHTS = {
     "emission_color": "emission_luminance",
 }
 
+# The anisotropy each tangent turns; a tangent says nothing without it.
+TANGENT_ANISOTROPY = {
+    "geometry_tangent": "specular_roughness_anisotropy",
+    "geometry_coat_tangent": "coat_roughness_anisotropy",
+}
+
 WRAP_MODES = {"REPEAT": "periodic", "EXTEND": "clamp", "MIRROR": "mirror"}
 CHANNELS = {"Red": 0, "Green": 1, "Blue": 2, "X": 0, "Y": 1, "Z": 2}
 VECTOR_MATH = {"ADD": "add", "SUBTRACT": "subtract", "MULTIPLY": "multiply", "DIVIDE": "divide"}
@@ -83,7 +89,6 @@ class Document:
         if bpy.data.colorspace.working_space != "Linear Rec.709":
             self.problems.append("the file's working space must be Linear Rec.709")
         surface = ElementTree.Element("open_pbr_surface", name="surface", type="surfaceshader")
-        by_name = sockets_by_name(shader)
         for name, socket in used_inputs(shader):
             try:
                 if name in self.baked:
@@ -92,15 +97,10 @@ class Document:
                     self.write_input(surface, name, socket)
             except (Problem, images.Unreadable) as problem:
                 message = f"material '{self.material.name}': {socket.name}: {problem}"
-                if can_bake(name, socket):
+                if can_bake(socket):
                     self.bakeable[name] = message
                 else:
                     self.problems.append(message)
-        for name in ("specular", "coat"):
-            anisotropy = by_name[f"{name}_roughness_anisotropy"]
-            tangent = by_name["geometry_tangent" if name == "specular" else "geometry_coat_tangent"]
-            if is_used(f"{name}_roughness_anisotropy", by_name) and is_set(anisotropy) and not tangent.is_linked:
-                self.warn(f"{anisotropy.name} without a Tangent node follows the UVs in the game, but not in Cycles; connect one set to UV Map")
         self.root.append(surface)
         material = ElementTree.SubElement(self.root, "surfacematerial", name="material", type="material")
         ElementTree.SubElement(material, "input", name="surfaceshader", type="surfaceshader", nodename="surface")
@@ -108,9 +108,11 @@ class Document:
     def write_input(self, surface, name, socket):
         if socket.type == "VECTOR":
             if not socket.is_linked:
+                # The game's tangent follows the UVs, as glTF's does.
+                if is_tangent(name):
+                    self.uv_maps.add("")
                 return
-            is_tangent = name.endswith("tangent")
-            direction = self.tangent(socket) if is_tangent else self.normal(socket)
+            direction = self.tangent(socket) if is_tangent(name) else self.normal(socket)
             if direction is not None:
                 add_input(surface, name, "vector3", node=direction)
         elif socket.type == "BOOLEAN":
@@ -127,7 +129,9 @@ class Document:
     def write_baked(self, surface, name, socket):
         baked = self.baked[name]
         if baked.constant is not None:
-            if not is_direction(socket):
+            if is_tangent(name):
+                add_input(surface, name, "vector3", node=self.turned(self.uv_tangent(), baked.constant[0]))
+            elif not is_direction(socket):
                 add_input(surface, name, kind_of(socket), value=numbers(baked.constant))
             return
         kind = {"VECTOR": "vector3", "RGBA": "color3"}.get(socket.type, "color4")
@@ -357,25 +361,32 @@ class Document:
         node = socket.links[0].from_node
         if node.bl_idname == "ShaderNodeTangent":
             if node.direction_type != "UV_MAP":
-                raise Problem("a Tangent node is set to Radial; use UV Map")
+                raise not_from_uvs("Tangent node set to Radial")
             self.uv_maps.add(node.uv_map)
-            return self.element(("tangent",), "tangent", "vector3", lambda element: add_input(element, "space", "string", value="world"))
+            return self.uv_tangent()
         if node.bl_idname == "ShaderNodeVectorRotate":
             return self.turned_tangent(node)
-        raise bake(socket)
+        raise not_from_uvs(f"{node.bl_label} node")
+
+    def uv_tangent(self):
+        return self.element(("tangent",), "tangent", "vector3", lambda element: add_input(element, "space", "string", value="world"))
 
     def turned_tangent(self, node):
         axis, angle, vector = node.inputs["Axis"], node.inputs["Angle"], node.inputs["Vector"]
         if node.rotation_type != "AXIS_ANGLE" or not axis.is_linked or not is_surface_normal(axis.links[0].from_socket):
             raise Problem("a tangent must be turned by Axis Angle, about a Geometry node's Normal")
         if angle.is_linked:
-            raise bake(angle)
+            raise Problem(f"a Vector Rotate node's Angle is connected; {BAKE_TANGENT}")
         if node.inputs["Center"].is_linked or any(node.inputs["Center"].default_value):
             raise Problem("a tangent must be turned about a Center of 0")
         if not vector.is_linked:
             raise Problem("a Vector Rotate node has no tangent connected")
-        at = self.tangent(vector)
-        radians = -angle.default_value if node.invert else angle.default_value
+        return self.turned(self.tangent(vector), -angle.default_value if node.invert else angle.default_value)
+
+    def turned(self, at, radians):
+        """The element of tangent `at` turned about the normal, counter-clockwise."""
+        if radians == 0:
+            return at
         normal = self.element(("normal",), "normal", "vector3", lambda element: add_input(element, "space", "string", value="world"))
 
         def build(element):
@@ -438,8 +449,12 @@ def kind_of(socket):
     return {"VECTOR": "vector3", "RGBA": "color3"}.get(socket.type, "float")
 
 
-def can_bake(name, socket):
-    return socket.is_linked and socket.type in ("VALUE", "RGBA", "VECTOR") and not name.endswith("tangent")
+def can_bake(socket):
+    return socket.is_linked and socket.type in ("VALUE", "RGBA", "VECTOR")
+
+
+def is_tangent(name):
+    return name in TANGENT_ANISOTROPY
 
 
 def is_constant(socket):
@@ -455,6 +470,13 @@ def bake(socket):
     return Problem(f"a {source_node(socket).bl_label} node cannot be exported; bake it to an image")
 
 
+BAKE_TANGENT = "bake it with the material set to Auto or Unique"
+
+
+def not_from_uvs(label):
+    return Problem(f"a {label} cannot be exported, as the game takes tangents from the UVs; disconnect it to follow them, or {BAKE_TANGENT}")
+
+
 def source_node(socket):
     return socket.links[0].from_node if socket.is_linked else None
 
@@ -466,6 +488,9 @@ def is_set(socket):
 
 def is_used(name, sockets):
     """Whether input `name` belongs to a part the material has."""
+    if is_tangent(name):
+        anisotropy = TANGENT_ANISOTROPY[name]
+        return is_used(anisotropy, sockets) and is_set(sockets[anisotropy])
     for part, weight in PART_WEIGHTS.items():
         if name.startswith(part) and name != weight:
             return is_set(sockets[weight])

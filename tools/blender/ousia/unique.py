@@ -169,18 +169,22 @@ def bake(stage, entry, obj, mesh, materials, material, dependencies, sockets, si
     layer = mesh.uv_layers.new(name=render.BAKE_LAYER, do_init=False)
     if layer is None:
         raise render.CannotBake(f"mesh '{obj.name}' has no room for another UV map")
+    active = mesh.uv_layers.active.name
     inputs = render.Inputs(sockets)
     bake_material = render.BakeMaterial(material)
     try:
         write_uvs(layer, corners, uvs)
+        # Normal bakes take their tangent space from the active UV map, not the one baked to.
+        mesh.uv_layers.active = layer
         for i, other in enumerate(materials):
             mesh.materials[i] = bake_material.material if other == material else None
         with Posed(stage, obj):
             for names, pixels in stage.bake(obj, bake_material, inputs, size, dependencies.is_sampled):
-                render.store(entry, names, render.filled(pixels), names[0] in inputs.colors, names[0] in inputs.normals)
+                render.store(entry, names, render.filled(pixels), inputs.kind(names[0]))
     finally:
         for i, other in enumerate(materials):
             mesh.materials[i] = other
+        mesh.uv_layers.active = mesh.uv_layers[active]
         mesh.uv_layers.remove(mesh.uv_layers[render.BAKE_LAYER])
         bake_material.remove()
     entry.store(uvs)

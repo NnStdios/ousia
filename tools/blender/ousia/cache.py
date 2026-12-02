@@ -14,7 +14,7 @@ import bpy
 import numpy
 
 # Changed when bakes of the same things come out differently.
-VERSION = 1
+VERSION = 2
 KEPT_SECONDS = 90 * 24 * 3600
 RESULTS_FILE = "results.json"
 UVS_FILE = "uvs.npy"

@@ -57,8 +57,8 @@ public Surface readMaterial(SurfaceInput input, float2 uv)
     return readWholeSurface(input.material, uv, input.vertex_color, input.mesh_normal, input.tangent, input.front_face);
 }
 
-// OpenPBR's defaults, reading no image of the material: cheaper than
-// `readMaterial` for a shader that sets what it needs itself.
+// OpenPBR's defaults, reading no image of the material but its tangent's:
+// cheaper than `readMaterial` for a shader that sets what it needs itself.
 public Surface defaultSurface(SurfaceInput input)
 {
     Surface surface;
@@ -70,7 +70,7 @@ public Surface defaultSurface(SurfaceInput input)
     surface.roughness = 0.3;
     surface.ior = 1.5;
     surface.anisotropy = 0.0;
-    surface.tangent = turnedTangent(input.material, normalize(input.mesh_normal), input.tangent);
+    surface.tangent = turnedTangent(input.material, normalize(input.mesh_normal), input.tangent, input.uv);
     surface.normal = input.normal;
     surface.emission = float3(0.0);
     surface.opacity = 1.0;

@@ -211,10 +211,10 @@ const Reader = struct {
 
     fn readGeometry(reader: *Reader, shader: Node, d: *Description) Error!void {
         d.material.geometry_normal = try reader.readNormal(shader, "geometry_normal");
-        d.material.geometry_tangent_rotation = try reader.tangentRotation(shader, "geometry_tangent");
+        d.material.geometry_tangent = try reader.readTangent(shader, "geometry_tangent");
         if (d.coat.weight.used()) {
             d.coat.normal = try reader.readNormal(shader, "geometry_coat_normal");
-            d.coat.tangent_rotation = try reader.tangentRotation(shader, "geometry_coat_tangent");
+            d.coat.tangent = try reader.readTangent(shader, "geometry_coat_tangent");
         }
         reader.input = "geometry_thin_walled";
         const thin = child(shader.element, "input", reader.input) orelse return;
@@ -316,12 +316,13 @@ const Reader = struct {
         }
     }
 
-    /// Radians the tangent in `input` is turned from the mesh's, counter-clockwise.
-    fn tangentRotation(reader: *Reader, shader: Node, input: []const u8) Error!f32 {
+    /// The tangent in `input`: the mesh's, or a direction image read as a
+    /// normal map, turned about the normal.
+    fn readTangent(reader: *Reader, shader: Node, input: []const u8) Error!format.Tangent {
         reader.input = input;
-        const element = child(shader.element, "input", input) orelse return 0;
+        const element = child(shader.element, "input", input) orelse return .{};
         var operand = try reader.resolve(element, shader.scope);
-        var turned: f32 = 0;
+        var turned: format.Tangent = .{};
         for (0..depth_max) |_| {
             const node = switch (operand) {
                 .unset => return turned,
@@ -329,6 +330,12 @@ const Reader = struct {
                 .node => |found| try reader.pastDirections(found),
             };
             if (std.mem.eql(u8, node.element.name, "tangent")) return turned;
+            if (std.mem.eql(u8, node.element.name, "normalmap")) {
+                const direction = try reader.normalMap(node);
+                if (direction.scale != 1) return reader.bake("a tangent's direction image scaled", .{});
+                turned.texture = direction.texture;
+                return turned;
+            }
             if (!std.mem.eql(u8, node.element.name, "rotate3d")) return reader.bakeNode(node.element);
             const axis = child(node.element, "input", "axis") orelse return reader.bakeNode(node.element);
             switch (try reader.resolve(axis, node.scope)) {
@@ -339,7 +346,7 @@ const Reader = struct {
                 .text, .unset => return reader.bake("a tangent turned about anything but the normal", .{}),
             }
             // MaterialX's own shaders turn clockwise.
-            turned -= try reader.angleInput(node, "amount");
+            turned.rotation -= try reader.angleInput(node, "amount");
             operand = try reader.resolve(child(node.element, "input", "in") orelse return reader.bakeNode(node.element), node.scope);
         }
         return reader.tooDeep();
@@ -1032,9 +1039,23 @@ test "normal maps and turned tangents are read" {
         \\<input name="coat_weight" type="float" value="1"/><input name="geometry_coat_normal" type="vector3" nodename="n1"/><input name="geometry_coat_tangent" type="vector3" nodename="t1"/>
     );
     try testing.expectEqual(format.Normal{ .texture = 0, .scale = 0.5 }, d.material.geometry_normal);
-    try testing.expectApproxEqAbs(std.math.pi / 2.0, d.material.geometry_tangent_rotation, 1e-5);
+    try testing.expectApproxEqAbs(std.math.pi / 2.0, d.material.geometry_tangent.rotation, 1e-5);
+    try testing.expectEqual(format.none, d.material.geometry_tangent.texture);
     try testing.expectEqual(format.Normal{}, d.coat.normal);
-    try testing.expectEqual(0, d.coat.tangent_rotation);
+    try testing.expectEqual(format.Tangent{}, d.coat.tangent);
+}
+
+test "a tangent's direction image is read as a normal map, then turned" {
+    const nodes =
+        \\<image name="i" type="vector3"><input name="file" type="filename" value="direction.png"/></image>
+        \\<normal name="up" type="vector3"/>
+        \\<normalmap name="d" type="vector3"><input name="in" type="vector3" nodename="i"/><input name="scale" type="float" value="{s}"/></normalmap>
+        \\<rotate3d name="turned" type="vector3"><input name="in" type="vector3" nodename="d"/><input name="amount" type="float" value="-90"/><input name="axis" type="vector3" nodename="up"/></rotate3d>
+    ;
+    const inputs = "<input name=\"geometry_tangent\" type=\"vector3\" nodename=\"turned\"/>";
+    const d = try readOne(std.fmt.comptimePrint(nodes, .{"1"}), inputs);
+    try testing.expectEqual(format.Tangent{ .texture = 0, .rotation = std.math.pi / 2.0 }, d.material.geometry_tangent);
+    try expectRefused(std.fmt.comptimePrint(nodes, .{"0.5"}), inputs, "a tangent's direction image scaled");
 }
 
 test "a nodegraph's inputs, constants, and sRGB colours resolve" {
@@ -1197,8 +1218,8 @@ test "normal maps, tangents, and shared images arrive from Blender" {
     try testing.expectEqual(0.5, geometry.material.geometry_normal.scale);
     try t.expectImage("coat_normal", .linear, geometry.coat.normal.texture);
     try testing.expectEqual(1, geometry.coat.normal.scale);
-    try testing.expectApproxEqAbs(0.25, geometry.material.geometry_tangent_rotation, 1e-5);
-    try testing.expectApproxEqAbs(-0.75, geometry.coat.tangent_rotation, 1e-5);
+    try testing.expectApproxEqAbs(0.25, geometry.material.geometry_tangent.rotation, 1e-5);
+    try testing.expectApproxEqAbs(-0.75, geometry.coat.tangent.rotation, 1e-5);
 
     const shared = (try t.material("channels")).material;
     const texture = shared.base_color.texture;

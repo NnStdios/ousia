@@ -47,6 +47,16 @@ pub const Normal = struct {
     scale: f32 = 1,
 };
 
+/// The direction anisotropy stretches highlights along: the mesh's tangent,
+/// toward +U, turned by an image and then by `rotation`.
+pub const Tangent = struct {
+    /// The direction in tangent space in its red and green (+U and +Y up the
+    /// image), as `0.5 + 0.5 * x`, as glTF's anisotropy images hold it.
+    image: ?Image = null,
+    /// Radians, counter-clockwise as seen from outside.
+    rotation: f32 = 0,
+};
+
 base_weight: Value = .of(1),
 /// Multiplied by the vertex colours.
 base_color: Color = .gray(0.8),
@@ -66,8 +76,7 @@ emission_color: Color = .gray(1),
 /// Compared with `alpha_cutoff`.
 geometry_opacity: Value = .of(1),
 geometry_normal: Normal = .{},
-/// Turns the mesh's tangent: radians, counter-clockwise as seen from outside.
-geometry_tangent_rotation: f32 = 0,
+geometry_tangent: Tangent = .{},
 /// Pixels with opacity below this are not drawn; 0 draws them all.
 alpha_cutoff: f32 = 0,
 /// Draws back faces too, lit from their own side.

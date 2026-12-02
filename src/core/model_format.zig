@@ -18,7 +18,7 @@ const Mat4 = math.Mat4;
 pub const magic = "OUMD".*;
 
 /// Bumped whenever the layout changes; `decode` refuses any other version.
-pub const version: u16 = 5;
+pub const version: u16 = 6;
 
 /// File extension of packed models.
 pub const extension = ".oum";

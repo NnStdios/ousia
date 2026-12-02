@@ -121,6 +121,8 @@ def geometry(maker):
     maker.set("Coat Weight", 1)
     maker.normal_map("Geometry Normal", 0.5, image("normal", (0.5, 0.5, 1, 1)))
     maker.normal_map("Geometry Coat Normal", 1, image("coat_normal", (0.5, 0.5, 1, 1)))
+    maker.set("Specular Roughness Anisotropy", 0.5)
+    maker.set("Coat Roughness Anisotropy", 0.5)
     maker.turned_tangent("Geometry Tangent", 0.25)
     maker.turned_tangent("Geometry Coat Tangent", -0.75)
 
@@ -252,10 +254,12 @@ def bump(maker):
 
 
 def radial_tangent(maker):
+    maker.set("Specular Roughness Anisotropy", 0.5)
     maker.link(maker.add("ShaderNodeTangent", direction_type="RADIAL").outputs[0], maker.shader.inputs["Geometry Tangent"])
 
 
 def off_center_tangent(maker):
+    maker.set("Specular Roughness Anisotropy", 0.5)
     maker.turned_tangent("Geometry Tangent", 1)
     maker.tree.nodes["Vector Rotate"].inputs["Center"].default_value = (1, 0, 0)
 
@@ -285,7 +289,7 @@ REFUSED = [
     (directx_normal_map, ["DirectX"]),
     (object_normal_map, ["not in tangent space"]),
     (bump, ["Geometry Normal: a Bump node"]),
-    (radial_tangent, ["Radial"]),
+    (radial_tangent, ["Geometry Tangent: a Tangent node set to Radial cannot be exported, as the game takes tangents from the UVs"]),
     (off_center_tangent, ["Center of 0"]),
     (thin_walled_connected, ["Geometry Thin Walled: a "]),
     (second_uv_map, ["uses the UV map 'Second'"]),
@@ -352,6 +356,7 @@ def test_unused_parts():
     maker = Maker("made")
     maker.link(maker.add("ShaderNodeTexMagic").outputs["Color"], maker.shader.inputs["Coat Color"])
     maker.link(maker.texture(image("image")).outputs[0], maker.shader.inputs["Emission Color"])
+    maker.link(maker.add("ShaderNodeTangent", direction_type="RADIAL").outputs[0], maker.shader.inputs["Geometry Tangent"])
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "made.glb"
         export(path)
@@ -552,16 +557,21 @@ def test_bake_values():
     assert surface.node("geometry_opacity").tag == "ifgreater"
 
 
-def test_bake_normal():
-    """A bump bakes to a normal map that leans away from what rises."""
-    new_file()
-    maker = small("made")
+def bump_by_x(maker):
+    """Rises along X, so its normal leans toward -X."""
     bumps = maker.add("ShaderNodeBump")
     bumps.inputs["Distance"].default_value = 1
     separate = maker.add("ShaderNodeSeparateXYZ")
     maker.link(maker.add("ShaderNodeNewGeometry").outputs["Position"], separate.inputs[0])
     maker.link(separate.outputs["X"], bumps.inputs["Height"])
     maker.link(bumps.outputs[0], maker.shader.inputs["Geometry Normal"])
+
+
+def test_bake_normal():
+    """A bump bakes to a normal map that leans away from what rises."""
+    new_file()
+    maker = small("made")
+    bump_by_x(maker)
     maker.mesh.uv_layers.new(name="Bake").uv.foreach_set("vector", (0, 0, 1, 0, 0, 1))
     with baking() as counts:
         surface = exported().document()
@@ -569,6 +579,57 @@ def test_bake_normal():
     normal = surface.node("geometry_normal")
     found = surface.pixels(surface.node("in", normal.get("name")))[20, 20, :3] * 2 - 1
     assert numpy.allclose(found, (-0.707, 0, 0.707), atol=0.03), found
+
+
+def turned_bake_uvs(maker):
+    """A UV map named Bake turned a quarter from the first: its U runs down Y, its V along X."""
+    maker.mesh.uv_layers.new(name="Bake").uv.foreach_set("vector", (1, 0, 1, 1, 0, 0))
+
+
+def test_bake_tangent_space():
+    """Normals and tangents bake in the tangent space of the new UVs, which the game reads them in."""
+    new_file()
+    maker = small("made")
+    bump_by_x(maker)
+    maker.set("Specular Roughness Anisotropy", 0.5)
+    turned_bake_uvs(maker)
+    with baking() as counts:
+        surface = exported().document()
+        assert counts == ["NORMAL", "NORMAL"], counts
+    normal = surface.node("geometry_normal")
+    found = surface.pixels(surface.node("in", normal.get("name")))[20, 85, :3] * 2 - 1
+    assert numpy.allclose(found, (0, -0.707, 0.707), atol=0.03), found
+    turned = surface.node("geometry_tangent")
+    assert turned.tag == "rotate3d", turned.tag
+    assert abs(float(surface.input("amount", turned.get("name")).get("value")) + 90) < 1
+
+
+def test_bake_tangent():
+    """A tangent that is not the UVs' bakes to a direction image, and one on a Tile is refused."""
+    new_file()
+    maker = small("made")
+    radial_tangent(maker)
+    turned_bake_uvs(maker)
+    with baking() as counts:
+        surface = exported().document()
+        assert counts == ["NORMAL"], counts
+    direction = surface.node("geometry_tangent")
+    assert direction.tag == "normalmap", direction.tag
+    pixels = surface.pixels(surface.node("in", direction.get("name")))
+    # At the middle, Radial runs along (1, -1) in X and Y; its sign does not matter.
+    found = pixels[42, 85, :3] * 2 - 1
+    assert numpy.allclose(numpy.abs(found), (0.707, 0.707, 0), atol=0.05), found
+    new_file()
+    tile = small("made", "TILE")
+    radial_tangent(tile)
+    with baking():
+        expect_refused("made.glb", ["Geometry Tangent: a Tile follows the UVs"])
+    new_file()
+    tile = small("made", "TILE")
+    base(tile, uv_noise(tile))
+    tile.set("Specular Roughness Anisotropy", 0.5)
+    with baking():
+        assert exported().document().input("geometry_tangent") is None
 
 
 def test_bake_groups():
@@ -747,11 +808,6 @@ def driven_by_time(maker):
     maker.tree.nodes["Noise Texture"].inputs["Scale"].driver_add("default_value").driver.expression = "frame / 10"
 
 
-def turned_unique(maker):
-    noise(maker)
-    maker.turned_tangent("Geometry Tangent", 1)
-
-
 def ambient_occlusion(maker):
     base(maker, maker.add("ShaderNodeAmbientOcclusion"))
 
@@ -795,7 +851,6 @@ CANNOT_BAKE = [
     ("UNIQUE", incoming, ["the Geometry node's Incoming depends on the view"]),
     ("AUTO", animated, ["animated"]),
     ("AUTO", driven_by_time, ["animated"]),
-    ("AUTO", turned_unique, ["Geometry Tangent: a Unique bake"]),
     ("AUTO", ambient_occlusion, ["Only Local"]),
     ("AUTO", curve, ["'text' is not a mesh"]),
     ("AUTO", entity, ["Specular Roughness must be baked; on a map"]),
@@ -901,6 +956,8 @@ test_bake_matches()
 test_bake_once()
 test_bake_values()
 test_bake_normal()
+test_bake_tangent_space()
+test_bake_tangent()
 test_bake_groups()
 test_tiles()
 test_bake_shares_meshes()

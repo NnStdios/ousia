@@ -175,6 +175,8 @@ const Planner = struct {
         planner.flatten(&d.material);
         inline for (format.optional_parts) |part| planner.flatten(&@field(d, part.index));
         if (!d.material.emission_luminance.used()) d.material.emission_color.texture = format.none;
+        if (!d.material.specular_roughness_anisotropy.used()) d.material.geometry_tangent.texture = format.none;
+        if (!d.coat.roughness_anisotropy.used()) d.coat.tangent.texture = format.none;
 
         var values: std.ArrayList(*format.Value) = .empty;
         if (try planner.addBaseColor(&d.material)) try values.append(planner.arena, &d.material.geometry_opacity);
@@ -203,6 +205,9 @@ const Planner = struct {
                 format.Normal => if (planner.flatNormal(field.texture)) {
                     field.* = .{};
                 },
+                format.Tangent => if (planner.flatDirection(field.texture)) |radians| {
+                    field.* = .{ .rotation = field.rotation + radians };
+                },
                 else => {},
             }
         }
@@ -229,6 +234,15 @@ const Planner = struct {
         const flat = planner.stats[planner.images.uses[texture].image].flat;
         for (flat[0..2]) |lane| if (lane != 127 and lane != 128) return false;
         return flat[2] != null;
+    }
+
+    /// The angle from +U of a direction image that points one way everywhere.
+    fn flatDirection(planner: *const Planner, texture: u32) ?f32 {
+        if (texture == format.none) return null;
+        const flat = planner.stats[planner.images.uses[texture].image].flat;
+        const x = flat[0] orelse return null;
+        const y = flat[1] orelse return null;
+        return std.math.atan2(@as(f32, @floatFromInt(y)) / 127.5 - 1, @as(f32, @floatFromInt(x)) / 127.5 - 1);
     }
 
     /// Adds the base colour with the opacity in its alpha, or returns that the
@@ -269,6 +283,9 @@ const Planner = struct {
                 format.Normal => if (field.texture != format.none) {
                     field.texture = try planner.addNormal(field.texture);
                 },
+                format.Tangent => if (field.texture != format.none) {
+                    field.texture = try planner.addDirection(field.texture);
+                },
                 else => {},
             }
         }
@@ -301,6 +318,14 @@ const Planner = struct {
         const use = planner.images.uses[texture];
         var recipe: Recipe = .{ .color_space = .linear, .wrap_u = use.wrap_u, .wrap_v = use.wrap_v, .channels = @splat(null) };
         for (recipe.channels[0..3], [_]format.Channel{ .r, .g, .b }) |*channel, from| channel.* = .{ .image = use.image, .channel = from };
+        return planner.addRecipe(recipe);
+    }
+
+    /// A direction image's red and green, the only channels it is read by.
+    fn addDirection(planner: *Planner, texture: u32) error{OutOfMemory}!u32 {
+        const use = planner.images.uses[texture];
+        var recipe: Recipe = .{ .color_space = .linear, .wrap_u = use.wrap_u, .wrap_v = use.wrap_v, .channels = @splat(null) };
+        for (recipe.channels[0..2], [_]format.Channel{ .r, .g }) |*channel, from| channel.* = .{ .image = use.image, .channel = from };
         return planner.addRecipe(recipe);
     }
 
@@ -563,6 +588,30 @@ test "a normal map of no bumps is dropped, one leaning is kept" {
     const description: MaterialList.Description = .{ .material = .{ .geometry_normal = .{ .texture = 1 } } };
     try testing.expectEqual(0, (try planOne(arena.allocator(), description, &.{ varied, level, varied })).recipes.len);
     try testing.expectEqual(1, (try planOne(arena.allocator(), description, &.{ varied, leaning, varied })).recipes.len);
+}
+
+test "a direction image is kept only with anisotropy, and one pointing one way becomes a turn" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const up: Stats = .{ .width = 2, .height = 2, .flat = .{ 128, 255, 128, 255 } };
+    var description: MaterialList.Description = .{ .material = .{
+        .specular_roughness_anisotropy = .of(0.5),
+        .geometry_tangent = .{ .texture = 1, .rotation = 0.25 },
+    } };
+    var planned = try planOne(arena.allocator(), description, &.{ varied, varied, varied });
+    try testing.expectEqual(1, planned.recipes.len);
+    try testing.expectEqual(format.Tangent{ .texture = 0, .rotation = 0.25 }, planned.set.materials[0].geometry_tangent);
+    try testing.expectEqual(null, planned.recipes[0].channels[2]);
+
+    planned = try planOne(arena.allocator(), description, &.{ varied, up, varied });
+    try testing.expectEqual(0, planned.recipes.len);
+    const turned = planned.set.materials[0].geometry_tangent;
+    try testing.expectEqual(format.none, turned.texture);
+    try testing.expectApproxEqAbs(0.25 + std.math.pi / 2.0, turned.rotation, 0.01);
+
+    description.material.specular_roughness_anisotropy = .of(0);
+    planned = try planOne(arena.allocator(), description, &.{ varied, varied, varied });
+    try testing.expectEqual(0, planned.recipes.len);
 }
 
 test "materials made of the same images share their textures" {

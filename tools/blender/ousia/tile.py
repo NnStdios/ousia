@@ -30,7 +30,7 @@ def bake(stage, entry, material, dependencies, sockets, size, blend_seams):
             if not blend_seams and not repeats(colors[:, :, : len(names) if names[0] in inputs.numbers else 3], size):
                 entry.seams += names
             colors = blended(colors, size) if blend_seams else colors[:size, :size]
-            render.store(entry, names, colors, names[0] in inputs.colors, names[0] in inputs.normals)
+            render.store(entry, names, colors, inputs.kind(names[0]))
     finally:
         mesh = obj.data
         bpy.data.objects.remove(obj)
@@ -47,8 +47,10 @@ def square(stage, extent, uv_maps, material):
     names = sorted(name for name in uv_maps if name)
     for name in names or ["UVMap"]:
         mesh.uv_layers.new(name=name, do_init=False).uv.foreach_set("vector", numpy.ravel(corners))
-    mesh.uv_layers.new(name=render.BAKE_LAYER, do_init=False).uv.foreach_set("vector", numpy.ravel(corners) / extent)
+    baked = mesh.uv_layers.new(name=render.BAKE_LAYER, do_init=False)
+    baked.uv.foreach_set("vector", numpy.ravel(corners) / extent)
     mesh.uv_layers[0].active_render = True
+    mesh.uv_layers.active = baked
     mesh.materials.append(material)
     obj = bpy.data.objects.new("OusiaTile", mesh)
     stage.scene.collection.objects.link(obj)

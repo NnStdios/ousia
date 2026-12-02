@@ -122,6 +122,7 @@ static const uint specular_color_image = 9;
 static const uint ior_image = 10;
 static const uint anisotropy_image = 11;
 static const uint emission_luminance_image = 12;
+static const uint tangent_image = 13;
 
 // Bindings must match src/renderer/vulkan/Textures.zig.
 [[vk::binding(0, 0)]]
@@ -280,16 +281,23 @@ public Surface readWholeSurface(Material material, float2 uv, float4 vertex_colo
     Surface surface = readRest<true>(material, base.rgb, uv, normal, tangent, front_face);
     surface.opacity = base.a;
     if (surface.anisotropy <= 0.0)
-        surface.tangent = turnedTangent(material, normalize(normal), tangent);
+        surface.tangent = turnedTangent(material, normalize(normal), tangent, uv);
     return surface;
 }
 
-// Along the surface facing `n`, turned as the material says.
-public float3 turnedTangent(Material material, float3 n, float4 tangent)
+// Along the surface facing `n`, turned as the material says at `uv`.
+public float3 turnedTangent(Material material, float3 n, float4 tangent, float2 uv)
 {
     float4 detail = unpackHalfFloats(material.detail);
     float3 t = tangent.xyz - n * dot(n, tangent.xyz);
     t *= rsqrt(max(dot(t, t), 1e-12));
+    uint slot = imageSlot(material, tangent_image);
+    if (slot != 0)
+    {
+        float2 direction = sampleImage(slot, uv).rg * 2.0 - 1.0;
+        t = t * direction.x + cross(n, t) * (tangent.w * direction.y);
+        t *= rsqrt(max(dot(t, t), 1e-12));
+    }
     // The world is left-handed, so counter-clockwise is this way round.
     return t * detail.z + cross(t, n) * detail.w;
 }
@@ -327,7 +335,7 @@ Surface readRest<let detailed : bool>(Material material, float3 base_color, floa
     surface.normal = front_face ? n : -n;
     surface.tangent = float3(0.0);
     if (detailed && surface.anisotropy > 0.0)
-        surface.tangent = turnedTangent(material, n, tangent);
+        surface.tangent = turnedTangent(material, n, tangent, uv);
     surface.opacity = 1.0;
     return surface;
 }
