@@ -4,7 +4,8 @@
 // glass's own back faces, bends out (or reflects back in, up to
 // `internal_bounces_max` times), and is marched on against the scene's depth.
 // Where that ray leaves the screen or reaches something hidden in front of
-// the glass, the reflection probes stand in. Rough glass reads a blurrier
+// the glass, the reflection probes stand in, and near the screen's edges
+// the two fade into each other. Rough glass reads a blurrier
 // level of the copy, as wide as its spread on screen. Dispersive glass
 // follows the ray at several wavelengths, each bent by its own index, and
 // adds them up into colour. Light scattered inside a murky glass is seen as
@@ -97,9 +98,12 @@ static const uint internal_bounces_max = 2;
 // The first step over the scene behind, in metres, each one this much longer.
 static const float behind_step_first = 0.04;
 static const float behind_step_growth = 1.45;
-// How far behind a surface of the scene a ray may be and still be taken to
-// hit it, as a share of its distance: more is taken as passing behind it.
-static const float hit_thickness = 0.08;
+// How thick a surface of the scene is taken to be, in metres: a ray further
+// behind it than this and its step passes behind it.
+static const float hit_thickness = 0.25;
+// How far in from the screen's edges, as a share of it, what the copy shows
+// fades into the probes, so rays leaving it show no seam.
+static const float edge_fade = 0.08;
 // The quantisation of `encodeNormal`: 12 bits an axis.
 static const float normal_steps = 4095.0;
 // What a peel image holds where no layer was found; see `GlassPass.no_layer`.
@@ -212,6 +216,14 @@ Projected project(Scene* scene, Glass glass, float3 world)
     p.depth = clip.z / w;
     p.near_depth_product = clip.z;
     return p;
+}
+
+// 1 well inside the screen, falling to 0 at its edges over `edge_fade`.
+float awayFromEdges(Glass glass, float2 pixel)
+{
+    float2 across = (pixel - glass.viewport.xy) / glass.viewport.zw;
+    float2 inside = min(across, 1.0 - across);
+    return saturate(min(inside.x, inside.y) / edge_fade);
 }
 
 bool onScreen(Glass glass, float2 pixel)
@@ -369,7 +381,7 @@ Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_de
             // In front of the scene again: passed behind something there?
             float scene_distance = p.near_depth_product / max(scene_depth, 1e-7);
             float point_distance = p.near_depth_product / max(p.depth, 1e-7);
-            if (point_distance - scene_distance > hit_thickness * scene_distance + step)
+            if (point_distance - scene_distance > hit_thickness + step)
             {
                 step *= behind_step_growth;
                 continue;
@@ -402,11 +414,16 @@ Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_de
 // or the probes' as blurred as `roughness` makes it.
 float3 behindRead(Scene* scene, Glass glass, Ray ray, Behind behind, float width, float roughness)
 {
-    if (!behind.found)
-        return probeLight(scene, ray.origin, ray.direction, roughness, ray.direction, -1.0, sceneLight(ray.direction)) * scene.brightness;
+    float shown = behind.found ? awayFromEdges(glass, behind.pixel) : 0.0;
+    float3 light = float3(0.0);
+    if (shown < 1.0)
+        light = probeLight(scene, ray.origin, ray.direction, roughness, ray.direction, -1.0, sceneLight(ray.direction)) * scene.brightness;
+    if (shown <= 0.0)
+        return light;
     float pixels = width * scene.projection_scale.y * 0.5 * abs(glass.viewport.w) / max(behind.distance, 1e-4);
     float level = clamp(log2(max(pixels, 1.0)), 0.0, glass.behind_last_level);
-    return textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, behind.pixel * glass.inverse_size, level).rgb;
+    float3 copied = textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, behind.pixel * glass.inverse_size, level).rgb;
+    return lerp(light, copied, shown);
 }
 
 // Beer-Lambert: `color` after `depth` metres, through `distance` of the glass.
