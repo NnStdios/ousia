@@ -4,8 +4,10 @@
 //! `--spectrum-samples N` follows dispersive glass at N wavelengths,
 //! `--no-refraction` only tints what is behind glass, and `--at SECONDS`
 //! stops the clock there, for comparing pictures. Each sets its cvar.
+//! `--profile` logs the frame and each GPU pass's time twice a second, without vsync.
 
 const std = @import("std");
+const core = @import("core");
 const App = @import("app").App;
 const Scene = @import("Scene.zig");
 
@@ -24,6 +26,11 @@ pub fn main(init: std.process.Init) !void {
     if (try option(init.minimal.args, "--spectrum-samples")) |count| try app.cvars.set("render_glass_spectrum_samples", .{ .integer = @intFromFloat(count) });
     if (flag(init.minimal.args, "--no-refraction")) try app.cvars.set("render_glass_refraction", .{ .boolean = false });
 
+    const profiled = flag(init.minimal.args, "--profile");
+    app.profile.setEnabled(profiled);
+    if (profiled) try app.cvars.set("render_vsync", .{ .boolean = false });
+    var windows_logged: u64 = 0;
+
     const looks: Scene.Looks = .{};
     while (try app.beginFrame()) |_| {
         for (app.events.items) |event| if (!try app.takeEvent(event)) app.runBinds(event);
@@ -31,7 +38,21 @@ pub fn main(init: std.process.Init) !void {
         try scene.draw(&app.draw_list, &looks, seconds);
         try app.beginUi();
         try app.endFrame(0);
+        if (app.profile.windows_finished != windows_logged) {
+            windows_logged = app.profile.windows_finished;
+            logProfile(&app.profile);
+        }
     }
+}
+
+fn logProfile(profile: *const core.FrameProfile) void {
+    var line_buffer: [2048]u8 = undefined;
+    var line: std.Io.Writer = .fixed(&line_buffer);
+    for (profile.gpuPasses()) |pass| {
+        const separator = if (pass.part.len == 0) "" else "_";
+        line.print(" {s}{s}{s}={d:.3}", .{ pass.label, separator, pass.part, pass.ms }) catch break;
+    }
+    core.log.info(.app, "frame profile, ms: frame={d:.3}{s}", .{ profile.frame_ms, line.buffered() });
 }
 
 /// Whether `name` was given.

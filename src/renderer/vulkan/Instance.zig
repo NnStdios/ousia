@@ -1,6 +1,7 @@
 //! The Vulkan instance: requires Vulkan 1.3, enables the windowing system's
-//! extensions, and in debug builds the Khronos validation layer (with sync
-//! validation) reporting through the engine log.
+//! extensions, and in debug builds the Khronos validation layer reporting
+//! through the engine log. Its sync validation is slow, so it is left to the
+//! layer's own `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=1` to turn on.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -43,27 +44,16 @@ pub fn init(gpa: std.mem.Allocator, library: *const platform.VulkanLibrary, app_
     defer extensions.deinit(gpa);
     try extensions.appendSlice(gpa, try library.instanceExtensions());
 
-    const validation = if (want_validation) try findValidation(gpa, base) else Validation{};
+    const validation = want_validation and try hasValidationLayer(gpa, base);
     var layers: std.ArrayList([*:0]const u8) = .empty;
     defer layers.deinit(gpa);
-    if (validation.layer) {
+    if (validation) {
         try layers.append(gpa, validation_layer);
         try extensions.append(gpa, vk.instance_extensions.ext_debug_utils.name);
-        if (validation.layer_settings) try extensions.append(gpa, vk.instance_extensions.ext_layer_settings.name);
     }
 
-    const sync_validation: vk.Bool32 = .true;
-    const settings = [_]vk.LayerSettingEXT{.{
-        .p_layer_name = validation_layer,
-        .p_setting_name = "validate_sync",
-        .type = .bool32_ext,
-        .value_count = 1,
-        .p_values = &sync_validation,
-    }};
-    const settings_info: vk.LayerSettingsCreateInfoEXT = .{ .setting_count = settings.len, .p_settings = &settings };
     // Chained so messages from vkCreateInstance and vkDestroyInstance are reported too.
-    var messenger_info = messengerCreateInfo();
-    if (validation.layer_settings) messenger_info.p_next = &settings_info;
+    const messenger_info = messengerCreateInfo();
 
     const app_info: vk.ApplicationInfo = .{
         .p_application_name = app_name,
@@ -73,7 +63,7 @@ pub fn init(gpa: std.mem.Allocator, library: *const platform.VulkanLibrary, app_
         .api_version = required_version.toU32(),
     };
     const handle = base.createInstance(&.{
-        .p_next = if (validation.layer) &messenger_info else null,
+        .p_next = if (validation) &messenger_info else null,
         .p_application_info = &app_info,
         .enabled_layer_count = @intCast(layers.items.len),
         .pp_enabled_layer_names = layers.items.ptr,
@@ -90,15 +80,13 @@ pub fn init(gpa: std.mem.Allocator, library: *const platform.VulkanLibrary, app_
         .messenger = null,
     };
     errdefer instance.api().destroyInstance(null);
-    if (validation.layer) {
+    if (validation) {
         instance.messenger = instance.api().createDebugUtilsMessengerEXT(&messengerCreateInfo(), null) catch |err| {
             log.err(.render, "creating the debug messenger failed: {t}", .{err});
             return error.InstanceCreateFailed;
         };
     }
-    log.info(.render, "Vulkan instance created (validation {s})", .{
-        if (!validation.layer) "off" else if (validation.layer_settings) "on, with sync" else "on, without sync",
-    });
+    log.info(.render, "Vulkan instance created (validation {s})", .{if (validation) "on" else "off"});
     return instance;
 }
 
@@ -127,30 +115,14 @@ fn requireVersion(base: vk.BaseWrapper) Error!void {
     }
 }
 
-const Validation = struct {
-    layer: bool = false,
-    layer_settings: bool = false,
-};
-
-fn findValidation(gpa: std.mem.Allocator, base: vk.BaseWrapper) Error!Validation {
+fn hasValidationLayer(gpa: std.mem.Allocator, base: vk.BaseWrapper) Error!bool {
     const layers = base.enumerateInstanceLayerPropertiesAlloc(gpa) catch |err| return queryFailed(err);
     defer gpa.free(layers);
     for (layers) |layer| {
-        if (std.mem.eql(u8, cName(&layer.layer_name), validation_layer)) break;
-    } else {
-        log.warn(.render, "{s} is not installed; running without validation", .{validation_layer});
-        return .{};
+        if (std.mem.eql(u8, cName(&layer.layer_name), validation_layer)) return true;
     }
-
-    const extensions = base.enumerateInstanceExtensionPropertiesAlloc(validation_layer, gpa) catch |err| return queryFailed(err);
-    defer gpa.free(extensions);
-    for (extensions) |extension| {
-        if (std.mem.eql(u8, cName(&extension.extension_name), vk.instance_extensions.ext_layer_settings.name)) {
-            return .{ .layer = true, .layer_settings = true };
-        }
-    }
-    log.warn(.render, "the validation layer is too old for {s}; running without sync validation", .{vk.instance_extensions.ext_layer_settings.name});
-    return .{ .layer = true };
+    log.warn(.render, "{s} is not installed; running without validation", .{validation_layer});
+    return false;
 }
 
 fn queryFailed(err: anyerror) Error {

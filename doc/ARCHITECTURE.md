@@ -134,7 +134,7 @@ Own protocol over UDP, written in Zig, no C dependency. What a game sends over i
 - **Shader warm-up:** `Renderer.warmUp` takes a frame recorded as usual and compiles what it would draw with on background threads (`vulkan/PipelineWarmUp`), so there is no list of shaders to keep. They are built into the pipeline cache and thrown away, so drawing builds each again in about 0.15 ms. `App.start` warms up the standard frame unless `Config.warm_up_standard` is off; a game with its own frames calls `App.warmUp` with them. `warmUpProgress` is for a loading screen, which can be left early: what is not ready compiles when drawn.
 - Game code submits scenes, draw lists, and passes, never Vulkan objects. The backend is replaceable by rewriting one module.
 - Shaders are written in Slang and compiled to SPIR-V at build time by `tools/shaderc`, entry points keeping their names (listed in `shader_sources` in `build.zig`, embedded in the binary). A pipeline cache is persisted to the user data folder.
-- Validation layers (including sync validation) are on in debug builds.
+- Validation layers are on in debug builds. Sync validation is not, as it costs tens of milliseconds a frame: `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=1` turns it on.
 - 2D is one instance per quad, drawn by `vulkan/QuadPass`; a batch breaks only where the clip or the shader changes. Blending is premultiplied, so alpha and additive quads share a batch, and so do smooth and nearest filtering. A backdrop (`DrawList.Backdrop`) is a step in the 2D order, not a quad: blending across the window was the biggest cost of a menu, so a dim is applied as what lies under it is drawn, and effects that read the frame get their own pass there.
 
 ## Tooling
