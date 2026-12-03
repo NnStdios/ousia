@@ -4,8 +4,9 @@
 //! Groups of things one order cannot get right are drawn layer by layer,
 //! far to near: each layer's depth is peeled first, then the group's sprites
 //! behind it are drawn, then the layer itself, as glass reading what is
-//! behind it so far. With refraction off, or where nothing can be copied,
-//! glass tints what is behind it by blending instead, and nothing is copied.
+//! behind it so far; groups apart on screen share each layer's pause. With
+//! refraction off, or where nothing can be copied, glass tints what is
+//! behind it by blending instead, and nothing is copied.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -80,7 +81,7 @@ pub fn reset(pass: *TransparentPass) void {
 pub fn prepare(pass: *TransparentPass, gpa: std.mem.Allocator, list: *const DrawList, view: Mat4, view_projection: Mat4, frustum: Frustum) std.mem.Allocator.Error!Prepared {
     const first = pass.items.items.len;
     const first_group = pass.groups.items.len;
-    try transparent_order.collect(gpa, &pass.items, list, view, frustum);
+    try transparent_order.collect(gpa, &pass.items, list, view, view_projection, frustum);
     try transparent_order.group(gpa, pass.items.items[first..], &pass.groups, &pass.scratch, list, view, view_projection, pass.layers_max);
     return .{
         .first = @intCast(first),
@@ -145,7 +146,8 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, r: Recording) Er
     while (i < items.len) {
         const item = items[i];
         if (d.isGrouped(item)) {
-            if (groups[item.group].first == i) try d.group(groups[item.group], item.group, i);
+            const the_group = groups[item.group];
+            if (the_group.first == i and the_group.batch == item.group) try d.batch(groups, item.group, i);
             if (item.kind == .sprite) d.sprite_instance += 1;
             i += 1;
             continue;
@@ -158,9 +160,23 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, r: Recording) Er
             continue;
         }
         i += 1;
-        if (isDrawn(item, r.parts)) try d.alone(item, .{});
+        if (isDrawn(item, r.parts)) try d.alone(item);
     }
 }
+
+/// A group in a batch drawn together.
+const Member = struct {
+    id: u32,
+    group: Group,
+    /// The pixels it may cover.
+    rect: GlassPass.Rect,
+    /// The descriptor slot of its last layer peeled, 0 before the first.
+    farther: u32 = 0,
+
+    fn has(member: Member, layer: u32) bool {
+        return layer < member.group.layers;
+    }
+};
 
 /// A recording under way.
 const Drawing = struct {
@@ -178,16 +194,16 @@ const Drawing = struct {
         return d.peeled and item.group != transparent_order.no_group;
     }
 
-    /// Draws surface `item` by itself, kept to `peel`: glass that bends
-    /// after a copy of what is behind it and its back faces.
-    fn alone(d: *Drawing, item: Item, peel: Peel) Error!void {
+    /// Draws surface `item` by itself: glass that bends after a copy of what
+    /// is behind it and its back faces.
+    fn alone(d: *Drawing, item: Item) Error!void {
         const r = d.r;
         const rect = itemRect(r, item);
         var surfaces = r.surfaces;
         if (materialOf(r.list, item).letsLightThrough() and d.bends) {
             try r.glass.pause(r.vkd, r.command_buffer);
             r.glass.refresh(r.vkd, r.command_buffer);
-            r.glass.beginBack(r.vkd, r.command_buffer, rect);
+            r.glass.beginBack(r.vkd, r.command_buffer, &.{rect});
             surfaces.peel = .{ .scene = r.glass.sceneDepthSlot() };
             try d.surface(surfaces, item, .glass_back);
             r.glass.endBack(r.vkd, r.command_buffer);
@@ -197,7 +213,7 @@ const Drawing = struct {
         } else {
             surfaces.glass = tintedGlass(r, item);
         }
-        surfaces.peel = peel;
+        surfaces.peel = .{};
         try d.surface(surfaces, item, d.frontSide());
         r.glass.drew(rect);
     }
@@ -206,47 +222,83 @@ const Drawing = struct {
         return if (d.bends) .front else .front_tinted;
     }
 
-    /// Draws group `id`, `the_group`, whose first item is `first`, layer by
-    /// layer far to near; then what is nearer than its last layer.
-    fn group(d: *Drawing, the_group: Group, id: u32, first: usize) Error!void {
-        const r = d.r;
-        const rect = d.groupRect(id, first);
-        const glass_reads = the_group.glass and d.bends;
-        var layer: u32 = 0;
-        var farther: u32 = 0;
-        while (layer < the_group.layers) : (layer += 1) {
-            const which: GlassPass.PeelImage = @intCast(layer % 2);
-            try r.glass.pause(r.vkd, r.command_buffer);
-            r.glass.beginPeel(r.vkd, r.command_buffer, which, rect);
-            d.state = .{};
-            try d.members(id, first, .peel, .{ .farther = farther, .scene = r.glass.sceneDepthSlot() }, .{}, false);
-            r.glass.endPeel(r.vkd, r.command_buffer, which);
-            const nearer = r.glass.peelSlot(which);
-            if (the_group.sprites) {
-                r.glass.proceed(r.vkd, r.command_buffer);
-                d.state = .{};
-                d.groupSprites(id, first, .{ .farther = farther, .nearer = nearer });
-                r.glass.drew(rect);
-                if (glass_reads) try r.glass.pause(r.vkd, r.command_buffer);
-            }
-            if (glass_reads) {
-                r.glass.refresh(r.vkd, r.command_buffer);
-                r.glass.beginBack(r.vkd, r.command_buffer, rect);
-                d.state = .{};
-                try d.members(id, first, .glass_back, .{ .nearer = nearer, .scene = r.glass.sceneDepthSlot() }, .{}, true);
-                r.glass.endBack(r.vkd, r.command_buffer);
-            }
-            if (!the_group.sprites or glass_reads) r.glass.proceed(r.vkd, r.command_buffer);
-            d.state = .{};
-            const layer_of = d.items[first].layer;
-            const glass: material_sections.Glass = if (glass_reads) r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), rect) else .{};
-            try d.members(id, first, d.frontSide(), .{ .farther = farther, .layer = nearer }, glass, false);
-            r.glass.drew(rect);
-            farther = nearer;
+    /// Draws the groups of the batch group `leader` leads, from item `start`
+    /// on, layer by layer far to near, sharing each layer's pause and copies;
+    /// then what is nearer than each group's last layer, as `rest`.
+    fn batch(d: *Drawing, groups: []const Group, leader: u32, start: usize) Error!void {
+        var buffer: [transparent_order.batch_groups_max]Member = undefined;
+        var count: usize = 0;
+        var layers: u32 = 0;
+        for (groups[leader..], leader..) |the_group, id| {
+            if (the_group.batch != leader) continue;
+            buffer[count] = .{ .id = @intCast(id), .group = the_group, .rect = d.groupRect(@intCast(id), start) };
+            count += 1;
+            layers = @max(layers, the_group.layers);
         }
-        d.groupSprites(id, first, .{ .farther = farther });
-        if (the_group.rest) try d.rest(id, first, farther);
-        r.glass.drew(rect);
+        const batched = buffer[0..count];
+        for (0..layers) |layer| try d.batchLayer(batched, @intCast(layer), start);
+        for (batched) |member| {
+            d.groupSprites(member.id, start, .{ .farther = member.farther });
+            try d.rest(member.group, member.id, start, member.rect, member.farther);
+            d.r.glass.drew(member.rect);
+        }
+    }
+
+    /// Peels and draws layer `layer` of the groups in `batched` that have
+    /// it. The peel images keep the others' last layers, as only the rects
+    /// of those peeled are cleared.
+    fn batchLayer(d: *Drawing, batched: []Member, layer: u32, start: usize) Error!void {
+        const r = d.r;
+        var rects_buffer: [transparent_order.batch_groups_max]GlassPass.Rect = undefined;
+        var rect_count: usize = 0;
+        var any_sprites = false;
+        var glass_reads = false;
+        for (batched) |member| {
+            if (!member.has(layer)) continue;
+            rects_buffer[rect_count] = member.rect;
+            rect_count += 1;
+            any_sprites = any_sprites or member.group.sprites;
+            glass_reads = glass_reads or (member.group.glass and d.bends);
+        }
+        const rects = rects_buffer[0..rect_count];
+        const which: GlassPass.PeelImage = @intCast(layer % 2);
+        try r.glass.pause(r.vkd, r.command_buffer);
+        r.glass.beginPeel(r.vkd, r.command_buffer, which, rects);
+        d.state = .{};
+        for (batched) |member| {
+            if (member.has(layer)) try d.members(member.id, start, .peel, .{ .farther = member.farther, .scene = r.glass.sceneDepthSlot() }, .{}, false);
+        }
+        r.glass.endPeel(r.vkd, r.command_buffer, which);
+        const nearer = r.glass.peelSlot(which);
+        if (any_sprites) {
+            r.glass.proceed(r.vkd, r.command_buffer);
+            d.state = .{};
+            for (batched) |member| {
+                if (!member.has(layer) or !member.group.sprites) continue;
+                d.groupSprites(member.id, start, .{ .farther = member.farther, .nearer = nearer });
+                r.glass.drew(member.rect);
+            }
+            if (glass_reads) try r.glass.pause(r.vkd, r.command_buffer);
+        }
+        if (glass_reads) {
+            r.glass.refresh(r.vkd, r.command_buffer);
+            r.glass.beginBack(r.vkd, r.command_buffer, rects);
+            d.state = .{};
+            for (batched) |member| {
+                if (member.has(layer) and member.group.glass) try d.members(member.id, start, .glass_back, .{ .nearer = nearer, .scene = r.glass.sceneDepthSlot() }, .{}, true);
+            }
+            r.glass.endBack(r.vkd, r.command_buffer);
+        }
+        if (!any_sprites or glass_reads) r.glass.proceed(r.vkd, r.command_buffer);
+        d.state = .{};
+        for (batched) |*member| {
+            if (!member.has(layer)) continue;
+            const layer_of = d.items[member.group.first].layer;
+            const glass: material_sections.Glass = if (member.group.glass and d.bends) r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), member.rect) else .{};
+            try d.members(member.id, start, d.frontSide(), .{ .farther = member.farther, .layer = nearer }, glass, false);
+            r.glass.drew(member.rect);
+            member.farther = nearer;
+        }
     }
 
     /// Draws `side` of the surfaces of group `id` from item `first` on, kept
@@ -263,12 +315,31 @@ const Drawing = struct {
         }
     }
 
-    /// Draws the surfaces of group `id` nearer than the layer in `farther`,
-    /// each by itself in the list's order.
-    fn rest(d: *Drawing, id: u32, first: usize, farther: u32) Error!void {
-        for (d.items[first..]) |item| {
-            if (item.group != id or item.kind == .sprite or !isDrawn(item, d.r.parts)) continue;
-            try d.alone(item, .{ .farther = farther });
+    /// Draws what is left of group `id`, `the_group`, covering `rect`: its
+    /// surfaces nearer than the layer in `farther`, all at once, so in no
+    /// order among themselves.
+    fn rest(d: *Drawing, the_group: Group, id: u32, first: usize, rect: GlassPass.Rect, farther: u32) Error!void {
+        const r = d.r;
+        switch (the_group.rest) {
+            .none => {},
+            // Seldom anything is there, so it is tinted rather than paused for.
+            .unlikely => try d.members(id, first, .front_tinted, .{ .farther = farther }, .{}, false),
+            .likely => {
+                const glass_reads = the_group.glass and d.bends;
+                if (glass_reads) {
+                    try r.glass.pause(r.vkd, r.command_buffer);
+                    r.glass.refresh(r.vkd, r.command_buffer);
+                    r.glass.beginBack(r.vkd, r.command_buffer, &.{rect});
+                    d.state = .{};
+                    try d.members(id, first, .glass_back, .{ .scene = r.glass.sceneDepthSlot() }, .{}, true);
+                    r.glass.endBack(r.vkd, r.command_buffer);
+                    r.glass.proceed(r.vkd, r.command_buffer);
+                    d.state = .{};
+                }
+                const layer_of = d.items[first].layer;
+                const glass: material_sections.Glass = if (glass_reads) r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), rect) else .{};
+                try d.members(id, first, d.frontSide(), .{ .farther = farther }, glass, false);
+            },
         }
     }
 

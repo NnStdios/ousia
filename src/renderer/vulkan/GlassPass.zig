@@ -170,9 +170,9 @@ pub fn refresh(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.Command
 }
 
 /// Begins drawing back faces into the glass's back-face image, the nearest
-/// kept, both cleared in `rect`; paused only. They are tested against the
+/// kept, both cleared in `rects`; paused only. They are tested against the
 /// scene's depth by their shader, through `Peel.scene`.
-pub fn beginBack(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, rect: Rect) void {
+pub fn beginBack(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, rects: []const Rect) void {
     const scene = &pass.scene.?;
     const set = scene.set.?;
     use(vkd, command_buffer, set.back.handle, &set.back.state, .{ .color = true }, State.color, 1);
@@ -180,31 +180,27 @@ pub fn beginBack(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.Comma
     const color_attachments = [_]vk.RenderingAttachmentInfo{attachment(set.back.view, .color_attachment_optimal)};
     const depth_attachment = attachment(set.back_depth.view, .depth_attachment_optimal);
     beginRendering(vkd, command_buffer, scene.rendering.extent, &color_attachments, &depth_attachment);
-    const area = rect.clamped(scene.rendering.extent);
-    if (area.isEmpty()) return;
-    vkd.cmdClearAttachments(command_buffer, &.{
+    clear(vkd, command_buffer, &.{
         .{ .aspect_mask = .{ .color = true }, .color_attachment = 0, .clear_value = .{ .color = .{ .float_32 = .{ 0, 0, 0, 0 } } } },
         .{ .aspect_mask = .{ .depth = true }, .color_attachment = 0, .clear_value = .{ .depth_stencil = .{ .depth = depth.clear_depth, .stencil = 0 } } },
-    }, &.{clearRect(area)});
+    }, rects, scene.rendering.extent);
 }
 
 /// Which of the two peel images a layer is peeled into: they take turns.
 pub const PeelImage = u1;
 
-/// Begins peeling a layer into peel image `which`, cleared in `rect` to
-/// none, keeping the farthest depth drawn; paused only. Draws there read
-/// the other one, the layer peeled before, through `Peel.farther`.
-pub fn beginPeel(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, which: PeelImage, rect: Rect) void {
+/// Begins peeling a layer into peel image `which`, cleared in `rects` to
+/// none and kept elsewhere, keeping the farthest depth drawn; paused only.
+/// Draws there read the other one, the layer peeled before, through `Peel.farther`.
+pub fn beginPeel(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, which: PeelImage, rects: []const Rect) void {
     const scene = &pass.scene.?;
     const image = &scene.set.?.peel[which];
     use(vkd, command_buffer, image.handle, &image.state, .{ .depth = true }, State.depth, 1);
     const depth_attachment = attachment(image.view, .depth_attachment_optimal);
     beginRendering(vkd, command_buffer, scene.rendering.extent, &.{}, &depth_attachment);
-    const area = rect.clamped(scene.rendering.extent);
-    if (area.isEmpty()) return;
-    vkd.cmdClearAttachments(command_buffer, &.{
+    clear(vkd, command_buffer, &.{
         .{ .aspect_mask = .{ .depth = true }, .color_attachment = 0, .clear_value = .{ .depth_stencil = .{ .depth = no_layer, .stencil = 0 } } },
-    }, &.{clearRect(area)});
+    }, rects, scene.rendering.extent);
 }
 
 /// Ends peeling into `which`, which draws then read.
@@ -255,6 +251,25 @@ fn beginRendering(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, extent:
         .p_depth_attachment = depth_attachment,
     });
 }
+
+/// Clears `attachments` in `rects`, within `extent`.
+fn clear(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, attachments: []const vk.ClearAttachment, rects: []const Rect, extent: vk.Extent2D) void {
+    var areas: [clear_rects_max]vk.ClearRect = undefined;
+    var count: usize = 0;
+    for (rects) |rect| {
+        const area = rect.clamped(extent);
+        if (area.isEmpty()) continue;
+        areas[count] = clearRect(area);
+        count += 1;
+        if (count < areas.len) continue;
+        vkd.cmdClearAttachments(command_buffer, attachments, &areas);
+        count = 0;
+    }
+    if (count > 0) vkd.cmdClearAttachments(command_buffer, attachments, areas[0..count]);
+}
+
+/// Rects cleared by one command.
+const clear_rects_max = 8;
 
 fn clearRect(area: Rect) vk.ClearRect {
     return .{
