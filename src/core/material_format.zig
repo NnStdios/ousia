@@ -97,6 +97,53 @@ pub const Transmission = extern struct {
     scatter_anisotropy: Value = .of(0),
     dispersion_scale: Value = .of(0),
     dispersion_abbe_number: Value = .of(20),
+    glass_detail: GlassDetail = .{},
+};
+
+/// How a glass gives up its costliest parts with distance, over what the
+/// renderer asks of all glass (the renderer's `GlassDetail`).
+pub const GlassDetail = extern struct {
+    /// Multiplies every distance; 0 gives every part up at any distance.
+    distance_multiplier: f32 = 1,
+    dispersion: DetailStep = .{},
+    trace: DetailStep = .{},
+    layers: DetailStep = .{},
+    refraction: DetailStep = .{},
+
+    /// Its steps' field names, nearest first.
+    pub const steps = [_][]const u8{ "dispersion", "trace", "layers", "refraction" };
+
+    /// Whether its numbers are finite and not negative, and its drops known.
+    fn isSound(detail: GlassDetail) bool {
+        if (!(detail.distance_multiplier >= 0) or !std.math.isFinite(detail.distance_multiplier)) return false;
+        inline for (steps) |name| {
+            const step = @field(detail, name);
+            if (!(step.distance >= 0 and step.fade_distance >= 0) or !std.math.isFinite(step.distance + step.fade_distance)) return false;
+            switch (step.drop) {
+                .renderers, .never, .at_once, .fading => {},
+                _ => return false,
+            }
+        }
+        return true;
+    }
+};
+
+/// One part of `GlassDetail`.
+pub const DetailStep = extern struct {
+    drop: Drop = .renderers,
+    /// Metres for a piece 1 m across, as the renderer's `GlassDetail` measures them.
+    distance: f32 = 0,
+    fade_distance: f32 = 0,
+};
+
+/// How a `DetailStep` gives its part up.
+pub const Drop = enum(u32) {
+    /// As the renderer's own step does; the step's distances are unused.
+    renderers,
+    never,
+    at_once,
+    fading,
+    _,
 };
 
 /// Light scattering under the surface, as in skin or wax.
@@ -233,6 +280,7 @@ pub const Set = struct {
                 Normal => std.math.isFinite(field.scale) and packed_sections.optionalInRange(field.texture, set.textures.len),
                 Tangent => std.math.isFinite(field.rotation) and packed_sections.optionalInRange(field.texture, set.textures.len),
                 f32 => std.math.isFinite(field),
+                GlassDetail => field.isSound(),
                 else => true,
             };
             if (!sound) return false;
@@ -260,5 +308,8 @@ test "indices and numbers out of range are refused" {
     try testing.expect(!(Set{ .materials = &.{bad}, .textures = &textures, .coats = &coats }).valid());
     try testing.expect(!(Set{ .coats = &.{.{ .normal = .{ .texture = 3 } }} }).valid());
     try testing.expect(!(Set{ .materials = &.{.{ .geometry_tangent = .{ .texture = 0 } }} }).valid());
+    try testing.expect(!(Set{ .transmissions = &.{.{ .glass_detail = .{ .trace = .{ .drop = @fromBackingInt(@intCast(9)) } } }} }).valid());
+    try testing.expect(!(Set{ .transmissions = &.{.{ .glass_detail = .{ .layers = .{ .distance = -1 } } }} }).valid());
+    try testing.expect(!(Set{ .transmissions = &.{.{ .glass_detail = .{ .distance_multiplier = std.math.inf(f32) } }} }).valid());
     try testing.expect(!(Set{ .textures = &.{.{ .path = .{ .offset = 0, .len = 1 } }} }).valid());
 }

@@ -47,6 +47,7 @@ test {
     _ = @import("MaterialList.zig");
     _ = @import("UvTransform.zig");
     _ = @import("gltf_material.zig");
+    _ = @import("glass_detail.zig");
     _ = @import("material_source.zig");
     _ = @import("material_textures.zig");
     _ = @import("materialx.zig");

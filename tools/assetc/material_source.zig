@@ -5,6 +5,7 @@ const std = @import("std");
 const core = @import("core");
 const gltf = @import("gltf.zig");
 const gltf_material = @import("gltf_material.zig");
+const glass_detail = @import("glass_detail.zig");
 const material_textures = @import("material_textures.zig");
 const materialx = @import("materialx.zig");
 const MaterialList = @import("MaterialList.zig");
@@ -63,6 +64,7 @@ pub const MaterialSource = struct {
             break :beside try materialx.read(&source.beside.?, element, name, source.collector);
         } else try gltf_material.convert(source.collector, material);
         description.material.double_sided = gltf_material.sides(material);
+        description.transmission.glass_detail = try glass_detail.read(source.arena.allocator(), name, std.mem.span(gltf.extrasJson(material.extras) orelse ""), diagnostics);
         return description;
     }
 

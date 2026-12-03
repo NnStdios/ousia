@@ -128,3 +128,16 @@ Next to Cycles, in the coat, fuzz, and thin film rows of the same file, the rows
 The base itself differs from the reference most at grazing angles: a near-mirror dielectric reflects up to a fifth less there, and a metal of middling roughness lit and seen at grazing angles up to half less.
 
 **Reflections:** metals mirror the baked light around them (the map's light probes), blurred, plus sharp highlights from dynamic lights. There are no mirror reflections yet.
+
+### Glass far away
+
+Glass gives up its costliest parts with distance as the `render_glass_*_drop` cvars say (`doc/CVARS.md`). A glass material can set its own with custom properties (Material tab, Custom Properties), named as those cvars are without `render_`, so glass never seen up close can take the cheaper ways sooner, or glass that must stay sharp never does:
+
+| Property | Type | What it does |
+|---|---|---|
+| `glass_detail_distance_multiplier` | Float | Multiplies every distance of the material's; 0 gives every part up at any distance |
+| `glass_<step>_drop` | String `never`, `at once`, or `fading` (or Int 0, 1, 2) | How the step gives its part up |
+| `glass_<step>_drop_distance` | Float | Where it starts, m |
+| `glass_<step>_drop_fade_distance` | Float | How far past it the fade takes, m |
+
+The steps are `dispersion`, `trace`, `layers`, and `refraction`. A step with any of its properties set replaces the game's: it fades unless `_drop` says otherwise, from 0 m unless its distances say otherwise. Steps left alone follow the game's settings.
