@@ -89,7 +89,7 @@ pub fn indexedBounds(vertices: anytype, indices: []const u32) ?Aabb {
 pub const convex_checks_max = 1 << 22;
 
 /// Whether no line of sight crosses the front faces of the triangles
-/// `indices` names twice, as `DrawList.Part.convex` takes it: every vertex
+/// `indices` names twice, so `DrawList.Part.front_layers` is 1: every vertex
 /// is on or behind every triangle's plane, its front being the side
 /// `Desc` draws. A flat part is convex. Arguments as `indexedBounds` takes them.
 pub fn indexedConvex(vertices: anytype, indices: []const u32) bool {
@@ -109,6 +109,105 @@ pub fn indexedConvex(vertices: anytype, indices: []const u32) bool {
         }
     }
     return true;
+}
+
+/// Directions `indexedFrontLayers` looks along, spread over the sphere.
+const front_layer_directions = 256;
+/// Lines per direction, each way across the part.
+const front_layer_lines = 32;
+
+/// The most front faces of the triangles `indices` names that one line of
+/// sight crosses, as `DrawList.Part.front_layers` takes it: 1 when
+/// `indexedConvex`, else the most found along a grid of lines from many
+/// directions, which may miss a thin spot; 0 when the part is too big to
+/// look at. Arguments as `indexedBounds` takes them.
+pub fn indexedFrontLayers(vertices: anytype, indices: []const u32) u8 {
+    if (indices.len < 3 or indexedConvex(vertices, indices)) return 1;
+    if ((indices.len / 3) * front_layer_directions > convex_checks_max) return 0;
+    var most: u32 = 0;
+    for (0..front_layer_directions) |n| {
+        most = @max(most, frontLayersAlong(vertices, indices, fibonacciDirection(n, front_layer_directions)));
+    }
+    return @intCast(@min(most, std.math.maxInt(u8)));
+}
+
+/// The most front faces crossed by lines along `view` through a grid over
+/// the part, a face counting where a line passes strictly inside it.
+fn frontLayersAlong(vertices: anytype, indices: []const u32, view: Vec3) u32 {
+    const helper: Vec3 = if (@abs(view.x) < 0.9) .{ .x = 1, .y = 0, .z = 0 } else .{ .x = 0, .y = 1, .z = 0 };
+    const across = view.cross(helper).normalized();
+    const up = view.cross(across);
+    var low: [2]f32 = @splat(std.math.inf(f32));
+    var high: [2]f32 = @splat(-std.math.inf(f32));
+    for (indices) |index| {
+        const position = vertices[index].position;
+        for ([2]f32{ position.dot(across), position.dot(up) }, &low, &high) |along, *l, *h| {
+            l.* = @min(l.*, along);
+            h.* = @max(h.*, along);
+        }
+    }
+    var cell: [2]f32 = undefined;
+    for (&cell, low, high) |*size, l, h| size.* = @max(h - l, 1e-6) / front_layer_lines;
+    var counts: [front_layer_lines][front_layer_lines]u16 = @splat(@splat(0));
+    var most: u32 = 0;
+    var i: usize = 0;
+    while (i + 3 <= indices.len) : (i += 3) {
+        var corners: [3][2]f32 = undefined;
+        for (&corners, indices[i..][0..3]) |*corner, index| {
+            const position = vertices[index].position;
+            // Line `k` of the grid passes through `k`, the middle of its cell.
+            corner.* = .{ (position.dot(across) - low[0]) / cell[0] - 0.5, (position.dot(up) - low[1]) / cell[1] - 0.5 };
+        }
+        const a = vertices[indices[i]].position;
+        const out = vertices[indices[i + 1]].position.sub(a).cross(vertices[indices[i + 2]].position.sub(a));
+        if (out.dot(view) >= 0) continue;
+        const area = edgeSide(corners[0], corners[1], corners[2]);
+        if (area == 0) continue;
+        const first = gridRange(corners, 0);
+        const second = gridRange(corners, 1);
+        for (second.from..second.to) |y| {
+            for (first.from..first.to) |x| {
+                const point: [2]f32 = .{ @floatFromInt(x), @floatFromInt(y) };
+                const inside = edgeSide(corners[0], corners[1], point) * area > 0 and
+                    edgeSide(corners[1], corners[2], point) * area > 0 and
+                    edgeSide(corners[2], corners[0], point) * area > 0;
+                if (!inside) continue;
+                counts[y][x] += 1;
+                most = @max(most, counts[y][x]);
+            }
+        }
+    }
+    return most;
+}
+
+/// Twice the signed area of the triangle `a`, `b`, `point`. Worked out with
+/// the edge's ends always in one order, so the two triangles sharing an edge
+/// get exactly opposite values and a line on it counts for one at most.
+fn edgeSide(a: [2]f32, b: [2]f32, point: [2]f32) f32 {
+    const swapped = a[0] > b[0] or (a[0] == b[0] and a[1] > b[1]);
+    const from = if (swapped) b else a;
+    const to = if (swapped) a else b;
+    const side = (to[0] - from[0]) * (point[1] - from[1]) - (to[1] - from[1]) * (point[0] - from[0]);
+    return if (swapped) -side else side;
+}
+
+/// The grid lines along `axis` that `corners` may hold.
+fn gridRange(corners: [3][2]f32, axis: usize) struct { from: usize, to: usize } {
+    const low = @min(corners[0][axis], corners[1][axis], corners[2][axis]);
+    const high = @max(corners[0][axis], corners[1][axis], corners[2][axis]);
+    const last: f32 = front_layer_lines - 1;
+    const from = std.math.clamp(@ceil(low), 0, last + 1);
+    const to = std.math.clamp(@floor(high) + 1, 0, last + 1);
+    return .{ .from = @intFromFloat(from), .to = @intFromFloat(@max(from, to)) };
+}
+
+/// Direction `n` of `count` spread evenly over the sphere.
+fn fibonacciDirection(n: usize, count: usize) Vec3 {
+    const golden_angle = std.math.pi * (3 - @sqrt(5.0));
+    const z = 1 - (2 * @as(f32, @floatFromInt(n)) + 1) / @as(f32, @floatFromInt(count));
+    const radius = @sqrt(@max(1 - z * z, 0));
+    const angle = golden_angle * @as(f32, @floatFromInt(n));
+    return .{ .x = radius * @cos(angle), .y = radius * @sin(angle), .z = z };
 }
 
 /// The smallest box holding the vertices `indices` names, turned with one
@@ -284,6 +383,47 @@ test "a closed box and a flat pane are convex, a bowl is not" {
     try std.testing.expect(!indexedConvex(&corners, &inside));
     // Two faces of an open box, fronts inward: a bowl.
     try std.testing.expect(!indexedConvex(&corners, inside[0..12]));
+}
+
+test "front layers: one for a box, its inside, or a pane; two for panes in a row, two or three for a torus" {
+    const at = struct {
+        fn vertex(x: f32, y: f32, z: f32) Vertex {
+            return .{ .position = .{ .x = x, .y = y, .z = z }, .color = .{ 255, 255, 255, 255 }, .normal = .{ .x = 0, .y = 1, .z = 0 } };
+        }
+    };
+    var corners: [8]Vertex = undefined;
+    for (&corners, 0..) |*corner, i| {
+        corner.* = at.vertex(if (i & 1 == 0) -1 else 1, if (i & 2 == 0) -1 else 1, if (i & 4 == 0) -1 else 1);
+    }
+    const box = [_]u32{ 0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5 };
+    try std.testing.expectEqual(1, indexedFrontLayers(&corners, &box));
+    var inside: [box.len]u32 = undefined;
+    for (0..box.len / 3) |t| inside[t * 3 ..][0..3].* = .{ box[t * 3], box[t * 3 + 2], box[t * 3 + 1] };
+    try std.testing.expectEqual(1, indexedFrontLayers(&corners, &inside));
+    // The box's -z face and a copy of its +z face turned to face -z too.
+    const in_a_row = [_]u32{ 0, 2, 1, 1, 2, 3, 4, 6, 5, 5, 6, 7 };
+    try std.testing.expectEqual(2, indexedFrontLayers(&corners, &in_a_row));
+
+    const around = 48;
+    const tube = 24;
+    var ring: [around * tube]Vertex = undefined;
+    for (0..around) |u| for (0..tube) |v| {
+        const theta = 2 * std.math.pi * @as(f32, @floatFromInt(u)) / around;
+        const phi = 2 * std.math.pi * @as(f32, @floatFromInt(v)) / tube;
+        const reach = 1 + 0.4 * @cos(phi);
+        ring[u * tube + v] = at.vertex(reach * @cos(theta), reach * @sin(theta), 0.4 * @sin(phi));
+    };
+    var torus: [around * tube * 6]u32 = undefined;
+    for (0..around) |u| for (0..tube) |v| {
+        const here: u32 = @intCast(u * tube + v);
+        const next_u: u32 = @intCast(((u + 1) % around) * tube + v);
+        const next_v: u32 = @intCast(u * tube + (v + 1) % tube);
+        const both: u32 = @intCast(((u + 1) % around) * tube + (v + 1) % tube);
+        torus[(u * tube + v) * 6 ..][0..6].* = .{ here, next_u, both, here, both, next_v };
+    };
+    // A smooth torus is entered twice at most; its facets fold near its outline, so a line may enter a third time.
+    const torus_layers = indexedFrontLayers(&ring, &torus);
+    try std.testing.expect(torus_layers == 2 or torus_layers == 3);
 }
 
 test "pieces apart are grouped into runs, and seams and -0 do not split one" {

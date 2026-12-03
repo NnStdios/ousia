@@ -68,8 +68,8 @@ room: Mesh,
 box: Mesh,
 /// A box with a box of air inside: concave, so its layers are peeled.
 hollow: Mesh,
-box_convex: bool,
-hollow_convex: bool,
+box_front_layers: u8,
+hollow_front_layers: u8,
 surfaces: [2]DrawList.World.Surface = undefined,
 box_part: [1]DrawList.Part = undefined,
 near_pane_part: [1]DrawList.Part = undefined,
@@ -96,8 +96,8 @@ pub fn init(gfx: *renderer.Renderer) !Scene {
         .room = room,
         .box = box_mesh,
         .hollow = try gfx.createMesh(.{ .vertices = &hollow.vertices, .indices = &hollow.indices, .name = "hollow box" }),
-        .box_convex = Mesh.indexedConvex(&box.vertices, &box.indices),
-        .hollow_convex = Mesh.indexedConvex(&hollow.vertices, &hollow.indices),
+        .box_front_layers = Mesh.indexedFrontLayers(&box.vertices, &box.indices),
+        .hollow_front_layers = Mesh.indexedFrontLayers(&hollow.vertices, &hollow.indices),
     };
 }
 
@@ -139,7 +139,7 @@ pub fn draw(scene: *Scene, list: *DrawList, looks: *const Looks, seconds: f32) !
         const turned = Mat4.fromScale(.{ .x = 1.1, .y = 1.0, .z = 0.03 }).mul(.fromQuat(.fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, angle)));
         try list.drawMesh(.{ .mesh = scene.box, .transform = turned.mul(.fromTranslation(.{ .x = 2.2, .y = 1.4, .z = -0.8 })), .parts = part });
     }
-    scene.hollow_part = .{.{ .first_index = 0, .index_count = 2 * box_indices, .material = &looks.hollow, .bounds = unit_box, .convex = scene.hollow_convex }};
+    scene.hollow_part = .{.{ .first_index = 0, .index_count = 2 * box_indices, .material = &looks.hollow, .bounds = unit_box, .front_layers = scene.hollow_front_layers }};
     try list.drawMesh(.{ .mesh = scene.hollow, .transform = scaled(.{ .x = 0.8, .y = 0.6, .z = 0.8 }, .{ .x = -1.0, .y = 0.3, .z = -1.3 }), .parts = &scene.hollow_part });
 
     scene.dispersive_part = .{scene.boxPart(&looks.dispersive)};
@@ -155,7 +155,7 @@ const pane_size: Vec3 = .{ .x = 1.8, .y = 1.8, .z = 0.04 };
 const unit_box: Aabb = .{ .min = .{ .x = -0.5, .y = -0.5, .z = -0.5 }, .max = .{ .x = 0.5, .y = 0.5, .z = 0.5 } };
 
 fn boxPart(scene: *const Scene, material: *const DrawList.Material) DrawList.Part {
-    return .{ .first_index = 0, .index_count = box_indices, .material = material, .bounds = unit_box, .convex = scene.box_convex };
+    return .{ .first_index = 0, .index_count = box_indices, .material = material, .bounds = unit_box, .front_layers = scene.box_front_layers };
 }
 
 /// A slow puff between the panes, one through the crossing panes, and

@@ -268,9 +268,9 @@ pub fn group(
         const material = materialOf(list, item);
         counts.surfaces += 1;
         counts.glass = counts.glass or material.letsLightThrough();
-        const convex = isConvex(list, item);
-        counts.concave = counts.concave or !convex;
-        scratch.layers.items[i] = if (convex) faceLayers(material) else layers_max;
+        const front_layers = frontLayers(list, item);
+        counts.concave = counts.concave or front_layers != 1;
+        scratch.layers.items[i] = if (front_layers == 0) layers_max else front_layers * faceLayers(material);
         counts.layers = @min(counts.layers + scratch.layers.items[i], layers_max + 1);
     }
     for (scratch.counts.items, 0..) |*counts, root| {
@@ -361,8 +361,8 @@ fn joinSprites(items: []const Item, scratch: *Scratch) bool {
     return joined_groups;
 }
 
-/// Front faces of a convex surface with `material` a line of sight may
-/// cross: two when both sides are drawn.
+/// Layers each front face a line of sight crosses makes with `material`:
+/// two when its back is drawn too.
 fn faceLayers(material: *const Material) u32 {
     const front_only = material.letsLightThrough() and !material.thin_walled;
     return if (material.double_sided and !front_only) 2 else 1;
@@ -377,11 +377,11 @@ fn materialOf(list: *const DrawList, item: Item) *const Material {
     };
 }
 
-fn isConvex(list: *const DrawList, item: Item) bool {
+fn frontLayers(list: *const DrawList, item: Item) u32 {
     return switch (item.kind) {
-        .world => list.world.?.surfaces[item.index].convex,
-        .mesh => list.meshes.items[item.index].parts.?[item.part].convex,
-        .skinned => list.skinned.items[item.index].draw.parts.?[item.part].convex,
+        .world => list.world.?.surfaces[item.index].front_layers,
+        .mesh => list.meshes.items[item.index].parts.?[item.part].front_layers,
+        .skinned => list.skinned.items[item.index].draw.parts.?[item.part].front_layers,
         .sprite => unreachable, // sprites are not surfaces
     };
 }
@@ -539,8 +539,8 @@ test "panes crossing on screen and in depth are peeled together" {
     var list: DrawList = .init(testing.allocator);
     defer list.deinit();
     const parts = [_]DrawList.Part{
-        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .convex = true },
-        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(0.3, 5, 2), .convex = true },
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .front_layers = 1 },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(0.3, 5, 2), .front_layers = 1 },
     };
     try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
     var items: std.ArrayList(Item) = .empty;
@@ -560,8 +560,8 @@ test "a second scene's groups are numbered from 0" {
     var list: DrawList = .init(testing.allocator);
     defer list.deinit();
     const parts = [_]DrawList.Part{
-        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .convex = true },
-        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(0.3, 5, 2), .convex = true },
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .front_layers = 1 },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(0.3, 5, 2), .front_layers = 1 },
     };
     try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
     var groups: std.ArrayList(Group) = .empty;
@@ -579,9 +579,9 @@ test "panes apart on screen, or one wholly behind the other, are drawn alone" {
     var list: DrawList = .init(testing.allocator);
     defer list.deinit();
     const parts = [_]DrawList.Part{
-        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(-3, 6, 0.1), .convex = true },
-        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(3, 6, 0.1), .convex = true },
-        .{ .first_index = 6, .index_count = 3, .material = &glass, .bounds = pane(6, 12, 0.1), .convex = true },
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(-3, 6, 0.1), .front_layers = 1 },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(3, 6, 0.1), .front_layers = 1 },
+        .{ .first_index = 6, .index_count = 3, .material = &glass, .bounds = pane(6, 12, 0.1), .front_layers = 1 },
     };
     try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
     var items: std.ArrayList(Item) = .empty;
@@ -594,7 +594,7 @@ test "panes apart on screen, or one wholly behind the other, are drawn alone" {
     for (items.items) |item| try testing.expectEqual(no_group, item.group);
 }
 
-test "a concave surface alone is peeled as deep as allowed, the rest after" {
+test "a surface of unknown front layers alone is peeled as deep as allowed, the rest after" {
     var list: DrawList = .init(testing.allocator);
     defer list.deinit();
     const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2) }};
@@ -610,11 +610,27 @@ test "a concave surface alone is peeled as deep as allowed, the rest after" {
     try testing.expect(groups.items[0].rest);
 }
 
+test "a concave surface whose front layers are known is peeled that deep, the rest after" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .front_layers = 2 }};
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(testing.allocator);
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(testing.allocator);
+    try groupTest(&list, &items, &groups, 16);
+
+    try testing.expectEqual(1, groups.items.len);
+    try testing.expectEqual(2, groups.items[0].layers);
+    try testing.expect(groups.items[0].rest);
+}
+
 test "a convex surface showing both sides has two layers" {
     var list: DrawList = .init(testing.allocator);
     defer list.deinit();
     const both_sides: DrawList.Material = .{ .blend = true, .double_sided = true };
-    const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &both_sides, .bounds = pane(0, 4, 2), .convex = true }};
+    const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &both_sides, .bounds = pane(0, 4, 2), .front_layers = 1 }};
     try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
     var items: std.ArrayList(Item) = .empty;
     defer items.deinit(testing.allocator);
@@ -630,7 +646,7 @@ test "a convex surface showing both sides has two layers" {
 test "a sprite crossing a pane is drawn between its layers; one far from it is not" {
     var list: DrawList = .init(testing.allocator);
     defer list.deinit();
-    const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .convex = true }};
+    const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .front_layers = 1 }};
     try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
     try list.drawSprite(.{ .position = .{ .x = 0, .y = 0, .z = 5 }, .size = .{ 1, 1 } });
     try list.drawSprite(.{ .position = .{ .x = 0, .y = 0, .z = 20 }, .size = .{ 1, 1 } });
@@ -652,8 +668,8 @@ test "a sprite crossing two groups joins them" {
     var list: DrawList = .init(testing.allocator);
     defer list.deinit();
     const parts = [_]DrawList.Part{
-        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(-1, 4, 2), .convex = true },
-        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(1, 4, 2), .convex = true },
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(-1, 4, 2), .front_layers = 1 },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(1, 4, 2), .front_layers = 1 },
     };
     try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
     try list.drawSprite(.{ .position = .{ .x = 0, .y = 0, .z = 5 }, .size = .{ 1, 1 } });
@@ -673,9 +689,9 @@ test "a group peels only as many layers as stack anywhere on screen" {
     defer list.deinit();
     // Each crosses the next on screen and in depth, but the first and last do not meet.
     const parts = [_]DrawList.Part{
-        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .convex = true },
-        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(0.8, 4, 2), .convex = true },
-        .{ .first_index = 6, .index_count = 3, .material = &glass, .bounds = pane(1.6, 4, 2), .convex = true },
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .front_layers = 1 },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(0.8, 4, 2), .front_layers = 1 },
+        .{ .first_index = 6, .index_count = 3, .material = &glass, .bounds = pane(1.6, 4, 2), .front_layers = 1 },
     };
     try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
     var items: std.ArrayList(Item) = .empty;

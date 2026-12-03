@@ -168,10 +168,11 @@ pub const Part = struct {
     /// Mesh-space box holding the part's triangles, which transparent parts
     /// are sorted by; null sorts it by the mesh's origin.
     bounds: ?Aabb = null,
-    /// No line of sight crosses the part's front faces twice (`Mesh.indexedConvex`),
-    /// so a transparent part alone needs no peeling into layers to be drawn
-    /// in order. False is always right, and costs more.
-    convex: bool = false,
+    /// The most of the part's front faces one line of sight crosses
+    /// (`Mesh.indexedFrontLayers`): a transparent part is peeled into that
+    /// many layers, 1 needing none, so it is drawn in order. 0 when not known
+    /// peels as many as allowed, which is always right and costs more.
+    front_layers: u8 = 0,
     /// The part's tightest box, turned with it, in the space of `bounds`:
     /// glass that only tints what is behind it measures how far a view
     /// crosses it with this, or with `bounds` when null.
@@ -254,8 +255,8 @@ pub const World = struct {
         bounds: Aabb,
         /// Read when the list is drawn, so it must stay alive until then.
         material: *const Material = &.default,
-        /// As `Part.convex`.
-        convex: bool = false,
+        /// As `Part.front_layers`.
+        front_layers: u8 = 0,
         /// As `Part.oriented_bounds`.
         oriented_bounds: ?OrientedBox = null,
         /// The light reaching the surface (linear, HDR), sampled with the
