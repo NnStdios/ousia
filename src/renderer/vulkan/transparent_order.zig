@@ -218,7 +218,9 @@ const Reach = struct {
 /// Puts the things of `items` (`collect`ed from `list`) that need their
 /// layers peeled into groups, appended to `groups`: surfaces that may be
 /// seen through themselves, those that cross others on screen and in depth,
-/// and sprites crossing them. At most `layers_max` layers are peeled; 0 peels none.
+/// and sprites crossing them. At most `layers_max` layers are peeled; 0 peels
+/// none. Items' `group` counts from the first group this appends, so each
+/// scene's groups are numbered from 0.
 pub fn group(
     gpa: std.mem.Allocator,
     items: []Item,
@@ -230,6 +232,7 @@ pub fn group(
     layers_max: u32,
 ) std.mem.Allocator.Error!void {
     if (layers_max == 0 or items.len == 0) return;
+    const first_group = groups.items.len;
     try scratch.reaches.resize(gpa, items.len);
     try scratch.joined.resize(gpa, items.len);
     try scratch.parents.resize(gpa, items.len);
@@ -261,7 +264,7 @@ pub fn group(
         const counts = &scratch.counts.items[scratch.root(@intCast(i))];
         if (!counts.peeled()) continue;
         if (counts.id == no_group) {
-            counts.id = @intCast(groups.items.len);
+            counts.id = @intCast(groups.items.len - first_group);
             try groups.append(gpa, .{
                 .first = @intCast(i),
                 .layers = @min(counts.layers, layers_max),
@@ -510,6 +513,25 @@ test "panes crossing on screen and in depth are peeled together" {
     try testing.expect(!groups.items[0].rest);
     try testing.expectEqual(0, groups.items[0].first);
     for (items.items) |item| try testing.expectEqual(0, item.group);
+}
+
+test "a second scene's groups are numbered from 0" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const parts = [_]DrawList.Part{
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .convex = true },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(0.3, 5, 2), .convex = true },
+    };
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(testing.allocator);
+    for (0..2) |_| {
+        var items: std.ArrayList(Item) = .empty;
+        defer items.deinit(testing.allocator);
+        try groupTest(&list, &items, &groups, 4);
+        for (items.items) |item| try testing.expectEqual(0, item.group);
+    }
+    try testing.expectEqual(2, groups.items.len);
 }
 
 test "panes apart on screen, or one wholly behind the other, are drawn alone" {
