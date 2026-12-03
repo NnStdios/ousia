@@ -15,7 +15,7 @@ const Probe = core.FrameProfile.Probe;
 pub const GpuTimers = @This();
 
 /// The most parts of a frame that are timed; later ones are not.
-const parts_max = 64;
+const parts_max = 128;
 const queries_per_slot = parts_max + 1;
 
 /// A timed part of a frame, named for the profile.
