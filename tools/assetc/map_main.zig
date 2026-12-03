@@ -44,6 +44,11 @@ fn writeMap(arena: std.mem.Allocator, io: std.Io, input: [:0]const u8, output_fo
     const lit = try lighting.apply(arena, &imported.map, imported.lighting, imported.has_lightmap_uvs, try materialColors(arena, textures), input_folder, lightmap_path, diagnostics);
     try inputs.appendSlice(arena, lit.inputs);
     if (lit.ktx2) |ktx2| try folder.writeFile(io, .{ .sub_path = lightmap_path, .data = ktx2 });
+    if (lit.sky_color_ktx2) |color| {
+        const sky_paths = try lighting.skyPaths(arena, lightmap_path);
+        try folder.writeFile(io, .{ .sub_path = sky_paths.color, .data = color });
+        try folder.writeFile(io, .{ .sub_path = sky_paths.direction, .data = lit.sky_direction_ktx2.? });
+    }
 
     if (try acoustics_bake.bake(arena, imported.map, imported.acoustics_bake, diagnostics)) |baked| {
         const acoustics_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ name, core.acoustics_format.file_name });

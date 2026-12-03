@@ -30,6 +30,9 @@ const Texture = @import("../Texture.zig");
 const frame_plan = @import("../frame_plan.zig");
 const scaling = @import("../scaling.zig");
 
+const SkyPass = @import("SkyPass.zig");
+const Sky = @import("../Sky.zig");
+
 const log = core.log;
 const State = Targets.State;
 const Target = Frame.Target;
@@ -39,7 +42,7 @@ const Target = Frame.Target;
 pub const FrameRecorder = @This();
 
 /// Failures that end rendering; the reason is logged before returning.
-pub const Error = FrameArena.Error || Targets.Error || PipelineVariants.Error || ScenePasses.Error;
+pub const Error = FrameArena.Error || Targets.Error || PipelineVariants.Error || ScenePasses.Error || SkyPass.Error;
 
 /// What the recorder uses and the backend owns; all must outlive it.
 pub const Gpu = struct {
@@ -103,6 +106,10 @@ quad_pass: QuadPass = .{},
 scenes: ScenePasses,
 glass: GlassPass,
 shaders: Shaders,
+/// Made with the first frame drawn under a sky.
+sky: ?SkyPass = null,
+/// See `setSky`.
+wanted_sky: ?Sky = null,
 /// Frames submitted, as `begin` was told.
 submitted: u64 = 0,
 prepared: std.ArrayList(Prepared) = .empty,
@@ -142,12 +149,18 @@ pub fn deinit(recorder: *FrameRecorder) void {
     recorder.prepared.deinit(gpu.gpa);
     recorder.shaders.deinit(builder);
     recorder.scenes.deinit(builder);
+    if (recorder.sky) |*sky| sky.deinit(gpu.context, gpu.allocator, builder);
     recorder.glass.deinit(gpu.context, gpu.allocator);
     recorder.quad_pass.deinit(builder);
     recorder.batcher.deinit();
     recorder.arena.deinit();
     recorder.targets.deinit(gpu.context, gpu.allocator);
     recorder.plan.deinit();
+}
+
+/// Draws `sky` behind the scenes of frames from the next, lighting them; null draws none.
+pub fn setSky(recorder: *FrameRecorder, sky: ?Sky) void {
+    recorder.wanted_sky = sky;
 }
 
 /// Creates a shader; see `Renderer.createShader`.
@@ -208,6 +221,7 @@ pub fn prepareQuads(recorder: *FrameRecorder, frame: *const Frame, view: frame_p
 pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.View, submitted: u64) Error!void {
     const gpu = recorder.gpu;
     recorder.scenes.reset();
+    try recorder.readySky();
     for (frame.passes.items, recorder.prepared.items, 0..) |*pass, *prepared, i| {
         if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
         const work = pass.work.scene;
@@ -218,11 +232,27 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
     try recorder.targets.ready(gpu.context, gpu.allocator, gpu.textures, recorder.plan.images.items, recorder.screen_format, submitted);
 }
 
+/// Makes the sky's pass if a sky is wanted for the first time, and hands it to the scenes.
+fn readySky(recorder: *FrameRecorder) SkyPass.Error!void {
+    const gpu = recorder.gpu;
+    if (recorder.wanted_sky != null and recorder.sky == null) {
+        recorder.sky = try .init(gpu.context, gpu.allocator, gpu.textures, gpu.pipeline_cache);
+    }
+    recorder.scenes.sky = null;
+    const sky = if (recorder.sky) |*sky| sky else return;
+    sky.wanted = recorder.wanted_sky;
+    if (recorder.wanted_sky != null) recorder.scenes.sky = sky;
+}
+
 /// Records the prepared frame, leaving `window` ready to present.
 pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame: *const Frame, view: frame_plan.View, window: Window, timers: *GpuTimers) Error!void {
     const vkd = recorder.gpu.context.device.api();
     recorder.window_state = .{ .stage = acquire_stages };
     const r: Recording = .{ .vkd = vkd, .command_buffer = command_buffer, .frame = frame, .view = view, .window = window, .timers = timers };
+    if (recorder.sky) |*sky| {
+        sky.update(vkd, command_buffer, recorder.gpu.textures);
+        timers.mark(vkd, command_buffer, "sky", "");
+    }
     var screen_drawn = false;
     for (recorder.plan.groups.items) |group| {
         if (group.color == Target.screen) screen_drawn = true;

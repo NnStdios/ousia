@@ -15,6 +15,7 @@ const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
+const Texture = @import("../Texture.zig");
 const Material = @import("../Material.zig");
 const GlassTargets = @import("GlassTargets.zig");
 const MeshParts = @import("MeshParts.zig");
@@ -36,7 +37,9 @@ const DrawConstants = extern struct {
     sections: vk.DeviceAddress,
     /// 0 when the surface has no lightmap.
     lightmap: u32,
-    padding: u32 = 0,
+    /// The slots of `Surface.sky_lightmap`'s colour in the low 16 bits and
+    /// direction in the high; 0 when it has none.
+    sky_lightmaps: u32,
 };
 
 /// Surfaces with an alpha cutoff are drawn apart because a shader that can
@@ -279,6 +282,7 @@ fn recordSurface(pass: *WorldPass, r: *Recording, pipeline: Pipeline, surface: *
         break :lightmap 0;
     };
     var stale = false;
+    const sky_lightmaps = skyLightmapSlots(r.textures, surface.sky_lightmap, &stale);
     const constants: DrawConstants = .{
         .material = .init(surface.material, r.textures, &stale),
         .vertices = r.mesh.vertices,
@@ -286,11 +290,27 @@ fn recordSurface(pass: *WorldPass, r: *Recording, pipeline: Pipeline, surface: *
         .shader_data = try r.surfaces.data(surface.material, &stale),
         .sections = try r.surfaces.sections(surface.material, &stale),
         .lightmap = lightmap,
+        .sky_lightmaps = sky_lightmaps,
     };
     if (stale) warnOnce(&pass.warned_stale_texture, "a world surface used a destroyed texture; drawing without it (logged once)");
     r.vkd.cmdSetCullMode(r.command_buffer, r.cull orelse MaterialConstants.cullMode(surface.material));
     r.vkd.cmdPushConstants(r.command_buffer, pipeline.layout, push_constant_stages, 0, @sizeOf(DrawConstants), &constants);
     r.vkd.cmdDrawIndexed(r.command_buffer, surface.index_count, 1, surface.first_index, 0, 0);
+}
+
+/// `sky_lightmap`'s slots packed as `DrawConstants.sky_lightmaps`; 0, and
+/// `stale` set, when either image was destroyed.
+fn skyLightmapSlots(textures: *const Textures, sky_lightmap: ?DrawList.World.SkyLightmap, stale: *bool) u32 {
+    const images = sky_lightmap orelse return 0;
+    const color = textures.descriptorIndex(images.color) orelse {
+        stale.* = true;
+        return 0;
+    };
+    const direction = textures.descriptorIndex(images.direction) orelse {
+        stale.* = true;
+        return 0;
+    };
+    return color | direction << 16;
 }
 
 /// The fragment stage reads the scene's dynamic lights.
@@ -304,4 +324,5 @@ fn warnOnce(warned: *bool, comptime message: []const u8) void {
 
 comptime {
     std.debug.assert(@offsetOf(DrawConstants, "vertices") == @sizeOf(MaterialConstants) and @offsetOf(DrawConstants, "lightmap") == @sizeOf(MaterialConstants) + 32);
+    std.debug.assert(Texture.index_bits <= 16);
 }

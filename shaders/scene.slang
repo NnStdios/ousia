@@ -1,7 +1,7 @@
 // What the 3D scene's shaders share: the vertex, scene, and material layouts,
 // the bindless textures, colour decoding, reading materials, clustered
-// dynamic lights, and the fixed sun and sky light for whatever has no baked
-// light (maps converted without lighting, and models on them).
+// dynamic lights, the sky's light (`SkyLight`), and the fixed sun and sky
+// light for whatever has no baked light when there is no sky.
 //
 // Matrices compile row-major (zslang's default), matching `Mat4`'s memory
 // order, and points are row vectors: `mul(p, M)` is `Mat4.transformPoint`.
@@ -37,7 +37,11 @@ public struct DrawData
     public float4x4 model;
     // An ambient cube: +X, -X, +Y, -Y, +Z, -Z, rgb used.
     public float4 ambient[6];
-    // 0 lights the mesh with the fixed sun and sky instead.
+    // How each face of the ambient cube answers the sky (`skyResponse`):
+    // the share of the sky it sees, rgb, and its mean direction to it, xyz.
+    public float4 sky_color[6];
+    public float4 sky_direction[6];
+    // 0 lights the mesh with the open sky instead (or the fixed sun and sky).
     public uint has_ambient;
 };
 
@@ -73,6 +77,23 @@ public struct ReflectionProbe
     // The luminance of the light at `position`, per ambient cube direction.
     public float ambient[6];
     float2 padding;
+    // How each face answers the sky, as `DrawData.sky_color` and
+    // `sky_direction`: the direction in xyz, the colour's luminance in w.
+    public float4 sky[6];
+};
+
+// Must match `SkyPass.Light` in src/renderer/vulkan/SkyPass.zig: the sky's
+// light as L1 spherical harmonics, multiplied out so that the light from
+// along a unit direction d is ambient + d.x * directional[0] + d.y *
+// directional[1] + d.z * directional[2] (rgb used).
+public struct SkyLight
+{
+    public float4 ambient;
+    public float4 directional[3];
+    // The sun's light reaching the ground, rgb.
+    public float4 sun_light;
+    // Toward the sun in xyz; w is the cosine of its disc's angular radius.
+    public float4 sun;
 };
 
 // Must match `Scene` in src/renderer/vulkan/scene_constants.zig.
@@ -99,7 +120,11 @@ public struct Scene
     // Smallest box first.
     public ReflectionProbe* reflection_probes;
     public uint reflection_probe_count;
+    // 0 without a sky, when `sky` is null and what has no baked light gets
+    // the fixed sun and sky. A flag, as comparing pointers needs 64-bit integers.
+    public uint has_sky;
     public LayerTables layer_tables;
+    public SkyLight* sky;
 };
 
 // Must match `MaterialConstants` in src/renderer/vulkan/MaterialConstants.zig,
@@ -163,6 +188,8 @@ static const uint tiles_x = 16;
 static const uint tiles_y = 9;
 static const uint slices = 24;
 
+static const float pi = 3.14159265358979;
+
 static const float3 sun_direction = normalize(float3(0.45, 0.8, -0.35));
 static const float3 sun_color = float3(1.0, 0.95, 0.85);
 static const float3 sky_ambient = float3(0.32, 0.36, 0.45);
@@ -178,11 +205,41 @@ public float4 unpackColor(uint packed)
     return float4(packed & 0xff, (packed >> 8) & 0xff, (packed >> 16) & 0xff, packed >> 24) / 255.0;
 }
 
-// The light reaching a surface facing `n` (unit length).
-public float3 sceneLight(float3 n)
+// The light reaching a surface facing `n` (unit length) with nothing around
+// it: the open sky and its sun, or without a sky, a fixed one.
+public float3 sceneLight(Scene* scene, float3 n)
 {
+    SkyLight* sky = scene.sky;
+    if (scene.has_sky != 0)
+        return openSkyLight(sky, n) + sky.sun_light.rgb * saturate(dot(n, sky.sun.xyz)) / pi;
     float3 ambient = lerp(ground_ambient, sky_ambient, n.y * 0.5 + 0.5);
     return ambient + sun_color * saturate(dot(n, sun_direction));
+}
+
+// The sky's light from along `d`, which may be shorter than unit length: a
+// baked response's mean direction to the sky (`skyResponse`).
+public float3 skyRadiance(SkyLight* sky, float3 d)
+{
+    return max(sky.ambient.rgb + d.x * sky.directional[0].rgb + d.y * sky.directional[1].rgb + d.z * sky.directional[2].rgb, 0.0);
+}
+
+// The sky's light on a surface facing `n` (unit length) that sees all of
+// it: a cosine-weighted mean of the sky over the hemisphere, whose mean
+// direction is 2/3 of the normal.
+public float3 openSkyLight(SkyLight* sky, float3 n)
+{
+    return skyRadiance(sky, n * (2.0 / 3.0));
+}
+
+// The light the sky gives a spot whose bake found it sees `color` of the
+// sky (rgb, bounces included, 1 for all of it), along mean direction
+// `direction` (unit length or shorter); none without a sky.
+public float3 skyResponse(Scene* scene, float3 color, float3 direction)
+{
+    if (scene.has_sky == 0)
+        return float3(0.0);
+    SkyLight* sky = scene.sky;
+    return color * skyRadiance(sky, direction);
 }
 
 uint tileOf(float ndc, uint count)
@@ -543,11 +600,18 @@ public float luminance(float3 rgb)
 }
 
 // The probe's light on a surface facing `n`, weighted as `ambientLight`.
-float probeAmbient(ReflectionProbe probe, float3 n)
+float probeAmbient(Scene* scene, ReflectionProbe probe, float3 n)
 {
     float3 weights = n * n;
     uint3 faces = select(n >= 0.0, uint3(0, 2, 4), uint3(1, 3, 5));
-    return weights.x * probe.ambient[faces.x] + weights.y * probe.ambient[faces.y] + weights.z * probe.ambient[faces.z];
+    float3 own = float3(probe.ambient[faces.x], probe.ambient[faces.y], probe.ambient[faces.z]);
+    if (scene.has_sky != 0)
+    {
+        own.x += probe.sky[faces.x].w * luminance(skyRadiance(scene.sky, probe.sky[faces.x].xyz));
+        own.y += probe.sky[faces.y].w * luminance(skyRadiance(scene.sky, probe.sky[faces.y].xyz));
+        own.z += probe.sky[faces.z].w * luminance(skyRadiance(scene.sky, probe.sky[faces.z].xyz));
+    }
+    return dot(weights, own);
 }
 
 // Where the ray from `world` along `r` leaves the probe's box, as a direction
@@ -597,7 +661,7 @@ public float3 probeLight(Scene* scene, float3 world, float3 direction, float rou
             continue;
         float level = roughness * probe.last_level;
         float3 mirrored = cubes[NonUniformResourceIndex(probe.cube)].SampleLevel(clamp_sampler, boxProjected(probe, world, r), level).rgb;
-        float ratio = own < 0.0 ? 1.0 : min(own / max(probeAmbient(probe, normal), 1e-4), probe_light_ratio_max);
+        float ratio = own < 0.0 ? 1.0 : min(own / max(probeAmbient(scene, probe, normal), 1e-4), probe_light_ratio_max);
         sum += weight * ratio * mirrored;
         remaining -= weight;
     }
@@ -606,16 +670,22 @@ public float3 probeLight(Scene* scene, float3 world, float3 direction, float rou
 
 // The ambient cube's light on a surface facing `n` (unit length): each
 // face weighted by the squared normal component pointing at it.
-float3 ambientLight(DrawData* data, float3 n)
+float3 ambientLight(DrawData* data, Scene* scene, float3 n)
 {
     float3 weights = n * n;
     uint3 faces = select(n >= 0.0, uint3(0, 2, 4), uint3(1, 3, 5));
-    return weights.x * data.ambient[faces.x].rgb + weights.y * data.ambient[faces.y].rgb + weights.z * data.ambient[faces.z].rgb;
+    return weights.x * ambientFace(data, scene, faces.x) + weights.y * ambientFace(data, scene, faces.y) + weights.z * ambientFace(data, scene, faces.z);
 }
 
-float3 bakedModelLight(DrawData* data, float3 n)
+// Face `face` of the ambient cube, its answer to the sky included.
+float3 ambientFace(DrawData* data, Scene* scene, uint face)
 {
-    return data.has_ambient != 0 ? ambientLight(data, n) : sceneLight(n);
+    return data.ambient[face].rgb + skyResponse(scene, data.sky_color[face].rgb, data.sky_direction[face].xyz);
+}
+
+float3 bakedModelLight(DrawData* data, Scene* scene, float3 n)
+{
+    return data.has_ambient != 0 ? ambientLight(data, scene, n) : sceneLight(scene, n);
 }
 
 // The final colour of a model's `surface` at `world`. Outside reflection
@@ -632,8 +702,8 @@ public float3 shadeModel<let detailed : bool>(DrawData* data, Scene* scene, Surf
 // The baked light reaching a model's `surface` at `world`, and what it mirrors.
 public void modelLight(DrawData* data, Scene* scene, Surface surface, float3 world, out float3 diffuse, out float3 reflected)
 {
-    diffuse = bakedModelLight(data, surface.normal);
-    float3 mirrored = bakedModelLight(data, reflectionOf(scene, surface, world));
+    diffuse = bakedModelLight(data, scene, surface.normal);
+    float3 mirrored = bakedModelLight(data, scene, reflectionOf(scene, surface, world));
     reflected = reflectedLight(scene, surface, world, diffuse, lerp(mirrored, diffuse, surface.roughness));
 }
 

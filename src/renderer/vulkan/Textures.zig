@@ -68,8 +68,12 @@ comptime {
 pub const glass_images_max = 48;
 /// Where glass images' descriptors start, after the noise.
 const glass_descriptor_first = noise_descriptor + 1;
-/// Textures, targets, the noise, and glass images.
-const descriptor_count = glass_descriptor_first + glass_images_max;
+/// How many tables the sky has; see `SkyPass`.
+pub const sky_tables = 3;
+/// Where the sky's tables' descriptors start, after the glass images.
+const sky_descriptor_first = glass_descriptor_first + glass_images_max;
+/// Textures, targets, the noise, glass images, and the sky's tables.
+const descriptor_count = sky_descriptor_first + sky_tables;
 
 /// The texture-array binding in the set; must match `shaders/ousia_quad.slang`.
 const textures_binding = 0;
@@ -439,6 +443,16 @@ pub fn writeGlass(textures: *const Textures, vkd: vk.DeviceProxy, slot: u32, vie
     textures.writeDescriptorIn(vkd, textures_binding, glassDescriptor(slot), view, layout);
 }
 
+/// The descriptor-array slot of sky table `table`, under `sky_tables`.
+pub fn skyDescriptor(table: u32) u32 {
+    return sky_descriptor_first + table;
+}
+
+/// Points sky table `table` at `view`, sampled in the general layout. No frame in flight may be using it.
+pub fn writeSky(textures: *const Textures, vkd: vk.DeviceProxy, table: u32, view: vk.ImageView) void {
+    textures.writeDescriptorIn(vkd, textures_binding, skyDescriptor(table), view, .general);
+}
+
 fn liveSlot(textures: *const Textures, texture: Texture) ?Slot {
     const slot = textures.slots.getColumnsIfLive(texture.handle) orelse return null;
     return if (slot.destroyed_at == null) slot else null;
@@ -524,14 +538,15 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_sam
             .binding = textures_binding,
             .descriptor_type = .sampled_image,
             .descriptor_count = descriptor_count,
-            // Compute too, for `GlassChain` copying the scene.
+            // Compute too, for `GlassChain` copying the scene and `SkyPass` reading its tables.
             .stage_flags = .{ .fragment = true, .compute = true },
         },
         .{
             .binding = sampler_binding,
             .descriptor_type = .sampler,
             .descriptor_count = 1,
-            .stage_flags = .{ .fragment = true },
+            // Compute too, for `SkyPass` reading its tables.
+            .stage_flags = .{ .fragment = true, .compute = true },
             .p_immutable_samplers = @ptrCast(sampler),
         },
         .{

@@ -138,6 +138,21 @@ pub const Camera = struct {
 /// linear RGB like a lightmap. A surface blends the three faces it faces.
 pub const AmbientCube = [6][3]f32;
 
+/// How a spot answers the sky, as a bake finds it: it gets `color` times
+/// the sky's light from along `direction` (see `Renderer.setSky`), so it
+/// follows the sky as it changes. Zero gets nothing from the sky.
+pub const SkyResponse = struct {
+    /// Linear RGB share of the sky the spot sees, bounces off coloured
+    /// surfaces included: 1 for all of it.
+    color: [3]f32 = @splat(0),
+    /// The spot's mean direction to the sky it sees, weighted as its light
+    /// is: unit length or shorter (shorter is more spread out).
+    direction: [3]f32 = @splat(0),
+};
+
+/// A `SkyResponse` per ambient cube direction, in `AmbientCube`'s order.
+pub const SkyCube = [6]SkyResponse;
+
 /// How a surface looks.
 pub const Material = @import("Material.zig");
 
@@ -195,8 +210,10 @@ pub const MeshDraw = struct {
     /// Mesh space to world space: rotation, uniform scale, and translation.
     transform: Mat4 = .identity,
     /// The light where the mesh is (from the map's light probes); null
-    /// lights it with a fixed sun and sky.
+    /// lights it with the open sky, or a fixed sun and sky without one.
     ambient: ?AmbientCube = null,
+    /// How the light where the mesh is answers the sky, added to `ambient`.
+    sky: SkyCube = @splat(.{}),
     /// Must stay alive until the list is drawn; null draws the whole mesh
     /// with `Material.default`.
     parts: ?[]const Part = null,
@@ -260,8 +277,20 @@ pub const World = struct {
         /// As `Part.oriented_bounds`.
         oriented_bounds: ?OrientedBox = null,
         /// The light reaching the surface (linear, HDR), sampled with the
-        /// mesh's `lightmap_uv`; null lights it with a fixed sun and sky.
+        /// mesh's `lightmap_uv`; null lights it with the open sky, or a
+        /// fixed sun and sky without one.
         lightmap: ?Texture = null,
+        /// How the surface answers the sky, added to `lightmap`; null
+        /// gets nothing from it.
+        sky_lightmap: ?SkyLightmap = null,
+    };
+
+    /// A `SkyResponse` per texel of a lightmap, on the same lightmap UVs.
+    pub const SkyLightmap = struct {
+        /// `SkyResponse.color`, linear RGB.
+        color: Texture,
+        /// `SkyResponse.direction`, stored as 0.5 + 0.5 * xyz, linear.
+        direction: Texture,
     };
 };
 
@@ -284,6 +313,8 @@ pub const ReflectionProbe = struct {
     /// cubemap was captured in. Reflections are scaled by a surface's own
     /// light over this, so a probe in a bright spot does not light dark corners.
     ambient: AmbientCube,
+    /// How the light at `position` answers the sky, added to `ambient`.
+    sky: SkyCube = @splat(.{}),
 };
 
 /// A light drawn live each frame, added to the baked light of everything

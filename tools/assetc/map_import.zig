@@ -741,6 +741,18 @@ fn readSceneSettings(allocator: std.mem.Allocator, data: *const cgltf.Data, diag
             settings.lighting.lightmap_image = try allocator.dupe(u8, text);
         } else if (std.mem.eql(u8, key, "sky_color")) {
             settings.lighting.sky_color = try colorProperty(key, value, diagnostics);
+        } else if (std.mem.eql(u8, key, "sky_light")) {
+            const text = switch (value) {
+                .string => |text| text,
+                else => return fail(diagnostics, "scene: 'sky_light' must be text: live or baked", .{}),
+            };
+            settings.lighting.sky.light = std.meta.stringToEnum(core.map_format.SkyLight, text) orelse return fail(diagnostics, "scene: 'sky_light' must be live or baked, not '{s}'", .{text});
+        } else if (std.mem.eql(u8, key, "sky_haze")) {
+            const haze = try numberProperty(key, value, diagnostics);
+            if (!(haze >= 0) or !std.math.isFinite(haze)) return fail(diagnostics, "scene: 'sky_haze' must be 0 or more", .{});
+            settings.lighting.sky.haze = haze;
+        } else if (std.mem.eql(u8, key, "sky_ground_color")) {
+            settings.lighting.sky.ground_albedo = try colorProperty(key, value, diagnostics);
         } else if (std.mem.eql(u8, key, "lightmap_texel_size")) {
             settings.lighting.texel_size = try positiveProperty(key, value, diagnostics);
         } else if (std.mem.eql(u8, key, "light_probe_spacing")) {

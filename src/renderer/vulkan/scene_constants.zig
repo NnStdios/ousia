@@ -30,8 +30,11 @@ const Scene = extern struct {
     time: f32,
     reflection_probes: vk.DeviceAddress,
     reflection_probe_count: u32,
-    padding: u32 = 0,
+    /// 1 when `sky` is set.
+    has_sky: u32,
     layer_tables: LayerTables.Addresses,
+    /// `SkyPass.lightAddress`; 0 without a sky.
+    sky: vk.DeviceAddress,
 };
 
 /// Where each array starts in the memory; the shader reads them as structs, so keep them 16-byte aligned.
@@ -39,9 +42,10 @@ const array_alignment = 16;
 
 /// Writes the scene seen through `view` (world to view space) and
 /// `projection` (a `Mat4.perspective`), lit by `lights`, reflecting `probes`,
-/// its layered materials reading `layer_tables`, scaled by `brightness`, and
-/// `time` seconds in, for this frame, and returns its device address.
-pub fn write(arena: *FrameArena, view: Mat4, projection: Mat4, lights: *const DynamicLights, probes: []const ReflectionProbeList.GpuProbe, layer_tables: LayerTables.Addresses, brightness: f32, time: f32) FrameArena.Error!vk.DeviceAddress {
+/// its layered materials reading `layer_tables`, under the sky at `sky` (0
+/// for none), scaled by `brightness`, and `time` seconds in, for this frame,
+/// and returns its device address.
+pub fn write(arena: *FrameArena, view: Mat4, projection: Mat4, lights: *const DynamicLights, probes: []const ReflectionProbeList.GpuProbe, layer_tables: LayerTables.Addresses, sky: vk.DeviceAddress, brightness: f32, time: f32) FrameArena.Error!vk.DeviceAddress {
     const light_bytes = std.mem.sliceAsBytes(lights.lights.items);
     const cluster_bytes = std.mem.sliceAsBytes(lights.clusters);
     const index_bytes = std.mem.sliceAsBytes(lights.indices.items);
@@ -68,6 +72,8 @@ pub fn write(arena: *FrameArena, view: Mat4, projection: Mat4, lights: *const Dy
         .reflection_probes = piece.address + probes_offset,
         .reflection_probe_count = @intCast(probes.len),
         .layer_tables = layer_tables,
+        .sky = sky,
+        .has_sky = @intFromBool(sky != 0),
     };
     @memcpy(piece.bytes[0..@sizeOf(Scene)], std.mem.asBytes(&scene));
     @memcpy(piece.bytes[lights_offset..][0..light_bytes.len], light_bytes);
@@ -91,7 +97,7 @@ fn cameraPosition(view: Mat4) [4]f32 {
 }
 
 comptime {
-    std.debug.assert(@offsetOf(Scene, "view") == 64 and @offsetOf(Scene, "lights") == 144 and @offsetOf(Scene, "projection_scale") == 168 and @offsetOf(Scene, "reflection_probes") == 192 and @offsetOf(Scene, "layer_tables") == 208 and @sizeOf(Scene) == 224);
+    std.debug.assert(@offsetOf(Scene, "view") == 64 and @offsetOf(Scene, "lights") == 144 and @offsetOf(Scene, "projection_scale") == 168 and @offsetOf(Scene, "reflection_probes") == 192 and @offsetOf(Scene, "layer_tables") == 208 and @offsetOf(Scene, "sky") == 224 and @sizeOf(Scene) == 232);
 }
 
 test "the camera position comes back out of its view matrix" {

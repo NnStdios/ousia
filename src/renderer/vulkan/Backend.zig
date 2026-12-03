@@ -29,6 +29,7 @@ const DynamicLights = @import("../DynamicLights.zig");
 const Frame = @import("../Frame.zig");
 const Shader = @import("../Shader.zig");
 const Texture = @import("../Texture.zig");
+const Sky = @import("../Sky.zig");
 const Mesh = @import("../Mesh.zig");
 const frame_plan = @import("../frame_plan.zig");
 const WarmUpProgress = @import("../WarmUpProgress.zig");
@@ -265,6 +266,10 @@ pub fn setGlassDetail(backend: *Backend, detail: GlassDetail) void {
 }
 
 /// Sets the wavelengths dispersive glass is followed at; see `Renderer.setGlassSpectrumSamples`.
+pub fn setSky(backend: *Backend, sky: ?Sky) void {
+    backend.recorder.setSky(sky);
+}
+
 pub fn setGlassSpectrumSamples(backend: *Backend, count: u32) void {
     backend.recorder.glass.spectrum_samples = std.math.clamp(count, 1, GlassPass.spectrum_samples_max);
 }

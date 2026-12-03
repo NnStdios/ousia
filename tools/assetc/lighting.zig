@@ -4,7 +4,9 @@
 //! own file with the same shape (a float RGBA image for the atlas the map's
 //! lightmap UVs span), so another baker plugs in as one more `Mode`. The
 //! probes are traced here against whichever lightmap the map got, and
-//! reflection probes are placed where the map has none by hand.
+//! reflection probes are placed where the map has none by hand. With a live
+//! sky (`format.SkyLight.live`, the built-in bake only), the lightmap and
+//! probes leave the sky out and store how they answer it, in two more images.
 
 const std = @import("std");
 const core = @import("core");
@@ -36,8 +38,10 @@ pub const Settings = struct {
     mode: Mode = .bake,
     /// For `.external`: the image, relative to the glTF's folder.
     lightmap_image: ?[]const u8 = null,
-    /// Linear light from the sky; black indoors.
+    /// Linear light from the sky, baked in when the sky is not live; black indoors.
     sky_color: Rgb = @splat(0),
+    /// The map's sky; a live one needs `mode` `.bake`, and is baked in otherwise.
+    sky: format.Sky = .{},
     /// World size of one lightmap texel, m.
     texel_size: f32 = 0.25,
     /// Wider or taller atlases are retried at twice the texel size.
@@ -53,6 +57,11 @@ pub const Settings = struct {
 pub const Result = struct {
     /// The lightmap as a KTX2 file (UASTC HDR), or null for `.none`.
     ktx2: ?[]u8 = null,
+    /// With a live sky, how texels answer it: `lightmap_bake.SkyImage`'s
+    /// colour and direction (as 0.5 + 0.5 * xyz), linear KTX2 files (XUBC7),
+    /// written at `skyPaths`.
+    sky_color_ktx2: ?[]u8 = null,
+    sky_direction_ktx2: ?[]u8 = null,
     /// Files outside the glTF that were read, relative to its folder; the
     /// slice is allocated, its paths borrowed from the settings.
     inputs: []const []const u8 = &.{},
@@ -70,7 +79,8 @@ pub const Error = error{
 
 /// Gives `map` its lightmap as `settings` choose, and probes traced against
 /// it, replacing its vertices with lightmap-UV'd ones and pointing every surface at `lightmap_path`
-/// (relative to the map file's folder). `has_lightmap_uvs` says every
+/// (relative to the map file's folder), with a live sky's images beside it
+/// (`skyPaths`), and its sky. `has_lightmap_uvs` says every
 /// render vertex carries authored lightmap UVs; `material_colors` holds
 /// each material's linear colour for bounced light. Slices of `map` must
 /// come from `allocator`; so does the result.
@@ -84,7 +94,13 @@ pub fn apply(
     lightmap_path: []const u8,
     diagnostics: *std.Io.Writer,
 ) Error!Result {
-    if (settings.mode == .none or map.indices.len == 0) return .{};
+    var sky = settings.sky;
+    if (settings.mode != .bake) sky.light = .baked;
+    if (settings.mode == .none or map.indices.len == 0) {
+        try setSky(allocator, map, sky);
+        return .{};
+    }
+    const live_sky = sky.light == .live;
     const inputs: []const []const u8 = if (settings.mode == .external and settings.lightmap_image != null)
         try allocator.dupe([]const u8, &.{settings.lightmap_image.?})
     else
@@ -105,23 +121,79 @@ pub fn apply(
             break :atlas null;
         },
     };
-    var rays: RayScene = try .init(allocator, map, material_colors, settings.sky_color);
+    var rays: RayScene = try .init(allocator, map, material_colors, if (live_sky) @splat(0) else settings.sky_color);
     defer rays.deinit(allocator);
-    var image: lightmap_bake.Image = if (atlas) |a|
-        try lightmap_bake.bake(allocator, .{ .rays = &rays, .atlas = a }, settings.bake)
-    else image: {
+    var baked: lightmap_bake.Result = if (atlas) |a|
+        try lightmap_bake.bake(allocator, .{ .rays = &rays, .atlas = a, .live_sky = live_sky }, settings.bake)
+    else baked: {
         const full_path = try std.fs.path.joinZ(allocator, &.{ input_folder, settings.lightmap_image.? });
         defer allocator.free(full_path);
-        break :image try loadImage(allocator, full_path, diagnostics);
+        break :baked .{ .light = try loadImage(allocator, full_path, diagnostics) };
     };
-    defer image.deinit(allocator);
-    const probes = try probe_bake.bake(allocator, .{ .rays = &rays, .lightmap = image }, settings.probes, diagnostics);
+    defer baked.deinit(allocator);
+    const image = baked.light;
+    const probes = try probe_bake.bake(allocator, .{ .rays = &rays, .lightmap = image, .live_sky = live_sky, .sky_lightmap = baked.sky }, settings.probes, diagnostics);
     const ktx2 = try basis.encodeHdr(allocator, image.texels, image.width, image.height);
     errdefer allocator.free(ktx2);
+    var result: Result = .{ .ktx2 = ktx2, .inputs = inputs };
+    errdefer if (result.sky_color_ktx2) |bytes| allocator.free(bytes);
+    errdefer if (result.sky_direction_ktx2) |bytes| allocator.free(bytes);
+    var sky_paths: ?SkyPaths = null;
+    defer if (sky_paths) |paths| {
+        allocator.free(paths.color);
+        allocator.free(paths.direction);
+    };
+    if (baked.sky) |sky_image| {
+        result.sky_color_ktx2 = try encodeSkyImage(allocator, sky_image.color, sky_image.width, sky_image.height, .color);
+        result.sky_direction_ktx2 = try encodeSkyImage(allocator, sky_image.direction, sky_image.width, sky_image.height, .direction);
+        sky_paths = try skyPaths(allocator, lightmap_path);
+    }
     if (probes) |p| try storeProbes(allocator, map, p);
     try placeReflectionProbes(allocator, map, &rays, settings.reflection_probes);
-    try pointSurfacesAt(allocator, map, lightmap_path);
-    return .{ .ktx2 = ktx2, .inputs = inputs };
+    try pointSurfacesAt(allocator, map, lightmap_path, sky_paths);
+    try setSky(allocator, map, sky);
+    return result;
+}
+
+/// Where a live sky's images go, beside the lightmap at `lightmap_path`.
+pub const SkyPaths = struct {
+    color: []const u8,
+    direction: []const u8,
+};
+
+/// The paths of a live sky's images beside `lightmap_path`, allocated with `allocator`.
+pub fn skyPaths(allocator: std.mem.Allocator, lightmap_path: []const u8) error{OutOfMemory}!SkyPaths {
+    const folder = std.fs.path.dirname(lightmap_path) orelse "";
+    const separator = if (folder.len == 0) "" else "/";
+    return .{
+        .color = try std.fmt.allocPrint(allocator, "{s}{s}sky_color.ktx2", .{ folder, separator }),
+        .direction = try std.fmt.allocPrint(allocator, "{s}{s}sky_direction.ktx2", .{ folder, separator }),
+    };
+}
+
+/// Gives `map` the one sky `sky`.
+fn setSky(allocator: std.mem.Allocator, map: *Map, sky: format.Sky) error{OutOfMemory}!void {
+    const skies = try allocator.dupe(format.Sky, &.{sky});
+    allocator.free(map.skies);
+    map.skies = skies;
+}
+
+/// Encodes a sky image's texels, 0 to 1 (`.color`) or -1 to 1
+/// (`.direction`, stored as 0.5 + 0.5 * xyz), as a linear KTX2 file.
+fn encodeSkyImage(allocator: std.mem.Allocator, texels: []const [4]f32, width: u32, height: u32, kind: enum { color, direction }) Error![]u8 {
+    const bytes = try allocator.alloc(u8, texels.len * 4);
+    defer allocator.free(bytes);
+    for (texels, 0..) |texel, i| {
+        for (0..3) |c| {
+            const value = switch (kind) {
+                .color => texel[c],
+                .direction => 0.5 + 0.5 * texel[c],
+            };
+            bytes[i * 4 + c] = @intFromFloat(@round(std.math.clamp(value, 0, 1) * 255));
+        }
+        bytes[i * 4 + 3] = 255;
+    }
+    return basis.encode(allocator, &.{bytes}, width, height, .{ .srgb = false, .quality = 100, .bc7_level = 4 });
 }
 
 /// Charts `map`'s render mesh into a lightmap atlas, replacing its
@@ -199,14 +271,21 @@ fn loadImage(allocator: std.mem.Allocator, path: [:0]const u8, diagnostics: *std
     return .{ .width = decoded.width, .height = decoded.height, .texels = texels };
 }
 
-/// Adds the lightmap at `path` to `map` and draws every surface with it.
-fn pointSurfacesAt(allocator: std.mem.Allocator, map: *Map, path: []const u8) error{OutOfMemory}!void {
+/// Adds the lightmap at `path`, and a live sky's images at `sky_paths`,
+/// to `map` and draws every surface with them.
+fn pointSurfacesAt(allocator: std.mem.Allocator, map: *Map, path: []const u8, sky_paths: ?SkyPaths) error{OutOfMemory}!void {
     const offset: u32 = @intCast(map.strings.len);
-    const strings = try std.mem.concat(allocator, u8, &.{ map.strings, path });
+    const sky = sky_paths orelse SkyPaths{ .color = "", .direction = "" };
+    const strings = try std.mem.concat(allocator, u8, &.{ map.strings, path, sky.color, sky.direction });
     errdefer allocator.free(strings);
     const lightmaps = try allocator.alloc(format.Lightmap, 1);
     errdefer allocator.free(lightmaps);
-    lightmaps[0] = .{ .texture = .{ .offset = offset, .len = @intCast(path.len) } };
+    const color_offset: u32 = offset + @as(u32, @intCast(path.len));
+    lightmaps[0] = .{
+        .texture = .{ .offset = offset, .len = @intCast(path.len) },
+        .sky_color = if (sky_paths == null) .empty else .{ .offset = color_offset, .len = @intCast(sky.color.len) },
+        .sky_direction = if (sky_paths == null) .empty else .{ .offset = color_offset + @as(u32, @intCast(sky.color.len)), .len = @intCast(sky.direction.len) },
+    };
     const surfaces = try allocator.dupe(format.Surface, map.surfaces);
     for (surfaces) |*surface| surface.lightmap = 0;
     allocator.free(map.strings);

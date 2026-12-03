@@ -30,6 +30,9 @@ pub const GpuProbe = extern struct {
     /// The luminance of the light at `position`, per direction as `DrawList.AmbientCube`.
     ambient: [6]f32,
     padding: [2]f32 = @splat(0),
+    /// How each face answers the sky: `DrawList.SkyResponse.direction` in
+    /// xyz, the luminance of its colour in w.
+    sky: [6][4]f32 = @splat(@splat(0)),
 };
 
 gpa: std.mem.Allocator,
@@ -79,6 +82,8 @@ fn volume(probe: GpuProbe) f32 {
 fn gpuProbe(probe: DrawList.ReflectionProbe, cube: u32, levels: u32) GpuProbe {
     var ambient: [6]f32 = undefined;
     for (&ambient, probe.ambient) |*a, rgb| a.* = luminance(rgb);
+    var sky: [6][4]f32 = undefined;
+    for (&sky, probe.sky) |*s, face| s.* = .{ face.direction[0], face.direction[1], face.direction[2], luminance(face.color) };
     return .{
         .position = array(probe.position),
         .blend_distance = probe.blend_distance,
@@ -87,6 +92,7 @@ fn gpuProbe(probe: DrawList.ReflectionProbe, cube: u32, levels: u32) GpuProbe {
         .box_max = array(probe.box_max),
         .last_level = @floatFromInt(levels - 1),
         .ambient = ambient,
+        .sky = sky,
     };
 }
 
@@ -100,7 +106,7 @@ fn array(v: Vec3) [3]f32 {
 }
 
 comptime {
-    std.debug.assert(@sizeOf(GpuProbe) == 80);
+    std.debug.assert(@sizeOf(GpuProbe) == 176);
 }
 
 const testing = std.testing;

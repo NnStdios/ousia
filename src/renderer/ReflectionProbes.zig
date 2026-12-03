@@ -1,10 +1,11 @@
 //! A map's reflection probes: a cubemap for each, captured a few a frame
 //! (`ReflectionCapture`) until all are, and the probes a draw list reflects.
-//! Captures draw only the world and its baked light, so they are taken once,
-//! as the map loads, and again only when asked. Each bounce after the first
-//! captures every probe again, seeing the last bounce's reflections, so
-//! shiny surfaces show each other; it captures into a second set of
-//! cubemaps, so the last finished set is drawn until the next one is done.
+//! Captures draw only the world, its baked light, and the sky, so they are
+//! taken as the map loads, and again only when asked: `relight` when the
+//! sky changes. Each bounce after the first captures every probe again,
+//! seeing the last bounce's reflections, so shiny surfaces show each other.
+//! Captures after the first set go into a second set of cubemaps, so the
+//! last finished set is drawn until the next one is done.
 
 const std = @import("std");
 const core = @import("core");
@@ -34,6 +35,8 @@ pub const Placement = struct {
     blend_distance: f32,
     /// The baked light at `position`.
     ambient: DrawList.AmbientCube,
+    /// How the light at `position` answers the sky.
+    sky: DrawList.SkyCube = @splat(.{}),
 };
 
 gpa: std.mem.Allocator,
@@ -46,8 +49,13 @@ target: u1 = 0,
 captured: usize = 0,
 /// How many of the target's probes are being captured in the frame being drawn.
 capturing: usize = 0,
-/// Bounces finished; the last one is in the set that is not `target`.
+/// Bounces finished since captures last started over; the last one is in
+/// the set that is not `target`.
 bounces_done: u32 = 0,
+/// Whether a set was ever finished, so it is drawn while another is captured.
+finished_one: bool = false,
+/// Set by `relight` while capturing, to capture again once done.
+relight_pending: bool = false,
 /// Bounces to capture; see `setBounces`.
 bounces: u32 = 1,
 /// What bounces after the first draw: the game's world, reflecting the last bounce.
@@ -85,16 +93,41 @@ pub fn set(probes: *ReflectionProbes, gfx: *Renderer, placements: []const Placem
             .box_max = placement.box_max,
             .blend_distance = placement.blend_distance,
             .ambient = placement.ambient,
+            .sky = placement.sky,
         });
     }
 }
 
-/// Captures every probe again, from the next `captureNext`.
+/// Captures every probe again, from the next `captureNext`, drawing none
+/// until each is captured; for a new map.
 pub fn recapture(probes: *ReflectionProbes) void {
     probes.target = 0;
     probes.captured = 0;
     probes.capturing = 0;
     probes.bounces_done = 0;
+    probes.finished_one = false;
+    probes.relight_pending = false;
+}
+
+/// Captures every probe again, as `recapture`, while the last finished set
+/// is drawn, for when the light changed (a new sky). Called while captures
+/// are under way, it starts over once they are done, so a sky changing every
+/// frame is followed a full capture behind.
+pub fn relight(probes: *ReflectionProbes) void {
+    if (!probes.finished_one) return probes.recapture();
+    if (probes.isCapturing()) {
+        probes.relight_pending = true;
+        return;
+    }
+    probes.startOver();
+}
+
+/// Starts the bounces over into the set not drawn.
+fn startOver(probes: *ReflectionProbes) void {
+    probes.captured = 0;
+    probes.capturing = 0;
+    probes.bounces_done = 0;
+    probes.relight_pending = false;
 }
 
 /// Captures `count` bounces, from 1 to `bounces_max`: at 1, shiny surfaces
@@ -106,12 +139,12 @@ pub fn setBounces(probes: *ReflectionProbes, gfx: *Renderer, count: u32) void {
     if (count == probes.bounces) return;
     probes.bounces = count;
     if (count < probes.bounces_done) {
-        probes.recapture();
+        probes.relight();
     } else if (count == probes.bounces_done) {
         probes.captured = 0;
         probes.capturing = 0;
     }
-    if (count == 1) {
+    if (count == 1 and !probes.finished_one) {
         destroyCubemaps(gfx, probes.sets[1].items);
         probes.sets[1].clearRetainingCapacity();
     }
@@ -134,8 +167,8 @@ pub fn captureNext(probes: *ReflectionProbes, frame: *Frame, gfx: *Renderer, lis
 
     var light: Frame.SceneLight = .baked;
     var from = list;
+    if (probes.target == 1) try probes.makeSecondSet(gfx);
     if (probes.bounces_done > 0) {
-        try probes.makeSecondSet(gfx);
         probes.bounce_list.world = list.world;
         probes.bounce_list.clear_color = list.clear_color;
         probes.bounce_list.time_seconds = list.time_seconds;
@@ -158,6 +191,8 @@ fn finishBounce(probes: *ReflectionProbes) void {
     probes.bounces_done += 1;
     probes.captured = 0;
     probes.target ^= 1;
+    probes.finished_one = true;
+    if (!probes.isCapturing() and probes.relight_pending) probes.startOver();
     if (probes.sets[0].items.len > 0) {
         log.debug(.render, "reflection probes: bounce {d} of {d} captured", .{ probes.bounces_done, probes.bounces });
     }
@@ -179,7 +214,7 @@ fn makeSecondSet(probes: *ReflectionProbes, gfx: *Renderer) (Renderer.TextureErr
 /// bounce captured so far, then the last finished bounce's. Valid until the
 /// next `set`, `recapture`, `setBounces`, `captureNext`, or `deinit`.
 pub fn drawn(probes: *const ReflectionProbes) []const DrawList.ReflectionProbe {
-    if (probes.bounces_done == 0) return probes.sets[0].items[0..probes.captured];
+    if (!probes.finished_one) return probes.sets[0].items[0..probes.captured];
     return probes.sets[probes.target ^ 1].items;
 }
 

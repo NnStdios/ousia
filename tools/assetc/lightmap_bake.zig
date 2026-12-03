@@ -4,7 +4,10 @@
 //! and light bounced off other surfaces (tinted by their colour) are
 //! gathered with rays. Texel values are the light a white surface there
 //! would give off, so a surface shows as its colour times the lightmap.
-//! Results are the same on every run, whatever the thread count.
+//! With a live sky, the sky is left out of that light, and the same rays
+//! find how each texel answers the sky instead (`SkyImage`), so the game can
+//! light it by whatever sky it draws. Results are the same on every run,
+//! whatever the thread count.
 
 const std = @import("std");
 const core = @import("core");
@@ -22,6 +25,9 @@ pub const Input = struct {
     /// The map's vertices' `lightmap_uv`s must cover `atlas` (see `lightmap_uv`).
     rays: *const RayScene,
     atlas: lightmap_uv.Atlas,
+    /// Bakes how each texel answers the sky too (`Result.sky`); `rays`
+    /// should then have no sky colour of its own.
+    live_sky: bool = false,
 };
 
 /// How the baker trades time for quality. Defaults suit a CS-sized map.
@@ -65,10 +71,54 @@ pub const Image = struct {
     }
 };
 
+/// How each texel answers the sky: it gets `color` times the sky's light
+/// from along `direction` (see `DrawList.SkyResponse` in the renderer).
+/// Rows top first, as `Image`.
+pub const SkyImage = struct {
+    width: u32,
+    height: u32,
+    /// Linear RGB share of the sky each texel sees, bounces included; alpha 1.
+    color: [][4]f32,
+    /// Each texel's mean direction to the sky it sees, unit length or shorter; w 0.
+    direction: [][4]f32,
+
+    pub fn deinit(image: *SkyImage, allocator: std.mem.Allocator) void {
+        allocator.free(image.color);
+        allocator.free(image.direction);
+        image.* = undefined;
+    }
+
+    /// The bilinearly filtered answer at `uv` (0 to 1 across it), as its
+    /// colour and the direction weighted by the colour's luminance, which
+    /// add up linearly (`SkyMoment`).
+    pub fn sample(image: SkyImage, uv: Vec2) SkyMoment {
+        const color = sampleTexels(image.color, image.width, image.height, uv);
+        const direction = sampleTexels(image.direction, image.width, image.height, uv);
+        const weight = luminance(.{ color[0], color[1], color[2] });
+        return .{ color[0], color[1], color[2], direction[0] * weight, direction[1] * weight, direction[2] * weight };
+    }
+};
+
+/// How a spot answers the sky in a form that adds up: the colour, then the
+/// mean direction to the sky times the colour's luminance.
+pub const SkyMoment = [6]f32;
+
+/// A bake's lightmap, and with a live sky, how its texels answer the sky.
+pub const Result = struct {
+    light: Image,
+    sky: ?SkyImage = null,
+
+    pub fn deinit(result: *Result, allocator: std.mem.Allocator) void {
+        result.light.deinit(allocator);
+        if (result.sky) |*sky| sky.deinit(allocator);
+        result.* = undefined;
+    }
+};
+
 pub const Error = error{OutOfMemory} || std.Thread.SpawnError;
 
 /// Bakes the lightmap of `input`. The result is allocated with `allocator`.
-pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params) Error!Image {
+pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params) Error!Result {
     var scene: Scene = try .init(allocator, input);
     defer scene.deinit(allocator);
     const texel_count = @as(usize, input.atlas.width) * input.atlas.height;
@@ -79,14 +129,28 @@ pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params) Error!Im
     defer total.deinit(allocator);
     var previous = try Layer.init(allocator, texel_count);
     defer previous.deinit(allocator);
+    const sky_count = if (input.live_sky) texel_count else 0;
+    var sky_total = try SkyLayer.init(allocator, sky_count);
+    defer sky_total.deinit(allocator);
+    var sky_previous = try SkyLayer.init(allocator, sky_count);
+    defer sky_previous.deinit(allocator);
 
     const inside = try allocator.alloc(bool, scene.samples.len);
     defer allocator.free(inside);
     @memset(inside, false);
 
-    var job: Job = .{ .scene = &scene, .params = params, .direct = &direct, .previous = &previous, .total = &total, .inside = inside };
+    var job: Job = .{
+        .scene = &scene,
+        .params = params,
+        .direct = &direct,
+        .previous = &previous,
+        .total = &total,
+        .sky_previous = &sky_previous,
+        .sky_total = &sky_total,
+        .inside = inside,
+    };
     try job.run(.direct);
-    try dilate(allocator, &direct, scene.covered, input.atlas, params.dilation_steps);
+    try dilate(3, allocator, &direct, scene.covered, input.atlas, params.dilation_steps);
     @memcpy(previous.texels, direct.texels);
     for (0..@max(params.bounces, 1)) |bounce| {
         job.bounce = @intCast(bounce);
@@ -94,13 +158,84 @@ pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params) Error!Im
         if (bounce == 0) {
             for (scene.samples, inside) |sample, is_inside| if (is_inside) scene.covered.unset(sample.texel);
         }
-        try dilate(allocator, &total, scene.covered, input.atlas, params.dilation_steps);
+        try dilate(3, allocator, &total, scene.covered, input.atlas, params.dilation_steps);
         @memcpy(previous.texels, total.texels);
+        if (input.live_sky) {
+            try dilate(6, allocator, &sky_total, scene.covered, input.atlas, params.dilation_steps);
+            @memcpy(sky_previous.texels, sky_total.texels);
+        }
     }
 
     const texels = try allocator.alloc([4]f32, texel_count);
+    errdefer allocator.free(texels);
     for (texels, total.texels) |*out, value| out.* = .{ value[0], value[1], value[2], 1 };
-    return .{ .width = input.atlas.width, .height = input.atlas.height, .texels = texels };
+    const light: Image = .{ .width = input.atlas.width, .height = input.atlas.height, .texels = texels };
+    if (!input.live_sky) return .{ .light = light };
+    return .{ .light = light, .sky = try skyImage(allocator, sky_total, input.atlas) };
+}
+
+/// `layer`'s moments as colours and directions.
+fn skyImage(allocator: std.mem.Allocator, layer: SkyLayer, atlas: lightmap_uv.Atlas) error{OutOfMemory}!SkyImage {
+    const color = try allocator.alloc([4]f32, layer.texels.len);
+    errdefer allocator.free(color);
+    const direction = try allocator.alloc([4]f32, layer.texels.len);
+    for (color, direction, layer.texels) |*c, *d, moment| {
+        const answer = skyAnswer(moment);
+        c.* = .{ answer.color[0], answer.color[1], answer.color[2], 1 };
+        d.* = .{ answer.direction[0], answer.direction[1], answer.direction[2], 0 };
+    }
+    return .{ .width = atlas.width, .height = atlas.height, .color = color, .direction = direction };
+}
+
+/// A moment as the colour and the direction it stands for, the direction
+/// no longer than unit length.
+pub fn skyAnswer(moment: SkyMoment) struct { color: Rgb, direction: [3]f32 } {
+    const color: Rgb = .{ moment[0], moment[1], moment[2] };
+    const weight = luminance(color);
+    if (!(weight > 1e-8)) return .{ .color = color, .direction = @splat(0) };
+    var direction: [3]f32 = .{ moment[3] / weight, moment[4] / weight, moment[5] / weight };
+    const length = @sqrt(direction[0] * direction[0] + direction[1] * direction[1] + direction[2] * direction[2]);
+    if (length > 1) {
+        for (&direction) |*d| d.* /= length;
+    }
+    return .{ .color = color, .direction = direction };
+}
+
+/// Rec. 709 luminance, as the renderer weighs a sky answer's direction.
+pub fn luminance(rgb: Rgb) f32 {
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+}
+
+/// The moment of light from `color` bounced off a surface of colour
+/// `albedo` whose own answer is `moment`: tinted, its direction kept.
+pub fn bouncedSkyMoment(albedo: Rgb, moment: SkyMoment) SkyMoment {
+    const tinted: Rgb = .{ albedo[0] * moment[0], albedo[1] * moment[1], albedo[2] * moment[2] };
+    const before = luminance(.{ moment[0], moment[1], moment[2] });
+    const scale = if (before > 1e-8) luminance(tinted) / before else 0;
+    return .{ tinted[0], tinted[1], tinted[2], moment[3] * scale, moment[4] * scale, moment[5] * scale };
+}
+
+/// Bilinearly filtered value of `texels` (`width` by `height`, rows top
+/// first) at `uv`, 0 to 1 across it.
+pub fn sampleTexels(texels: []const [4]f32, width: u32, height: u32, uv: Vec2) [4]f32 {
+    const x = std.math.clamp(uv.x * @as(f32, @floatFromInt(width)) - 0.5, 0, @as(f32, @floatFromInt(width - 1)));
+    const y = std.math.clamp(uv.y * @as(f32, @floatFromInt(height)) - 0.5, 0, @as(f32, @floatFromInt(height - 1)));
+    const x0: u32 = @intFromFloat(x);
+    const y0: u32 = @intFromFloat(y);
+    const x1 = @min(x0 + 1, width - 1);
+    const y1 = @min(y0 + 1, height - 1);
+    const fx = x - @as(f32, @floatFromInt(x0));
+    const fy = y - @as(f32, @floatFromInt(y0));
+    const corners = [4]struct { u32, u32, f32 }{
+        .{ x0, y0, (1 - fx) * (1 - fy) }, .{ x1, y0, fx * (1 - fy) },
+        .{ x0, y1, (1 - fx) * fy },       .{ x1, y1, fx * fy },
+    };
+    var result: [4]f32 = @splat(0);
+    for (corners) |corner| {
+        const texel = texels[@as(usize, corner[1]) * width + corner[0]];
+        for (&result, texel) |*r, v| r.* += v * corner[2];
+    }
+    return result;
 }
 
 /// One spot on the world a texel's centre falls on.
@@ -135,41 +270,50 @@ const Scene = struct {
 };
 
 /// One RGB value per texel.
-const Layer = struct {
-    texels: []Rgb,
+const Layer = LayerOf(3);
+/// One `SkyMoment` per texel.
+const SkyLayer = LayerOf(6);
 
-    fn init(allocator: std.mem.Allocator, count: usize) error{OutOfMemory}!Layer {
-        const texels = try allocator.alloc(Rgb, count);
-        @memset(texels, @splat(0));
-        return .{ .texels = texels };
-    }
+/// `channels` floats per texel.
+fn LayerOf(comptime channels: usize) type {
+    return struct {
+        texels: []Texel,
 
-    fn deinit(layer: *Layer, allocator: std.mem.Allocator) void {
-        allocator.free(layer.texels);
-    }
+        const Texel = [channels]f32;
 
-    /// Bilinearly filtered value at `uv` (0 to 1 across the atlas).
-    fn sample(layer: Layer, atlas: lightmap_uv.Atlas, uv: Vec2) Rgb {
-        const x = std.math.clamp(uv.x * @as(f32, @floatFromInt(atlas.width)) - 0.5, 0, @as(f32, @floatFromInt(atlas.width - 1)));
-        const y = std.math.clamp(uv.y * @as(f32, @floatFromInt(atlas.height)) - 0.5, 0, @as(f32, @floatFromInt(atlas.height - 1)));
-        const x0: u32 = @intFromFloat(x);
-        const y0: u32 = @intFromFloat(y);
-        const x1 = @min(x0 + 1, atlas.width - 1);
-        const y1 = @min(y0 + 1, atlas.height - 1);
-        const fx = x - @as(f32, @floatFromInt(x0));
-        const fy = y - @as(f32, @floatFromInt(y0));
-        var result: Rgb = @splat(0);
-        const corners = [4]struct { u32, u32, f32 }{
-            .{ x0, y0, (1 - fx) * (1 - fy) }, .{ x1, y0, fx * (1 - fy) },
-            .{ x0, y1, (1 - fx) * fy },       .{ x1, y1, fx * fy },
-        };
-        for (corners) |corner| {
-            const value = layer.texels[@as(usize, corner[1]) * atlas.width + corner[0]];
-            for (&result, value) |*r, v| r.* += v * corner[2];
+        fn init(allocator: std.mem.Allocator, count: usize) error{OutOfMemory}!@This() {
+            const texels = try allocator.alloc(Texel, count);
+            @memset(texels, @splat(0));
+            return .{ .texels = texels };
         }
-        return result;
-    }
-};
+
+        fn deinit(layer: *@This(), allocator: std.mem.Allocator) void {
+            allocator.free(layer.texels);
+        }
+
+        /// Bilinearly filtered value at `uv` (0 to 1 across the atlas).
+        fn sample(layer: @This(), atlas: lightmap_uv.Atlas, uv: Vec2) Texel {
+            const x = std.math.clamp(uv.x * @as(f32, @floatFromInt(atlas.width)) - 0.5, 0, @as(f32, @floatFromInt(atlas.width - 1)));
+            const y = std.math.clamp(uv.y * @as(f32, @floatFromInt(atlas.height)) - 0.5, 0, @as(f32, @floatFromInt(atlas.height - 1)));
+            const x0: u32 = @intFromFloat(x);
+            const y0: u32 = @intFromFloat(y);
+            const x1 = @min(x0 + 1, atlas.width - 1);
+            const y1 = @min(y0 + 1, atlas.height - 1);
+            const fx = x - @as(f32, @floatFromInt(x0));
+            const fy = y - @as(f32, @floatFromInt(y0));
+            var result: Texel = @splat(0);
+            const corners = [4]struct { u32, u32, f32 }{
+                .{ x0, y0, (1 - fx) * (1 - fy) }, .{ x1, y0, fx * (1 - fy) },
+                .{ x0, y1, (1 - fx) * fy },       .{ x1, y1, fx * fy },
+            };
+            for (corners) |corner| {
+                const value = layer.texels[@as(usize, corner[1]) * atlas.width + corner[0]];
+                for (&result, value) |*r, v| r.* += v * corner[2];
+            }
+            return result;
+        }
+    };
+}
 
 /// One pass over every sample, split across threads.
 const Job = struct {
@@ -179,6 +323,9 @@ const Job = struct {
     /// The light after the previous bounce, which gather rays pick up.
     previous: *Layer,
     total: *Layer,
+    /// As `previous` and `total`, for the answer to the sky; empty without a live sky.
+    sky_previous: *SkyLayer,
+    sky_total: *SkyLayer,
     /// Per sample, whether the first gather found it inside geometry; such
     /// samples are left to dilation from then on.
     inside: []bool,
@@ -222,13 +369,14 @@ const Job = struct {
 
     fn gatherSample(job: *Job, index: usize, sample: Sample, random: std.Random) void {
         if (job.inside[index]) return;
-        const gathered = gather(job.scene, job.params, job.previous.*, sample, job.bounce, random);
+        const gathered = gather(job.scene, job.params, job.previous.*, job.sky_previous.*, sample, job.bounce, random);
         const direct = job.direct.texels[sample.texel];
         if (gathered.inside) {
             job.inside[index] = true;
             return;
         }
         for (&job.total.texels[sample.texel], direct, gathered.light) |*out, d, g| out.* = d + g;
+        if (job.scene.input.live_sky) job.sky_total.texels[sample.texel] = gathered.sky;
     }
 };
 
@@ -251,19 +399,23 @@ fn directLight(scene: *const Scene, params: Params, sample: Sample, random: std.
 }
 
 /// Light from the sky and from `previous` on the surfaces rays hit, as it
-/// reaches `sample` (divided by pi like `directLight`), and whether the
-/// sample lies inside geometry.
-fn gather(scene: *const Scene, params: Params, previous: Layer, sample: Sample, bounce: u8, random: std.Random) struct { light: Rgb, inside: bool } {
+/// reaches `sample` (divided by pi like `directLight`), with a live sky its
+/// answer to the sky from rays that leave the map and from `sky_previous`
+/// on surfaces, and whether the sample lies inside geometry.
+fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: SkyLayer, sample: Sample, bounce: u8, random: std.Random) struct { light: Rgb, sky: SkyMoment, inside: bool } {
     const scene_rays = scene.input.rays;
+    const live_sky = scene.input.live_sky;
     const origin = sample.position.add(sample.face_normal.scale(params.surface_offset));
     const rays = @max(params.gather_rays, 1);
     var sum: Rgb = @splat(0);
+    var sky: SkyMoment = @splat(0);
     var back_faces: u32 = 0;
     for (0..rays) |_| {
         const direction = sampling.cosineDirection(random, sample.normal);
         if (direction.dot(sample.face_normal) <= 0) continue;
         const hit = scene_rays.bvh.intersect(origin, direction, RayScene.far) orelse {
-            for (&sum, scene_rays.sky_color) |*s, sky| s.* += sky;
+            for (&sum, scene_rays.sky_color) |*s, sky_color| s.* += sky_color;
+            if (live_sky) addSkyMoment(&sky, .{ 1, 1, 1, direction.x, direction.y, direction.z });
             continue;
         };
         if (direction.dot(scene_rays.face_normals[hit.triangle]) > 0) {
@@ -275,11 +427,17 @@ fn gather(scene: *const Scene, params: Params, previous: Layer, sample: Sample, 
         const surface = scene_rays.surfaceAt(hit.triangle, point);
         const incoming = previous.sample(scene.input.atlas, surface.uv);
         for (&sum, surface.color, incoming) |*s, c, l| s.* += c * l;
+        if (live_sky) addSkyMoment(&sky, bouncedSkyMoment(surface.color, sky_previous.sample(scene.input.atlas, surface.uv)));
     }
     const count: f32 = @floatFromInt(rays);
     const inside = bounce == 0 and @as(f32, @floatFromInt(back_faces)) > params.inside_share_max * count;
+    for (&sky) |*m| m.* /= count;
     // Cosine-weighted rays: the average is already the irradiance over pi.
-    return .{ .light = .{ sum[0] / count, sum[1] / count, sum[2] / count }, .inside = inside };
+    return .{ .light = .{ sum[0] / count, sum[1] / count, sum[2] / count }, .sky = sky, .inside = inside };
+}
+
+fn addSkyMoment(sum: *SkyMoment, moment: SkyMoment) void {
+    for (sum, moment) |*s, m| s.* += m;
 }
 
 /// Every texel whose centre a triangle covers, in texel order, marked in `covered`.
@@ -330,7 +488,7 @@ fn texelIndex(coordinate: f32, size: u32) usize {
 /// Fills texels no triangle covers from the average of their filled
 /// neighbours, `steps` rings outward; texels with no filled neighbour by
 /// then stay as they are.
-fn dilate(allocator: std.mem.Allocator, layer: *Layer, covered: std.bit_set.Dynamic, atlas: lightmap_uv.Atlas, steps: u8) error{OutOfMemory}!void {
+fn dilate(comptime channels: usize, allocator: std.mem.Allocator, layer: *LayerOf(channels), covered: std.bit_set.Dynamic, atlas: lightmap_uv.Atlas, steps: u8) error{OutOfMemory}!void {
     var filled = try covered.clone(allocator);
     defer filled.deinit(allocator);
     var next = try filled.clone(allocator);
@@ -342,7 +500,7 @@ fn dilate(allocator: std.mem.Allocator, layer: *Layer, covered: std.bit_set.Dyna
             for (0..atlas.width) |xu| {
                 const texel = yu * atlas.width + xu;
                 if (filled.isSet(texel)) continue;
-                var sum: Rgb = @splat(0);
+                var sum: [channels]f32 = @splat(0);
                 var count: f32 = 0;
                 const x: i64 = @intCast(xu);
                 const y: i64 = @intCast(yu);
@@ -360,7 +518,8 @@ fn dilate(allocator: std.mem.Allocator, layer: *Layer, covered: std.bit_set.Dyna
                     }
                 }
                 if (count == 0) continue;
-                layer.texels[texel] = .{ sum[0] / count, sum[1] / count, sum[2] / count };
+                for (&sum) |*v| v.* /= count;
+                layer.texels[texel] = sum;
                 next.set(texel);
             }
         }
@@ -434,7 +593,71 @@ fn triangleSlice(charted: lightmap_uv.Charted) []const [3]u32 {
 fn testBake(allocator: std.mem.Allocator, map: *const Map, atlas: lightmap_uv.Atlas, material_colors: []const Rgb, sky_color: Rgb, params: Params) !Image {
     var rays: RayScene = try .init(allocator, map, material_colors, sky_color);
     defer rays.deinit(allocator);
-    return bake(allocator, .{ .rays = &rays, .atlas = atlas }, params);
+    const result = try bake(allocator, .{ .rays = &rays, .atlas = atlas }, params);
+    return result.light;
+}
+
+fn testSkyBake(allocator: std.mem.Allocator, map: *const Map, atlas: lightmap_uv.Atlas, material_colors: []const Rgb, params: Params) !Result {
+    var rays: RayScene = try .init(allocator, map, material_colors, @splat(0));
+    defer rays.deinit(allocator);
+    return bake(allocator, .{ .rays = &rays, .atlas = atlas, .live_sky = true }, params);
+}
+
+test "an open floor answers all of the sky, from straight above on average" {
+    const allocator = testing.allocator;
+    var charted = try testScene(allocator, 1, &.{0});
+    defer charted.deinit(allocator);
+    const map: Map = .{ .vertices = charted.vertices, .indices = charted.indices };
+    var result = try testSkyBake(allocator, &map, charted.atlas, &.{}, .{ .bounces = 0, .shadow_rays = 1, .gather_rays = 4096 });
+    defer result.deinit(allocator);
+    const sky = result.sky.?;
+    var covered: std.bit_set.Dynamic = try .initEmpty(allocator, sky.color.len);
+    defer covered.deinit(allocator);
+    const normals = [_]Vec3{ .{ .x = 0, .y = 1, .z = 0 }, .{ .x = 0, .y = 1, .z = 0 } };
+    const samples = try rasterize(allocator, &map, triangleSlice(charted), &normals, charted.atlas, &covered);
+    defer allocator.free(samples);
+    for (samples) |sample| {
+        try testing.expectApproxEqAbs(@as(f32, 1), sky.color[sample.texel][0], 1e-5);
+        try testing.expectApproxEqAbs(@as(f32, 0), result.light.texels[sample.texel][0], 1e-6);
+        // A cosine-weighted hemisphere's mean direction is 2/3 of its normal.
+        try testing.expectApproxEqAbs(@as(f32, 2.0 / 3.0), sky.direction[sample.texel][1], 0.02);
+        try testing.expectApproxEqAbs(@as(f32, 0), sky.direction[sample.texel][0], 0.03);
+    }
+}
+
+test "a floor under a red ceiling sees less sky, tinted red by the bounce" {
+    const allocator = testing.allocator;
+    // A floor with a ceiling 0.25 m above, wider than itself, so most rays bounce.
+    var charted = try testScene(allocator, 2, &.{ 0, 0.25 });
+    defer charted.deinit(allocator);
+    const map: Map = .{
+        .vertices = charted.vertices,
+        .indices = charted.indices,
+        .surfaces = &.{ .{ .first_index = 0, .index_count = 6, .material = 0 }, .{ .first_index = 6, .index_count = 6, .material = 1 } },
+    };
+    const colors = [_]Rgb{ .{ 1, 1, 1 }, .{ 1, 0, 0 } };
+    var result = try testSkyBake(allocator, &map, charted.atlas, &colors, .{ .bounces = 2, .shadow_rays = 1 });
+    defer result.deinit(allocator);
+    const sky = result.sky.?;
+    var covered: std.bit_set.Dynamic = try .initEmpty(allocator, sky.color.len);
+    defer covered.deinit(allocator);
+    const normals = [_]Vec3{ .{ .x = 0, .y = 1, .z = 0 }, .{ .x = 0, .y = 1, .z = 0 } };
+    const samples = try rasterize(allocator, &map, triangleSlice(charted)[0..2], &normals, charted.atlas, &covered);
+    defer allocator.free(samples);
+    var middle = samples[0];
+    for (samples) |sample| {
+        if (sample.position.length() < middle.position.length()) middle = sample;
+    }
+    const color = sky.color[middle.texel];
+    try testing.expect(color[0] < 0.6);
+    try testing.expect(color[0] > color[1] * 1.05);
+}
+
+test "a bounced sky moment keeps its direction and takes the surface's colour" {
+    const moment = bouncedSkyMoment(.{ 0.5, 0.5, 0.5 }, .{ 1, 1, 1, 0, 0.5, 0 });
+    const answer = skyAnswer(moment);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), answer.color[1], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), answer.direction[1], 1e-6);
 }
 
 const hard_light: Params = .{ .bounces = 0, .shadow_rays = 1, .light_radius = 0, .gather_rays = 16 };

@@ -1,7 +1,9 @@
 // The static world: one mesh in world space drawn surface by surface, each
-// with a material and a lightmap (bindless, by slot) from push constants.
-// Surfaces without a lightmap get the fixed sun and sky. Lightmaps hold no
-// direction, so baked light ignores normal maps; only dynamic lights show them.
+// with a material and a lightmap (bindless, by slot) from push constants,
+// and its answer to the sky (two more images) where the sky is live.
+// Surfaces without a lightmap get the open sky, or a fixed sun and sky.
+// Lightmaps hold no direction, so baked light ignores normal maps; only
+// dynamic lights and the sky's answer show them.
 
 import scene;
 import glass;
@@ -19,6 +21,10 @@ struct DrawConstants
     Sections* sections;
     // Slot in `textures` of the lightmap; 0 means none.
     uint lightmap;
+    // Slots in `textures` of the surface's answer to the sky: the share of
+    // the sky each texel sees in the low 16 bits, its mean direction to it,
+    // stored as 0.5 + 0.5 * xyz, in the high; 0 means none.
+    uint sky_lightmaps;
 };
 
 [[vk::push_constant]]
@@ -56,8 +62,14 @@ public WorldVertex worldVertex(uint vertex_index)
 void worldLight(WorldVertex v, Surface surface, out float3 light, out float3 reflected)
 {
     light = draw.lightmap == 0
-        ? sceneLight(surface.normal)
+        ? sceneLight(draw.scene, surface.normal)
         : textures[NonUniformResourceIndex(draw.lightmap)].Sample(clamp_sampler, v.lightmap_uv).rgb;
+    if (draw.sky_lightmaps != 0)
+    {
+        float3 color = textures[NonUniformResourceIndex(draw.sky_lightmaps & 0xffff)].Sample(clamp_sampler, v.lightmap_uv).rgb;
+        float3 direction = textures[NonUniformResourceIndex(draw.sky_lightmaps >> 16)].Sample(clamp_sampler, v.lightmap_uv).rgb * 2.0 - 1.0;
+        light += skyResponse(draw.scene, color, direction);
+    }
     reflected = reflectedLight(draw.scene, surface, v.world, light, light);
 }
 

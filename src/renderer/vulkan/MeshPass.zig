@@ -33,7 +33,10 @@ pub const DrawData = extern struct {
     model: Mat4,
     /// `DrawList.AmbientCube`, each face padded to four floats.
     ambient: [6][4]f32,
-    /// 0 lights the mesh with the fixed sun and sky instead of `ambient`.
+    /// `MeshDraw.sky`, each face's colour and direction padded to four floats.
+    sky_color: [6][4]f32,
+    sky_direction: [6][4]f32,
+    /// 0 lights the mesh with the open sky, or a fixed sun and sky, instead of `ambient`.
     has_ambient: u32,
     padding: [3]u32 = @splat(0),
 };
@@ -97,10 +100,14 @@ pub fn prepare(arena: *FrameArena, list: *const DrawList) FrameArena.Error!vk.De
 
 /// `draw`'s transform and light as the shaders read them.
 pub fn drawData(draw: DrawList.MeshDraw) DrawData {
-    var data: DrawData = .{ .model = draw.transform, .ambient = @splat(@splat(0)), .has_ambient = 0 };
+    var data: DrawData = .{ .model = draw.transform, .ambient = @splat(@splat(0)), .sky_color = undefined, .sky_direction = undefined, .has_ambient = 0 };
     if (draw.ambient) |cube| {
         for (&data.ambient, cube) |*out, face| out.* = .{ face[0], face[1], face[2], 0 };
         data.has_ambient = 1;
+    }
+    for (&data.sky_color, &data.sky_direction, draw.sky) |*color, *direction, face| {
+        color.* = .{ face.color[0], face.color[1], face.color[2], 0 };
+        direction.* = .{ face.direction[0], face.direction[1], face.direction[2], 0 };
     }
     return data;
 }
@@ -192,5 +199,5 @@ const push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true, .fragment =
 
 comptime {
     std.debug.assert(@offsetOf(DrawConstants, "draw") == @sizeOf(MaterialConstants));
-    std.debug.assert(@offsetOf(DrawData, "ambient") == 64 and @offsetOf(DrawData, "has_ambient") == 160 and @sizeOf(DrawData) == 176);
+    std.debug.assert(@offsetOf(DrawData, "ambient") == 64 and @offsetOf(DrawData, "sky_color") == 160 and @offsetOf(DrawData, "has_ambient") == 352 and @sizeOf(DrawData) == 368);
 }

@@ -23,6 +23,7 @@ const scene_constants = @import("scene_constants.zig");
 const LayerTables = @import("LayerTables.zig");
 const Shaders = @import("Shaders.zig");
 const SkinnedPass = @import("SkinnedPass.zig");
+const SkyPass = @import("SkyPass.zig");
 const SpritePass = @import("SpritePass.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
@@ -76,6 +77,8 @@ layer_tables: LayerTables.Addresses,
 dynamic_lights_max: u32 = DynamicLights.lights_max,
 /// The frame's scenes, so one drawn in several passes is prepared once.
 scenes: std.ArrayList(Scene) = .empty,
+/// Drawn behind every scene and lighting it; null for none.
+sky: ?*SkyPass = null,
 
 /// `layer_tables` are read by every scene's layered materials.
 pub fn init(gpa: std.mem.Allocator, layer_tables: LayerTables.Addresses) std.mem.Allocator.Error!ScenePasses {
@@ -120,7 +123,7 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
         .aspect = aspect,
         .brightness = brightness,
         .light = light,
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, brightness, @floatCast(list.time_seconds)),
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, brightness, @floatCast(list.time_seconds)),
         .draws = try MeshPass.prepare(arena, list),
         .skinned = try SkinnedPass.prepare(arena, list),
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),
@@ -166,12 +169,25 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
     var scene_parts = r.parts;
     scene_parts.held = false;
     try passes.recordSolids(pipelines, surfaces, scene, scene_parts, viewport, scissor, r);
+    if (r.parts.world) try passes.recordSky(builder, key, scene, scene_viewport, scissor, r);
     try passes.recordTransparent(pipelines, surfaces, scene, .scene, viewport, scissor, r);
     if (r.parts.held) {
         try passes.recordSolids(pipelines, surfaces, scene, .only_held, viewport, scissor, r);
         r.glass.drewSolids();
         try passes.recordTransparent(pipelines, surfaces, scene, .held, viewport, scissor, r);
     }
+}
+
+/// Records the sky behind what the scene drew, after its solids, so it is
+/// only drawn where they left the farthest depth, and glass sees it.
+fn recordSky(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, scene: *const Scene, viewport: vk.Viewport, scissor: vk.Rect2D, r: Recording) Error!void {
+    const sky = passes.sky orelse return;
+    if (sky.lightAddress() == 0) return;
+    const pipeline = try sky.drawPipeline(builder, key) orelse return;
+    r.vkd.cmdSetViewport(r.command_buffer, 0, &.{viewport});
+    r.vkd.cmdSetScissor(r.command_buffer, 0, &.{scissor});
+    sky.record(pipeline, r.vkd, r.command_buffer, r.textures, scene.constants);
+    r.timers.mark(r.vkd, r.command_buffer, r.label, "sky");
 }
 
 /// Records the meshes of `parts`, opaque and masked.
@@ -232,6 +248,7 @@ pub fn warmUp(passes: *const ScenePasses, builder: PipelineVariants.Builder, sha
     try passes.mesh_pass.warmUp(builder, key, warm_up);
     try passes.world_pass.warmUp(builder, key, warm_up);
     try passes.sprite_pass.warmUp(builder, key, warm_up);
+    if (passes.sky) |sky| try sky.warmUp(builder, key, warm_up);
     try shaders.warmUpSurfaces(builder, key, warm_up);
 }
 

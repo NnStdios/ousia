@@ -1,6 +1,7 @@
 //! The packed map format the game loads: a render mesh, a separate
 //! collision mesh, entities, lights, lightmap references, light probes
-//! for what moves through the map, reflection probes, and movers, already in
+//! for what moves through the map, reflection probes, movers, and how its
+//! sky lights it, already in
 //! our left-handed world frame. The layout is `packed_sections`'s, one
 //! section per `Map` field; references between sections are indices, so
 //! the data is pointer-free, and `decode` checks every one.
@@ -18,7 +19,7 @@ const Pose = math.Pose;
 pub const magic = "OUMP".*;
 
 /// Bumped whenever the layout changes; `decode` refuses any other version.
-pub const version: u16 = 13;
+pub const version: u16 = 14;
 
 /// File extension of packed maps.
 pub const extension = ".oumap";
@@ -54,9 +55,18 @@ pub const Surface = extern struct {
 
 pub const Material = material_format.Material;
 
-/// A baked lightmap image, by path.
+/// A baked lightmap image, by path, with how its texels answer the sky
+/// when the sky is `SkyLight.live`.
 pub const Lightmap = extern struct {
+    /// The light from the map's own lights (and with a `SkyLight.baked`
+    /// sky, from the sky): linear RGB, as a white surface gives it off.
     texture: Str,
+    /// Per texel, the share of the sky it sees (linear RGB, bounces
+    /// included); empty when the sky is baked into `texture`.
+    sky_color: Str = .empty,
+    /// Per texel, its mean direction to the sky it sees, stored linear as
+    /// 0.5 + 0.5 * xyz; empty when `sky_color` is.
+    sky_direction: Str = .empty,
 };
 
 /// Something placed in the map; what it does is up to its class.
@@ -172,7 +182,32 @@ pub const Probe = extern struct {
     /// Per direction (+X, -X, +Y, -Y, +Z, -Z), the light a white surface
     /// facing that way there would give off: linear RGB, like the lightmap.
     light: [6][3]f16,
+    /// Per direction, how a white surface facing that way answers a live
+    /// sky (see `Lightmap.sky_color`): the share of the sky it sees, and
+    /// its mean direction to it, unit length or shorter. Zero for a baked sky.
+    sky_color: [6][3]f16 = @splat(@splat(0)),
+    sky_direction: [6][3]f16 = @splat(@splat(0)),
     place: ProbePlace = .open,
+};
+
+/// How the sky lights a map.
+pub const SkyLight = enum(u32) {
+    /// Baked into the lightmap and probes as a constant colour: the
+    /// cheapest, but the map does not follow a changing sky.
+    baked,
+    /// The lightmap and probes store how each spot answers the sky, so the
+    /// map follows the sky live as the game changes it.
+    live,
+};
+
+/// The map's sky as its author set it, for the game to start from; the
+/// sun is the map's directional light, if it has one.
+pub const Sky = extern struct {
+    light: SkyLight = .live,
+    /// Multiplies the atmosphere's haze: 1 is a clear day, more is hazier.
+    haze: f32 = 1,
+    /// Linear RGB of the ground below the horizon.
+    ground_albedo: [3]f32 = @splat(0.3),
 };
 
 /// A point whose surroundings are captured into a cubemap, which surfaces
@@ -218,6 +253,8 @@ pub const Map = struct {
     probe_grids: []const ProbeGrid = &.{},
     probes: []const Probe = &.{},
     reflection_probes: []const ReflectionProbe = &.{},
+    /// None, or the map's one sky.
+    skies: []const Sky = &.{},
     movers: []const Mover = &.{},
     mover_vertices: []const Vertex = &.{},
     mover_indices: []const u32 = &.{},
@@ -269,7 +306,12 @@ pub fn validate(map: Map) bool {
         if (!optionalInRange(surface.lightmap, map.lightmaps.len)) return false;
     }
     if (!material_format.Set.of(map).valid()) return false;
-    for (map.lightmaps) |lightmap| if (!strInRange(map, lightmap.texture)) return false;
+    for (map.lightmaps) |lightmap| {
+        if (!strInRange(map, lightmap.texture) or !strInRange(map, lightmap.sky_color) or !strInRange(map, lightmap.sky_direction)) return false;
+        if ((lightmap.sky_color.len == 0) != (lightmap.sky_direction.len == 0)) return false;
+    }
+    if (map.skies.len > 1) return false;
+    for (map.skies) |sky| if (std.enums.tagName(SkyLight, sky.light) == null or !(sky.haze >= 0)) return false;
     for (map.collision_triangles) |triangle| {
         for (triangle) |index| if (index >= map.collision_vertices.len) return false;
     }

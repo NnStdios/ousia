@@ -21,6 +21,7 @@ const Frame = @import("Frame.zig");
 const GlassDetail = @import("GlassDetail.zig");
 const Mesh = @import("Mesh.zig");
 const Shader = @import("Shader.zig");
+const Sky = @import("Sky.zig");
 const Texture = @import("Texture.zig");
 const WarmUpProgress = @import("WarmUpProgress.zig");
 const passes = @import("passes.zig");
@@ -234,6 +235,16 @@ pub fn setGlassDetail(renderer: *Renderer, detail: GlassDetail) void {
 /// disperses nothing and is the cheapest. Applies from the next frame.
 pub fn setGlassSpectrumSamples(renderer: *Renderer, count: u32) void {
     renderer.backend.setGlassSpectrumSamples(count);
+}
+
+/// Draws `sky` behind every 3D scene, where nothing else was drawn, and
+/// lights scenes by it: what answers the sky (`DrawList.SkyResponse`), and
+/// what has no baked light, follow it as it changes. Null draws no sky and
+/// lights what has no baked light with a fixed sun and sky. Cheap to call
+/// every frame: the sky's tables are only remade when it changes, which
+/// costs a few dispatches. Applies from the next frame.
+pub fn setSky(renderer: *Renderer, sky: ?Sky) void {
+    renderer.backend.setSky(sky);
 }
 
 /// The size draw lists are laid out in, in content pixels: the scaling's
