@@ -443,7 +443,6 @@ fn recordFrame(backend: *Backend, sync: *const FrameSync.Frame, frame: *const Fr
         .extent = swapchain.extent,
         .filter = if (backend.content_scaling.filter == .nearest) .nearest else backend.blit_filter orelse .nearest,
         .accepts_blit = backend.blit_filter != null,
-        .accepts_copy = swapchain.transfer_src,
     }, &backend.gpu_timers);
     try vkd.endCommandBuffer(command_buffer);
 }

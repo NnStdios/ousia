@@ -10,6 +10,7 @@ const vk = @import("vulkan");
 const barrier = @import("barrier.zig");
 const depth = @import("depth.zig");
 const Context = @import("Context.zig");
+const GlassChain = @import("GlassChain.zig");
 const GlassTargets = @import("GlassTargets.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const MaterialSections = @import("MaterialSections.zig");
@@ -50,17 +51,6 @@ pub const Rect = struct {
         return .{ .x1 = @intCast(extent.width), .y1 = @intCast(extent.height) };
     }
 
-    /// `rect` at a level `level` times halved, grown to whole pixels.
-    fn atLevel(rect: Rect, level: u5) Rect {
-        const size: i32 = @as(i32, 1) << level;
-        return .{
-            .x0 = @divFloor(rect.x0, size),
-            .y0 = @divFloor(rect.y0, size),
-            .x1 = @divFloor(rect.x1 + size - 1, size),
-            .y1 = @divFloor(rect.y1 + size - 1, size),
-        };
-    }
-
     fn clamped(rect: Rect, extent: vk.Extent2D) Rect {
         return .{
             .x0 = std.math.clamp(rect.x0, 0, @as(i32, @intCast(extent.width))),
@@ -68,14 +58,6 @@ pub const Rect = struct {
             .x1 = std.math.clamp(rect.x1, 0, @as(i32, @intCast(extent.width))),
             .y1 = std.math.clamp(rect.y1, 0, @as(i32, @intCast(extent.height))),
         };
-    }
-
-    fn offset(rect: Rect) vk.Offset3D {
-        return .{ .x = rect.x0, .y = rect.y0, .z = 0 };
-    }
-
-    fn extent3d(rect: Rect) vk.Extent3D {
-        return .{ .width = @intCast(rect.x1 - rect.x0), .height = @intCast(rect.y1 - rect.y0), .depth = 1 };
     }
 };
 
@@ -85,6 +67,8 @@ pub const Attachment = struct {
     view: vk.ImageView,
     format: vk.Format,
     state: *State,
+    /// Among the bindless textures, for the colour, which is copied from it.
+    descriptor: u32 = 0,
 };
 
 /// The scene's drawing, which glass pauses and goes on with.
@@ -99,6 +83,7 @@ pub const Gpu = struct {
     context: *const Context,
     allocator: *GpuAllocator,
     textures: *const Textures,
+    pipeline_cache: vk.PipelineCache,
     /// Frames submitted, for freeing images long unused.
     submitted: u64,
 };
@@ -121,6 +106,8 @@ pub const spectrum_samples_default = 8;
 pub const spectrum_samples_max = 32;
 
 targets: GlassTargets,
+/// Made at the first glass.
+chain: ?GlassChain = null,
 scene: ?Scene = null,
 /// 1 to `spectrum_samples_max`; 1 disperses nothing.
 spectrum_samples: u32 = spectrum_samples_default,
@@ -130,7 +117,10 @@ pub fn init(gpa: std.mem.Allocator) GlassPass {
 }
 
 pub fn deinit(pass: *GlassPass, context: *const Context, allocator: *GpuAllocator) void {
-    pass.targets.deinit(context, allocator);
+    if (pass.chain) |*chain| {
+        pass.targets.deinit(context, allocator, chain);
+        chain.deinit(&context.device);
+    }
 }
 
 /// Starts a scene drawn into `rendering`, of which nothing is copied yet.
@@ -162,7 +152,8 @@ pub fn pause(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBu
     vkd.cmdEndRendering(command_buffer);
     if (scene.set == null) {
         const gpu = scene.gpu;
-        scene.set = try pass.targets.get(gpu.context, gpu.allocator, gpu.textures, scene.rendering.extent, scene.rendering.color.format, gpu.submitted);
+        if (pass.chain == null) pass.chain = try .init(&gpu.context.device, gpu.pipeline_cache, gpu.textures.set_layout);
+        scene.set = try pass.targets.get(gpu.context, gpu.allocator, gpu.textures, &pass.chain.?, scene.rendering.extent, scene.rendering.color.format, gpu.submitted);
     }
     if (!scene.depth_copied) {
         copyDepth(vkd, command_buffer, scene.rendering, scene.set.?);
@@ -174,7 +165,7 @@ pub fn pause(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBu
 pub fn refresh(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer) void {
     const scene = &pass.scene.?;
     const dirty = scene.dirty.clamped(scene.rendering.extent);
-    if (!dirty.isEmpty()) copyBehind(vkd, command_buffer, scene.rendering, scene.set.?, dirty);
+    if (!dirty.isEmpty()) pass.copyBehind(vkd, command_buffer, dirty);
     scene.dirty = .empty;
 }
 
@@ -357,95 +348,43 @@ fn copyDepth(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, rendering: R
     use(vkd, command_buffer, set.behind_depth.handle, &set.behind_depth.state, depth_aspect, State.sampled, 1);
 }
 
-/// Copies `dirty` of the scene into the copy behind and halves it level by
-/// level, so rougher glass can read a blurrier one.
-fn copyBehind(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, rendering: Rendering, set: *GlassTargets.Set, dirty: Rect) void {
+/// The copy behind as `GlassChain` writes it and as glass then samples
+/// it, in the one layout both may use.
+const chain_writes: State = .{
+    .stage = .{ .compute_shader = true },
+    .access = .{ .shader_storage_read = true, .shader_storage_write = true },
+    .layout = .general,
+    .writes = true,
+};
+const chain_sampled: State = .{
+    .stage = .{ .fragment_shader = true },
+    .access = .{ .shader_sampled_read = true },
+    .layout = .general,
+};
+/// The scene's colour as `GlassChain` copies it.
+const copied_from: State = .{
+    .stage = .{ .compute_shader = true },
+    .access = .{ .shader_sampled_read = true },
+    .layout = .shader_read_only_optimal,
+};
+
+/// Copies `dirty` of the scene into the copy behind and remakes its
+/// smaller levels there, so rougher glass can read a blurrier one.
+fn copyBehind(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, dirty: Rect) void {
+    const scene = &pass.scene.?;
+    const set = scene.set.?;
     const color_aspect: vk.ImageAspectFlags = .{ .color = true };
-    const behind = &set.behind;
-    use(vkd, command_buffer, rendering.color.image, rendering.color.state, color_aspect, State.copy_from, 1);
-    use(vkd, command_buffer, behind.handle, &behind.state, color_aspect, State.copy_to, set.behind_levels);
-    const base: vk.ImageSubresourceLayers = .{ .aspect_mask = color_aspect, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 };
-    const regions = [_]vk.ImageCopy2{.{
-        .src_subresource = base,
-        .src_offset = dirty.offset(),
-        .dst_subresource = base,
-        .dst_offset = dirty.offset(),
-        .extent = dirty.extent3d(),
-    }};
-    vkd.cmdCopyImage2(command_buffer, &.{
-        .src_image = rendering.color.image,
-        .src_image_layout = .transfer_src_optimal,
-        .dst_image = behind.handle,
-        .dst_image_layout = .transfer_dst_optimal,
-        .region_count = regions.len,
-        .p_regions = &regions,
+    use(vkd, command_buffer, scene.rendering.color.image, scene.rendering.color.state, color_aspect, copied_from, 1);
+    use(vkd, command_buffer, set.behind.handle, &set.behind.state, color_aspect, chain_writes, set.behind_levels);
+    pass.chain.?.record(vkd, command_buffer, .{
+        .textures = scene.gpu.textures.set,
+        .set = set.chain_set,
+        .source = scene.rendering.color.descriptor,
+        .extent = set.extent,
+        .levels = set.behind_levels,
+        .dirty = .{ dirty.x0, dirty.y0, dirty.x1, dirty.y1 },
     });
-    var level: u32 = 1;
-    while (level < set.behind_levels) : (level += 1) {
-        barrier.transition(vkd, command_buffer, behind.handle, .{
-            .src_stage_mask = .{ .all_transfer = true },
-            .src_access_mask = .{ .transfer_write = true },
-            .dst_stage_mask = .{ .all_transfer = true },
-            .dst_access_mask = .{ .transfer_read = true },
-            .old_layout = .transfer_dst_optimal,
-            .new_layout = .transfer_src_optimal,
-            .base_level = level - 1,
-        });
-        halve(vkd, command_buffer, behind.handle, set.extent, dirty, @intCast(level));
-    }
-    // Every level but the last is a copy source now; the last was only written.
-    const last = set.behind_levels - 1;
-    if (last > 0) {
-        barrier.transition(vkd, command_buffer, behind.handle, .{
-            .src_stage_mask = .{ .all_transfer = true },
-            .src_access_mask = .{},
-            .dst_stage_mask = .{ .fragment_shader = true },
-            .dst_access_mask = .{ .shader_sampled_read = true },
-            .old_layout = .transfer_src_optimal,
-            .new_layout = .shader_read_only_optimal,
-            .level_count = last,
-        });
-    }
-    barrier.transition(vkd, command_buffer, behind.handle, .{
-        .src_stage_mask = .{ .all_transfer = true },
-        .src_access_mask = .{ .transfer_write = true },
-        .dst_stage_mask = .{ .fragment_shader = true },
-        .dst_access_mask = .{ .shader_sampled_read = true },
-        .old_layout = .transfer_dst_optimal,
-        .new_layout = .shader_read_only_optimal,
-        .base_level = last,
-    });
-    behind.state = State.sampled;
-}
-
-/// Fills `dirty`'s share of level `level` from the level above it.
-fn halve(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, image: vk.Image, extent: vk.Extent2D, dirty: Rect, level: u5) void {
-    const larger_extent = levelExtent(extent, level - 1);
-    const smaller_extent = levelExtent(extent, level);
-    const smaller = dirty.atLevel(level).clamped(smaller_extent);
-    // An odd width or height leaves pixels at the edge that no texel of a smaller level holds.
-    if (smaller.isEmpty()) return;
-    // The pixels of the larger level the smaller ones are made of.
-    const larger = (Rect{ .x0 = smaller.x0 * 2, .y0 = smaller.y0 * 2, .x1 = smaller.x1 * 2, .y1 = smaller.y1 * 2 }).clamped(larger_extent);
-    const regions = [_]vk.ImageBlit2{.{
-        .src_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = level - 1, .base_array_layer = 0, .layer_count = 1 },
-        .src_offsets = .{ .{ .x = larger.x0, .y = larger.y0, .z = 0 }, .{ .x = larger.x1, .y = larger.y1, .z = 1 } },
-        .dst_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = level, .base_array_layer = 0, .layer_count = 1 },
-        .dst_offsets = .{ .{ .x = smaller.x0, .y = smaller.y0, .z = 0 }, .{ .x = smaller.x1, .y = smaller.y1, .z = 1 } },
-    }};
-    vkd.cmdBlitImage2(command_buffer, &.{
-        .src_image = image,
-        .src_image_layout = .transfer_src_optimal,
-        .dst_image = image,
-        .dst_image_layout = .transfer_dst_optimal,
-        .region_count = regions.len,
-        .p_regions = &regions,
-        .filter = .linear,
-    });
-}
-
-fn levelExtent(extent: vk.Extent2D, level: u5) vk.Extent2D {
-    return .{ .width = @max(extent.width >> level, 1), .height = @max(extent.height >> level, 1) };
+    use(vkd, command_buffer, set.behind.handle, &set.behind.state, color_aspect, chain_sampled, set.behind_levels);
 }
 
 fn attachment(view: vk.ImageView, layout: vk.ImageLayout) vk.RenderingAttachmentInfo {
@@ -494,12 +433,6 @@ test "a box's rect covers its corners on screen, a pixel more, inside the target
     try testing.expectEqual(100, pixelRect(off_side, .identity, view_projection, viewport, extent).x1);
     const around: Aabb = .{ .min = .{ .x = -1, .y = -1, .z = -1 }, .max = .{ .x = 1, .y = 1, .z = 1 } };
     try testing.expectEqual(Rect.whole(extent), pixelRect(around, .identity, view_projection, viewport, extent));
-}
-
-test "a rect at a smaller level holds every pixel it touched" {
-    const rect: Rect = .{ .x0 = 3, .y0 = 4, .x1 = 9, .y1 = 5 };
-    try testing.expectEqual(Rect{ .x0 = 1, .y0 = 2, .x1 = 5, .y1 = 3 }, rect.atLevel(1));
-    try testing.expectEqual(Rect{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 1 }, rect.atLevel(3));
 }
 
 test "merging with an empty rect keeps the other" {

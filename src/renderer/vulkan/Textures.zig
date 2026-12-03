@@ -434,9 +434,9 @@ pub fn glassDescriptor(slot: u32) u32 {
     return glass_descriptor_first + slot;
 }
 
-/// Points glass image slot `slot` at `view`. No frame in flight may be using it.
-pub fn writeGlass(textures: *const Textures, vkd: vk.DeviceProxy, slot: u32, view: vk.ImageView) void {
-    textures.writeDescriptor(vkd, glassDescriptor(slot), view);
+/// Points glass image slot `slot` at `view`, sampled in `layout`. No frame in flight may be using it.
+pub fn writeGlass(textures: *const Textures, vkd: vk.DeviceProxy, slot: u32, view: vk.ImageView, layout: vk.ImageLayout) void {
+    textures.writeDescriptorIn(vkd, textures_binding, glassDescriptor(slot), view, layout);
 }
 
 fn liveSlot(textures: *const Textures, texture: Texture) ?Slot {
@@ -462,10 +462,14 @@ fn writeDescriptor(textures: *const Textures, vkd: vk.DeviceProxy, index: u32, v
 }
 
 fn writeDescriptorAt(textures: *const Textures, vkd: vk.DeviceProxy, binding: u32, index: u32, view: vk.ImageView) void {
+    textures.writeDescriptorIn(vkd, binding, index, view, .shader_read_only_optimal);
+}
+
+fn writeDescriptorIn(textures: *const Textures, vkd: vk.DeviceProxy, binding: u32, index: u32, view: vk.ImageView, layout: vk.ImageLayout) void {
     const image_info = [_]vk.DescriptorImageInfo{.{
         .sampler = .null,
         .image_view = view,
-        .image_layout = .shader_read_only_optimal,
+        .image_layout = layout,
     }};
     vkd.updateDescriptorSets(&.{.{
         .dst_set = textures.set,
@@ -520,7 +524,8 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_sam
             .binding = textures_binding,
             .descriptor_type = .sampled_image,
             .descriptor_count = descriptor_count,
-            .stage_flags = .{ .fragment = true },
+            // Compute too, for `GlassChain` copying the scene.
+            .stage_flags = .{ .fragment = true, .compute = true },
         },
         .{
             .binding = sampler_binding,

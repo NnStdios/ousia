@@ -65,8 +65,6 @@ pub const Window = struct {
     filter: vk.Filter,
     /// Whether it can be copied to.
     accepts_blit: bool,
-    /// Whether it can be copied from, as glass drawn into it does.
-    accepts_copy: bool,
 };
 
 /// The stages that first touch the window's image: colour output when
@@ -92,6 +90,8 @@ const Surface = struct {
     format: vk.Format,
     state: *State,
     layout: frame_plan.Layout,
+    /// Among the bindless textures, when shaders may sample it.
+    descriptor: ?u32 = null,
 };
 
 gpu: Gpu,
@@ -267,7 +267,15 @@ fn surface(recorder: *FrameRecorder, r: Recording, target: Target) Surface {
         .layout = .{ .content = r.view.content, .placement = r.view.placement },
     };
     const image = recorder.targets.get(planned);
-    return .{ .image = image.handle, .view = image.view, .extent = image.extent(), .format = image.format, .state = &image.state, .layout = layout };
+    return .{
+        .image = image.handle,
+        .view = image.view,
+        .extent = image.extent(),
+        .format = image.format,
+        .state = &image.state,
+        .layout = layout,
+        .descriptor = if (image.desc.private) null else Textures.targetDescriptor(image.slot),
+    };
 }
 
 fn recordGroup(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) Error!void {
@@ -308,9 +316,9 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
         .scene => |work| {
             if (prepared != .scene) return;
             recorder.nears[pass.depth.?.index] = recorder.scenes.scenes.items[prepared.scene].camera.near;
-            if (recorder.glassCanCopy(r, key, color, depth)) {
+            if (glassCanCopy(key, color, depth)) {
                 recorder.glass.beginScene(
-                    .{ .context = gpu.context, .allocator = gpu.allocator, .textures = gpu.textures, .submitted = recorder.submitted },
+                    .{ .context = gpu.context, .allocator = gpu.allocator, .textures = gpu.textures, .pipeline_cache = gpu.pipeline_cache, .submitted = recorder.submitted },
                     .{ .color = glassAttachment(color), .depth = glassAttachment(depth.?), .extent = color.extent },
                 );
             }
@@ -357,14 +365,14 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
 
 /// Whether glass drawn into `color` can copy what is behind it: not into
 /// masks, and into the window only when it can be copied from.
-fn glassCanCopy(recorder: *const FrameRecorder, r: Recording, key: PipelineVariants.Key, color: Surface, depth: ?Surface) bool {
-    _ = recorder;
-    if (key.isMask() or depth == null) return false;
-    return color.image != r.window.image or r.window.accepts_copy;
+/// Whether glass in a scene drawn into `color` can read a copy of it,
+/// which is made by sampling it.
+fn glassCanCopy(key: PipelineVariants.Key, color: Surface, depth: ?Surface) bool {
+    return !key.isMask() and depth != null and color.descriptor != null;
 }
 
 fn glassAttachment(surface_: Surface) GlassPass.Attachment {
-    return .{ .image = surface_.image, .view = surface_.view, .format = surface_.format, .state = surface_.state };
+    return .{ .image = surface_.image, .view = surface_.view, .format = surface_.format, .state = surface_.state, .descriptor = surface_.descriptor orelse 0 };
 }
 
 fn recordCopy(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) void {
