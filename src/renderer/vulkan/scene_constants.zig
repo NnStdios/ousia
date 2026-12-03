@@ -1,6 +1,6 @@
 //! One view of a 3D scene, shared by the world and mesh passes: the camera,
-//! the clustered dynamic lights, and the reflection probes, read through
-//! device addresses.
+//! the clustered dynamic lights, the reflection probes, and the layer
+//! tables, read through device addresses.
 
 const std = @import("std");
 const core = @import("core");
@@ -8,6 +8,7 @@ const vk = @import("vulkan");
 const FrameArena = @import("FrameArena.zig");
 const DynamicLights = @import("../DynamicLights.zig");
 const ReflectionProbeList = @import("ReflectionProbeList.zig");
+const LayerTables = @import("LayerTables.zig");
 
 const Mat4 = core.math.Mat4;
 
@@ -30,6 +31,7 @@ const Scene = extern struct {
     reflection_probes: vk.DeviceAddress,
     reflection_probe_count: u32,
     padding: u32 = 0,
+    layer_tables: LayerTables.Addresses,
 };
 
 /// Where each array starts in the memory; the shader reads them as structs, so keep them 16-byte aligned.
@@ -37,8 +39,9 @@ const array_alignment = 16;
 
 /// Writes the scene seen through `view` (world to view space) and
 /// `projection` (a `Mat4.perspective`), lit by `lights`, reflecting `probes`,
-/// scaled by `brightness`, and `time` seconds in, for this frame, and returns its device address.
-pub fn write(arena: *FrameArena, view: Mat4, projection: Mat4, lights: *const DynamicLights, probes: []const ReflectionProbeList.GpuProbe, brightness: f32, time: f32) FrameArena.Error!vk.DeviceAddress {
+/// its layered materials reading `layer_tables`, scaled by `brightness`, and
+/// `time` seconds in, for this frame, and returns its device address.
+pub fn write(arena: *FrameArena, view: Mat4, projection: Mat4, lights: *const DynamicLights, probes: []const ReflectionProbeList.GpuProbe, layer_tables: LayerTables.Addresses, brightness: f32, time: f32) FrameArena.Error!vk.DeviceAddress {
     const light_bytes = std.mem.sliceAsBytes(lights.lights.items);
     const cluster_bytes = std.mem.sliceAsBytes(lights.clusters);
     const index_bytes = std.mem.sliceAsBytes(lights.indices.items);
@@ -64,6 +67,7 @@ pub fn write(arena: *FrameArena, view: Mat4, projection: Mat4, lights: *const Dy
         .time = time,
         .reflection_probes = piece.address + probes_offset,
         .reflection_probe_count = @intCast(probes.len),
+        .layer_tables = layer_tables,
     };
     @memcpy(piece.bytes[0..@sizeOf(Scene)], std.mem.asBytes(&scene));
     @memcpy(piece.bytes[lights_offset..][0..light_bytes.len], light_bytes);
@@ -87,7 +91,7 @@ fn cameraPosition(view: Mat4) [4]f32 {
 }
 
 comptime {
-    std.debug.assert(@offsetOf(Scene, "view") == 64 and @offsetOf(Scene, "lights") == 144 and @offsetOf(Scene, "projection_scale") == 168 and @offsetOf(Scene, "reflection_probes") == 192 and @sizeOf(Scene) == 208);
+    std.debug.assert(@offsetOf(Scene, "view") == 64 and @offsetOf(Scene, "lights") == 144 and @offsetOf(Scene, "projection_scale") == 168 and @offsetOf(Scene, "reflection_probes") == 192 and @offsetOf(Scene, "layer_tables") == 208 and @sizeOf(Scene) == 224);
 }
 
 test "the camera position comes back out of its view matrix" {

@@ -23,6 +23,7 @@ const GpuAllocator = @import("GpuAllocator.zig");
 const Shaders = @import("Shaders.zig");
 const Textures = @import("Textures.zig");
 const Meshes = @import("Meshes.zig");
+const LayerTables = @import("LayerTables.zig");
 const DynamicLights = @import("../DynamicLights.zig");
 const Frame = @import("../Frame.zig");
 const Shader = @import("../Shader.zig");
@@ -40,7 +41,7 @@ const log = core.log;
 pub const Backend = @This();
 
 /// Startup failures; the reason is logged before returning.
-pub const Error = Context.Error || Swapchain.Error || FrameSync.Error || PipelineCache.Error || Textures.Error || Meshes.Error || platform.Window.Error;
+pub const Error = Context.Error || Swapchain.Error || FrameSync.Error || PipelineCache.Error || Textures.Error || Meshes.Error || LayerTables.Error || platform.Window.Error;
 
 /// Texture creation failures; the reason is logged before returning.
 pub const TextureError = Textures.Error;
@@ -78,6 +79,7 @@ warm_up: PipelineWarmUp,
 gpu_allocator: GpuAllocator,
 textures: Textures,
 meshes: Meshes,
+layer_tables: LayerTables,
 recorder: FrameRecorder,
 /// Set when present or acquire reports the swapchain no longer matches,
 /// or when `vsync` changes.
@@ -123,6 +125,7 @@ pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform
         .gpu_allocator = .init(gpa, context),
         .textures = undefined,
         .meshes = undefined,
+        .layer_tables = undefined,
         .recorder = undefined,
         .gpu_timers = .init(gpa, context),
     };
@@ -132,12 +135,15 @@ pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform
     errdefer backend.textures.deinit(context, &backend.gpu_allocator);
     backend.meshes = try .init(gpa);
     errdefer backend.meshes.deinit(context, &backend.gpu_allocator);
+    backend.layer_tables = try .create(gpa, context, &backend.gpu_allocator, &backend.meshes.uploads);
+    errdefer backend.layer_tables.destroy(context, &backend.gpu_allocator);
     backend.recorder = try .init(.{
         .gpa = gpa,
         .context = context,
         .allocator = &backend.gpu_allocator,
         .textures = &backend.textures,
         .meshes = &backend.meshes,
+        .layer_tables = backend.layer_tables.addresses,
         .pipeline_cache = backend.pipeline_cache.handle,
     });
     return backend;
@@ -152,6 +158,7 @@ pub fn destroy(backend: *Backend) void {
     backend.warm_up.deinit();
     if (backend.storage.dir) |dir| backend.pipeline_cache.save(backend.gpa, backend.storage.io, device, dir);
     backend.recorder.deinit();
+    backend.layer_tables.destroy(context, &backend.gpu_allocator);
     backend.meshes.deinit(context, &backend.gpu_allocator);
     backend.textures.deinit(context, &backend.gpu_allocator);
     backend.gpu_timers.deinit(context);

@@ -7,6 +7,7 @@
 // order, and points are row vectors: `mul(p, M)` is `Mat4.transformPoint`.
 
 __exported import openpbr;
+__exported import material_sections;
 
 // Must match `Mesh.Vertex` in src/renderer/Mesh.zig.
 public struct Vertex
@@ -98,6 +99,7 @@ public struct Scene
     // Smallest box first.
     public ReflectionProbe* reflection_probes;
     public uint reflection_probe_count;
+    public LayerTables layer_tables;
 };
 
 // Must match `MaterialConstants` in src/renderer/vulkan/MaterialConstants.zig,
@@ -125,6 +127,7 @@ static const uint specular_weight_channel = 12;
 static const uint ior_channel = 14;
 static const uint anisotropy_channel = 16;
 static const uint emission_luminance_channel = 18;
+static const uint bit_layers = 1u << 20;
 
 // Must match `Images` in src/renderer/vulkan/MaterialConstants.zig.
 static const uint base_color_image = 0;
@@ -268,20 +271,20 @@ public void cutOut(Material material, float opacity)
 }
 
 // Like `readOpaqueSurface`, discarding what the alpha cutoff masks out.
-public Surface readSurface<let detailed : bool>(Material material, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
+public Surface readSurface<let detailed : bool>(Material material, Sections* sections, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
 {
     float4 base = baseColor(material, uv, vertex_color);
     if (base.a < alphaCutoff(material))
         discard;
-    return readRest<detailed>(material, base.rgb, uv, normal, tangent, front_face);
+    return readRest<detailed>(material, sections, base.rgb, uv, normal, tangent, front_face);
 }
 
 // Reads all of `material` with its opacity, discarding nothing, for surfaces
 // drawn over what is behind them.
-public Surface readBlendedSurface<let detailed : bool>(Material material, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
+public Surface readBlendedSurface<let detailed : bool>(Material material, Sections* sections, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
 {
     float4 base = baseColor(material, uv, vertex_color);
-    Surface surface = readRest<detailed>(material, base.rgb, uv, normal, tangent, front_face);
+    Surface surface = readRest<detailed>(material, sections, base.rgb, uv, normal, tangent, front_face);
     surface.opacity = base.a;
     return surface;
 }
@@ -301,21 +304,22 @@ public float4 maskSurface(Material material, float2 uv, float4 vertex_color)
     return float4(1.0);
 }
 
-// Reads `material` at `uv`, its uncommon images only if `detailed`. `normal` and `tangent` are the interpolated
+// Reads `material` at `uv`, its uncommon images and its layers from
+// `sections` only if `detailed`. `normal` and `tangent` are the interpolated
 // ones, in world space, and `vertex_color` the linear vertex colour. A shader
 // that can reach `discard` loses early depth rejection, so surfaces with no
 // alpha cutoff are drawn through this.
-public Surface readOpaqueSurface<let detailed : bool>(Material material, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
+public Surface readOpaqueSurface<let detailed : bool>(Material material, Sections* sections, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
 {
     float3 base = readColor(material, unpackHalfFloats(material.base_color).rgb * vertex_color.rgb, base_color_image, uv);
-    return readRest<detailed>(material, base, uv, normal, tangent, front_face);
+    return readRest<detailed>(material, sections, base, uv, normal, tangent, front_face);
 }
 
 // Reads all of `material`, opacity and tangent included, discarding nothing.
-public Surface readWholeSurface(Material material, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
+public Surface readWholeSurface(Material material, Sections* sections, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
 {
     float4 base = baseColor(material, uv, vertex_color);
-    Surface surface = readRest<true>(material, base.rgb, uv, normal, tangent, front_face);
+    Surface surface = readRest<true>(material, sections, base.rgb, uv, normal, tangent, front_face);
     surface.opacity = base.a;
     if (surface.anisotropy <= 0.0)
         surface.tangent = turnedTangent(material, normalize(normal), tangent, uv);
@@ -326,9 +330,15 @@ public Surface readWholeSurface(Material material, float2 uv, float4 vertex_colo
 public float3 turnedTangent(Material material, float3 n, float4 tangent, float2 uv)
 {
     float4 detail = unpackHalfFloats(material.detail);
+    return turned(n, tangent, imageSlot(material, tangent_image), detail.zw, uv);
+}
+
+// The mesh's `tangent` along the surface facing `n`, turned by the direction
+// image in `slot` (0 for none) at `uv`, then by the angle of cosine and sine `turn`.
+float3 turned(float3 n, float4 tangent, uint slot, float2 turn, float2 uv)
+{
     float3 t = tangent.xyz - n * dot(n, tangent.xyz);
     t *= rsqrt(max(dot(t, t), 1e-12));
-    uint slot = imageSlot(material, tangent_image);
     if (slot != 0)
     {
         float2 direction = sampleImage(slot, uv).rg * 2.0 - 1.0;
@@ -336,11 +346,11 @@ public float3 turnedTangent(Material material, float3 n, float4 tangent, float2 
         t *= rsqrt(max(dot(t, t), 1e-12));
     }
     // The world is left-handed, so counter-clockwise is this way round.
-    return t * detail.z + cross(t, n) * detail.w;
+    return t * turn.x + cross(t, n) * turn.y;
 }
 
 // `readOpaqueSurface` with the base colour read.
-Surface readRest<let detailed : bool>(Material material, float3 base_color, float2 uv, float3 normal, float4 tangent, bool front_face)
+Surface readRest<let detailed : bool>(Material material, Sections* sections, float3 base_color, float2 uv, float3 normal, float4 tangent, bool front_face)
 {
     float4 emission = unpackHalfFloats(material.emission);
     float4 specular = unpackHalfFloats(material.specular_color);
@@ -360,21 +370,68 @@ Surface readRest<let detailed : bool>(Material material, float3 base_color, floa
     if (detailed && (material.bits & bit_uncommon_images) != 0)
         readUncommonImages(material, uv, cache, surface);
 
-    float3 n = normalize(normal);
-    uint normal_slot = imageSlot(material, normal_image);
-    if (normal_slot != 0)
-    {
-        float3 texel = sampleImage(normal_slot, uv).rgb * 2.0 - 1.0;
-        float3 t = normalize(tangent.xyz - n * dot(n, tangent.xyz));
-        float3 b = cross(n, t) * tangent.w;
-        n = normalize(t * texel.x * emission.a + b * texel.y * emission.a + n * texel.z);
-    }
+    float3 mesh_normal = normalize(normal);
+    float3 n = mappedNormal(mesh_normal, tangent, imageSlot(material, normal_image), emission.a, uv);
     surface.normal = front_face ? n : -n;
     surface.tangent = float3(0.0);
     if (detailed && surface.anisotropy > 0.0)
         surface.tangent = turnedTangent(material, n, tangent, uv);
     surface.opacity = 1.0;
+    noLayers(surface);
+    if (detailed && (material.bits & bit_layers) != 0)
+        readLayers(sections.layers, uv, mesh_normal, tangent, front_face, surface);
     return surface;
+}
+
+// `n`, the mesh's unit normal, turned by the tangent-space normal image in
+// `slot` (0 for none) at `uv`, its X and Y times `scale`.
+float3 mappedNormal(float3 n, float4 tangent, uint slot, float scale, float2 uv)
+{
+    if (slot == 0)
+        return n;
+    float3 texel = sampleImage(slot, uv).rgb * 2.0 - 1.0;
+    float3 t = normalize(tangent.xyz - n * dot(n, tangent.xyz));
+    float3 b = cross(n, t) * tangent.w;
+    return normalize(t * texel.x * scale + b * texel.y * scale + n * texel.z);
+}
+
+uint layerSlot(Layers layers, uint which)
+{
+    return (layers.images[which >> 1] >> ((which & 1) * 16)) & 0xffff;
+}
+
+float layerValue(Layers layers, float value, uint which, uint channel, float2 uv)
+{
+    uint slot = layerSlot(layers, which);
+    return slot == 0 ? value : value * sampleImage(slot, uv)[(layers.bits >> channel) & 3];
+}
+
+float3 layerColor(Layers layers, float3 value, uint which, float2 uv)
+{
+    uint slot = layerSlot(layers, which);
+    return slot == 0 ? value : value * sampleImage(slot, uv).rgb;
+}
+
+// Reads the coat, fuzz, and thin film into `surface`, whose normal and
+// tangent are set; `mesh_normal` is the mesh's, before its normal image.
+void readLayers(Layers layers, float2 uv, float3 mesh_normal, float4 tangent, bool front_face, inout Surface surface)
+{
+    surface.coat_weight = layerValue(layers, layers.coat.a, coat_weight_image, coat_weight_channel, uv);
+    surface.coat_color = layerColor(layers, layers.coat.rgb, coat_color_image, uv);
+    surface.coat_roughness = layerValue(layers, layers.coat_detail.x, coat_roughness_image, coat_roughness_channel, uv);
+    surface.coat_anisotropy = layerValue(layers, layers.coat_detail.y, coat_anisotropy_image, coat_anisotropy_channel, uv);
+    surface.coat_ior = layerValue(layers, layers.coat_detail.z, coat_ior_image, coat_ior_channel, uv);
+    surface.coat_darkening = layerValue(layers, layers.coat_detail.w, coat_darkening_image, coat_darkening_channel, uv);
+    float3 coat_n = mappedNormal(mesh_normal, tangent, layerSlot(layers, coat_normal_image), layers.coat_normal_scale, uv);
+    surface.coat_normal = front_face ? coat_n : -coat_n;
+    if (surface.coat_anisotropy > 0.0)
+        surface.coat_tangent = turned(coat_n, tangent, layerSlot(layers, coat_tangent_image), layers.coat_turn, uv);
+    surface.fuzz_weight = layerValue(layers, layers.fuzz.a, fuzz_weight_image, fuzz_weight_channel, uv);
+    surface.fuzz_color = layerColor(layers, layers.fuzz.rgb, fuzz_color_image, uv);
+    surface.fuzz_roughness = layerValue(layers, layers.film.x, fuzz_roughness_image, fuzz_roughness_channel, uv);
+    surface.thin_film_weight = layerValue(layers, layers.film.y, film_weight_image, film_weight_channel, uv);
+    surface.thin_film_thickness = layerValue(layers, layers.film.z, film_thickness_image, film_thickness_channel, uv);
+    surface.thin_film_ior = layerValue(layers, layers.film.w, film_ior_image, film_ior_channel, uv);
 }
 
 void readUncommonImages(Material material, float2 uv, inout ImageCache cache, inout Surface surface)
@@ -433,12 +490,38 @@ public float3 shade<let detailed : bool>(Scene* scene, Surface surface, float3 w
 public float3 shadeScattering<let detailed : bool>(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 reflected_light, float diffuse_share, out float through)
 {
     float3 v = normalize(scene.camera.xyz - world);
-    Response response = respond<detailed>(surface, v);
+    Response response = respond<detailed>(surface, v, scene.layer_tables);
     through = response.under;
     response.diffuse *= diffuse_share;
     response.diffuse_albedo *= diffuse_share;
     float3 baked = response.diffuse_albedo * diffuse_light + response.specular_albedo * reflected_light;
-    return (surface.emission + baked + dynamicLight<detailed>(scene, surface, response, world, v)) * scene.brightness;
+    float3 emission = surface.emission;
+    if (detailed && response.layered)
+    {
+        float3 coat_light = surface.coat_weight > 0.0 ? coatReflectedLight(scene, surface, world, v, diffuse_light, reflected_light) : float3(0.0);
+        baked = bakedUnderLayers(surface, response, baked, coat_light, diffuse_light);
+        float3 layers_through = response.coat_through * (1.0 - response.fuzz_albedo);
+        emission *= layers_through;
+        through *= luminance(layers_through * coatPassage(surface.coat_color, surface.coat_weight, surface.coat_ior, response.coat_n_dot_v));
+    }
+    return (emission + baked + dynamicLight<detailed>(scene, surface, response, world, v)) * scene.brightness;
+}
+
+// The baked light the coat mirrors toward `v`: the reflection probes along
+// its own normal and roughness, the base's `reflected_light` where none covers it.
+float3 coatReflectedLight(Scene* scene, Surface surface, float3 world, float3 v, float3 diffuse_light, float3 reflected_light)
+{
+    float3 direction = reflect(-v, surface.coat_normal);
+    return probeLight(scene, world, direction, surface.coat_roughness, surface.coat_normal, luminance(diffuse_light), reflected_light);
+}
+
+// `base`, the baked light the base sends toward the viewer, under the coat
+// and fuzz: crossing the coat out is taken along the view, as light comes from all around.
+float3 bakedUnderLayers(Surface surface, Response response, float3 base, float3 coat_light, float3 diffuse_light)
+{
+    float3 out_of_coat = coatPassage(surface.coat_color, surface.coat_weight, surface.coat_ior, response.coat_n_dot_v);
+    float3 coated = base * response.coat_through * out_of_coat + response.coat_albedo * coat_light;
+    return (1.0 - response.fuzz_albedo) * coated + response.fuzz_albedo * surface.fuzz_color * diffuse_light;
 }
 
 // The direction a surface mirrors the view into.

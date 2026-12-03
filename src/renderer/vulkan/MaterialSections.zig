@@ -1,6 +1,7 @@
 //! The parts of a material only some have, as the scene shaders read them
 //! from the frame's memory: push constants have no room for them. Written
-//! per draw, and only for materials that have one.
+//! per draw, and only for materials that have one: transparent ones and
+//! those with layers.
 
 const std = @import("std");
 const ImageSlot = @import("MaterialConstants.zig").ImageSlot;
@@ -12,7 +13,7 @@ const Aabb = core.math.Aabb;
 const Mat4 = core.math.Mat4;
 const OrientedBox = @import("../DrawList.zig").OrientedBox;
 
-/// Must match `Sections` in `shaders/glass.slang`. Plain data.
+/// Must match `Sections` in `shaders/material_sections.slang`. Plain data.
 pub const MaterialSections = extern struct {
     /// Transmission's colour, and its weight.
     transmission: [4]f32,
@@ -25,6 +26,7 @@ pub const MaterialSections = extern struct {
     images: [8]ImageSlot,
     glass: Glass,
     peel: Peel,
+    layers: Layers,
 
     /// `material`'s sections, seen through `glass` and kept to `peel`. A
     /// destroyed image reads as absent and sets `stale`, for the caller to log once.
@@ -58,19 +60,110 @@ pub const MaterialSections = extern struct {
             .images = images,
             .glass = glass,
             .peel = peel,
+            .layers = .init(material, textures, stale),
         };
     }
 
     /// Whether draws of `material` need sections written: transparent
-    /// ones all do, so their shaders never check for none.
+    /// ones all do, so their shaders never check for none, and layered ones.
     pub fn has(material: *const Material) bool {
-        return material.isTransparent();
+        return material.isTransparent() or material.hasLayers();
     }
+};
+
+/// The coat, fuzz, and thin film, read by the detailed shaders where
+/// `MaterialConstants`' bits say a material has them. Must match `Layers`
+/// in `shaders/material_sections.slang`.
+pub const Layers = extern struct {
+    /// Colour and weight.
+    coat: [4]f32,
+    /// Roughness, anisotropy, IOR, and darkening.
+    coat_detail: [4]f32,
+    /// Colour and weight.
+    fuzz: [4]f32,
+    /// Fuzz roughness; thin film weight, thickness in micrometres, and IOR.
+    film: [4]f32,
+    /// The coat tangent's turn, as its cosine and sine.
+    coat_turn: [2]f32,
+    coat_normal_scale: f32,
+    bits: LayerBits,
+    /// Indexed by `LayerImages`' fields.
+    images: [16]ImageSlot,
+
+    /// `material`'s layers, each absent one of weight 0. A destroyed image
+    /// reads as absent and sets `stale`.
+    pub fn init(material: *const Material, textures: *const Textures, stale: *bool) Layers {
+        const coat = material.coat orelse Material.Coat{ .weight = .of(0) };
+        const fuzz = material.fuzz orelse Material.Fuzz{ .weight = .of(0) };
+        const film = material.thin_film orelse Material.ThinFilm{ .weight = .of(0) };
+        var images: [16]ImageSlot = @splat(.{});
+        const inputs: [@typeInfo(LayerImages).@"enum".field_names.len]?Material.Image = .{
+            coat.weight.image,    coat.color.image,     coat.roughness.image, coat.roughness_anisotropy.image,
+            coat.ior.image,       coat.darkening.image, coat.normal.image,    coat.tangent.image,
+            fuzz.weight.image,    fuzz.color.image,     fuzz.roughness.image, film.weight.image,
+            film.thickness.image, film.ior.image,
+        };
+        for (images[0..inputs.len], inputs) |*slot, image| slot.* = .of(image, textures, stale);
+        return .{
+            .coat = .{ coat.color.value[0], coat.color.value[1], coat.color.value[2], coat.weight.value },
+            .coat_detail = .{ coat.roughness.value, coat.roughness_anisotropy.value, coat.ior.value, coat.darkening.value },
+            .fuzz = .{ fuzz.color.value[0], fuzz.color.value[1], fuzz.color.value[2], fuzz.weight.value },
+            .film = .{ fuzz.roughness.value, film.weight.value, film.thickness.value, film.ior.value },
+            .coat_turn = .{ @cos(coat.tangent.rotation), @sin(coat.tangent.rotation) },
+            .coat_normal_scale = coat.normal.scale,
+            .bits = .{
+                .coat_weight_channel = channelBits(coat.weight),
+                .coat_roughness_channel = channelBits(coat.roughness),
+                .coat_anisotropy_channel = channelBits(coat.roughness_anisotropy),
+                .coat_ior_channel = channelBits(coat.ior),
+                .coat_darkening_channel = channelBits(coat.darkening),
+                .fuzz_weight_channel = channelBits(fuzz.weight),
+                .fuzz_roughness_channel = channelBits(fuzz.roughness),
+                .film_weight_channel = channelBits(film.weight),
+                .film_thickness_channel = channelBits(film.thickness),
+                .film_ior_channel = channelBits(film.ior),
+            },
+            .images = images,
+        };
+    }
+};
+
+/// Each layer value's channel. Must match the constants in `shaders/material_sections.slang`.
+const LayerBits = packed struct(u32) {
+    coat_weight_channel: u2,
+    coat_roughness_channel: u2,
+    coat_anisotropy_channel: u2,
+    coat_ior_channel: u2,
+    coat_darkening_channel: u2,
+    fuzz_weight_channel: u2,
+    fuzz_roughness_channel: u2,
+    film_weight_channel: u2,
+    film_thickness_channel: u2,
+    film_ior_channel: u2,
+    padding: u12 = 0,
+};
+
+/// The order of `Layers.images`; must match `shaders/material_sections.slang`.
+const LayerImages = enum {
+    coat_weight,
+    coat_color,
+    coat_roughness,
+    coat_anisotropy,
+    coat_ior,
+    coat_darkening,
+    coat_normal,
+    coat_tangent,
+    fuzz_weight,
+    fuzz_color,
+    fuzz_roughness,
+    film_weight,
+    film_thickness,
+    film_ior,
 };
 
 /// Which of a transparent draw's fragments are drawn, by depth images of
 /// the scene and of layers peeled from it (see `GlassPass`): each a
-/// descriptor slot, 0 for none. Must match `Peel` in `shaders/glass.slang`.
+/// descriptor slot, 0 for none. Must match `Peel` in `shaders/material_sections.slang`.
 pub const Peel = extern struct {
     /// Only fragments nearer than this one's are drawn.
     farther: u32 = 0,
@@ -84,7 +177,7 @@ pub const Peel = extern struct {
 };
 
 /// What glass reads of the frame: the scene behind it, copied as it was
-/// just before, and its own back faces. Must match `Glass` in `shaders/glass.slang`.
+/// just before, and its own back faces. Must match `Glass` in `shaders/material_sections.slang`.
 pub const Glass = extern struct {
     /// Where the scene is drawn in the target, as `vk.Viewport` has it: x, y, width, height.
     viewport: [4]f32 = .{ 0, 0, 1, 1 },
@@ -111,7 +204,7 @@ pub const Glass = extern struct {
     box: Box = .{},
 };
 
-/// A box in the world, turned any way. Must match `Glass` in `shaders/glass.slang`.
+/// A box in the world, turned any way. Must match `Glass` in `shaders/material_sections.slang`.
 pub const Box = extern struct {
     /// Its middle; the last is unused.
     center: [4]f32 = @splat(0),
@@ -136,7 +229,7 @@ pub const Box = extern struct {
     }
 };
 
-/// Must match the constants in `shaders/glass.slang`.
+/// Must match the constants in `shaders/material_sections.slang`.
 const Bits = packed struct(u32) {
     thin_walled: bool,
     weight_channel: u2,
@@ -154,7 +247,8 @@ fn channelBits(value: Material.Value) u2 {
 comptime {
     std.debug.assert(@sizeOf(Glass) == 144 and @offsetOf(Glass, "box") == 80);
     std.debug.assert(@offsetOf(MaterialSections, "images") == 48 and @offsetOf(MaterialSections, "glass") == 64);
-    std.debug.assert(@offsetOf(MaterialSections, "peel") == 208 and @sizeOf(MaterialSections) == 224);
+    std.debug.assert(@offsetOf(MaterialSections, "peel") == 208 and @offsetOf(MaterialSections, "layers") == 224);
+    std.debug.assert(@offsetOf(Layers, "coat_turn") == 64 and @offsetOf(Layers, "images") == 80 and @sizeOf(Layers) == 112);
 }
 
 test "a placed box's axes reach its faces, turned and scaled with it" {
@@ -168,9 +262,11 @@ test "a placed box's axes reach its faces, turned and scaled with it" {
     try std.testing.expectEqualSlices(f32, &.{ 4, 0, 0, 0 }, &placed.axes[2]);
 }
 
-test "only transparent materials have sections" {
+test "only transparent and layered materials have sections" {
     try std.testing.expect(!MaterialSections.has(&.{}));
     try std.testing.expect(!MaterialSections.has(&.{ .transmission = .{ .weight = .of(0) } }));
+    try std.testing.expect(!MaterialSections.has(&.{ .coat = .{ .weight = .of(0) }, .thin_film = .{ .weight = .of(0) } }));
     try std.testing.expect(MaterialSections.has(&.{ .blend = true }));
     try std.testing.expect(MaterialSections.has(&.{ .transmission = .{} }));
+    try std.testing.expect(MaterialSections.has(&.{ .thin_film = .{} }));
 }

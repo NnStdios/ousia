@@ -77,6 +77,36 @@ pub const Transmission = struct {
     dispersion_abbe_number: Value = .of(20),
 };
 
+/// A clear layer over everything else but fuzz, as of varnish.
+pub const Coat = struct {
+    weight: Value = .of(1),
+    /// What light crossing it straight in and out again keeps.
+    color: Color = .gray(1),
+    roughness: Value = .of(0),
+    roughness_anisotropy: Value = .of(0),
+    ior: Value = .of(1.6),
+    /// 0 to 1: how much light caught inside it darkens what is under it.
+    darkening: Value = .of(1),
+    normal: Normal = .{},
+    /// Read only where `roughness_anisotropy` is above 0.
+    tangent: Tangent = .{},
+};
+
+/// Fibres over everything else, as on cloth.
+pub const Fuzz = struct {
+    weight: Value = .of(1),
+    color: Color = .gray(1),
+    roughness: Value = .of(0.5),
+};
+
+/// A film thin enough to colour reflections, as of oil on water.
+pub const ThinFilm = struct {
+    weight: Value = .of(1),
+    /// Micrometres.
+    thickness: Value = .of(0.5),
+    ior: Value = .of(1.4),
+};
+
 base_weight: Value = .of(1),
 /// Multiplied by the vertex colours.
 base_color: Color = .gray(0.8),
@@ -105,6 +135,11 @@ blend: bool = false,
 /// Null lets no light through; see `Transmission`. Drawn with the
 /// transparent things, as `blend` is.
 transmission: ?Transmission = null,
+/// Null for none, as for `fuzz` and `thin_film`; drawn by the detailed
+/// shaders, so they cost nothing to materials without them.
+coat: ?Coat = null,
+fuzz: ?Fuzz = null,
+thin_film: ?ThinFilm = null,
 /// A sheet with no inside, such as a leaf or a soap film: light passing
 /// through is tinted but not bent.
 thin_walled: bool = false,
@@ -124,6 +159,14 @@ pub fn isTransparent(material: *const Material) bool {
 pub fn letsLightThrough(material: *const Material) bool {
     const transmission = material.transmission orelse return false;
     return transmission.weight.value > 0;
+}
+
+/// Whether a coat, fuzz, or thin film shows.
+pub fn hasLayers(material: *const Material) bool {
+    if (material.coat) |coat| if (coat.weight.value > 0) return true;
+    if (material.fuzz) |fuzz| if (fuzz.weight.value > 0) return true;
+    if (material.thin_film) |film| if (film.weight.value > 0) return true;
+    return false;
 }
 
 /// White and rough, with a grid that shows no material was given.

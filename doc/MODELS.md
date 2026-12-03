@@ -104,7 +104,7 @@ The add-on puts the same document in a material's `OUSIA_materials_materialx` ex
 
 An image of one flat value becomes a number and costs nothing. Images of single values (roughness, metalness, weights) are packed up to four to a texture, smaller ones scaled up to the largest. Opacity goes in the base colour's alpha, so an image holding both stays one texture.
 
-Anisotropy, diffuse roughness, tinted specular, and images on base weight, specular weight, IOR, or emission luminance take a slower shader, used only by the materials that have them.
+Anisotropy, diffuse roughness, tinted specular, a coat, fuzz, or thin film, and images on base weight, specular weight, IOR, or emission luminance take a slower shader, used only by the materials that have them. Materials without them cost nothing more.
 
 **Compared with Cycles**, under one sun and an even sky, `assets/dev/openpbr_spheres.glb` in Agon is within about 1% on average on each sphere of the diffuse, specular, and metal rows, except:
 
@@ -117,5 +117,14 @@ Anisotropy, diffuse roughness, tinted specular, and images on base weight, specu
 - Glass drawn earlier is in the screen copy that glass behind it reads, but not in its depth, so a ray bent behind a neighbouring glass shows that glass instead of what is behind it, as patches of colour near a sphere's rim.
 - A ray bent off screen, or past everything to the sky, reads the reflection probe. Outside a map, where there is none, it is flat gray, as in the upper half of rough spheres.
 - Murky glass blurs what is behind it and lightens with the light scattered forward, by OpenPBR's medium; Cycles keeps what is behind it sharp and darkens instead.
+
+**Coat, fuzz, and thin film** follow Adobe's OpenPBR reference (`openpbr-bsdf`, for OpenPBR 1.1.1), and `zig build test` checks them against it, both compiled from the same Slang, for many views and lights: the coat is within about 2% of its light, the fuzz within 4%, and thin film within 1% over metal and 7% over a dielectric, where the difference is the base's own (below). Where the spec leaves the choice to the renderer, the reference's is used: fuzz roughens the coat and the coat roughens the base (the IOR-aware form), and a coat denser than the base does not reflect it totally at grazing angles, as the coat does not bend rays. Two choices differ from the reference:
+
+- Thin film is summed over the whole visible spectrum (Belcour and Barla 2017), so thick films keep their colours; the reference reads three wavelengths, and is checked against its own result averaged over the spectrum.
+- Light from the probes reflects off the coat at its roughness, and the base under it is lit as the base alone; the reference has no baked light to compare.
+
+Next to Cycles, in the coat, fuzz, and thin film rows of the same file, the rows change the same way: a coat glosses and darkens its base, rough fuzz brightens toward its colour, and films tint near-mirror metal. The game's lights are not Cycles' sun and sky there, so that comparison is by eye. In a 2531 x 1416 window, about 30 layered spheres added 0.21 ms on an RTX 3060.
+
+The base itself differs from the reference most at grazing angles: a near-mirror dielectric reflects up to a fifth less there, and a metal of middling roughness lit and seen at grazing angles up to half less.
 
 **Reflections:** metals mirror the baked light around them (the map's light probes), blurred, plus sharp highlights from dynamic lights. There are no mirror reflections yet.

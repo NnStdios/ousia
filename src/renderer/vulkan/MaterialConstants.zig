@@ -70,6 +70,7 @@ pub const MaterialConstants = extern struct {
                 .ior_channel = channelBits(material.specular_ior),
                 .anisotropy_channel = channelBits(material.specular_roughness_anisotropy),
                 .emission_luminance_channel = channelBits(material.emission_luminance),
+                .layers = material.hasLayers(),
             },
             .images = slots.images,
         };
@@ -83,7 +84,8 @@ pub const MaterialConstants = extern struct {
             material.base_weight.image != null or
             material.specular_weight.image != null or
             material.specular_ior.image != null or
-            material.emission_luminance.image != null;
+            material.emission_luminance.image != null or
+            material.hasLayers();
     }
 
     /// Which faces `material` culls, for `cmdSetCullMode`.
@@ -107,7 +109,9 @@ const Bits = packed struct(u32) {
     ior_channel: u2,
     anisotropy_channel: u2,
     emission_luminance_channel: u2,
-    padding: u12 = 0,
+    /// A coat, fuzz, or thin film, read from `MaterialSections.layers`.
+    layers: bool,
+    padding: u11 = 0,
 };
 
 /// Must match the order in `shaders/scene.slang`.
@@ -191,4 +195,6 @@ test "only what the plain shaders leave out makes a material detailed" {
     try std.testing.expect(MaterialConstants.isDetailed(&.{ .specular_roughness_anisotropy = .of(0.5) }));
     try std.testing.expect(MaterialConstants.isDetailed(&.{ .specular_color = .gray(0.5) }));
     try std.testing.expect(MaterialConstants.isDetailed(&.{ .specular_weight = .{ .value = 1, .image = image } }));
+    try std.testing.expect(MaterialConstants.isDetailed(&.{ .fuzz = .{} }));
+    try std.testing.expect(!MaterialConstants.isDetailed(&.{ .coat = .{ .weight = .of(0) } }));
 }

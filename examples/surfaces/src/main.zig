@@ -1,6 +1,6 @@
 //! Materials with the game's own shaders, on the world, a mesh, and a skinned
-//! mesh: moving lava, and a dissolve. Keys 1 and 2 swap which has which, and 3
-//! draws them plainly.
+//! mesh: moving lava, a dissolve, and puddles on the floor, coming and going.
+//! Keys 1 and 2 swap which has which, and 3 draws them plainly.
 
 const std = @import("std");
 const core = @import("core");
@@ -23,6 +23,14 @@ const Burn = extern struct {
     amount: f32 = 0,
 };
 
+/// Must match `Params` in shaders/wet.slang.
+const Wet = extern struct {
+    /// 0 for dry, 1 for under water.
+    wetness: f32 = 0,
+    /// Puddles per metre.
+    scale: f32 = 0.6,
+};
+
 /// Which things have which shader.
 const Mode = enum { lava_on_world, lava_on_models, plain };
 
@@ -37,6 +45,9 @@ pub fn main(init: std.process.Init) !void {
     defer app.gfx.destroyShader(lava);
     const burn = try app.gfx.createShader(.{ .kind = .surface, .spirv = &shader_code.burn, .name = "burn" });
     defer app.gfx.destroyShader(burn);
+    // Detailed, as only detailed shaders draw a coat.
+    const wet = try app.gfx.createShader(.{ .kind = .surface, .spirv = &shader_code.wet, .detailed = true, .name = "wet" });
+    defer app.gfx.destroyShader(wet);
     var scene: Scene = try .init(&app.gfx);
     defer scene.deinit();
 
@@ -54,9 +65,11 @@ pub fn main(init: std.process.Init) !void {
         const burn_params: Burn = .{ .amount = 0.45 - 0.45 * @cos(seconds) };
         const on_lava: renderer.SurfaceShader = .{ .shader = lava, .params = std.mem.asBytes(&lava_params) };
         const on_burn: renderer.SurfaceShader = .{ .shader = burn, .params = std.mem.asBytes(&burn_params) };
+        const wet_params: Wet = .{ .wetness = 0.5 - 0.5 * @cos(seconds * 0.5) };
 
         var looks: Scene.Looks = .{};
         if (mode != .plain) {
+            looks.floor.shader = .{ .shader = wet, .params = std.mem.asBytes(&wet_params) };
             const world_lava = mode == .lava_on_world;
             for ([_]*renderer.DrawList.Material{ &looks.wall, &looks.box, &looks.column }) |material| {
                 const has_lava = world_lava == (material == &looks.wall);

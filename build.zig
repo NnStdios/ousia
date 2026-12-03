@@ -151,6 +151,7 @@ fn addTests(wiring: Wiring) Error!void {
             const assetc = try addAssetCompiler(b, kind);
             test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = assetc.root_module })).step);
         }
+        test_step.dependOn(&b.addRunArtifact(try addOpenPbrCheck(b)).step);
     }
     if (wiring.modules[layerIndex("audio").?]) |audio| {
         const test_flac = embedFile(b, test_flac_source);
@@ -202,6 +203,22 @@ fn wireRenderer(wiring: Wiring, renderer: *Build.Module) Error!void {
     renderer.addImport("vulkan", (try b.dependencyLazy("vulkan", .{ .registry = registry })).module("vulkan-zig"));
     const content: ContentTools = .{ .project = b, .engine = b };
     renderer.addImport("shaders", content.addShaders(&shader_sources));
+    renderer.addImport("openpbr_data", try openPbrData(b));
+}
+
+/// The sources of the tables `renderer/openpbr_tables.zig` parses, from Adobe's OpenPBR reference.
+fn openPbrData(b: *Build) Error!*Build.Module {
+    const reference = try b.dependencyLazy("openpbr_bsdf", .{});
+    const files = b.addWriteFiles();
+    _ = files.addCopyFile(reference.path("impl/data/openpbr_opaque_dielectric_energy_complement_data.h"), "coat.h");
+    _ = files.addCopyFile(reference.path("impl/data/openpbr_ltc_data.h"), "fuzz.h");
+    const root =
+        \\//! Tables of Adobe's OpenPBR reference, as C initialisers, embedded at build time.
+        \\pub const coat = @embedFile("coat.h");
+        \\pub const fuzz = @embedFile("fuzz.h");
+        \\
+    ;
+    return b.createModule(.{ .root_source_file = files.add("root.zig", root) });
 }
 
 fn wireUi(wiring: Wiring, ui: *Build.Module) Error!void {
@@ -678,6 +695,32 @@ fn addShaderCompiler(b: *Build) Error!ShaderCompiler {
         }),
         .slang_runtime_dir = zslang.namedLazyPath("slang-runtime-dir"),
     };
+}
+
+/// The tests of `tools/openpbr_check`: the scene shaders' OpenPBR, compiled
+/// to C++, against Adobe's reference, for the build machine.
+fn addOpenPbrCheck(b: *Build) Error!*Build.Step.Compile {
+    const reference = try b.dependencyLazy("openpbr_bsdf", .{});
+    const compile = Build.Step.Run.create(b, "shaderc --cpp openpbr_check");
+    compile.addFileArg2(try shaderCompiler(b), .{});
+    compile.addArg("--cpp");
+    compile.addDirectoryArg2(reference.path(""), .{});
+    compile.addFileArg2(b.path("tools/openpbr_check/openpbr_check.slang"), .{});
+    const cpp = compile.addOutputFileArg2("openpbr_check.cpp", .{});
+    _ = compile.addDepFileOutputArg2("openpbr_check.d", .{});
+    compile.addDirectoryArg2(b.path("shaders"), .{});
+    const module = b.createModule(.{
+        .root_source_file = b.path("tools/openpbr_check/openpbr_check.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+        .link_libcpp = true,
+    });
+    module.addIncludePath(cpp.dirname());
+    const tables = b.createModule(.{ .root_source_file = b.path("src/renderer/openpbr_tables.zig") });
+    tables.addImport("openpbr_data", try openPbrData(b));
+    module.addImport("openpbr_tables", tables);
+    module.addCSourceFile(.{ .file = b.path("tools/openpbr_check/runner.cpp"), .flags = &.{ "-std=c++17", "-w" } });
+    return b.addTest(.{ .root_module = module });
 }
 
 /// The fallback font built into `ui`, so text works with no files

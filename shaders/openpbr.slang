@@ -1,9 +1,12 @@
-// OpenPBR v1.1's base, specular, and metal as Cycles draws them: EON diffuse,
-// GGX with height-correlated Smith masking, F82-tint metal, light lost
-// between microfacets added back, and diffuse light lowered by what the
-// specular over it reflects. `detailed` functions do all of it; the others
-// leave out what few materials use, which then costs them nothing:
-// anisotropy, diffuse roughness, and tinted specular.
+// OpenPBR v1.1's base, specular, and metal: EON diffuse, GGX with
+// height-correlated Smith masking, F82-tint metal, light lost between
+// microfacets added back, and diffuse light lowered by what the specular over
+// it reflects; and over them the coat, fuzz, and thin film of
+// `openpbr_layers`. `detailed` functions do all of it; the others leave out
+// what few materials use, which then costs them nothing: anisotropy, diffuse
+// roughness, tinted specular, and the layers.
+
+__exported import openpbr_layers;
 
 // What a material makes of one point of a surface.
 public struct Surface
@@ -24,7 +27,53 @@ public struct Surface
     public float3 emission;
     // Compared with the material's alpha cutoff.
     public float opacity;
+
+    // The layers, drawn only if `detailed` and their weights are above 0; see `noLayers`.
+    public float coat_weight;
+    // What light crossing the coat straight in and out again keeps.
+    public float3 coat_color;
+    public float coat_roughness;
+    public float coat_anisotropy;
+    public float coat_ior;
+    // 0 to 1: how much light caught inside the coat darkens the base.
+    public float coat_darkening;
+    // Unit length, world space; read only with a coat.
+    public float3 coat_normal;
+    // Unit length, along the surface; read only with coat anisotropy.
+    public float3 coat_tangent;
+    public float fuzz_weight;
+    public float3 fuzz_color;
+    public float fuzz_roughness;
+    public float thin_film_weight;
+    // Micrometres.
+    public float thin_film_thickness;
+    public float thin_film_ior;
 };
+
+// Sets `surface`'s layers to OpenPBR's defaults, all of weight 0.
+public void noLayers(inout Surface surface)
+{
+    surface.coat_weight = 0.0;
+    surface.coat_color = float3(1.0);
+    surface.coat_roughness = 0.0;
+    surface.coat_anisotropy = 0.0;
+    surface.coat_ior = 1.6;
+    surface.coat_darkening = 1.0;
+    surface.coat_normal = surface.normal;
+    surface.coat_tangent = surface.tangent;
+    surface.fuzz_weight = 0.0;
+    surface.fuzz_color = float3(1.0);
+    surface.fuzz_roughness = 0.5;
+    surface.thin_film_weight = 0.0;
+    surface.thin_film_thickness = 0.5;
+    surface.thin_film_ior = 1.4;
+}
+
+// Whether any of `surface`'s layers shows.
+public bool hasLayers(Surface surface)
+{
+    return surface.coat_weight > 0.0 || surface.fuzz_weight > 0.0 || surface.thin_film_weight > 0.0;
+}
 
 // How a `Surface` answers light toward one viewer, worked out once for all lights.
 public struct Response
@@ -45,6 +94,30 @@ public struct Response
     float mask_v;
     // What of light from under the surface gets past its specular and metal.
     public float under;
+
+    // The layers', meaningful only if `layered`.
+    public bool layered;
+    // The base's dielectric and metal reflectance scales, for the thin film.
+    float3 dielectric_scale;
+    float3 metal_scale;
+    float thin_film;
+    // The base's IOR over that of what is over it.
+    float base_eta;
+    // IORs outside the film and under it.
+    float film_outside;
+    float film_base;
+    // What of the base reaches the viewer through the coat, before it crosses the coat toward the light.
+    public float3 coat_through;
+    // Of even light, how much the coat and fuzz reflect toward the viewer.
+    public float coat_albedo;
+    public float fuzz_albedo;
+    public float coat_n_dot_v;
+    float2 coat_alpha;
+    float coat_mask_v;
+    // The fuzz's normal, and along the surface toward the viewer.
+    float3 fuzz_normal;
+    float3 fuzz_toward_v;
+    float4 fuzz_coefficients;
 };
 
 static const float pi = 3.14159265;
@@ -82,6 +155,27 @@ float averageAlbedo(float roughness)
     return saturate(0.99956 + roughness * (-0.0086173 + roughness * (0.31136 + roughness * (-2.1709 + roughness * 1.279))));
 }
 
+float fourthRoot(float x)
+{
+    return sqrt(sqrt(x));
+}
+
+float fourthPower(float x)
+{
+    return square(square(x));
+}
+
+// GGX's alphas along and across the tangent for `roughness` stretched by `anisotropy`.
+float2 anisotropicAlpha(float roughness, float anisotropy)
+{
+    float alpha = square(max(roughness, roughness_min));
+    if (anisotropy <= 0.0)
+        return float2(alpha);
+    float across = 1.0 - anisotropy;
+    float along = alpha * sqrt(2.0 / (1.0 + across * across));
+    return max(float2(along, along * across), square(roughness_min));
+}
+
 // What to scale a lobe by for the light that bounces between microfacets,
 // as Turquin and Cycles do. `fresnel` is the lobe's average.
 float3 bounceScale(float3 fresnel, float single, float average)
@@ -108,18 +202,34 @@ float3 eonBounced(float3 color, float roughness, out float average)
     return color * color * average / (1.0 - color * (1.0 - average));
 }
 
-public Response respond<let detailed : bool>(Surface surface, float3 v)
+// How `surface` answers light toward `v`, its layers read from `tables`.
+public Response respond<let detailed : bool>(Surface surface, float3 v, LayerTables tables)
 {
     Response response;
+    response.layered = detailed && hasLayers(surface);
+    float coat_roughness = 0.0;
+    // The IOR over the base: air, or the coat as far as it covers it.
+    float outside_ior = 1.0;
+    if (response.layered)
+    {
+        // The fuzz and coat blur what is under them; empirical, as the reference's.
+        float fuzz_spread = 0.005 * (surface.fuzz_color.r + surface.fuzz_color.g + surface.fuzz_color.b) / 3.0 * surface.fuzz_roughness;
+        coat_roughness = lerp(surface.coat_roughness, fourthRoot(min(1.0, fourthPower(surface.coat_roughness) + fuzz_spread * fourthPower(surface.fuzz_roughness))), surface.fuzz_weight);
+        float coat_spread = 1.0 - (surface.coat_ior >= 1.0 ? 1.0 / surface.coat_ior : surface.coat_ior);
+        surface.roughness = lerp(surface.roughness, fourthRoot(min(1.0, fourthPower(surface.roughness) + coat_spread * fourthPower(coat_roughness))), surface.coat_weight);
+        outside_ior = lerp(1.0, surface.coat_ior, surface.coat_weight);
+        // A coat denser than the base would reflect it totally at grazing
+        // angles the coat never lets light reach, as it does not bend rays.
+        response.base_eta = outside_ior > surface.ior && surface.ior >= 1.0 ? outside_ior / surface.ior : surface.ior / outside_ior;
+        surface.ior /= outside_ior;
+    }
     float n_dot_v = max(dot(surface.normal, v), n_dot_v_min);
     float alpha = square(max(surface.roughness, roughness_min));
     response.n_dot_v = n_dot_v;
     response.alpha = float2(alpha);
     if (detailed && surface.anisotropy > 0.0)
     {
-        float across = 1.0 - surface.anisotropy;
-        float along = alpha * sqrt(2.0 / (1.0 + across * across));
-        response.alpha = max(float2(along, along * across), square(roughness_min));
+        response.alpha = anisotropicAlpha(surface.roughness, surface.anisotropy);
         alpha = sqrt(response.alpha.x * response.alpha.y);
     }
     response.mask_v = sqrt(n_dot_v * n_dot_v * (1.0 - alpha * alpha) + alpha * alpha);
@@ -149,6 +259,15 @@ public Response respond<let detailed : bool>(Surface surface, float3 v)
     response.edge = metal_scale * edge;
     response.specular_albedo = dielectric * (1.0 - surface.metalness) * tint + metal;
     response.under = (1.0 - surface.metalness) * (1.0 - dielectric);
+    response.dielectric_scale = dielectric_scale;
+    response.metal_scale = metal_scale;
+    response.thin_film = 0.0;
+    if (response.layered)
+    {
+        response.thin_film = thinFilmPresence(surface.thin_film_weight, surface.thin_film_thickness * 1000.0);
+        if (response.thin_film > 0.0)
+            thinFilmAlbedo(surface, response, single.x, f0, outside_ior, dielectric_bounces);
+    }
     response.diffuse = surface.base_color * response.under;
     response.diffuse_albedo = response.diffuse;
     if (detailed && surface.diffuse_roughness > 0.0)
@@ -157,7 +276,74 @@ public Response respond<let detailed : bool>(Surface surface, float3 v)
         float seen = eonAlbedo(n_dot_v, surface.diffuse_roughness);
         response.diffuse_albedo = response.under * (surface.base_color * seen + eonBounced(surface.base_color, surface.diffuse_roughness, unused) * (1.0 - seen));
     }
+    if (response.layered)
+        respondLayers(surface, response, v, tables, coat_roughness, f0, metal_average);
     return response;
+}
+
+// The thin film's reflectance in place of the base's, as seen from `v`:
+// `single` is GGX's albedo before Fresnel, `f0` the base's facing reflectance under the coat.
+void thinFilmAlbedo(Surface surface, inout Response response, float single, float f0, float outside_ior, float dielectric_bounces)
+{
+    // The base's IOR as its specular weight left it, under the coat.
+    float root = sqrt(min(f0, 0.9999));
+    float relative = (1.0 + root) / (1.0 - root);
+    response.film_outside = outside_ior;
+    response.film_base = outside_ior * (surface.ior < 1.0 ? 1.0 / relative : relative);
+    float3 dielectric;
+    float3 metal;
+    thinFilmReflectance(response.n_dot_v, response.film_outside, surface.thin_film_ior, response.film_base, surface.base_color, surface.specular_color, surface.thin_film_thickness * 1000.0, dielectric, metal);
+    float3 filmed = (response.dielectric_scale * dielectric + response.metal_scale * metal) * single;
+    response.specular_albedo = lerp(response.specular_albedo, filmed, response.thin_film);
+    float dielectric_filmed = saturate((dielectric.r + dielectric.g + dielectric.b) / 3.0 * single * dielectric_bounces);
+    response.under = lerp(response.under, (1.0 - surface.metalness) * (1.0 - dielectric_filmed), response.thin_film);
+}
+
+// The coat's and fuzz's answer to the viewer at `v`, and what they leave of the base.
+void respondLayers(Surface surface, inout Response response, float3 v, LayerTables tables, float coat_roughness, float f0, float3 metal_average)
+{
+    response.coat_n_dot_v = max(dot(surface.coat_normal, v), n_dot_v_min);
+    response.coat_alpha = anisotropicAlpha(coat_roughness, surface.coat_anisotropy);
+    float coat_alpha = sqrt(response.coat_alpha.x * response.coat_alpha.y);
+    response.coat_mask_v = sqrt(square(response.coat_n_dot_v) * (1.0 - coat_alpha * coat_alpha) + coat_alpha * coat_alpha);
+    response.coat_albedo = 0.0;
+    response.coat_through = float3(1.0);
+    if (surface.coat_weight > 0.0)
+    {
+        response.coat_albedo = surface.coat_weight * coatReflected(tables, surface.coat_ior, sqrt(coat_alpha), response.coat_n_dot_v);
+        response.coat_through = coatPassage(surface.coat_color, surface.coat_weight, surface.coat_ior, response.coat_n_dot_v) * (1.0 - response.coat_albedo) * coatDarkening(surface, f0, metal_average);
+    }
+    response.fuzz_normal = normalize(lerp(surface.normal, surface.coat_normal, surface.coat_weight));
+    float fuzz_n_dot_v = dot(response.fuzz_normal, v);
+    float3 along = v - response.fuzz_normal * fuzz_n_dot_v;
+    float along_sq = dot(along, along);
+    response.fuzz_toward_v = along_sq > 1e-12 ? along * rsqrt(along_sq) : perpendicular(response.fuzz_normal);
+    response.fuzz_coefficients = fuzzCoefficients(tables, surface.fuzz_roughness, fuzz_n_dot_v);
+    response.fuzz_albedo = fuzz_n_dot_v > 0.0 ? surface.fuzz_weight * response.fuzz_coefficients.z : 0.0;
+}
+
+// Any unit vector at right angles to unit vector `n`.
+float3 perpendicular(float3 n)
+{
+    float3 axis = abs(n.x) < 0.9 ? float3(1.0, 0.0, 0.0) : float3(0.0, 1.0, 0.0);
+    return normalize(cross(n, axis));
+}
+
+// How light bouncing inside the coat darkens the base, by colour (OpenPBR's
+// interfaced Lambertian, with the base's albedo estimated as the reference does).
+float3 coatDarkening(Surface surface, float f0, float3 metal_average)
+{
+    float coat_ior = surface.coat_ior;
+    float smooth_base = averageFresnel(coat_ior);
+    float rough_base = 1.0 - (1.0 - smooth_base) / (coat_ior * coat_ior);
+    float root = sqrt(min(f0, 0.9999));
+    float specularity = averageFresnel((1.0 + root) / (1.0 - root));
+    float dielectric = 1.0 - surface.metalness;
+    float base_roughness = lerp(1.0, surface.roughness, dielectric * specularity + surface.metalness);
+    float k = lerp(smooth_base, rough_base, base_roughness);
+    float3 albedo = surface.metalness * surface.specular_weight * metal_average + dielectric * lerp(surface.base_color, float3(1.0), specularity);
+    float3 darkening = (1.0 - k) / (1.0 - albedo * k);
+    return lerp(float3(1.0), darkening, surface.coat_weight * surface.coat_darkening);
 }
 
 // Rough diffuse toward `v` of light from `l`, times pi.
@@ -211,8 +397,77 @@ public float3 reflectLight<let detailed : bool>(Surface surface, Response respon
     float3 fresnel = response.facing + m5 * response.grazing;
     if (detailed)
         fresnel = max(fresnel - response.edge * (m5 * m * v_dot_h), 0.0);
+    if (detailed && response.layered && surface.coat_weight > 0.0)
+        fresnel = coatedFresnel(surface, response, v_dot_h, m5);
+    if (detailed && response.layered && response.thin_film > 0.0)
+        fresnel = lerp(fresnel, filmFresnel(surface, response, v_dot_h), response.thin_film);
     float3 diffuse = response.diffuse;
     if (detailed && surface.diffuse_roughness > 0.0)
         diffuse = roughDiffuse(surface, response, v, l, n_dot_l);
-    return diffuse + pi * fresnel * microfacets<detailed>(surface, response, v, l, h, n_dot_l);
+    float3 base = diffuse + pi * fresnel * microfacets<detailed>(surface, response, v, l, h, n_dot_l);
+    if (detailed && response.layered)
+        return layersOver(surface, response, base, v, l, h, n_dot_l);
+    return base;
+}
+
+// The base's reflectance under a coat at `v_dot_h`, `m5` being
+// (1 - v_dot_h)^5: exact for the dielectric, whose IOR under a coat is near
+// 1, where Schlick's is far off.
+float3 coatedFresnel(Surface surface, Response response, float v_dot_h, float m5)
+{
+    float dielectric = min(surface.specular_weight * fresnelDielectric(response.base_eta, v_dot_h), 1.0);
+    float3 metal = response.metal_scale * (surface.base_color + m5 * (1.0 - surface.base_color)) - response.edge * (m5 * (1.0 - v_dot_h) * v_dot_h);
+    return max(response.dielectric_scale * dielectric + metal, 0.0);
+}
+
+// The base's reflectance with the thin film over it, at `v_dot_h`.
+float3 filmFresnel(Surface surface, Response response, float v_dot_h)
+{
+    float3 dielectric;
+    float3 metal;
+    thinFilmReflectance(v_dot_h, response.film_outside, surface.thin_film_ior, response.film_base, surface.base_color, surface.specular_color, surface.thin_film_thickness * 1000.0, dielectric, metal);
+    return response.dielectric_scale * dielectric + response.metal_scale * metal;
+}
+
+// `base`, the light the base sends toward `v` of light from `l` (as
+// `reflectLight`'s), under the coat and fuzz, and their own.
+float3 layersOver(Surface surface, Response response, float3 base, float3 v, float3 l, float3 h, float n_dot_l)
+{
+    float coat_n_dot_l = dot(surface.coat_normal, l);
+    float3 coated = base * response.coat_through * coatPassage(surface.coat_color, surface.coat_weight, surface.coat_ior, coat_n_dot_l);
+    if (surface.coat_weight > 0.0 && coat_n_dot_l > 0.0)
+    {
+        float fresnel = fresnelDielectric(surface.coat_ior, abs(dot(v, h)));
+        float lobe = ggx(surface.coat_normal, surface.coat_tangent, response.coat_alpha, response.coat_n_dot_v, response.coat_mask_v, v, l, h, coat_n_dot_l);
+        coated += surface.coat_weight * pi * fresnel * lobe * (coat_n_dot_l / n_dot_l);
+    }
+    float3 fuzz = float3(0.0);
+    if (response.fuzz_albedo > 0.0)
+    {
+        float3 n = response.fuzz_normal;
+        float3 t = response.fuzz_toward_v;
+        float3 local = float3(dot(l, t), dot(l, cross(n, t)), dot(l, n));
+        fuzz = surface.fuzz_weight * response.fuzz_coefficients.z * surface.fuzz_color * fuzzLight(response.fuzz_coefficients, local) * (pi / n_dot_l);
+    }
+    return (1.0 - response.fuzz_albedo) * coated + fuzz;
+}
+
+// Anisotropic GGX's distribution times masking and shadowing, over 4 (n.l)
+// (n.v), about normal `n` and tangent `t`, `mask_v` the part of masking only the viewer decides.
+float ggx(float3 n, float3 t, float2 alpha, float n_dot_v, float mask_v, float3 v, float3 l, float3 h, float n_dot_l)
+{
+    float n_dot_h = saturate(dot(n, h));
+    if (alpha.x == alpha.y)
+    {
+        float a_sq = alpha.x * alpha.x;
+        float d = n_dot_h * n_dot_h * (a_sq - 1.0) + 1.0;
+        float mask_l = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a_sq) + a_sq);
+        return a_sq * 0.5 / (pi * d * d * (n_dot_l * mask_v + mask_l));
+    }
+    float3 b = cross(n, t);
+    float3 scaled = float3(dot(t, h) / alpha.x, dot(b, h) / alpha.y, n_dot_h);
+    float d = 1.0 / (pi * alpha.x * alpha.y * square(dot(scaled, scaled)));
+    float masked_v = n_dot_l * length(float3(alpha.x * dot(t, v), alpha.y * dot(b, v), n_dot_v));
+    float masked_l = n_dot_v * length(float3(alpha.x * dot(t, l), alpha.y * dot(b, l), n_dot_l));
+    return d * 0.5 / (masked_v + masked_l);
 }

@@ -1,10 +1,12 @@
 //! Build-time shader compiler: compiles one Slang file, with every entry
 //! point it defines, into a single SPIR-V module for Vulkan.
 //!
-//! Usage: shaderc [--surface] <input.slang> <output.spv> <output.d> <import folder>
+//! Usage: shaderc [--surface | --cpp <include folder>] <input.slang> <output> <output.d> <import folder>
 //! Imports are looked for beside the input, then in the folder. With
 //! `--surface` the input defines `surface`, and the entry points are those of
-//! the folder's `surface_shader.slang`, which draw with it.
+//! the folder's `surface_shader.slang`, which draw with it. With `--cpp` the
+//! output is C++ source instead, for running shader code in tests, and
+//! `#include`s are also looked for in the include folder.
 //! The `.d` file lists every source the shader read (Make syntax), so the
 //! build reruns this when an imported file changes.
 
@@ -18,9 +20,10 @@ pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     const surface = args.len > 1 and std.mem.eql(u8, args[1], "--surface");
-    const paths = args[if (surface) 2 else 1..];
+    const cpp = args.len > 2 and std.mem.eql(u8, args[1], "--cpp");
+    const paths = args[if (surface) 2 else if (cpp) 3 else 1..];
     if (paths.len != 4) {
-        std.debug.print("usage: shaderc [--surface] <input.slang> <output.spv> <output.d> <import folder>\n", .{});
+        std.debug.print("usage: shaderc [--surface | --cpp <include folder>] <input.slang> <output> <output.d> <import folder>\n", .{});
         return 2;
     }
     const input = paths[0];
@@ -36,13 +39,15 @@ pub fn main(init: std.process.Init) !u8 {
 
     const global = try slang.GlobalSession.create();
     defer global.deinit();
-    var target = slang.target(.spirv);
+    var target = slang.target(if (cpp) .cpp_source else .spirv);
     target.compiler_option_entries = &keep_entry_point_names;
     target.compiler_option_entry_count = 1;
     const targets = [_]slang.TargetDesc{target};
+    const include_dir = if (cpp) try arena.dupeSentinel(u8, args[2], 0) else import_dir;
+    const search_paths = [_][*:0]const u8{ search_dir.ptr, import_dir.ptr, include_dir.ptr };
     const session = try global.createSession(.{
         .targets = &targets,
-        .search_paths = &.{ search_dir.ptr, import_dir.ptr },
+        .search_paths = search_paths[0..if (cpp) 3 else 2],
     });
     defer session.deinit();
 

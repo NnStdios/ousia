@@ -22,7 +22,7 @@ struct DrawConstants
     Scene* scene;
     // What the game's shader reads; see `surfaceInput`.
     uint* shader_data;
-    // The material's sections, written for every transparent one.
+    // The material's sections, written for transparent and layered ones.
     Sections* sections;
 };
 
@@ -79,13 +79,13 @@ float4 skinnedColor<let detailed : bool>(SkinnedVertex v, Surface surface)
 
 public float4 skinnedLit<let detailed : bool>(SkinnedVertex v, bool front_face)
 {
-    return skinnedColor<detailed>(v, readSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
+    return skinnedColor<detailed>(v, readSurface<detailed>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
 public float4 skinnedBlended<let detailed : bool>(SkinnedVertex v, bool front_face)
 {
     peelOut(draw.sections, v.position);
-    Surface surface = readBlendedSurface<detailed>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face);
+    Surface surface = readBlendedSurface<detailed>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
     return blended(skinnedColor<detailed>(v, surface).rgb, surface.opacity);
 }
 
@@ -108,19 +108,19 @@ TintedGlass skinnedGlassTintedColor(SkinnedVertex v, Surface surface)
 // For materials letting light through; see `Material.letsLightThrough`.
 public float4 skinnedGlass(SkinnedVertex v, bool front_face)
 {
-    return skinnedGlassColor(v, readBlendedSurface<true>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
+    return skinnedGlassColor(v, readBlendedSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
 // As `skinnedGlass`, with no copy of what is behind; see `glassTinted`.
 public TintedGlass skinnedGlassTinted(SkinnedVertex v, bool front_face)
 {
-    return skinnedGlassTintedColor(v, readBlendedSurface<true>(draw.material, v.uv, v.color, v.normal, v.tangent, front_face));
+    return skinnedGlassTintedColor(v, readBlendedSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
 // The back faces of glass, into `GlassTargets.back_format`.
 public float2 skinnedGlassBack(SkinnedVertex v)
 {
-    return glassBack(draw.sections, v.position, readOpaqueSurface<false>(draw.material, v.uv, v.color, v.normal, v.tangent, true).normal);
+    return glassBack(draw.sections, v.position, readOpaqueSurface<false>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, true).normal);
 }
 
 // The depth of a layer peeled from transparent things; see `GlassPass.beginPeel`.
@@ -148,7 +148,7 @@ public ShadedSkinnedVertex shadedSkinnedVertex(uint vertex_index)
 
 SurfaceInput skinnedInput(ShadedSkinnedVertex v, bool front_face)
 {
-    return surfaceInput(draw.material, draw.scene, draw.shader_data, v.base.world, v.object_position, v.base.uv, v.base.color, v.base.normal, v.base.tangent, front_face);
+    return surfaceInput(draw.material, draw.sections, draw.scene, draw.shader_data, v.base.world, v.object_position, v.base.uv, v.base.color, v.base.normal, v.base.tangent, front_face);
 }
 
 // The mesh as a game's shader draws it.

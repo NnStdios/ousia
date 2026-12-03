@@ -17,6 +17,7 @@ const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const QuadPass = @import("QuadPass.zig");
 const ScenePasses = @import("ScenePasses.zig");
+const LayerTables = @import("LayerTables.zig");
 const Shaders = @import("Shaders.zig");
 const GlassPass = @import("GlassPass.zig");
 const Targets = @import("Targets.zig");
@@ -47,6 +48,7 @@ pub const Gpu = struct {
     allocator: *GpuAllocator,
     textures: *Textures,
     meshes: *Meshes,
+    layer_tables: LayerTables.Addresses,
     pipeline_cache: vk.PipelineCache,
 
     fn builder(gpu: Gpu) PipelineVariants.Builder {
@@ -119,7 +121,7 @@ warned_bad_keep: bool = false,
 
 /// A recorder with nothing built yet.
 pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
-    var scenes: ScenePasses = try .init(gpu.gpa);
+    var scenes: ScenePasses = try .init(gpu.gpa, gpu.layer_tables);
     errdefer scenes.deinit(gpu.builder());
     return .{
         .gpu = gpu,

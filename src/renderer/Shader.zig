@@ -37,8 +37,9 @@ pub const Desc = struct {
     spirv: []align(4) const u8,
     kind: Kind = .quad,
     /// For `surface`: draws the parts of OpenPBR few materials use (anisotropy,
-    /// diffuse roughness, and the specular colour), which costs about a third
-    /// more per pixel. Materials using them themselves are always drawn so.
+    /// diffuse roughness, the specular colour, and the coat, fuzz, and thin
+    /// film), which costs about a third more per pixel, and more for layers.
+    /// Materials using them themselves are always drawn so.
     detailed: bool = false,
     /// For the log; must outlive the shader.
     name: []const u8,

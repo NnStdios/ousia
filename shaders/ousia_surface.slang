@@ -36,6 +36,7 @@ public struct SurfaceInput
     public float time;
 
     Material material;
+    Sections* sections;
     // As interpolated, and whatever side is being seen.
     float3 mesh_normal;
     float4 tangent;
@@ -54,11 +55,12 @@ static const uint params_offset = 4;
 // The material's values and images, read at `uv`. `input.uv` draws it as without a shader.
 public Surface readMaterial(SurfaceInput input, float2 uv)
 {
-    return readWholeSurface(input.material, uv, input.vertex_color, input.mesh_normal, input.tangent, input.front_face);
+    return readWholeSurface(input.material, input.sections, uv, input.vertex_color, input.mesh_normal, input.tangent, input.front_face);
 }
 
 // OpenPBR's defaults, reading no image of the material but its tangent's:
 // cheaper than `readMaterial` for a shader that sets what it needs itself.
+// Its layers are drawn only by detailed shaders (`Shader.Desc.detailed`).
 public Surface defaultSurface(SurfaceInput input)
 {
     Surface surface;
@@ -74,6 +76,7 @@ public Surface defaultSurface(SurfaceInput input)
     surface.normal = input.normal;
     surface.emission = float3(0.0);
     surface.opacity = 1.0;
+    noLayers(surface);
     return surface;
 }
 
@@ -126,7 +129,7 @@ public void dissolve(inout Surface surface, float pattern, float amount, float e
 }
 
 // For the engine.
-public SurfaceInput surfaceInput(Material material, Scene* scene, uint* data, float3 world, float3 object_position, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
+public SurfaceInput surfaceInput(Material material, Sections* sections, Scene* scene, uint* data, float3 world, float3 object_position, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
 {
     SurfaceInput input;
     input.position = world;
@@ -137,6 +140,7 @@ public SurfaceInput surfaceInput(Material material, Scene* scene, uint* data, fl
     input.view = normalize(scene.camera.xyz - world);
     input.time = scene.time;
     input.material = material;
+    input.sections = sections;
     input.mesh_normal = normal;
     input.tangent = tangent;
     input.front_face = front_face;

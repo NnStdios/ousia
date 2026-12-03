@@ -20,6 +20,7 @@ const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const ReflectionProbeList = @import("ReflectionProbeList.zig");
 const scene_constants = @import("scene_constants.zig");
+const LayerTables = @import("LayerTables.zig");
 const Shaders = @import("Shaders.zig");
 const SkinnedPass = @import("SkinnedPass.zig");
 const SpritePass = @import("SpritePass.zig");
@@ -70,13 +71,15 @@ world_pass: WorldPass = .{},
 transparent_pass: TransparentPass = .{},
 dynamic_lights: DynamicLights,
 reflection_probes: ReflectionProbeList,
+layer_tables: LayerTables.Addresses,
 /// The most dynamic lights drawn at once; see `Renderer.setDynamicLightsMax`.
 dynamic_lights_max: u32 = DynamicLights.lights_max,
 /// The frame's scenes, so one drawn in several passes is prepared once.
 scenes: std.ArrayList(Scene) = .empty,
 
-pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!ScenePasses {
-    return .{ .gpa = gpa, .dynamic_lights = try .init(gpa), .reflection_probes = .init(gpa) };
+/// `layer_tables` are read by every scene's layered materials.
+pub fn init(gpa: std.mem.Allocator, layer_tables: LayerTables.Addresses) std.mem.Allocator.Error!ScenePasses {
+    return .{ .gpa = gpa, .dynamic_lights = try .init(gpa), .reflection_probes = .init(gpa), .layer_tables = layer_tables };
 }
 
 pub fn deinit(passes: *ScenePasses, builder: PipelineVariants.Builder) void {
@@ -117,7 +120,7 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
         .aspect = aspect,
         .brightness = brightness,
         .light = light,
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, brightness, @floatCast(list.time_seconds)),
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, brightness, @floatCast(list.time_seconds)),
         .draws = try MeshPass.prepare(arena, list),
         .skinned = try SkinnedPass.prepare(arena, list),
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),
