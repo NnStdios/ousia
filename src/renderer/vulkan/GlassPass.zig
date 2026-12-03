@@ -423,6 +423,8 @@ fn halve(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, image: vk.Image,
     const larger_extent = levelExtent(extent, level - 1);
     const smaller_extent = levelExtent(extent, level);
     const smaller = dirty.atLevel(level).clamped(smaller_extent);
+    // An odd width or height leaves pixels at the edge that no texel of a smaller level holds.
+    if (smaller.isEmpty()) return;
     // The pixels of the larger level the smaller ones are made of.
     const larger = (Rect{ .x0 = smaller.x0 * 2, .y0 = smaller.y0 * 2, .x1 = smaller.x1 * 2, .y1 = smaller.y1 * 2 }).clamped(larger_extent);
     const regions = [_]vk.ImageBlit2{.{
