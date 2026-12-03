@@ -131,13 +131,20 @@ pub const Recording = struct {
     extent: vk.Extent2D,
 };
 
-/// Records what `prepared` orders and `r.parts` asks for: sprites with
-/// `sprites`, and transparent surfaces with `transparent` and their kind's
-/// part. Groups are peeled where glass can read what is behind it and their
-/// surfaces are drawn, and drawn in the list's order elsewhere, as masks need no more.
-pub fn record(pass: *const TransparentPass, prepared: Prepared, r: Recording) Error!void {
+/// Records what of `layer` `prepared` orders and `r.parts` asks for:
+/// sprites with `sprites`, and transparent surfaces with `transparent` and
+/// their kind's part. Groups are peeled where glass can read what is behind
+/// it and their surfaces are drawn, and drawn in the list's order elsewhere,
+/// as masks need no more. The scene's layer goes before held solids are
+/// drawn, so its glass never shows them; the held layer after.
+pub fn record(pass: *const TransparentPass, prepared: Prepared, layer: DrawList.Layer, r: Recording) Error!void {
     const items = pass.order(prepared);
-    if (items.len == 0) return;
+    const held_first = firstHeld(items);
+    const begin, const end = switch (layer) {
+        .scene => .{ 0, held_first },
+        .held => .{ held_first, items.len },
+    };
+    if (begin == end) return;
     const groups = pass.groups.items[prepared.first_group..][0..prepared.group_count];
     r.vkd.cmdSetScissor(r.command_buffer, 0, &.{r.scissor});
     var with_detail = r;
@@ -148,8 +155,8 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, r: Recording) Er
         .peeled = r.glass.canCopy() and r.parts.transparent,
         .bends = r.glass.canCopy() and pass.refraction,
     };
-    var i: usize = 0;
-    while (i < items.len) {
+    var i = begin;
+    while (i < end) {
         const item = items[i];
         if (d.isGrouped(item)) {
             const the_group = groups[item.group];
@@ -475,6 +482,14 @@ fn boxOf(r: Recording, item: Item) material_sections.Box {
 /// The pixels `sprite` may cover, turned any way.
 fn spriteRect(r: Recording, sprite: DrawList.Sprite) GlassPass.Rect {
     return GlassPass.pixelRect(transparent_order.spriteBox(sprite), .identity, r.view_projection, r.viewport, r.extent);
+}
+
+/// Where held things start in `items`, which has them after the rest.
+fn firstHeld(items: []const Item) usize {
+    for (items, 0..) |item, i| {
+        if (item.layer == .held) return i;
+    }
+    return items.len;
 }
 
 fn isDrawn(item: Item, parts: Frame.Parts) bool {

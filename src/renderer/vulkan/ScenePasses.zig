@@ -163,41 +163,56 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
         }
         r.timers.mark(r.vkd, r.command_buffer, r.label, "world");
     }
-    if (r.parts.meshes or r.parts.held) {
-        try passes.mesh_pass.record(pipelines.mesh, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, r.parts, scene.draws, scene.constants, viewport, scissor);
-        r.timers.mark(r.vkd, r.command_buffer, r.label, "meshes");
-        try passes.skinned_pass.record(pipelines.skinned, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, r.parts, scene.skinned, scene.constants, viewport, scissor);
-        r.timers.mark(r.vkd, r.command_buffer, r.label, "skinned");
+    var scene_parts = r.parts;
+    scene_parts.held = false;
+    try passes.recordSolids(pipelines, surfaces, scene, scene_parts, viewport, scissor, r);
+    try passes.recordTransparent(pipelines, surfaces, scene, .scene, viewport, scissor, r);
+    if (r.parts.held) {
+        try passes.recordSolids(pipelines, surfaces, scene, .only_held, viewport, scissor, r);
+        r.glass.drewSolids();
+        try passes.recordTransparent(pipelines, surfaces, scene, .held, viewport, scissor, r);
     }
-    if (r.parts.sprites or r.parts.transparent) {
-        try passes.transparent_pass.record(scene.transparent, .{
-            .world_pass = &passes.world_pass,
-            .glass = r.glass,
-            .mesh_pass = &passes.mesh_pass,
-            .skinned_pass = &passes.skinned_pass,
-            .world_pipelines = pipelines.world,
-            .mesh_pipelines = pipelines.mesh,
-            .skinned_pipelines = pipelines.skinned,
-            .sprite_pipelines = pipelines.sprites,
-            .surfaces = surfaces,
-            .vkd = r.vkd,
-            .command_buffer = r.command_buffer,
-            .meshes = r.meshes,
-            .textures = r.textures,
-            .list = scene.list,
-            .parts = r.parts,
-            .scene = scene.constants,
-            .draws = scene.draws,
-            .skinned = scene.skinned,
-            .sprites = scene.sprites,
-            .frustum = scene.frustum,
-            .view_projection = scene.view_projection,
-            .viewport = viewport,
-            .scissor = scissor,
-            .extent = r.extent,
-        });
-        r.timers.mark(r.vkd, r.command_buffer, r.label, "transparent");
-    }
+}
+
+/// Records the meshes of `parts`, opaque and masked.
+fn recordSolids(passes: *ScenePasses, pipelines: Pipelines, surfaces: SurfaceDrawing, scene: *const Scene, parts: Frame.Parts, viewport: vk.Viewport, scissor: vk.Rect2D, r: Recording) Error!void {
+    if (!parts.meshes and !parts.held) return;
+    try passes.mesh_pass.record(pipelines.mesh, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, parts, scene.draws, scene.constants, viewport, scissor);
+    r.timers.mark(r.vkd, r.command_buffer, r.label, "meshes");
+    try passes.skinned_pass.record(pipelines.skinned, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, parts, scene.skinned, scene.constants, viewport, scissor);
+    r.timers.mark(r.vkd, r.command_buffer, r.label, "skinned");
+}
+
+/// Records the transparent things and sprites of `layer`.
+fn recordTransparent(passes: *ScenePasses, pipelines: Pipelines, surfaces: SurfaceDrawing, scene: *const Scene, layer: DrawList.Layer, viewport: vk.Viewport, scissor: vk.Rect2D, r: Recording) Error!void {
+    if (!r.parts.sprites and !r.parts.transparent) return;
+    try passes.transparent_pass.record(scene.transparent, layer, .{
+        .world_pass = &passes.world_pass,
+        .glass = r.glass,
+        .mesh_pass = &passes.mesh_pass,
+        .skinned_pass = &passes.skinned_pass,
+        .world_pipelines = pipelines.world,
+        .mesh_pipelines = pipelines.mesh,
+        .skinned_pipelines = pipelines.skinned,
+        .sprite_pipelines = pipelines.sprites,
+        .surfaces = surfaces,
+        .vkd = r.vkd,
+        .command_buffer = r.command_buffer,
+        .meshes = r.meshes,
+        .textures = r.textures,
+        .list = scene.list,
+        .parts = r.parts,
+        .scene = scene.constants,
+        .draws = scene.draws,
+        .skinned = scene.skinned,
+        .sprites = scene.sprites,
+        .frustum = scene.frustum,
+        .view_projection = scene.view_projection,
+        .viewport = viewport,
+        .scissor = scissor,
+        .extent = r.extent,
+    });
+    r.timers.mark(r.vkd, r.command_buffer, r.label, "transparent");
 }
 
 /// All of them even for a scene without some, so the first sprite of a match does not wait for its pipeline.

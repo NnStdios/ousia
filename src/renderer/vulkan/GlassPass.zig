@@ -144,6 +144,14 @@ pub fn drew(pass: *GlassPass, rect: Rect) void {
     scene.dirty = scene.dirty.merged(rect);
 }
 
+/// Notes that solid things were drawn over the scene, so the next glass
+/// copies its colour and depth again.
+pub fn drewSolids(pass: *GlassPass) void {
+    const scene = &(pass.scene orelse return);
+    scene.dirty = .whole(scene.rendering.extent);
+    scene.depth_copied = false;
+}
+
 /// Pauses the scene's drawing, making the glass images if they are the
 /// first. Then `refresh`, peel layers with `beginPeel`, draw back faces with
 /// `beginBack`, and go on with `proceed`.
