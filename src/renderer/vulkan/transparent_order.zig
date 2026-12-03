@@ -109,12 +109,15 @@ pub const Scratch = struct {
     joined: std.ArrayList(Reach) = .empty,
     parents: std.ArrayList(u32) = .empty,
     counts: std.ArrayList(Counts) = .empty,
+    /// Of each surface, the layers a line of sight through it may cross.
+    layers: std.ArrayList(u32) = .empty,
 
     pub fn deinit(scratch: *Scratch, gpa: std.mem.Allocator) void {
         scratch.reaches.deinit(gpa);
         scratch.joined.deinit(gpa);
         scratch.parents.deinit(gpa);
         scratch.counts.deinit(gpa);
+        scratch.layers.deinit(gpa);
     }
 
     fn root(scratch: *Scratch, index: u32) u32 {
@@ -173,6 +176,14 @@ const Reach = struct {
             if (a.low[axis] > b.high[axis] + margin or b.low[axis] > a.high[axis] + margin) return false;
         }
         return a.near <= b.far and b.near <= a.far;
+    }
+
+    /// Whether `point`, in normalised device x and y, is on its box.
+    fn holds(reach: Reach, point: [2]f32) bool {
+        for (0..2) |axis| {
+            if (point[axis] < reach.low[axis] - margin or point[axis] > reach.high[axis] + margin) return false;
+        }
+        return true;
     }
 
     fn merged(a: Reach, b: Reach) Reach {
@@ -237,6 +248,7 @@ pub fn group(
     try scratch.joined.resize(gpa, items.len);
     try scratch.parents.resize(gpa, items.len);
     try scratch.counts.resize(gpa, items.len);
+    try scratch.layers.resize(gpa, items.len);
     for (items, scratch.reaches.items, scratch.parents.items, 0..) |item, *reach, *parent, i| {
         reach.* = reachOf(list, item, view, view_projection);
         parent.* = @intCast(i);
@@ -258,7 +270,11 @@ pub fn group(
         counts.glass = counts.glass or material.letsLightThrough();
         const convex = isConvex(list, item);
         counts.concave = counts.concave or !convex;
-        counts.layers = @min(counts.layers + if (convex) faceLayers(material) else layers_max, layers_max + 1);
+        scratch.layers.items[i] = if (convex) faceLayers(material) else layers_max;
+        counts.layers = @min(counts.layers + scratch.layers.items[i], layers_max + 1);
+    }
+    for (scratch.counts.items, 0..) |*counts, root| {
+        if (counts.surfaces > 1 and counts.surfaces <= stacked_surfaces_max) counts.layers = @min(counts.layers, mostStacked(items, scratch, @intCast(root)));
     }
     for (items, 0..) |*item, i| {
         const counts = &scratch.counts.items[scratch.root(@intCast(i))];
@@ -275,6 +291,31 @@ pub fn group(
         }
         item.group = counts.id;
     }
+}
+
+/// Groups with more surfaces than this count their layers as all of them
+/// stacked, as finding how many stack at most takes this cubed.
+const stacked_surfaces_max = 32;
+
+/// The most layers of group `root`'s surfaces that stack anywhere on screen:
+/// those whose boxes hold a point, summed. The most is at a corner where one
+/// box's low x meets another's low y, so only those are tried.
+fn mostStacked(items: []const Item, scratch: *Scratch, root: u32) u32 {
+    var most: u32 = 0;
+    for (items, 0..) |a, i| {
+        if (a.kind == .sprite or scratch.root(@intCast(i)) != root) continue;
+        for (items, 0..) |b, j| {
+            if (b.kind == .sprite or scratch.root(@intCast(j)) != root) continue;
+            const point: [2]f32 = .{ scratch.reaches.items[i].low[0], scratch.reaches.items[j].low[1] };
+            var stacked: u32 = 0;
+            for (items, 0..) |c, k| {
+                if (c.kind == .sprite or scratch.root(@intCast(k)) != root) continue;
+                if (scratch.reaches.items[k].holds(point)) stacked += scratch.layers.items[k];
+            }
+            most = @max(most, stacked);
+        }
+    }
+    return most;
 }
 
 /// Joins surfaces whose groups overlap until none do.
@@ -623,8 +664,29 @@ test "a sprite crossing two groups joins them" {
     try groupTest(&list, &items, &groups, 4);
 
     try testing.expectEqual(1, groups.items.len);
-    try testing.expectEqual(2, groups.items[0].layers);
+    try testing.expectEqual(1, groups.items[0].layers);
     for (items.items) |item| try testing.expectEqual(0, item.group);
+}
+
+test "a group peels only as many layers as stack anywhere on screen" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    // Each crosses the next on screen and in depth, but the first and last do not meet.
+    const parts = [_]DrawList.Part{
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .convex = true },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(0.8, 4, 2), .convex = true },
+        .{ .first_index = 6, .index_count = 3, .material = &glass, .bounds = pane(1.6, 4, 2), .convex = true },
+    };
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(testing.allocator);
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(testing.allocator);
+    try groupTest(&list, &items, &groups, 4);
+
+    try testing.expectEqual(1, groups.items.len);
+    try testing.expectEqual(2, groups.items[0].layers);
+    try testing.expect(!groups.items[0].rest);
 }
 
 test "no layers allowed peels nothing" {
