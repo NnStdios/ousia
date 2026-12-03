@@ -7,6 +7,7 @@ const std = @import("std");
 const ImageSlot = @import("MaterialConstants.zig").ImageSlot;
 const Textures = @import("Textures.zig");
 const Material = @import("../Material.zig");
+const GlassDetail = @import("../GlassDetail.zig");
 const core = @import("core");
 
 const Aabb = core.math.Aabb;
@@ -28,9 +29,10 @@ pub const MaterialSections = extern struct {
     peel: Peel,
     layers: Layers,
 
-    /// `material`'s sections, seen through `glass` and kept to `peel`. A
-    /// destroyed image reads as absent and sets `stale`, for the caller to log once.
-    pub fn init(material: *const Material, textures: *const Textures, glass: Glass, peel: Peel, stale: *bool) MaterialSections {
+    /// `material`'s sections, seen through `glass` and kept to `peel`, giving
+    /// up parts with distance as `detail` and the material's own override say.
+    /// A destroyed image reads as absent and sets `stale`, for the caller to log once.
+    pub fn init(material: *const Material, textures: *const Textures, glass: Glass, peel: Peel, detail: GlassDetail, stale: *bool) MaterialSections {
         const transmission = material.transmission orelse Material.Transmission{ .weight = .of(0) };
         var images: [8]ImageSlot = @splat(.{});
         const inputs = [_]?Material.Image{
@@ -45,6 +47,8 @@ pub const MaterialSections = extern struct {
         for (images[0..inputs.len], inputs) |*slot, image| slot.* = .of(image, textures, stale);
         const color = transmission.color.value;
         const scatter = transmission.scatter.value;
+        var seen = glass;
+        seen.detail = .of(material.glass_detail.apply(detail));
         return .{
             .transmission = .{ color[0], color[1], color[2], transmission.weight.value },
             .scatter = .{ scatter[0], scatter[1], scatter[2], transmission.scatter_anisotropy.value },
@@ -58,7 +62,7 @@ pub const MaterialSections = extern struct {
                 .abbe_number_channel = channelBits(transmission.dispersion_abbe_number),
             },
             .images = images,
-            .glass = glass,
+            .glass = seen,
             .peel = peel,
             .layers = .init(material, textures, stale),
         };
@@ -198,10 +202,46 @@ pub const Glass = extern struct {
     rect: [4]f32 = .{ 0, 0, 0, 0 },
     /// Wavelengths dispersive glass is followed at; 1 disperses nothing.
     spectrum_samples: u32 = 1,
-    padding: [3]u32 = @splat(0),
+    /// Across the piece drawn, its box's diagonal, in metres, which
+    /// `GlassDetail`'s distances are for; 0 keeps its every part at any distance.
+    piece_size: f32 = 0,
+    padding: [2]u32 = @splat(0),
     /// What the glass is in, for glass tinting what is behind it with no
     /// copy: how far a view ray crosses it stands in for its back faces.
     box: Box = .{},
+    detail: Detail = .{},
+};
+
+/// Where glass gives up the parts `GlassDetail` steps through in its
+/// shader. Must match `Glass` in `shaders/material_sections.slang`.
+pub const Detail = extern struct {
+    /// Apparent metres, for dispersion, trace, and refraction, the last unused.
+    start: [4]f32 = @splat(never),
+    /// One over the metres each takes to give its part up.
+    inverse_fade: [4]f32 = @splat(0),
+
+    /// Past any distance; the shader reads it as off.
+    const never = 1e30;
+    /// A cut's: given up within a hair of its start.
+    const sudden = 1e30;
+
+    pub fn of(detail: GlassDetail) Detail {
+        var result: Detail = .{};
+        for ([_]GlassDetail.Step{ detail.dispersion, detail.trace, detail.refraction }, 0..) |step, i| {
+            switch (step.mode) {
+                .off => {},
+                .cut => {
+                    result.start[i] = step.distance;
+                    result.inverse_fade[i] = sudden;
+                },
+                .fade => {
+                    result.start[i] = step.distance;
+                    result.inverse_fade[i] = if (step.fade > 0) 1 / step.fade else sudden;
+                },
+            }
+        }
+        return result;
+    }
 };
 
 /// A box in the world, turned any way. Must match `Glass` in `shaders/material_sections.slang`.
@@ -245,9 +285,9 @@ fn channelBits(value: Material.Value) u2 {
 }
 
 comptime {
-    std.debug.assert(@sizeOf(Glass) == 144 and @offsetOf(Glass, "box") == 80);
+    std.debug.assert(@sizeOf(Glass) == 176 and @offsetOf(Glass, "box") == 80 and @offsetOf(Glass, "detail") == 144);
     std.debug.assert(@offsetOf(MaterialSections, "images") == 48 and @offsetOf(MaterialSections, "glass") == 64);
-    std.debug.assert(@offsetOf(MaterialSections, "peel") == 208 and @offsetOf(MaterialSections, "layers") == 224);
+    std.debug.assert(@offsetOf(MaterialSections, "peel") == 240 and @offsetOf(MaterialSections, "layers") == 256);
     std.debug.assert(@offsetOf(Layers, "coat_turn") == 64 and @offsetOf(Layers, "images") == 80 and @sizeOf(Layers) == 112);
 }
 

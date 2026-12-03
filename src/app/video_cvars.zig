@@ -131,6 +131,7 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
         .min = 1,
         .max = renderer.glass_spectrum_samples_max,
     });
+    try registerGlassDetail(cvars);
     _ = try cvars.register(.{
         .name = "render_transparent_layers_max",
         .description = "Layers of crossing or hollow transparent things sorted per pixel, so they overlap right; 0 sorts only whole things and is the cheapest",
@@ -155,8 +156,83 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
     gfx.setDynamicLightsMax(@intCast(cvars.integer("render_dynamic_lights_max")));
     gfx.setGlassRefraction(cvars.boolean("render_glass_refraction"));
     gfx.setGlassSpectrumSamples(@intCast(cvars.integer("render_glass_spectrum_samples")));
+    gfx.setGlassDetail(glassDetailFromCvars(cvars));
     gfx.setTransparentLayersMax(@intCast(cvars.integer("render_transparent_layers_max")));
     applyLook(cvars, gfx);
+}
+
+/// The parts glass gives up with distance, each with its cvars, and what
+/// each cheaper way is, for their descriptions.
+const glass_steps = [_]struct { name: []const u8, what: []const u8 }{
+    .{ .name = "dispersion", .what = "Split light into colours in dispersive glass" },
+    .{ .name = "trace", .what = "Follow light bent by glass to what it meets in full detail, instead of in a third of the steps" },
+    .{ .name = "layers", .what = "Sort crossing or hollow glass layer by layer, instead of only as whole pieces" },
+    .{ .name = "refraction", .what = "Bend and blur what is behind glass, instead of only tinting it" },
+};
+
+/// Most a glass detail distance may be, in metres.
+const glass_detail_distance_max = 10000;
+
+fn registerGlassDetail(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
+    _ = try cvars.register(.{
+        .name = "render_glass_detail",
+        .description = "Let distant glass give up its costliest parts where the difference cannot be seen, each at its own distance; off keeps them all at any distance",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = true },
+    });
+    _ = try cvars.register(.{
+        .name = "render_glass_detail_distance_multiplier",
+        .description = "Multiplies every glass detail distance; higher keeps full detail farther, lower is cheaper",
+        .flags = .initOne(.client),
+        .default = .{ .floating = 1 },
+        .min = 0,
+        .max = 16,
+    });
+    const defaults: renderer.GlassDetail = .{};
+    inline for (glass_steps) |step| {
+        const default = @field(defaults, step.name);
+        _ = try cvars.register(.{
+            .name = "render_glass_" ++ step.name ++ "_drop",
+            .description = step.what ++ " up close, and from what distance not: 0 never drops it, 1 drops it at once, 2 fades it out",
+            .flags = .initOne(.client),
+            .default = .{ .integer = @backingInt(default.mode) },
+            .min = 0,
+            .max = @backingInt(renderer.GlassDetail.Mode.fade),
+            .choices = &.{ "never", "at once", "fading" },
+        });
+        _ = try cvars.register(.{
+            .name = "render_glass_" ++ step.name ++ "_drop_distance",
+            .description = "How far away glass keeps this full quality: render_glass_" ++ step.name ++ "_drop starts here, m, as seen unzoomed",
+            .flags = .initOne(.client),
+            .default = .{ .floating = default.distance },
+            .min = 0,
+            .max = glass_detail_distance_max,
+        });
+        _ = try cvars.register(.{
+            .name = "render_glass_" ++ step.name ++ "_drop_fade_distance",
+            .description = "How far past render_glass_" ++ step.name ++ "_drop_distance it takes to fade out, m",
+            .flags = .initOne(.client),
+            .default = .{ .floating = default.fade },
+            .min = 0,
+            .max = glass_detail_distance_max,
+        });
+    }
+}
+
+fn glassDetailFromCvars(cvars: *const core.CvarRegistry) renderer.GlassDetail {
+    if (!cvars.boolean("render_glass_detail")) return .full;
+    const multiplier: f32 = @floatCast(cvars.get("render_glass_detail_distance_multiplier").?.value.floating);
+    var detail: renderer.GlassDetail = .{};
+    inline for (glass_steps) |step| {
+        const step_detail: renderer.GlassDetail.Step = .{
+            // Range-checked by the cvar.
+            .mode = @fromBackingInt(@intCast(cvars.integer("render_glass_" ++ step.name ++ "_drop"))),
+            .distance = @floatCast(cvars.get("render_glass_" ++ step.name ++ "_drop_distance").?.value.floating),
+            .fade = @floatCast(cvars.get("render_glass_" ++ step.name ++ "_drop_fade_distance").?.value.floating),
+        };
+        @field(detail, step.name) = step_detail.scaled(multiplier);
+    }
+    return detail;
 }
 
 /// Applies those for how the scene is shown.

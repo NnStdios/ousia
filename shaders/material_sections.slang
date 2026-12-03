@@ -19,13 +19,20 @@ public struct Glass
     public float4 rect;
     // Wavelengths dispersive glass is followed at; 1 disperses nothing.
     public uint spectrum_samples;
-    uint padding0;
+    // Across the piece drawn, its box's diagonal, in metres; 0 keeps its
+    // every `GlassDetail` part at any distance.
+    public float piece_size;
     uint padding1;
     uint padding2;
     // For glass tinting what is behind it: the box it is in, as its middle and
     // the way from there to each face's middle. All zero for no box.
     public float4 box_center;
     public float4 box_axes[3];
+    // Where each step of `GlassDetail` starts giving its part up, in
+    // apparent metres, and one over the distance it takes: dispersion,
+    // trace, refraction, unused. Off steps start too far to reach.
+    public float4 detail_start;
+    public float4 detail_inverse_fade;
 };
 
 // Which fragments a transparent draw keeps, by depth images: slots in

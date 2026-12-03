@@ -10,6 +10,7 @@ const core = @import("core");
 const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
 const Material = @import("../Material.zig");
+const GlassDetail = @import("../GlassDetail.zig");
 
 const Aabb = core.math.Aabb;
 const Mat4 = core.math.Mat4;
@@ -32,6 +33,12 @@ pub const Item = struct {
     depth: f32,
     /// Of the scene's groups (see `group`), or `no_group`.
     group: u32 = no_group,
+    /// Across its box, its diagonal, m; infinite without one.
+    size: f32 = std.math.inf(f32),
+    /// How far its nearest point may look, in apparent metres (`GlassDetail.apparent`).
+    near: f32 = 0,
+    /// Whether, as glass, it still bends what is behind it at `near`, or only tints it.
+    bends: bool = true,
 
     /// Far to near, held things after the rest; ties keep the list's order,
     /// so equal depths do not swap from frame to frame.
@@ -44,10 +51,26 @@ pub const Item = struct {
     }
 };
 
+/// What glass gives up with distance, and how far things look.
+pub const Distances = struct {
+    detail: GlassDetail = .full,
+    /// The camera's: one over the tangent of half its vertical field of view.
+    projection_scale: f32 = GlassDetail.reference_projection_scale,
+
+    /// `item`'s material's own detail; nothing given up for things that are not glass.
+    fn detailOf(distances: Distances, list: *const DrawList, item: Item) GlassDetail {
+        if (item.kind == .sprite) return .full;
+        const material = materialOf(list, item);
+        if (!material.letsLightThrough()) return .full;
+        return material.glass_detail.apply(distances.detail);
+    }
+};
+
 /// Appends the transparent things of `list` that `frustum` may see and
 /// that may cover a pixel of the screen `view_projection` draws, in draw
-/// order as `view` sees them.
-pub fn collect(gpa: std.mem.Allocator, items: *std.ArrayList(Item), list: *const DrawList, view: Mat4, view_projection: Mat4, frustum: Frustum) std.mem.Allocator.Error!void {
+/// order as `view` sees them, with how near each is and whether it bends
+/// what is behind it at that distance.
+pub fn collect(gpa: std.mem.Allocator, items: *std.ArrayList(Item), list: *const DrawList, view: Mat4, view_projection: Mat4, frustum: Frustum, distances: Distances) std.mem.Allocator.Error!void {
     const start = items.items.len;
     if (list.world) |world| {
         for (world.surfaces, 0..) |*surface, i| {
@@ -62,8 +85,13 @@ pub fn collect(gpa: std.mem.Allocator, items: *std.ArrayList(Item), list: *const
     }
     var kept = start;
     for (items.items[start..]) |item| {
-        if (!reachOf(list, item, view, view_projection).isOnScreen()) continue;
-        items.items[kept] = item;
+        const reach = reachOf(list, item, view, view_projection);
+        if (!reach.isOnScreen()) continue;
+        var placed = item;
+        placed.size = reach.size;
+        placed.near = GlassDetail.apparent(reach.near, distances.projection_scale, reach.size);
+        placed.bends = distances.detailOf(list, item).refraction.amount(placed.near) < 1;
+        items.items[kept] = placed;
         kept += 1;
     }
     items.shrinkRetainingCapacity(kept);
@@ -118,6 +146,8 @@ pub const Group = struct {
     glass: bool,
     /// Whether sprites cross it, drawn between its layers.
     sprites: bool,
+    /// Whether some of its glass still bends what is behind it; see `Item.bends`.
+    bends: bool,
     /// Of the scene's groups, the first of those drawn together with it,
     /// sharing each layer's pause and copies; its own when it is that one.
     batch: u32,
@@ -174,6 +204,9 @@ const Counts = struct {
     /// Whether some surface's front layers are not known.
     unknown: bool = false,
     glass: bool = false,
+    bends: bool = false,
+    /// The least of its surfaces' layers given up with distance (`GlassDetail.Step.amount`).
+    layers_given_up: f32 = 1,
     id: u32 = no_group,
 
     fn rest(counts: Counts, layers_max: u32) Rest {
@@ -194,12 +227,15 @@ const Reach = struct {
     high: [2]f32,
     near: f32,
     far: f32,
+    /// Across the box, its diagonal, in metres.
+    size: f32,
 
     const everywhere: Reach = .{
         .low = @splat(-std.math.inf(f32)),
         .high = @splat(std.math.inf(f32)),
         .near = -std.math.inf(f32),
         .far = std.math.inf(f32),
+        .size = std.math.inf(f32),
     };
 
     /// About a pixel of a large target, for the edge pixels a triangle touches.
@@ -226,7 +262,7 @@ const Reach = struct {
 
     /// Whether it may cover a pixel of the screen.
     fn isOnScreen(reach: Reach) bool {
-        return reach.overlaps(.{ .low = @splat(-1), .high = @splat(1), .near = reach.near, .far = reach.far });
+        return reach.overlaps(.{ .low = @splat(-1), .high = @splat(1), .near = reach.near, .far = reach.far, .size = reach.size });
     }
 
     fn merged(a: Reach, b: Reach) Reach {
@@ -235,12 +271,14 @@ const Reach = struct {
             .high = .{ @max(a.high[0], b.high[0]), @max(a.high[1], b.high[1]) },
             .near = @min(a.near, b.near),
             .far = @max(a.far, b.far),
+            .size = @max(a.size, b.size),
         };
     }
 
     /// Of `box` placed by `transform`, as `view` and `view_projection` see it.
     fn of(box: Aabb, transform: Mat4, view: Mat4, view_projection: Mat4) Reach {
-        var reach: Reach = .{ .low = @splat(std.math.inf(f32)), .high = @splat(-std.math.inf(f32)), .near = std.math.inf(f32), .far = -std.math.inf(f32) };
+        const diagonal = transform.transformPoint(box.max).sub(transform.transformPoint(box.min));
+        var reach: Reach = .{ .low = @splat(std.math.inf(f32)), .high = @splat(-std.math.inf(f32)), .near = std.math.inf(f32), .far = -std.math.inf(f32), .size = diagonal.length() };
         var behind_camera = false;
         for (0..8) |corner| {
             const p = transform.transformPoint(.{
@@ -272,9 +310,9 @@ const Reach = struct {
 /// Puts the things of `items` (`collect`ed from `list`) that need their
 /// layers peeled into groups, appended to `groups`: surfaces that may be
 /// seen through themselves, those that cross others on screen and in depth,
-/// and sprites crossing them. At most `layers_max` layers are peeled; 0 peels
-/// none. Items' `group` counts from the first group this appends, so each
-/// scene's groups are numbered from 0.
+/// and sprites crossing them. At most `layers_max` layers are peeled, fewer
+/// far away as `distances` says; 0 peels none. Items' `group` counts from the
+/// first group this appends, so each scene's groups are numbered from 0.
 pub fn group(
     gpa: std.mem.Allocator,
     items: []Item,
@@ -284,6 +322,7 @@ pub fn group(
     view: Mat4,
     view_projection: Mat4,
     layers_max: u32,
+    distances: Distances,
 ) std.mem.Allocator.Error!void {
     if (layers_max == 0 or items.len == 0) return;
     const first_group = groups.items.len;
@@ -311,6 +350,8 @@ pub fn group(
         const material = materialOf(list, item);
         counts.surfaces += 1;
         counts.glass = counts.glass or material.letsLightThrough();
+        counts.bends = counts.bends or (material.letsLightThrough() and item.bends);
+        counts.layers_given_up = @min(counts.layers_given_up, distances.detailOf(list, item).layers.amount(item.near));
         const front_layers = frontLayers(list, item);
         counts.concave = counts.concave or front_layers != 1;
         counts.unknown = counts.unknown or front_layers == 0;
@@ -325,12 +366,14 @@ pub fn group(
         if (!counts.peeled()) continue;
         if (counts.id == no_group) {
             counts.id = @intCast(groups.items.len - first_group);
+            const layers = GlassDetail.layersKept(@min(counts.layers, layers_max), counts.layers_given_up);
             try groups.append(gpa, .{
                 .first = @intCast(i),
-                .layers = @min(counts.layers, layers_max),
-                .rest = counts.rest(layers_max),
+                .layers = layers,
+                .rest = counts.rest(layers),
                 .glass = counts.glass,
                 .sprites = counts.sprites > 0,
+                .bends = counts.bends,
                 .batch = counts.id,
             });
         }
@@ -504,9 +547,13 @@ fn at(z: f32) Mat4 {
 }
 
 fn collectTest(list: *const DrawList, view: Mat4) !std.ArrayList(Item) {
+    return collectTestAt(list, view, .{});
+}
+
+fn collectTestAt(list: *const DrawList, view: Mat4, distances: Distances) !std.ArrayList(Item) {
     var items: std.ArrayList(Item) = .empty;
     errdefer items.deinit(testing.allocator);
-    try collect(testing.allocator, &items, list, view, view.mul(.perspective(1.5, 1, 0.1)), testFrustum(view));
+    try collect(testing.allocator, &items, list, view, view.mul(.perspective(1.5, 1, 0.1)), testFrustum(view), distances);
     return items;
 }
 
@@ -608,11 +655,15 @@ test "world surfaces out of view or solid are left out" {
 }
 
 fn groupTest(list: *const DrawList, items: *std.ArrayList(Item), groups: *std.ArrayList(Group), layers_max: u32) !void {
+    try groupTestAt(list, items, groups, layers_max, .{});
+}
+
+fn groupTestAt(list: *const DrawList, items: *std.ArrayList(Item), groups: *std.ArrayList(Group), layers_max: u32, distances: Distances) !void {
     var scratch: Scratch = .{};
     defer scratch.deinit(testing.allocator);
     const view_projection = looking_along_z.mul(.perspective(1.5, 1, 0.1));
-    try collect(testing.allocator, items, list, looking_along_z, view_projection, testFrustum(looking_along_z));
-    try group(testing.allocator, items.items, groups, &scratch, list, looking_along_z, view_projection, layers_max);
+    try collect(testing.allocator, items, list, looking_along_z, view_projection, testFrustum(looking_along_z), distances);
+    try group(testing.allocator, items.items, groups, &scratch, list, looking_along_z, view_projection, layers_max, distances);
 }
 
 /// A thin pane facing the camera at `x`, from `z` to `z + depth`.
@@ -639,6 +690,50 @@ test "panes crossing on screen and in depth are peeled together" {
     try testing.expectEqual(.none, groups.items[0].rest);
     try testing.expectEqual(0, groups.items[0].first);
     for (items.items) |item| try testing.expectEqual(0, item.group);
+}
+
+test "glass far away peels fewer layers and only tints, unless its material keeps them" {
+    const clear: DrawList.Material = .{ .transmission = .{} };
+    const kept: DrawList.Material = .{ .transmission = .{}, .glass_detail = .{ .layers = .{ .mode = .off, .distance = 0 }, .refraction = .{ .mode = .off, .distance = 0 } } };
+    const near_steps: Distances = .{ .detail = .{
+        .layers = .{ .mode = .fade, .distance = 0.5, .fade = 0.5 },
+        .refraction = .{ .mode = .cut, .distance = 1 },
+    } };
+    for ([_]*const DrawList.Material{ &clear, &kept }) |material| {
+        var list: DrawList = .init(testing.allocator);
+        defer list.deinit();
+        const parts = [_]DrawList.Part{
+            .{ .first_index = 0, .index_count = 3, .material = material, .bounds = pane(0, 4, 2), .front_layers = 1 },
+            .{ .first_index = 3, .index_count = 3, .material = material, .bounds = pane(0.3, 5, 2), .front_layers = 1 },
+        };
+        try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+        var items: std.ArrayList(Item) = .empty;
+        defer items.deinit(testing.allocator);
+        var groups: std.ArrayList(Group) = .empty;
+        defer groups.deinit(testing.allocator);
+        try groupTestAt(&list, &items, &groups, 4, near_steps);
+
+        try testing.expectEqual(1, groups.items.len);
+        const far = material == &clear;
+        try testing.expectEqual(@as(u32, if (far) 1 else 2), groups.items[0].layers);
+        try testing.expectEqual(if (far) Rest.likely else Rest.none, groups.items[0].rest);
+        try testing.expectEqual(!far, groups.items[0].bends);
+        for (items.items) |item| try testing.expectEqual(!far, item.bends);
+    }
+}
+
+test "zooming in brings glass's full detail back" {
+    const clear: DrawList.Material = .{ .transmission = .{} };
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &clear, .bounds = pane(0, 4, 0.1), .front_layers = 1 }};
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+    const steps: GlassDetail = .{ .refraction = .{ .mode = .cut, .distance = 2 } };
+    for ([_]f32{ 1, 4 }, [_]bool{ false, true }) |zoom, bends| {
+        var items = try collectTestAt(&list, looking_along_z, .{ .detail = steps, .projection_scale = zoom * GlassDetail.reference_projection_scale });
+        defer items.deinit(testing.allocator);
+        try testing.expectEqual(bends, items.items[0].bends);
+    }
 }
 
 test "a second scene's groups are numbered from 0" {

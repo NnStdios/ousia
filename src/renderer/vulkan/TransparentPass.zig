@@ -13,6 +13,7 @@ const vk = @import("vulkan");
 const depth = @import("depth.zig");
 const GlassPass = @import("GlassPass.zig");
 const GlassTargets = @import("GlassTargets.zig");
+const GlassDetail = @import("../GlassDetail.zig");
 const DrawList = @import("../DrawList.zig");
 const Frame = @import("../Frame.zig");
 const Frustum = @import("../Frustum.zig");
@@ -63,6 +64,8 @@ layers_max: u32 = layers_max_default,
 /// Whether glass bends and blurs a copy of what is behind it; off tints
 /// what is behind by blending, copying nothing.
 refraction: bool = true,
+/// What glass gives up with distance, before each material's own override.
+detail: GlassDetail = .{},
 
 pub fn deinit(pass: *TransparentPass, gpa: std.mem.Allocator) void {
     pass.items.deinit(gpa);
@@ -78,11 +81,12 @@ pub fn reset(pass: *TransparentPass) void {
 
 /// Orders and groups the transparent things of `list` as `view` and
 /// `view_projection` see them, for `record`.
-pub fn prepare(pass: *TransparentPass, gpa: std.mem.Allocator, list: *const DrawList, view: Mat4, view_projection: Mat4, frustum: Frustum) std.mem.Allocator.Error!Prepared {
+pub fn prepare(pass: *TransparentPass, gpa: std.mem.Allocator, list: *const DrawList, view: Mat4, view_projection: Mat4, frustum: Frustum, projection_scale: f32) std.mem.Allocator.Error!Prepared {
     const first = pass.items.items.len;
     const first_group = pass.groups.items.len;
-    try transparent_order.collect(gpa, &pass.items, list, view, view_projection, frustum);
-    try transparent_order.group(gpa, pass.items.items[first..], &pass.groups, &pass.scratch, list, view, view_projection, pass.layers_max);
+    const distances: transparent_order.Distances = .{ .detail = pass.detail, .projection_scale = projection_scale };
+    try transparent_order.collect(gpa, &pass.items, list, view, view_projection, frustum, distances);
+    try transparent_order.group(gpa, pass.items.items[first..], &pass.groups, &pass.scratch, list, view, view_projection, pass.layers_max, distances);
     return .{
         .first = @intCast(first),
         .count = @intCast(pass.items.items.len - first),
@@ -136,8 +140,10 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, r: Recording) Er
     if (items.len == 0) return;
     const groups = pass.groups.items[prepared.first_group..][0..prepared.group_count];
     r.vkd.cmdSetScissor(r.command_buffer, 0, &.{r.scissor});
+    var with_detail = r;
+    with_detail.surfaces.detail = pass.detail;
     var d: Drawing = .{
-        .r = r,
+        .r = with_detail,
         .items = items,
         .peeled = r.glass.canCopy() and r.parts.transparent,
         .bends = r.glass.canCopy() and pass.refraction,
@@ -200,7 +206,8 @@ const Drawing = struct {
         const r = d.r;
         const rect = itemRect(r, item);
         var surfaces = r.surfaces;
-        if (materialOf(r.list, item).letsLightThrough() and d.bends) {
+        const bends = d.bends and item.bends;
+        if (materialOf(r.list, item).letsLightThrough() and bends) {
             try r.glass.pause(r.vkd, r.command_buffer);
             r.glass.refresh(r.vkd, r.command_buffer);
             r.glass.beginBack(r.vkd, r.command_buffer, &.{rect});
@@ -211,15 +218,23 @@ const Drawing = struct {
             d.state = .{};
             surfaces.glass = r.glass.frame(item.layer, depth.layerViewport(r.viewport, item.layer), rect);
         } else {
-            surfaces.glass = tintedGlass(r, item);
+            surfaces.glass = .{};
         }
+        surfaces.glass.box = boxOf(r, item);
+        surfaces.glass.piece_size = item.size;
         surfaces.peel = .{};
-        try d.surface(surfaces, item, d.frontSide());
+        try d.surface(surfaces, item, frontSide(bends));
         r.glass.drew(rect);
     }
 
-    fn frontSide(d: *const Drawing) MeshParts.Side {
-        return if (d.bends) .front else .front_tinted;
+    /// The front side's drawing: reading a copy of what is behind when `bends`, tinting it otherwise.
+    fn frontSide(bends: bool) MeshParts.Side {
+        return if (bends) .front else .front_tinted;
+    }
+
+    /// Whether `the_group`'s glass reads a copy of what is behind it.
+    fn reads(d: *const Drawing, the_group: Group) bool {
+        return the_group.glass and the_group.bends and d.bends;
     }
 
     /// Draws the groups of the batch group `leader` leads, from item `start`
@@ -258,7 +273,7 @@ const Drawing = struct {
             rects_buffer[rect_count] = member.rect;
             rect_count += 1;
             any_sprites = any_sprites or member.group.sprites;
-            glass_reads = glass_reads or (member.group.glass and d.bends);
+            glass_reads = glass_reads or d.reads(member.group);
         }
         const rects = rects_buffer[0..rect_count];
         const which: GlassPass.PeelImage = @intCast(layer % 2);
@@ -294,8 +309,9 @@ const Drawing = struct {
         for (batched) |*member| {
             if (!member.has(layer)) continue;
             const layer_of = d.items[member.group.first].layer;
-            const glass: material_sections.Glass = if (member.group.glass and d.bends) r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), member.rect) else .{};
-            try d.members(member.id, start, d.frontSide(), .{ .farther = member.farther, .layer = nearer }, glass, false);
+            const member_reads = d.reads(member.group);
+            const glass: material_sections.Glass = if (member_reads) r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), member.rect) else .{};
+            try d.members(member.id, start, frontSide(member_reads), .{ .farther = member.farther, .layer = nearer }, glass, false);
             r.glass.drew(member.rect);
             member.farther = nearer;
         }
@@ -310,7 +326,9 @@ const Drawing = struct {
         for (d.items[first..]) |item| {
             if (item.group != id or item.kind == .sprite or !isDrawn(item, d.r.parts)) continue;
             if (only_glass and !materialOf(d.r.list, item).letsLightThrough()) continue;
-            if (side == .front_tinted) surfaces.glass = tintedGlass(d.r, item);
+            surfaces.glass = if (side == .front_tinted) .{} else glass;
+            surfaces.glass.box = boxOf(d.r, item);
+            surfaces.glass.piece_size = item.size;
             try d.surface(surfaces, item, side);
         }
     }
@@ -325,7 +343,7 @@ const Drawing = struct {
             // Seldom anything is there, so it is tinted rather than paused for.
             .unlikely => try d.members(id, first, .front_tinted, .{ .farther = farther }, .{}, false),
             .likely => {
-                const glass_reads = the_group.glass and d.bends;
+                const glass_reads = d.reads(the_group);
                 if (glass_reads) {
                     try r.glass.pause(r.vkd, r.command_buffer);
                     r.glass.refresh(r.vkd, r.command_buffer);
@@ -338,7 +356,7 @@ const Drawing = struct {
                 }
                 const layer_of = d.items[first].layer;
                 const glass: material_sections.Glass = if (glass_reads) r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), rect) else .{};
-                try d.members(id, first, d.frontSide(), .{ .farther = farther }, glass, false);
+                try d.members(id, first, frontSide(glass_reads), .{ .farther = farther }, glass, false);
             },
         }
     }
@@ -447,11 +465,11 @@ fn itemRect(r: Recording, item: Item) GlassPass.Rect {
     return GlassPass.pixelRect(placed.box, placed.transform, r.view_projection, depth.layerViewport(r.viewport, item.layer), r.extent);
 }
 
-/// What glass `item` reads when it tints what is behind it: only its box,
-/// the tightest one it has.
-fn tintedGlass(r: Recording, item: Item) material_sections.Glass {
+/// The tightest box `item` has, for glass tinting what is behind it, or
+/// fading into that look far away; none when its part has no bounds.
+fn boxOf(r: Recording, item: Item) material_sections.Box {
     const placed = placedBounds(r, item) orelse return .{};
-    return .{ .box = .ofOriented(placed.oriented orelse .ofAabb(placed.box), placed.transform) };
+    return .ofOriented(placed.oriented orelse .ofAabb(placed.box), placed.transform);
 }
 
 /// The pixels `sprite` may cover, turned any way.

@@ -12,20 +12,43 @@
 // a wider blur of what is behind, or of the light in front for what turns back.
 // Without a copy (`Pipeline.Blend.tinted`), glass is drawn by `glassTinted`
 // instead: what is behind is tinted by blending, unbent and unblurred.
+// With distance, glass gives up its costliest parts as `GlassDetail` says:
+// dispersion fades out; the traces inside and behind give way to rough ones
+// with fewer steps; and bending fades into what `glassTinted` draws.
 
 import scene;
 import material_sections;
 
-// Steps marching inside the glass, and over the scene behind it.
-static const uint inside_steps = 12;
-static const uint behind_steps = 20;
-// Halvings refining where a march crossed.
-static const uint refine_steps = 5;
+// How hard the marches inside the glass and over the scene behind it try.
+struct Effort
+{
+    // Steps marching inside the glass, and over the scene behind it.
+    uint inside_steps;
+    uint behind_steps;
+    // Halvings refining where a march crossed.
+    uint refine_steps;
+    // Each step over the scene behind this much longer than the last.
+    float behind_step_growth;
+};
+
+// Full detail.
+Effort fullEffort()
+{
+    Effort effort = { 12, 20, 5, 1.45 };
+    return effort;
+}
+
+// For glass far enough away that `GlassDetail.trace` gives full detail up:
+// a third of the reads, marching as far behind in longer steps.
+Effort roughEffort()
+{
+    Effort effort = { 4, 8, 2, 3.0 };
+    return effort;
+}
 // Reflections off the inside of the faces before the ray is let out anyway.
 static const uint internal_bounces_max = 2;
-// The first step over the scene behind, in metres, each one this much longer.
+// The first step over the scene behind, in metres.
 static const float behind_step_first = 0.04;
-static const float behind_step_growth = 1.45;
 // How thick a surface of the scene is taken to be, in metres: a ray further
 // behind it than this and its step passes behind it.
 static const float hit_thickness = 0.25;
@@ -34,6 +57,13 @@ static const float hit_thickness = 0.25;
 static const float edge_fade = 0.08;
 // The quantisation of `encodeNormal`: 12 bits an axis.
 static const float normal_steps = 4095.0;
+// The projection scale `GlassDetail`'s distances are measured at; see
+// `GlassDetail.reference_projection_scale`.
+static const float detail_reference_projection_scale = 16.0 / 9.0;
+// Indices of `Glass.detail_start`.
+static const uint detail_dispersion = 0;
+static const uint detail_trace = 1;
+static const uint detail_refraction = 2;
 // What a peel image holds where no layer was found; see `GlassPass.no_layer`.
 static const float no_layer = 1.0;
 // How far apart, as a share of their depth, two fragments may be and still
@@ -208,7 +238,7 @@ struct Ray
 
 // Marches `ray` inside the glass to its back faces, bending it out there or
 // reflecting it back in.
-Ray throughInside(Scene* scene, Glass glass, Ray ray, float ior, float reach)
+Ray throughInside(Scene* scene, Glass glass, Ray ray, float ior, float reach, Effort effort)
 {
     for (uint bounce = 0; bounce <= internal_bounces_max; bounce++)
     {
@@ -216,9 +246,9 @@ Ray throughInside(Scene* scene, Glass glass, Ray ray, float ior, float reach)
         float after = reach;
         float3 exit_normal = -ray.direction;
         bool crossed = false;
-        for (uint i = 1; i <= inside_steps; i++)
+        for (uint i = 1; i <= effort.inside_steps; i++)
         {
-            float t = reach * float(i) / float(inside_steps);
+            float t = reach * float(i) / float(effort.inside_steps);
             Projected p = project(scene, glass, ray.origin + ray.direction * t);
             float4 back = backAt(glass, p.pixel);
             // Off the glass on screen: the ray left by a side no back face shows.
@@ -232,7 +262,7 @@ Ray throughInside(Scene* scene, Glass glass, Ray ray, float ior, float reach)
         }
         if (!crossed)
             before = reach;
-        for (uint i = 0; crossed && i < refine_steps; i++)
+        for (uint i = 0; crossed && i < effort.refine_steps; i++)
         {
             float middle = 0.5 * (before + after);
             Projected p = project(scene, glass, ray.origin + ray.direction * middle);
@@ -279,6 +309,15 @@ float square(float x)
     return x * x;
 }
 
+// How much of `GlassDetail` step `step` is given up at `world`: 0 kept, 1 given up.
+float givenUp(Scene* scene, Glass glass, float3 world, uint step)
+{
+    if (glass.piece_size <= 0.0)
+        return 0.0;
+    float apparent = distance(world, scene.camera.xyz) * detail_reference_projection_scale / (scene.projection_scale.y * glass.piece_size);
+    return saturate((apparent - glass.detail_start[step]) * glass.detail_inverse_fade[step]);
+}
+
 
 // Where a ray out of the glass meets the scene in the copy, or, if it
 // meets nothing there, where it was last seen on screen.
@@ -292,12 +331,12 @@ struct Behind
 
 // Marches `ray` once out of the glass at `straight`, the glass's own pixel,
 // over the scene behind it.
-Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_depth, Projected straight)
+Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_depth, Projected straight, Effort effort)
 {
     Behind seen = { straight.pixel, 0.0, straight.near_depth_product / max(straight.depth, 1e-7) };
     float step = behind_step_first;
     float travelled = 0.0;
-    for (uint i = 0; i < behind_steps; i++)
+    for (uint i = 0; i < effort.behind_steps; i++)
     {
         travelled += step;
         Projected p = project(scene, glass, ray.origin + ray.direction * travelled);
@@ -314,12 +353,12 @@ Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_de
             float point_distance = p.near_depth_product / max(p.depth, 1e-7);
             if (point_distance - scene_distance > hit_thickness + step)
             {
-                step *= behind_step_growth;
+                step *= effort.behind_step_growth;
                 continue;
             }
             float low = travelled - step;
             float high = travelled;
-            for (uint r = 0; r < refine_steps; r++)
+            for (uint r = 0; r < effort.refine_steps; r++)
             {
                 float middle = 0.5 * (low + high);
                 Projected m = project(scene, glass, ray.origin + ray.direction * middle);
@@ -339,9 +378,40 @@ Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_de
             Behind found = { hit.pixel, high, hit.near_depth_product / max(hit_depth, 1e-7) };
             return found;
         }
-        step *= behind_step_growth;
+        step *= effort.behind_step_growth;
     }
     return seen;
+}
+
+// `full` turned into `rough` by `amount`.
+Behind blendBehind(Behind full, Behind rough, float amount)
+{
+    Behind result = { lerp(full.pixel, rough.pixel, amount), lerp(full.travelled, rough.travelled, amount), lerp(full.distance, rough.distance, amount) };
+    return result;
+}
+
+// `full` turned into `rough` by `amount`.
+Ray blendRay(Ray full, Ray rough, float amount)
+{
+    Ray result = { lerp(full.origin, rough.origin, amount), normalize(lerp(full.direction, rough.direction, amount)), lerp(full.inside, rough.inside, amount), lerp(full.exit_transmittance, rough.exit_transmittance, amount) };
+    return result;
+}
+
+// The ray out of the glass, and where it meets the scene behind, marched with `effort`.
+struct Traced
+{
+    Ray ray;
+    Behind behind;
+};
+
+Traced trace(Scene* scene, Glass glass, Peel peel, Ray ray, float view_inside, float ior, float glass_depth, Projected straight, Effort effort)
+{
+    Traced traced;
+    traced.ray = ray;
+    if (view_inside > 1e-4)
+        traced.ray = throughInside(scene, glass, ray, ior, 3.0 * view_inside, effort);
+    traced.behind = marchBehind(scene, glass, peel, traced.ray, glass_depth, straight, effort);
+    return traced;
 }
 
 // The light the copy shows at `behind`, blurred over `width` metres there.
@@ -419,19 +489,31 @@ float scatterSpread(float g)
 // Light seen through the glass from `world` along `view`, bent into it by
 // `ior`, with what scatters inside turned forward from behind or back from
 // `front_light`. Includes leaving by the back face, not entering by the front.
-float3 seenThrough(Scene* scene, Glass glass, Peel peel, float3 world, float3 view, float3 normal, float view_inside, float glass_depth, float ior, bool thin, float3 color, float depth, Medium medium, float roughness, float3 front_light)
+// `rough` is how much of the full traces inside and behind are given up for rough ones.
+float3 seenThrough(Scene* scene, Glass glass, Peel peel, float3 world, float3 view, float3 normal, float view_inside, float glass_depth, float ior, bool thin, float3 color, float depth, Medium medium, float roughness, float3 front_light, float rough)
 {
     Ray ray = { world, view, 0.0, 1.0 };
     float3 bent = refract(view, normal, 1.0 / ior);
-    if (!thin && dot(bent, bent) > 0.0)
-    {
+    bool bends = !thin && dot(bent, bent) > 0.0;
+    if (bends)
         ray.direction = normalize(bent);
-        if (view_inside > 1e-4)
-            ray = throughInside(scene, glass, ray, ior, 3.0 * view_inside);
-    }
     float spread = 2.0 * square(roughness) * (1.0 - 1.0 / ior);
     Projected straight = project(scene, glass, world);
-    Behind behind = marchBehind(scene, glass, peel, ray, glass_depth, straight);
+    float inside = bends ? view_inside : 0.0;
+    Traced traced;
+    if (rough <= 0.0)
+        traced = trace(scene, glass, peel, ray, inside, ior, glass_depth, straight, fullEffort());
+    else if (rough >= 1.0)
+        traced = trace(scene, glass, peel, ray, inside, ior, glass_depth, straight, roughEffort());
+    else
+    {
+        Traced full = trace(scene, glass, peel, ray, inside, ior, glass_depth, straight, fullEffort());
+        Traced coarse = trace(scene, glass, peel, ray, inside, ior, glass_depth, straight, roughEffort());
+        traced.ray = blendRay(full.ray, coarse.ray, rough);
+        traced.behind = blendBehind(full.behind, coarse.behind, rough);
+    }
+    ray = traced.ray;
+    Behind behind = traced.behind;
     float3 sharp = behindRead(scene, glass, straight.pixel, behind, spread * (behind.travelled + ray.inside));
     if (thin)
         return ray.exit_transmittance * color * sharp;
@@ -522,13 +604,16 @@ public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, 
     float view_inside = back.x > 0.0 ? distance(world, scene.camera.xyz) * (glass_depth / back.x - 1.0) : 0.0;
     float3 front_light = diffuse_light * scene.brightness;
 
+    float tinted = givenUp(scene, glass, world, detail_refraction);
+    float rough = givenUp(scene, glass, world, detail_trace);
+    dispersion *= 1.0 - givenUp(scene, glass, world, detail_dispersion);
     bool disperses = !thin && dispersion > 0.0 && abbe > 0.0 && glass.spectrum_samples > 1 && ior > 1.0;
-    float3 seen;
-    if (!disperses)
+    float3 seen = float3(0.0);
+    if (tinted < 1.0 && !disperses)
     {
-        seen = seenThrough(scene, glass, sections.peel, world, view, surface.normal, view_inside, glass_depth, ior, thin, color, depth, medium, surface.roughness, front_light);
+        seen = seenThrough(scene, glass, sections.peel, world, view, surface.normal, view_inside, glass_depth, ior, thin, color, depth, medium, surface.roughness, front_light, rough);
     }
-    else
+    else if (tinted < 1.0)
     {
         float effective_abbe = abbe / dispersion;
         float3 sum = float3(0.0);
@@ -538,11 +623,18 @@ public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, 
             float wavelength = sampledWavelength(i, glass.spectrum_samples);
             float3 rgb = wavelengthRgb(wavelength);
             float bent_ior = max(iorAt(ior, effective_abbe, wavelength), 1.0);
-            sum += rgb * seenThrough(scene, glass, sections.peel, world, view, surface.normal, view_inside, glass_depth, bent_ior, thin, color, depth, medium, surface.roughness, front_light);
+            sum += rgb * seenThrough(scene, glass, sections.peel, world, view, surface.normal, view_inside, glass_depth, bent_ior, thin, color, depth, medium, surface.roughness, front_light, rough);
             weights += rgb;
         }
         // Each colour divided by its weights' sum, so white light stays white.
         seen = sum / max(weights, 1e-4);
+    }
+    if (tinted > 0.0)
+    {
+        // What `glassTinted` would make of the copy here, so giving bending up shows no seam.
+        Tint tint = tintOf(scene, sections, surface, color, depth, acrossBox(glass, world, view, depth), thin, diffuse_light, uv);
+        float3 straight_behind = textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, position.xy * glass.inverse_size, 0.0).rgb;
+        seen = lerp(seen, tint.turned_back + tint.passed * straight_behind, tinted);
     }
     float3 total = lit + share * seen;
     return blended(total, surface.opacity);
@@ -614,23 +706,36 @@ public TintedGlass glassTinted<let detailed : bool>(Scene* scene, Sections* sect
     bool thin = (sections.bits & bit_thin_walled) != 0;
 
     float3 view = normalize(world - scene.camera.xyz);
-    float inside = acrossBox(sections.glass, world, view, depth);
-    float3 passed = color;
-    float3 turned_back = float3(0.0);
+    Tint tint = tintOf(scene, sections, surface, color, depth, acrossBox(sections.glass, world, view, depth), thin, diffuse_light, uv);
+
+    float opacity = saturate(surface.opacity);
+    TintedGlass result;
+    result.color = float4(opacity * (lit + share * tint.turned_back), opacity * (1.0 - share * luminance(tint.passed)));
+    result.tint = float4((1.0 - opacity) + opacity * share * tint.passed, 1.0);
+    return result;
+}
+
+// What glass tinting by blending lets through of what is behind it, and
+// adds of the light in front its murk turns back.
+struct Tint
+{
+    float3 passed;
+    float3 turned_back;
+};
+
+// As if crossing `inside` metres of the glass, unbent.
+Tint tintOf(Scene* scene, Sections* sections, Surface surface, float3 color, float depth, float inside, bool thin, float3 diffuse_light, float2 uv)
+{
+    Tint tint = { color, float3(0.0) };
     if (!thin && depth > 0.0)
     {
         Medium medium = mediumIn(sections, color, depth, uv);
         Crossing crossing = cross(medium, inside);
         float back = backScattered(medium.anisotropy);
-        passed = crossing.direct + (1.0 - back) * crossing.scattered;
-        turned_back = back * crossing.scattered * diffuse_light * scene.brightness;
+        tint.passed = crossing.direct + (1.0 - back) * crossing.scattered;
+        tint.turned_back = back * crossing.scattered * diffuse_light * scene.brightness;
     }
     if (!thin)
-        passed *= 1.0 - schlickExit(max(surface.ior, 1.0), 1.0);
-
-    float opacity = saturate(surface.opacity);
-    TintedGlass result;
-    result.color = float4(opacity * (lit + share * turned_back), opacity * (1.0 - share * luminance(passed)));
-    result.tint = float4((1.0 - opacity) + opacity * share * passed, 1.0);
-    return result;
+        tint.passed *= 1.0 - schlickExit(max(surface.ior, 1.0), 1.0);
+    return tint;
 }

@@ -19,6 +19,7 @@ const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const FrameRecorder = @import("FrameRecorder.zig");
 const GlassPass = @import("GlassPass.zig");
 const TransparentPass = @import("TransparentPass.zig");
+const GlassDetail = @import("../GlassDetail.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const Shaders = @import("Shaders.zig");
 const Textures = @import("Textures.zig");
@@ -256,6 +257,11 @@ pub fn setTransparentLayersMax(backend: *Backend, max: u32) void {
 /// Sets whether glass bends what is behind it; see `Renderer.setGlassRefraction`.
 pub fn setGlassRefraction(backend: *Backend, on: bool) void {
     backend.recorder.scenes.transparent_pass.refraction = on;
+}
+
+/// Sets what glass gives up with distance; see `Renderer.setGlassDetail`.
+pub fn setGlassDetail(backend: *Backend, detail: GlassDetail) void {
+    backend.recorder.scenes.transparent_pass.detail = detail;
 }
 
 /// Sets the wavelengths dispersive glass is followed at; see `Renderer.setGlassSpectrumSamples`.

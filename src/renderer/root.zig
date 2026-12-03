@@ -34,6 +34,8 @@ pub const ktx2 = @import("ktx2.zig");
 pub const Frustum = @import("Frustum.zig");
 /// The most dynamic lights the renderer draws at once, whatever `Renderer.setDynamicLightsMax` asks for.
 pub const dynamic_lights_max = @import("DynamicLights.zig").lights_max;
+/// What glass gives up with distance; see `Renderer.setGlassDetail`.
+pub const GlassDetail = @import("GlassDetail.zig");
 /// How many transparent layers are peeled unless `Renderer.setTransparentLayersMax` changes it.
 pub const transparent_layers_default = @import("vulkan/TransparentPass.zig").layers_max_default;
 /// The most transparent layers `Renderer.setTransparentLayersMax` peels, whatever it asks for.
@@ -47,6 +49,7 @@ pub const scaling = @import("scaling.zig");
 
 test {
     _ = &Renderer;
+    _ = &GlassDetail;
     _ = @import("vulkan/Backend.zig");
     _ = @import("vulkan/Context.zig");
     _ = @import("vulkan/PhysicalDevice.zig");

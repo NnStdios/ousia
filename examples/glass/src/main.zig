@@ -2,8 +2,11 @@
 //! sparks between them, in front of a solid box, and glass that needs its
 //! layers peeled. `--peel-layers N` peels at most N of them (0 for none),
 //! `--spectrum-samples N` follows dispersive glass at N wavelengths,
-//! `--no-refraction` only tints what is behind glass, and `--at SECONDS`
+//! `--no-refraction` only tints what is behind glass, `--no-detail` keeps
+//! glass's every part at any distance, `--detail-multiplier X` multiplies
+//! the distances it gives them up at (0 gives all up), and `--at SECONDS`
 //! stops the clock there, for comparing pictures. Each sets its cvar.
+//! `--back METRES` moves the camera that much farther away.
 //! `--profile` logs the frame and each GPU pass's time twice a second, without vsync.
 
 const std = @import("std");
@@ -21,10 +24,13 @@ pub fn main(init: std.process.Init) !void {
     var scene: Scene = try .init(&app.gfx);
     defer scene.deinit();
     const stopped_at = try option(init.minimal.args, "--at");
+    const back = try option(init.minimal.args, "--back") orelse 0;
     try app.start();
     if (try option(init.minimal.args, "--peel-layers")) |max| try app.cvars.set("render_transparent_layers_max", .{ .integer = @intFromFloat(max) });
     if (try option(init.minimal.args, "--spectrum-samples")) |count| try app.cvars.set("render_glass_spectrum_samples", .{ .integer = @intFromFloat(count) });
     if (flag(init.minimal.args, "--no-refraction")) try app.cvars.set("render_glass_refraction", .{ .boolean = false });
+    if (flag(init.minimal.args, "--no-detail")) try app.cvars.set("render_glass_detail", .{ .boolean = false });
+    if (try option(init.minimal.args, "--detail-multiplier")) |multiplier| try app.cvars.set("render_glass_detail_distance_multiplier", .{ .floating = multiplier });
 
     const profiled = flag(init.minimal.args, "--profile");
     app.profile.setEnabled(profiled);
@@ -35,7 +41,7 @@ pub fn main(init: std.process.Init) !void {
     while (try app.beginFrame()) |_| {
         for (app.events.items) |event| if (!try app.takeEvent(event)) app.runBinds(event);
         const seconds = stopped_at orelse @as(f32, @floatCast(app.draw_list.time_seconds));
-        try scene.draw(&app.draw_list, &looks, seconds);
+        try scene.draw(&app.draw_list, &looks, seconds, back);
         try app.beginUi();
         try app.endFrame(0);
         if (app.profile.windows_finished != windows_logged) {

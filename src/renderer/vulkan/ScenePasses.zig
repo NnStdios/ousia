@@ -113,7 +113,7 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
     const reflected = light != .baked;
     try passes.dynamic_lights.build(if (dynamic) list.lights.items else &.{}, camera.view, .fromPerspective(projection), passes.dynamic_lights_max);
     try passes.reflection_probes.build(if (reflected) list.reflection_probes else &.{}, textures, frustum);
-    const transparent = try passes.transparent_pass.prepare(passes.gpa, list, camera.view, view_projection, frustum);
+    const transparent = try passes.transparent_pass.prepare(passes.gpa, list, camera.view, view_projection, frustum, DynamicLights.Projection.fromPerspective(projection).scale_y);
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,

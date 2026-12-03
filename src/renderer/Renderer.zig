@@ -18,6 +18,7 @@ const platform = @import("platform");
 const Backend = @import("vulkan/Backend.zig");
 const DrawList = @import("DrawList.zig");
 const Frame = @import("Frame.zig");
+const GlassDetail = @import("GlassDetail.zig");
 const Mesh = @import("Mesh.zig");
 const Shader = @import("Shader.zig");
 const Texture = @import("Texture.zig");
@@ -219,6 +220,13 @@ pub fn setTransparentLayersMax(renderer: *Renderer, max: u32) void {
 /// Applies from the next frame.
 pub fn setGlassRefraction(renderer: *Renderer, on: bool) void {
     renderer.backend.setGlassRefraction(on);
+}
+
+/// Lets glass give up its costliest parts with distance as `detail` says,
+/// before each material's own `Material.glass_detail`; `GlassDetail.full`
+/// keeps them all. Applies from the next frame.
+pub fn setGlassDetail(renderer: *Renderer, detail: GlassDetail) void {
+    renderer.backend.setGlassDetail(detail);
 }
 
 /// Follows dispersive glass at `count` wavelengths, clamped to 1 to

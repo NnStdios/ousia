@@ -107,11 +107,14 @@ pub fn deinit(scene: *Scene) void {
     scene.gfx.destroyMesh(scene.room);
 }
 
-/// Draws the scene into `list` as it is after `seconds`.
-pub fn draw(scene: *Scene, list: *DrawList, looks: *const Looks, seconds: f32) !void {
-    const eye: Vec3 = .{ .x = 2.5 * @sin(seconds * 0.25), .y = 1.6, .z = -5 };
+/// Draws the scene into `list` as it is after `seconds`, seen from `back`
+/// metres farther away than the camera's path.
+pub fn draw(scene: *Scene, list: *DrawList, looks: *const Looks, seconds: f32, back: f32) !void {
+    const path: Vec3 = .{ .x = 2.5 * @sin(seconds * 0.25), .y = 1.6, .z = -5 };
     const target: Vec3 = .{ .x = 0, .y = 1.1, .z = 1 };
-    list.camera = .{ .view = .lookTo(eye, target.sub(eye).normalized(), .{ .x = 0, .y = 1, .z = 0 }), .fov_y = 1 };
+    const forward = target.sub(path).normalized();
+    const eye = path.sub(forward.scale(back));
+    list.camera = .{ .view = .lookTo(eye, forward, .{ .x = 0, .y = 1, .z = 0 }), .fov_y = 1 };
     try list.addLight(.{ .position = .{ .x = 0, .y = 3, .z = -1 }, .intensity = 8, .range = 9 });
 
     const everywhere: Aabb = .{ .min = .{ .x = -6, .y = 0, .z = -6 }, .max = .{ .x = 6, .y = 4, .z = 6 } };

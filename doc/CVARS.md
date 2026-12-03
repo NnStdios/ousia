@@ -75,6 +75,20 @@ A connection keeps the values it started with. The `net_fake_` cvars test a bad 
 | `render_dynamic_lights_max` | 256 | Most dynamic lights drawn at once (0 to 1024), nearest the camera first |
 | `render_glass_refraction` | on | Let glass bend and blur what is behind it, from a copy of the screen made before each piece; off only tints what is behind (dual-source blending, no copies, no back faces), the cheapest with much glass in view |
 | `render_glass_spectrum_samples` | 8 | Colours light through dispersive glass is split into (1 to 32); more is a smoother rainbow and costs about that many reads of what is behind; 1 splits none |
+| `render_glass_detail` | on | Let distant glass give up its costliest parts where the difference cannot be seen, each at its own distance (below); off keeps them all at any distance. Distances are for a piece 1 m across (its box's diagonal) seen 90 deg across a 16:9 screen: a piece twice as big keeps its detail twice as far, and zooming in pushes them away; a piece at distance D is about 1/D of the screen's height across. A material can set its own (`doc/MODELS.md`, "Glass far away") |
+| `render_glass_detail_distance_multiplier` | 1 | Multiplies every glass detail distance (0 to 16); higher keeps full detail farther, lower is cheaper, 0 gives every part up |
+| `render_glass_dispersion_drop` | 2 | How dispersive glass's split into colours is given up with distance: 0 never, 1 at once, 2 fading the split to nothing, after which one wavelength is followed |
+| `render_glass_dispersion_drop_distance` | 30 | Where that starts, m |
+| `render_glass_dispersion_drop_fade_distance` | 30 | How far past it the fade takes, m |
+| `render_glass_trace_drop` | 1 | How following bent light to what it meets inside and behind glass in full detail is given up for a rough trace with a third of the steps: 0 never, 1 at once, 2 fading (which runs both while it fades) |
+| `render_glass_trace_drop_distance` | 80 | Where that starts, m |
+| `render_glass_trace_drop_fade_distance` | 0 | How far past it the fade takes, m |
+| `render_glass_layers_drop` | 2 | How peeled layers of crossing or hollow glass are given up: 0 never, 1 all but one at once, 2 one at a time down to one |
+| `render_glass_layers_drop_distance` | 80 | Where that starts, m |
+| `render_glass_layers_drop_fade_distance` | 80 | How far past it the last layer but one goes, m |
+| `render_glass_refraction_drop` | 2 | How bending what is behind glass is given up for only tinting it, with no copy or pause: 0 never, 1 at once, 2 fading into the tinted look first |
+| `render_glass_refraction_drop_distance` | 200 | Where that starts, m |
+| `render_glass_refraction_drop_fade_distance` | 100 | How far past it the fade takes, m |
 | `render_transparent_layers_max` | 4 | Layers of hollow or crossing transparent things (and the sprites among them) sorted per pixel by depth peeling (0 to 16); each redraws the group once; 0 sorts only whole things, far to near, the cheapest |
 | `console_log_level` | 1 | Lowest log level the console shows: 0 debug, 1 info, 2 warn, 3 error |
 

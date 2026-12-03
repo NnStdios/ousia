@@ -2,6 +2,7 @@
 //! defaults, those the renderer draws so far.
 
 const core = @import("core");
+const GlassDetail = @import("GlassDetail.zig");
 const SurfaceShader = @import("SurfaceShader.zig");
 const Texture = @import("Texture.zig");
 
@@ -135,6 +136,9 @@ blend: bool = false,
 /// Null lets no light through; see `Transmission`. Drawn with the
 /// transparent things, as `blend` is.
 transmission: ?Transmission = null,
+/// How this glass gives up its costliest parts with distance, over what
+/// `Renderer.setGlassDetail` asks of all glass.
+glass_detail: GlassDetail.Override = .{},
 /// Null for none, as for `fuzz` and `thin_film`; drawn by the detailed
 /// shaders, so they cost nothing to materials without them.
 coat: ?Coat = null,
