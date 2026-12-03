@@ -140,7 +140,11 @@ Shiny surfaces mirror the map around them through **reflection probes**: the bui
 
 To place one by hand, add an **Empty** of display type **Cube** at size 1, give it the String property `class` set to `reflection_probe`, and scale it to the room: the probe captures from the empty's origin and reflects inside its box (rotations are not followed: the box is the scaled cube's bounds along the map's axes). The optional Float property `blend_distance` (default 1 m) is how far inside the box its reflection fades in. The build places no probe of its own inside a hand-placed box, so hand-place one where an automatic probe sits badly, such as a hall whose middle is cluttered.
 
-Outdoor maps also need light from the sky: give the scene (**Scene Properties > Custom Properties**) the property below. Blender's own World colour is not exported.
+#### Sky
+
+Outdoor maps are lit by a **live sky** by default: the game draws a physically based sky (or an image) behind the map, and the bake stores, per lightmap texel and per light probe, how much of the sky each spot sees and from where, bounces off coloured walls included, instead of the sky's light itself. The game then lights them by whatever sky it draws, so a game can change the sky's colours, haze, and sun while it runs and the world, players, and reflections follow, at almost no cost (see `Renderer.setSky`). The map's first **Sun** is the sky's sun at the start: its direction, colour, and strength. The sun's own light is still baked, with its shadows, so moving the sun moves the sky's light but not yet the sunlight and shadows on the world.
+
+Set `sky_light` to `baked` (below) to bake a fixed `sky_color` into the lightmap instead, as before: a little cheaper to draw, for a sky that never changes. Indoor maps lose nothing either way. Blender's own World colour is not exported.
 
 ### Scene properties
 
@@ -148,7 +152,10 @@ All optional. Add them under **Scene Properties > Custom Properties > New**, the
 
 | Property | Type | Default | Meaning |
 |---|---|---|---|
-| `sky_color` | Float Array, 3, subtype Linear Color | black | Light from the sky, where rays leave the map. About `0.2 0.3 0.45` for a clear day. |
+| `sky_light` | String | `live` | `live`: the game's sky lights the map as it changes (above). `baked`: `sky_color` is baked in. `lighting` other than `bake` always bakes it. |
+| `sky_color` | Float Array, 3, subtype Linear Color | black | With `sky_light` `baked`: light from the sky, where rays leave the map. About `0.2 0.3 0.45` for a clear day. |
+| `sky_haze` | Float | 1 | How hazy the live sky starts: 1 is a clear day, more is whiter and hazier. |
+| `sky_ground_color` | Float Array, 3, subtype Linear Color | `0.3 0.3 0.3` | Colour of the ground below the live sky's horizon, which also lights the sky from below. |
 | `lighting` | String | `bake` | Where the lightmap comes from: `bake` (built in), `external` (another baker, below), or `none` (no lightmap; the game uses a fixed sun and sky). |
 | `lightmap_image` | String | | For `external`: the baked image, a path beside the `.glb`. |
 | `lightmap_texel_size` | Float | 0.25 | World size of one lightmap texel, m. Smaller is sharper and takes longer to bake. |
