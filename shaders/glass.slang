@@ -29,8 +29,8 @@ static const float behind_step_growth = 1.45;
 // How thick a surface of the scene is taken to be, in metres: a ray further
 // behind it than this and its step passes behind it.
 static const float hit_thickness = 0.25;
-// How far in from the screen's edges, as a share of it, what the copy shows
-// fades into the probes, so rays leaving it show no seam.
+// How far in from the screen's edges, as a share of it, glass bends less,
+// down to none at the edge, so rays leaving the screen show no seam.
 static const float edge_fade = 0.08;
 // The quantisation of `encodeNormal`: 12 bits an axis.
 static const float normal_steps = 4095.0;
@@ -280,21 +280,21 @@ float square(float x)
 }
 
 
-// Where a ray out of the glass meets the scene in the copy, if it does on
-// screen and behind the glass.
+// Where a ray out of the glass meets the scene in the copy, or, if it
+// meets nothing there, where it was last seen on screen.
 struct Behind
 {
-    bool found;
     float2 pixel;
     // How far the ray went to it, and its distance from the camera, in metres.
     float travelled;
     float distance;
 };
 
-// Marches `ray` once out of the glass over the scene behind it.
-Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_depth)
+// Marches `ray` once out of the glass at `straight`, the glass's own pixel,
+// over the scene behind it.
+Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_depth, Projected straight)
 {
-    Behind none = { false, float2(0.0), 0.0, 0.0 };
+    Behind seen = { straight.pixel, 0.0, straight.near_depth_product / max(straight.depth, 1e-7) };
     float step = behind_step_first;
     float travelled = 0.0;
     for (uint i = 0; i < behind_steps; i++)
@@ -302,7 +302,10 @@ Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_de
         travelled += step;
         Projected p = project(scene, glass, ray.origin + ray.direction * travelled);
         if (!p.in_front || !onScreen(glass, p.pixel))
-            return none;
+            return seen;
+        seen.pixel = p.pixel;
+        seen.travelled = travelled;
+        seen.distance = p.near_depth_product / max(p.depth, 1e-7);
         float scene_depth = behindDepthAt(glass, peel, p.pixel);
         if (p.depth <= scene_depth)
         {
@@ -329,29 +332,28 @@ Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_de
             float hit_depth = behindDepthAt(glass, peel, hit.pixel);
             // What the copy shows there is in front of the glass, hiding what is behind it.
             if (hit_depth > glass_depth)
-                return none;
-            Behind found = { true, hit.pixel, high, hit.near_depth_product / max(hit_depth, 1e-7) };
+            {
+                Behind unbent = { straight.pixel, 0.0, seen.distance };
+                return unbent;
+            }
+            Behind found = { hit.pixel, high, hit.near_depth_product / max(hit_depth, 1e-7) };
             return found;
         }
         step *= behind_step_growth;
     }
-    return none;
+    return seen;
 }
 
-// The light seen along `ray` at `behind`, blurred over `width` metres there,
-// or the probes' as blurred as `roughness` makes it.
-float3 behindRead(Scene* scene, Glass glass, Ray ray, Behind behind, float width, float roughness)
+// The light the copy shows at `behind`, blurred over `width` metres there.
+// Near the screen's edges it is read nearer `straight`, unbent, which is
+// always on screen: off it, nothing the copy holds is right, and the probes
+// match the scene too poorly to stand in.
+float3 behindRead(Scene* scene, Glass glass, float2 straight, Behind behind, float width)
 {
-    float shown = behind.found ? awayFromEdges(glass, behind.pixel) : 0.0;
-    float3 light = float3(0.0);
-    if (shown < 1.0)
-        light = probeLight(scene, ray.origin, ray.direction, roughness, ray.direction, -1.0, sceneLight(ray.direction)) * scene.brightness;
-    if (shown <= 0.0)
-        return light;
+    float2 pixel = lerp(straight, behind.pixel, awayFromEdges(glass, behind.pixel));
     float pixels = width * scene.projection_scale.y * 0.5 * abs(glass.viewport.w) / max(behind.distance, 1e-4);
     float level = clamp(log2(max(pixels, 1.0)), 0.0, glass.behind_last_level);
-    float3 copied = textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, behind.pixel * glass.inverse_size, level).rgb;
-    return lerp(light, copied, shown);
+    return textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, pixel * glass.inverse_size, level).rgb;
 }
 
 // Beer-Lambert: `color` after `depth` metres, through `distance` of the glass.
@@ -428,9 +430,9 @@ float3 seenThrough(Scene* scene, Glass glass, Peel peel, float3 world, float3 vi
             ray = throughInside(scene, glass, ray, ior, 3.0 * view_inside);
     }
     float spread = 2.0 * square(roughness) * (1.0 - 1.0 / ior);
-    Behind behind = marchBehind(scene, glass, peel, ray, glass_depth);
-    float behind_travelled = behind.found ? behind.travelled : 0.0;
-    float3 sharp = behindRead(scene, glass, ray, behind, spread * (behind_travelled + ray.inside), roughness);
+    Projected straight = project(scene, glass, world);
+    Behind behind = marchBehind(scene, glass, peel, ray, glass_depth, straight);
+    float3 sharp = behindRead(scene, glass, straight.pixel, behind, spread * (behind.travelled + ray.inside));
     if (thin)
         return ray.exit_transmittance * color * sharp;
     if (depth <= 0.0)
@@ -441,8 +443,7 @@ float3 seenThrough(Scene* scene, Glass glass, Peel peel, float3 world, float3 vi
     {
         float g = medium.anisotropy;
         float wide = max(spread, scatterSpread(g));
-        float wide_roughness = max(roughness, sqrt(saturate(1.0 - max(g, 0.0))));
-        float3 diffused = behindRead(scene, glass, ray, behind, wide * (behind_travelled + ray.inside), wide_roughness);
+        float3 diffused = behindRead(scene, glass, straight.pixel, behind, wide * (behind.travelled + ray.inside));
         float back = backScattered(g);
         light += crossing.scattered * ((1.0 - back) * diffused + back * front_light);
     }
