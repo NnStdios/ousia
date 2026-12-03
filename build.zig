@@ -747,8 +747,10 @@ fn embedLazyFile(b: *Build, file: Build.LazyPath, name: []const u8) *Build.Modul
 
 /// FreeType built from source as a static library, with its C API
 /// translated to Zig. Built the same way on every OS, so no system copy.
+/// Always ReleaseFast, so its zlib is the one Steam Audio links: two copies
+/// break incremental linking with duplicate symbols.
 fn freetypeModule(b: *Build, target: Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) Error!*Build.Module {
-    const library = (try b.dependencyLazy("freetype", .{ .target = target, .optimize = optimize })).artifact("freetype");
+    const library = (try b.dependencyLazy("freetype", .{ .target = target, .optimize = .ReleaseFast })).artifact("freetype");
     const translate = b.addTranslateC(.{
         .root_source_file = b.addWriteFiles().add("freetype_c.h",
             \\#include <ft2build.h>
