@@ -178,3 +178,5 @@ When unsure about any std function, grep the std source for its definition befor
 - **Incremental linking fails on a static library linked twice:** two dependencies each building zlib at a different optimize mode give two `libz.a`; the normal linker picks one silently, but `-fincremental` stops with "multiple definitions of 'adler32_z'". Request a shared library with the same `target` and `optimize` everywhere, so the build graph makes it once.
 - **`-fincremental` only pays off with `--watch`:** one-shot incremental builds are slower than normal ones, but `zig build -fincremental --watch` patches the binary in place in well under a second and adds nothing to `.zig-cache`.
 - **The self-hosted ELF linker ignores `compress_debug_sections`:** Debug binaries keep plain DWARF, so the setting does not shrink them.
+- **Slang struct names are shared by every module a shader imports:** two `Layers` in `sky.slang` and `material_sections.slang` are ambiguous where both are imported, so give shader structs specific names (`SkyLayers`).
+- **Plain `zig build` in Ousia does not compile the shaders; `zig build test` does,** so a Slang error shows only there.
