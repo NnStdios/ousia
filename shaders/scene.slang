@@ -90,10 +90,23 @@ public struct SkyLight
 {
     public float4 ambient;
     public float4 directional[3];
-    // The sun's light reaching the ground, rgb.
-    public float4 sun_light;
+    public uint sun_count;
+    public uint padding0;
+    public uint padding1;
+    public uint padding2;
+    public SkySun suns[sky_suns_max];
+};
+
+// Must match `Sky.layers_max` in src/renderer/Sky.zig: every layer may be a sun.
+public static const uint sky_suns_max = 8;
+
+// Must match `SkyPass.Sun` in src/renderer/vulkan/SkyPass.zig.
+public struct SkySun
+{
+    // The sun's light reaching the ground, rgb, after the sky's layers in front of it.
+    public float4 light;
     // Toward the sun in xyz; w is the cosine of its disc's angular radius.
-    public float4 sun;
+    public float4 direction;
 };
 
 // Must match `Scene` in src/renderer/vulkan/scene_constants.zig.
@@ -211,7 +224,12 @@ public float3 sceneLight(Scene* scene, float3 n)
 {
     SkyLight* sky = scene.sky;
     if (scene.has_sky != 0)
-        return openSkyLight(sky, n) + sky.sun_light.rgb * saturate(dot(n, sky.sun.xyz)) / pi;
+    {
+        float3 light = openSkyLight(sky, n);
+        for (uint i = 0; i < sky.sun_count; i++)
+            light += sky.suns[i].light.rgb * saturate(dot(n, sky.suns[i].direction.xyz)) / pi;
+        return light;
+    }
     float3 ambient = lerp(ground_ambient, sky_ambient, n.y * 0.5 + 0.5);
     return ambient + sun_color * saturate(dot(n, sun_direction));
 }

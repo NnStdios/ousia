@@ -29,42 +29,67 @@ pub const Error = error{SkyFailed} || ComputePipeline.Error || GpuAllocator.Erro
 const Light = extern struct {
     ambient: [4]f32,
     directional: [3][4]f32,
-    sun_light: [4]f32,
-    sun: [4]f32,
+    sun_count: u32,
+    padding: [3]u32 = @splat(0),
+    suns: [Sky.layers_max]Sun,
+};
+
+/// Must match `SkySun` in `shaders/scene.slang`.
+const Sun = extern struct {
+    light: [4]f32,
+    direction: [4]f32,
 };
 
 /// Must match `Atmosphere` in `shaders/sky.slang`.
 const Atmosphere = extern struct {
-    sun_direction: [3]f32,
-    sun_cos_radius: f32,
-    sun_illuminance: [3]f32,
-    view_height: f32,
     rayleigh_scattering: [3]f32,
     rayleigh_height: f32,
-    mie_scattering: f32,
-    mie_absorption: f32,
-    mie_height: f32,
-    mie_anisotropy: f32,
     ozone_absorption: [3]f32,
     ozone_height: f32,
     ground_albedo: [3]f32,
     ozone_thickness: f32,
+    mie_scattering: f32,
+    mie_absorption: f32,
+    mie_height: f32,
+    mie_anisotropy: f32,
+    view_height: f32,
     bottom: f32,
     top: f32,
-    image: u32,
-    padding: f32 = 0,
-    image_tint: [3]f32,
-    padding2: f32 = 0,
     transmittance: u32,
     multiple_scattering: u32,
     sky_view: u32,
-    padding3: u32 = 0,
+    padding: [2]u32 = @splat(0),
+};
+
+/// Must match `SkyLayer` in `shaders/sky.slang`; fields not of its kind are 0.
+const Layer = extern struct {
+    kind: Kind = .none,
+    image: u32 = 0,
+    mipmaps: u32 = 0,
+    opacity: f32 = 0,
+    color: [3]f32 = @splat(0),
+    sun_cos_radius: f32 = 0,
+    direction: [3]f32 = @splat(0),
+    padding: f32 = 0,
+    world_to_image: [3][4]f32 = @splat(@splat(0)),
+
+    /// Must match the `layer_` constants in `shaders/sky.slang`.
+    const Kind = enum(u32) { none, atmosphere, image, sun };
+};
+
+/// Must match `SkyLayers` in `shaders/sky.slang`.
+const Layers = extern struct {
+    atmosphere: Atmosphere,
+    has_atmosphere: u32,
+    count: u32,
+    padding: [2]u32 = @splat(0),
+    layers: [Sky.layers_max]Layer,
 };
 
 /// Must match `SkyData` in `shaders/sky.slang`.
 const Data = extern struct {
     light: Light,
-    atmosphere: Atmosphere,
+    sky: Layers,
 };
 
 /// Must match `SkyConstants` in `shaders/sky.slang`.
@@ -82,7 +107,7 @@ const Table = enum(u32) { transmittance, multiple_scattering, sky_view };
 const table_size = std.EnumArray(Table, vk.Extent2D).init(.{
     .transmittance = .{ .width = 256, .height = 64 },
     .multiple_scattering = .{ .width = 32, .height = 32 },
-    .sky_view = .{ .width = 192, .height = 108 },
+    .sky_view = .{ .width = 384, .height = 108 },
 });
 const table_format: vk.Format = .r16g16b16a16_sfloat;
 /// Threads of a table's compute group, each way.
@@ -111,7 +136,7 @@ wanted: ?Sky = null,
 made: ?Sky = null,
 /// Whether the images are in the general layout yet.
 images_ready: bool = false,
-/// Whether the atmosphere's height tables were made for `made`; an image sky makes none.
+/// Whether the atmosphere's height tables were made for `made`; a sky without an atmosphere makes none.
 tables_made: bool = false,
 
 /// Builds the images, buffer, and compute pipelines through `cache`;
@@ -228,15 +253,15 @@ pub fn update(pass: *SkyPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuf
         .dst_access_mask = .{ .transfer_write = true, .shader_storage_write = true },
     });
     if (!pass.images_ready) pass.readyImages(vkd, command_buffer);
-    const atmosphere = atmosphereOf(sky, textures);
-    vkd.cmdUpdateBuffer(command_buffer, pass.buffer, @offsetOf(Data, "atmosphere"), @sizeOf(Atmosphere), &atmosphere);
+    const layers = layersOf(sky, textures);
+    vkd.cmdUpdateBuffer(command_buffer, pass.buffer, @offsetOf(Data, "sky"), @sizeOf(Layers), &layers);
     barrier.memory(vkd, command_buffer, .{
         .src_stage_mask = .{ .all_transfer = true },
         .src_access_mask = .{ .transfer_write = true },
         .dst_stage_mask = .{ .compute_shader = true },
         .dst_access_mask = .{ .shader_storage_read = true },
     });
-    if (sky.image != null) {
+    if (layers.has_atmosphere == 0) {
         pass.tables_made = false;
     } else {
         if (remake_tables) {
@@ -287,32 +312,74 @@ fn tableGroups(table: Table) [2]u32 {
     return .{ std.math.divCeil(u32, size.width, group_size) catch unreachable, std.math.divCeil(u32, size.height, group_size) catch unreachable };
 }
 
-/// `sky` as the shaders read it; a destroyed image draws the atmosphere (logged).
-fn atmosphereOf(sky: Sky, textures: *const Textures) Atmosphere {
-    const image: u32 = if (sky.image) |texture| textures.descriptorIndex(texture) orelse slot: {
-        log.warn(.render, "the sky's image was destroyed; drawing the atmosphere", .{});
-        break :slot 0;
-    } else 0;
-    const radius = std.math.degreesToRadians(sky.sun_angular_diameter_degrees) / 2;
+/// `sky` as the shaders read it; an image layer whose texture was
+/// destroyed is left out (logged).
+fn layersOf(sky: Sky, textures: *const Textures) Layers {
+    var out: Layers = .{
+        .atmosphere = atmosphereOf(sky.atmosphere() orelse .{}),
+        .has_atmosphere = @intFromBool(sky.atmosphere() != null),
+        .count = 0,
+        .layers = @splat(.{}),
+    };
+    var has_atmosphere = false;
+    for (sky.active()) |layer| {
+        const written: Layer = switch (layer) {
+            .none => continue,
+            .atmosphere => written: {
+                // The shaders have one atmosphere's tables; a second would draw the first's.
+                if (has_atmosphere) continue;
+                has_atmosphere = true;
+                break :written .{ .kind = .atmosphere };
+            },
+            .image => |image| .{
+                .kind = .image,
+                .image = textures.descriptorIndex(image.texture) orelse {
+                    log.warn(.render, "a sky image was destroyed; leaving it out", .{});
+                    continue;
+                },
+                .mipmaps = @intFromBool(image.mipmaps),
+                .opacity = std.math.clamp(image.opacity, 0, 1),
+                .color = image.tint,
+                .world_to_image = worldToImage(image.rotation()),
+            },
+            .sun => |sun| .{
+                .kind = .sun,
+                .color = sun.illuminance,
+                .sun_cos_radius = @cos(std.math.degreesToRadians(sun.angular_diameter_degrees) / 2),
+                .direction = .{ sun.direction.x, sun.direction.y, sun.direction.z },
+            },
+        };
+        out.layers[out.count] = written;
+        out.count += 1;
+    }
+    return out;
+}
+
+/// The rows of the matrix turning a world direction into an image's: the
+/// transpose of `rotation`, which turns the image into the world.
+fn worldToImage(rotation: [3][3]f32) [3][4]f32 {
+    var rows: [3][4]f32 = @splat(@splat(0));
+    for (0..3) |row| {
+        for (0..3) |column| rows[row][column] = rotation[column][row];
+    }
+    return rows;
+}
+
+fn atmosphereOf(a: Sky.Atmosphere) Atmosphere {
     return .{
-        .sun_direction = .{ sky.sun_direction.x, sky.sun_direction.y, sky.sun_direction.z },
-        .sun_cos_radius = @cos(radius),
-        .sun_illuminance = sky.sun_illuminance,
-        .view_height = sky.view_height,
-        .rayleigh_scattering = sky.rayleigh_scattering,
-        .rayleigh_height = sky.rayleigh_height,
-        .mie_scattering = sky.mie_scattering,
-        .mie_absorption = sky.mie_absorption,
-        .mie_height = sky.mie_height,
-        .mie_anisotropy = sky.mie_anisotropy,
-        .ozone_absorption = sky.ozone_absorption,
-        .ozone_height = sky.ozone_height,
-        .ground_albedo = sky.ground_albedo,
-        .ozone_thickness = sky.ozone_thickness,
-        .bottom = sky.planet_radius,
-        .top = sky.planet_radius + sky.atmosphere_height,
-        .image = image,
-        .image_tint = sky.image_tint,
+        .rayleigh_scattering = a.rayleigh_scattering,
+        .rayleigh_height = a.rayleigh_height,
+        .ozone_absorption = a.ozone_absorption,
+        .ozone_height = a.ozone_height,
+        .ground_albedo = a.ground_albedo,
+        .ozone_thickness = a.ozone_thickness,
+        .mie_scattering = a.mie_scattering,
+        .mie_absorption = a.mie_absorption,
+        .mie_height = a.mie_height,
+        .mie_anisotropy = a.mie_anisotropy,
+        .view_height = a.view_height,
+        .bottom = a.planet_radius,
+        .top = a.planet_radius + a.atmosphere_height,
         .transmittance = Textures.skyDescriptor(@backingInt(Table.transmittance)),
         .multiple_scattering = Textures.skyDescriptor(@backingInt(Table.multiple_scattering)),
         .sky_view = Textures.skyDescriptor(@backingInt(Table.sky_view)),
@@ -397,6 +464,6 @@ fn failed(what: []const u8, err: anyerror) Error {
 }
 
 comptime {
-    std.debug.assert(@sizeOf(Light) == 96 and @sizeOf(Atmosphere) == 144);
+    std.debug.assert(@sizeOf(Light) == 336 and @sizeOf(Atmosphere) == 96 and @sizeOf(Layer) == 96 and @sizeOf(Layers) == 880);
     std.debug.assert(std.enums.values(Table).len == Textures.sky_tables);
 }

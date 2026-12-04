@@ -57,7 +57,7 @@ fn mount(folders: *DataFolders) core.Vfs.Error!void {
         try folders.vfs.mount("/", folders.built_source.source());
     }
     if (folders.user) |dir| {
-        folders.user_source = .{ .io = folders.io, .dir = dir, .writable = true };
+        folders.user_source = .{ .io = folders.io, .dir = dir, .writable = true, .max_read_bytes = core.built_data.file_bytes_max };
         try folders.vfs.mount(user_config.mount_point, folders.user_source.source());
     }
 }

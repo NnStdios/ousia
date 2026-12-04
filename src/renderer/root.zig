@@ -38,6 +38,8 @@ pub const dynamic_lights_max = @import("DynamicLights.zig").lights_max;
 pub const GlassDetail = @import("GlassDetail.zig");
 /// A sky drawn behind 3D scenes and lighting them; see `Renderer.setSky`.
 pub const Sky = @import("Sky.zig");
+/// Equirectangular sky images on the CPU: reading `.hdr` files, their mip chain, and their sun.
+pub const sky_image = @import("sky_image.zig");
 /// How many transparent layers are peeled unless `Renderer.setTransparentLayersMax` changes it.
 pub const transparent_layers_default = @import("vulkan/TransparentPass.zig").layers_max_default;
 /// The most transparent layers `Renderer.setTransparentLayersMax` peels, whatever it asks for.
@@ -74,6 +76,7 @@ test {
     _ = @import("vulkan/FrameRecorder.zig");
     _ = @import("vulkan/SkyPass.zig");
     _ = @import("Sky.zig");
+    _ = @import("sky_image.zig");
     _ = @import("vulkan/scene_constants.zig");
     _ = @import("vulkan/ReflectionProbeList.zig");
     _ = &Frame;

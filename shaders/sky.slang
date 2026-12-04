@@ -1,7 +1,8 @@
-// The sky: a physically based atmosphere after Hillaire, "A Scalable and
-// Production Ready Sky and Atmosphere Rendering Technique" (EGSR 2020), or an
-// equirectangular image. Compute entries remake the atmosphere's tables and
-// reduce the sky's light to spherical harmonics (`SkyLight`); the draw
+// The sky: a stack of layers (`Sky`) drawn back to front: a physically based
+// atmosphere after Hillaire, "A Scalable and Production Ready Sky and
+// Atmosphere Rendering Technique" (EGSR 2020), equirectangular images, and
+// suns. Compute entries remake the atmosphere's tables and reduce the sky's
+// light to spherical harmonics and its suns' light (`SkyLight`); the draw
 // entries put the sky behind the scene, where nothing was drawn.
 // Distances are in km; the planet's centre is straight below the scene's
 // origin, `view_height` under it, and +Y is up.
@@ -11,36 +12,67 @@ import scene;
 static const float pi = 3.14159265358979;
 
 // Must match `Atmosphere` in src/renderer/vulkan/SkyPass.zig, written there
-// from `Sky`, whose fields explain these.
+// from `Sky.Atmosphere`, whose fields explain these.
 struct Atmosphere
 {
-    float3 sun_direction;
-    // Cosine of the sun's disc's angular radius.
-    float sun_cos_radius;
-    float3 sun_illuminance;
-    float view_height;
     float3 rayleigh_scattering;
     float rayleigh_height;
-    float mie_scattering;
-    float mie_absorption;
-    float mie_height;
-    float mie_anisotropy;
     float3 ozone_absorption;
     float ozone_height;
     float3 ground_albedo;
     float ozone_thickness;
+    float mie_scattering;
+    float mie_absorption;
+    float mie_height;
+    float mie_anisotropy;
+    float view_height;
     float bottom;
     float top;
-    // Slot in `textures` of the image sky, 0 for the atmosphere.
-    uint image;
-    float padding;
-    float3 image_tint;
-    float padding2;
     // Slots in `textures` of the tables, which compute writes as `tables`.
     uint transmittance;
     uint multiple_scattering;
     uint sky_view;
-    uint padding3;
+    uint2 padding;
+};
+
+// Must match `Layer.Kind` in src/renderer/vulkan/SkyPass.zig.
+static const uint layer_atmosphere = 1;
+static const uint layer_image = 2;
+static const uint layer_sun = 3;
+
+// Must match `Layer` in src/renderer/vulkan/SkyPass.zig: one of `Sky`'s
+// layers. Fields not of its kind are 0.
+struct SkyLayer
+{
+    uint kind;
+    // Image: its slot in `textures`; 1 to pick mip levels when drawing it.
+    uint image;
+    uint mipmaps;
+    // Image: how much it covers what is behind it.
+    float opacity;
+    // Image: its tint; sun: its illuminance.
+    float3 color;
+    // Sun: the cosine of its disc's angular radius.
+    float sun_cos_radius;
+    // Sun: toward it, unit length.
+    float3 direction;
+    float padding;
+    // Image: rows of the matrix turning a world direction into the image's (xyz).
+    float4 world_to_image[3];
+};
+
+// Must match `layers_max` in src/renderer/Sky.zig.
+static const uint layers_max = 8;
+
+// Must match `Layers` in src/renderer/vulkan/SkyPass.zig.
+struct SkyLayers
+{
+    Atmosphere atmosphere;
+    // 1 when one of the layers is the atmosphere.
+    uint has_atmosphere;
+    uint count;
+    uint2 padding;
+    SkyLayer layers[layers_max];
 };
 
 // Must match `Data` in src/renderer/vulkan/SkyPass.zig: what the shaders
@@ -48,13 +80,13 @@ struct Atmosphere
 struct SkyData
 {
     SkyLight light;
-    Atmosphere atmosphere;
+    SkyLayers sky;
 };
 
 // Must match `table_size` and the table order in src/renderer/vulkan/SkyPass.zig.
 static const uint2 transmittance_size = uint2(256, 64);
 static const uint2 multiple_scattering_size = uint2(32, 32);
-static const uint2 sky_view_size = uint2(192, 108);
+static const uint2 sky_view_size = uint2(384, 108);
 
 // Must match `Constants` in src/renderer/vulkan/SkyPass.zig.
 struct SkyConstants
@@ -218,7 +250,7 @@ void computeTransmittance(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= transmittance_size))
         return;
-    Atmosphere a = constants.sky.atmosphere;
+    Atmosphere a = constants.sky.sky.atmosphere;
     float r;
     float mu;
     transmittanceParameters(a, (float2(id.xy) + 0.5) / float2(transmittance_size), r, mu);
@@ -257,7 +289,7 @@ groupshared float3 transfer_sums[multiple_scattering_directions];
 [numthreads(multiple_scattering_directions, 1, 1)]
 void computeMultipleScattering(uint3 texel : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
-    Atmosphere a = constants.sky.atmosphere;
+    Atmosphere a = constants.sky.sky.atmosphere;
     float2 uv = (float2(texel.xy) + 0.5) / float2(multiple_scattering_size);
     float sun_mu = uv.x * 2.0 - 1.0;
     float3 sun = float3(sqrt(max(1.0 - sun_mu * sun_mu, 0.0)), sun_mu, 0.0);
@@ -317,30 +349,39 @@ void horizonAngles(Atmosphere a, float r, out float zenith_horizon, out float be
     zenith_horizon = pi - beta;
 }
 
-// The sky-view table's uv for a view of zenith cosine `view_mu` whose
-// direction is `sun_cos_azimuth` around from the sun's; the horizon gets
-// more texels, as Hillaire's does.
-float2 skyViewUv(Atmosphere a, float view_mu, float sun_cos_azimuth)
+// The equirectangular uv of unit `direction`: u turns about +Y with 0.5
+// toward +Z, v runs from straight up (0) to straight down (1).
+float2 equirectangularUv(float3 direction)
+{
+    return float2(0.5 + atan2(direction.x, direction.z) / (2.0 * pi), acos(clamp(direction.y, -1.0, 1.0)) / pi);
+}
+
+// The sky-view table's uv for unit `direction`: u is the azimuth as
+// `equirectangularUv`'s, so every sun fits in one table; v gives the
+// horizon more texels, as Hillaire's does.
+float2 skyViewUv(Atmosphere a, float3 direction)
 {
     float r = a.bottom + a.view_height;
     float zenith_horizon;
     float beta;
     horizonAngles(a, r, zenith_horizon, beta);
-    float zenith = acos(clamp(view_mu, -1.0, 1.0));
+    float zenith = acos(clamp(direction.y, -1.0, 1.0));
     float v = zenith < zenith_horizon
         ? 0.5 * (1.0 - sqrt(max(1.0 - zenith / zenith_horizon, 0.0)))
         : 0.5 + 0.5 * sqrt(max((zenith - zenith_horizon) / beta, 0.0));
-    float u = sqrt(max((1.0 - sun_cos_azimuth) * 0.5, 0.0));
-    return float2(u, v);
+    return float2(equirectangularUv(direction).x, v);
 }
 
+// The light the atmosphere scatters toward the scene from every sun in
+// the sky, plus the lit ground below the horizon.
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void computeSkyView(uint3 id : SV_DispatchThreadID)
 {
     if (any(id.xy >= sky_view_size))
         return;
-    Atmosphere a = constants.sky.atmosphere;
+    SkyLayers sky = constants.sky.sky;
+    Atmosphere a = sky.atmosphere;
     float2 uv = (float2(id.xy) + 0.5) / float2(sky_view_size);
     float r = a.bottom + a.view_height;
     float zenith_horizon;
@@ -357,54 +398,139 @@ void computeSkyView(uint3 id : SV_DispatchThreadID)
         float c = uv.y * 2.0 - 1.0;
         zenith = zenith_horizon + beta * c * c;
     }
-    float cos_azimuth = 1.0 - 2.0 * uv.x * uv.x;
-    float sin_azimuth = sqrt(max(1.0 - cos_azimuth * cos_azimuth, 0.0));
-    float3 direction = float3(sin(zenith) * cos_azimuth, cos(zenith), sin(zenith) * sin_azimuth);
-    float sun_mu = a.sun_direction.y;
-    float3 sun = float3(sqrt(max(1.0 - sun_mu * sun_mu, 0.0)), sun_mu, 0.0);
-    float3 transmittance;
-    float3 light = marchSky(a, float3(0.0, r, 0.0), direction, sun, 32, true, transmittance);
-    tables[2][id.xy] = float4(light * a.sun_illuminance, 1.0);
+    float azimuth = (uv.x - 0.5) * 2.0 * pi;
+    float3 direction = float3(sin(zenith) * sin(azimuth), cos(zenith), sin(zenith) * cos(azimuth));
+    float3 light = float3(0.0);
+    for (uint i = 0; i < sky.count; i++)
+    {
+        SkyLayer layer = sky.layers[i];
+        if (layer.kind != layer_sun)
+            continue;
+        float3 transmittance;
+        light += marchSky(a, float3(0.0, r, 0.0), direction, layer.direction, 32, true, transmittance) * layer.color;
+    }
+    tables[2][id.xy] = float4(light, 1.0);
 }
 
-// The equirectangular image's light from along `direction`.
-float3 imageLight(Atmosphere a, float3 direction)
+// The sampler wrapping u and clamping v; must match
+// `Textures.materialSampler(.repeat, .clamp)`, so an equirectangular image
+// and the sky-view table blend across their wrap-around.
+static const uint wrap_u_sampler = 3;
+
+// What the atmosphere adds along unit `direction`, and how much of what is
+// behind it shows through (none where the ground is).
+float3 atmosphereLight(Atmosphere a, float3 direction, out float3 transmittance)
 {
-    float2 uv = float2(0.5 + atan2(direction.x, direction.z) / (2.0 * pi), acos(clamp(direction.y, -1.0, 1.0)) / pi);
-    return textures[NonUniformResourceIndex(a.image)].SampleLevel(clamp_sampler, uv, 0).rgb * a.image_tint;
+    float r = a.bottom + a.view_height;
+    float3 origin = float3(0.0, r, 0.0);
+    transmittance = sphereDistance(origin, direction, a.bottom) > 0.0 ? float3(0.0) : transmittanceTo(a, r, direction.y);
+    return textures[a.sky_view].SampleLevel(material_samplers[wrap_u_sampler], skyViewUv(a, direction), 0).rgb;
 }
 
-// The sky's light from along `direction` (unit length), without the sun's disc.
-float3 skyLight(Atmosphere a, float3 direction)
+// How much of the light from along unit `direction` the atmosphere lets
+// through to the scene: none from below the horizon.
+float3 atmosphereTransmittance(Atmosphere a, float3 direction)
 {
-    if (a.image != 0)
-        return imageLight(a, direction);
-    float2 horizontal = direction.xz;
-    float2 sun_horizontal = a.sun_direction.xz;
-    float lengths = length(horizontal) * length(sun_horizontal);
-    float cos_azimuth = lengths > 1e-6 ? dot(horizontal, sun_horizontal) / lengths : 1.0;
-    float2 uv = skyViewUv(a, direction.y, cos_azimuth);
-    return textures[a.sky_view].SampleLevel(clamp_sampler, uv, 0).rgb;
+    return sunlightAt(a, float3(0.0, a.bottom + a.view_height, 0.0), direction);
+}
+
+// The image layer's light from along unit `direction`, from mip `level`.
+float3 imageLight(SkyLayer layer, float3 direction, float level)
+{
+    float3 turned = float3(dot(layer.world_to_image[0].xyz, direction), dot(layer.world_to_image[1].xyz, direction), dot(layer.world_to_image[2].xyz, direction));
+    float2 uv = equirectangularUv(turned);
+    return textures[NonUniformResourceIndex(layer.image)].SampleLevel(material_samplers[wrap_u_sampler], uv, level).rgb * layer.color;
+}
+
+// The mip level of the image layer whose texels are `footprint` radians
+// apart: picked from the angle, not from uv, which jumps where the image
+// wraps around and would pick the smallest level there (a seam).
+float imageLevel(SkyLayer layer, float footprint)
+{
+    uint width;
+    uint height;
+    uint levels;
+    textures[NonUniformResourceIndex(layer.image)].GetDimensions(0, width, height, levels);
+    return max(log2(footprint * float(height) / pi), 0.0);
+}
+
+// The sun layer's disc where unit `direction` looks at it, dimmed toward its edge.
+float3 sunDisc(SkyLayer layer, float3 direction)
+{
+    float cos_angle = dot(direction, layer.direction);
+    if (cos_angle < layer.sun_cos_radius)
+        return float3(0.0);
+    float solid_angle = 2.0 * pi * (1.0 - layer.sun_cos_radius);
+    float edge = saturate((1.0 - cos_angle) / max(1.0 - layer.sun_cos_radius, 1e-7));
+    float limb = 1.0 - 0.6 * (1.0 - sqrt(max(1.0 - edge, 0.0)));
+    return layer.color * limb / solid_angle;
+}
+
+// The sky's light from along unit `direction`: every layer drawn over the
+// ones behind it. Images are read from the mip level for `footprint`
+// radians, or for drawing (`drawn`) from the full-size image when their
+// mipmaps are off; suns' discs are only drawn, as the light has them apart.
+float3 skyLight(SkyData* data, float3 direction, bool drawn, float footprint)
+{
+    float3 light = float3(0.0);
+    for (uint i = 0; i < data.sky.count; i++)
+    {
+        SkyLayer layer = data.sky.layers[i];
+        if (layer.kind == layer_atmosphere)
+        {
+            float3 transmittance;
+            float3 scattered = atmosphereLight(data.sky.atmosphere, direction, transmittance);
+            light = light * transmittance + scattered;
+        }
+        else if (layer.kind == layer_image)
+        {
+            float level = drawn && layer.mipmaps == 0 ? 0.0 : imageLevel(layer, footprint);
+            light = lerp(light, imageLight(layer, direction, level), layer.opacity);
+        }
+        else if (layer.kind == layer_sun && drawn)
+            light += sunDisc(layer, direction);
+    }
+    return light;
+}
+
+// How much of the light from along unit `direction` the layers from
+// `first` on let through.
+float3 transmittanceFrom(SkyData* data, uint first, float3 direction)
+{
+    float3 through = float3(1.0);
+    for (uint i = first; i < data.sky.count; i++)
+    {
+        SkyLayer layer = data.sky.layers[i];
+        if (layer.kind == layer_atmosphere)
+            through *= atmosphereTransmittance(data.sky.atmosphere, direction);
+        else if (layer.kind == layer_image)
+            through *= 1.0 - layer.opacity;
+    }
+    return through;
 }
 
 static const uint light_threads = 256;
 static const uint light_samples = 8;
 groupshared float3 light_sums[light_threads][4];
 
-// The sky's light as L1 spherical harmonics, for `SkyLight`, and the sun's
-// light reaching the ground: one group, each thread taking a few directions.
+// The sky's light without the suns' discs as L1 spherical harmonics, for
+// `SkyLight`, and each sun's light reaching the ground: one group, each
+// thread taking a few directions.
 [shader("compute")]
 [numthreads(light_threads, 1, 1)]
 void computeLight(uint3 thread : SV_GroupThreadID)
 {
-    SkyData* sky = constants.sky;
-    Atmosphere a = sky.atmosphere;
+    SkyData* data = constants.sky;
     static const uint count = light_threads * light_samples;
+    // Each sample stands for the sky around it, so images are read from the
+    // level whose texels are about as far apart as the samples: a small
+    // bright sun is then neither missed nor overcounted.
+    float spacing = sqrt(4.0 * pi / float(count));
     float3 sums[4] = { float3(0.0), float3(0.0), float3(0.0), float3(0.0) };
     for (uint s = 0; s < light_samples; s++)
     {
         float3 direction = sphereDirection(thread.x * light_samples + s, count);
-        float3 light = skyLight(a, direction);
+        float3 light = skyLight(data, direction, false, spacing);
         sums[0] += light;
         sums[1] += light * direction.x;
         sums[2] += light * direction.y;
@@ -426,17 +552,20 @@ void computeLight(uint3 thread : SV_GroupThreadID)
     // Projected on Y00 = 0.282095 and Y1 = 0.488603 * axis, then multiplied
     // back by the same factors, so `SkyLight` holds the light itself.
     float solid_angle = 4.0 * pi / float(count);
-    sky.light.ambient = float4(light_sums[0][0] * solid_angle * 0.282095 * 0.282095, 0.0);
+    data.light.ambient = float4(light_sums[0][0] * solid_angle * 0.282095 * 0.282095, 0.0);
     for (uint axis = 0; axis < 3; axis++)
-        sky.light.directional[axis] = float4(light_sums[0][axis + 1] * solid_angle * 0.488603 * 0.488603, 0.0);
-    float3 sun = a.sun_direction;
-    float3 sunlight;
-    if (a.image != 0)
-        sunlight = sun.y > 0.0 ? a.sun_illuminance : float3(0.0);
-    else
-        sunlight = a.sun_illuminance * sunlightAt(a, float3(0.0, a.bottom + a.view_height, 0.0), sun);
-    sky.light.sun_light = float4(sunlight, 0.0);
-    sky.light.sun = float4(sun, a.sun_cos_radius);
+        data.light.directional[axis] = float4(light_sums[0][axis + 1] * solid_angle * 0.488603 * 0.488603, 0.0);
+    uint suns = 0;
+    for (uint i = 0; i < data.sky.count; i++)
+    {
+        SkyLayer layer = data.sky.layers[i];
+        if (layer.kind != layer_sun)
+            continue;
+        data.light.suns[suns].light = float4(layer.color * transmittanceFrom(data, i + 1, layer.direction), 0.0);
+        data.light.suns[suns].direction = float4(layer.direction, layer.sun_cos_radius);
+        suns++;
+    }
+    data.light.sun_count = suns;
 }
 
 struct SkyVertex
@@ -457,29 +586,14 @@ SkyVertex vertexMain(uint vertex_index : SV_VulkanVertexID)
     return output;
 }
 
-// The sun's disc where `direction` looks at it, dimmed toward its edge.
-float3 sunDisc(Atmosphere a, float3 direction)
-{
-    float cos_angle = dot(direction, a.sun_direction);
-    if (cos_angle < a.sun_cos_radius || a.image != 0)
-        return float3(0.0);
-    float r = a.bottom + a.view_height;
-    if (sphereDistance(float3(0.0, r, 0.0), direction, a.bottom) > 0.0)
-        return float3(0.0);
-    float solid_angle = 2.0 * pi * (1.0 - a.sun_cos_radius);
-    float edge = saturate((1.0 - cos_angle) / max(1.0 - a.sun_cos_radius, 1e-7));
-    float limb = 1.0 - 0.6 * (1.0 - sqrt(max(1.0 - edge, 0.0)));
-    return a.sun_illuminance * transmittanceTo(a, r, direction.y) * limb / solid_angle;
-}
-
 [shader("fragment")]
 float4 fragmentMain(SkyVertex v) : SV_Target
 {
     Scene* scene = constants.scene;
-    Atmosphere a = constants.sky.atmosphere;
     float3 view_direction = float3(v.ndc / scene.projection_scale, 1.0);
     float3 direction = normalize(mul((float3x3)scene.view, view_direction));
-    float3 light = skyLight(a, direction) + sunDisc(a, direction);
+    float footprint = max(length(ddx(direction)), length(ddy(direction)));
+    float3 light = skyLight(constants.sky, direction, true, footprint);
     return float4(min(light, half_float_max_sky) * scene.brightness, 1.0);
 }
 
