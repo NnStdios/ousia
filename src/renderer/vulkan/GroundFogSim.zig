@@ -42,6 +42,11 @@ const side_fade: f32 = 1;
 const drift = [2]f32{ 0.1, 0.06 };
 /// A thing moving slower than this opens the fog less, m/s.
 const opening_speed: f32 = 1.5;
+/// A thing moving faster than this, m/s, about a run, opens the fog that much
+/// more, up to `opening_max`: it is over a place for less time, and would
+/// hardly leave a trail.
+const trail_speed: f32 = 6;
+const opening_max: f32 = 4;
 /// Things narrower than this many cells stir as if they were as wide, or they would fall between them.
 const stirrer_radius_cells: f32 = 2;
 /// The most dynamic lights that light a fog.
@@ -384,7 +389,7 @@ fn stirringOf(out: *[GroundFogSteps.stirrers_max]Stirring, stirrers: []const Gro
         const from = to.sub(stirrer.velocity.scale(seconds));
         const low = @min(from.y, to.y);
         const high = @max(from.y, to.y) + stirrer.height;
-        const share = (@min(high, box.max.y) - @max(low, box.min.y)) / fog.fog.size.y;
+        const share = fogUnder((high - box.min.y) / fog.fog.size.y) - fogUnder((low - box.min.y) / fog.fog.size.y);
         if (share <= 0) continue;
         const reach = 2 * radius;
         if (@max(from.x, to.x) + reach < box.min.x or @min(from.x, to.x) - reach > box.max.x) continue;
@@ -394,12 +399,24 @@ fn stirringOf(out: *[GroundFogSteps.stirrers_max]Stirring, stirrers: []const Gro
             .to = .{ to.x, to.z },
             .velocity = .{ stirrer.velocity.x, stirrer.velocity.z },
             .radius = radius,
-            .share = @min(share, 1),
-            .opening = @min(stirrer.velocity.length() / opening_speed, 1),
+            .share = share,
+            .opening = openingAt(stirrer.velocity.length()),
         };
         count += 1;
     }
     return out[0..count];
+}
+
+/// How much a thing opens the fog at `speed`, m/s.
+fn openingAt(speed: f32) f32 {
+    return @min(speed / opening_speed, @max(speed / trail_speed, 1), opening_max);
+}
+
+/// The share of the fog lying below `height`, from 0 at the floor to 1 at its
+/// top, its density falling as in `shaders/ground_fog.slang`.
+fn fogUnder(height: f32) f32 {
+    const above = 1 - std.math.clamp(height, 0, 1);
+    return 1 - above * above * above;
 }
 
 const Lights = struct { address: vk.DeviceAddress, count: u32 };
@@ -559,9 +576,18 @@ test "the steps of a frame sweep a fast thing's path without gaps" {
     try testing.expectApproxEqAbs(first.to[0], second.from[0], 1e-5);
     try testing.expectEqual(1, second.to[0]);
     try testing.expectApproxEqAbs(20.0 / 60.0, second.to[0] - second.from[0], 1e-5);
-    // Wide enough to meet cells, and through a fifth of the fog.
+    // Wide enough to meet cells, and through the share of the fog between two and three fifths of its height.
     try testing.expectEqual(0.25, second.radius);
-    try testing.expectApproxEqAbs(0.2, second.share, 1e-5);
+    try testing.expectApproxEqAbs(0.6 * 0.6 * 0.6 - 0.4 * 0.4 * 0.4, second.share, 1e-5);
+}
+
+test "things open the fog more the faster they are, evenly from a walk to a run" {
+    try testing.expectEqual(0, openingAt(0));
+    try testing.expectApproxEqAbs(0.5, openingAt(opening_speed / 2), 1e-6);
+    try testing.expectEqual(1, openingAt(opening_speed));
+    try testing.expectEqual(1, openingAt(trail_speed));
+    try testing.expectApproxEqAbs(2, openingAt(2 * trail_speed), 1e-6);
+    try testing.expectEqual(opening_max, openingAt(1000));
 }
 
 test "things over the fog or far to its side do not stir it" {

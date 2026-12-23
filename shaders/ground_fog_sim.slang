@@ -16,9 +16,9 @@ struct GroundFogStirrer
     float2 to;
     float2 velocity;
     float radius;
-    // How much of the fog's height it goes through, 0 to 1.
+    // How much of the fog it goes through, by height, 0 to 1.
     float share;
-    // How much it opens the fog, 0 for one that hardly moves, to 1.
+    // How much it opens the fog, from 0 for one that hardly moves; 1 at a run, and more beyond.
     float opening;
     float padding;
 };
