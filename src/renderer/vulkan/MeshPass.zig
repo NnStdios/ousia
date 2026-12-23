@@ -64,7 +64,7 @@ pub fn deinit(pass: *MeshPass, builder: PipelineVariants.Builder) void {
 }
 
 /// The pipelines for targets like `key`, built if they are the first; see `MeshParts.Variants.get`.
-pub fn pipelinesFor(pass: *MeshPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32, subsurface: PipelineVariants.Need) PipelineVariants.Error!MeshParts.Pipelines {
+pub fn pipelinesFor(pass: *MeshPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Error!MeshParts.Pipelines {
     return pass.pipelines.get(builder, key, pipelineDesc(), roughness_max, subsurface);
 }
 
@@ -114,7 +114,7 @@ pub fn drawData(draw: DrawList.MeshDraw) DrawData {
 }
 
 /// Records every mesh of `list` in the layers of `parts`, part by part but
-/// the transparent ones (see `recordPart`), with its draw data at
+/// the transparent ones and those left for `SubsurfacePass` (see `recordPart`), with its draw data at
 /// `draws` (from `prepare`) and the scene at `scene` (from `scene_constants.write`),
 /// drawn into `viewport`, each in its layer's share of the depth range,
 /// and clipped to `scissor`. Destroyed meshes are skipped (logged once).
@@ -147,7 +147,7 @@ pub fn record(
         }
         var constants: DrawConstants = .{ .material = undefined, .draw = draws + i * @sizeOf(DrawData), .vertices = mesh.vertices, .scene = scene };
         vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-        try pass.parts.draw(drawing, mesh.index_count, draw.parts, &constants);
+        try pass.parts.draw(drawing, mesh.index_count, i, draw.parts, &constants);
     }
 }
 

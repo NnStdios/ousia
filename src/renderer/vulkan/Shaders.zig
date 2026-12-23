@@ -39,6 +39,7 @@ pub const SurfacePipeline = enum {
     world_glass,
     world_glass_tinted,
     world_subsurface,
+    world_subsurface_split,
     mesh,
     mesh_detailed,
     mesh_blended,
@@ -46,6 +47,7 @@ pub const SurfacePipeline = enum {
     mesh_glass,
     mesh_glass_tinted,
     mesh_subsurface,
+    mesh_subsurface_split,
     skinned,
     skinned_detailed,
     skinned_blended,
@@ -53,6 +55,7 @@ pub const SurfacePipeline = enum {
     skinned_glass,
     skinned_glass_tinted,
     skinned_subsurface,
+    skinned_subsurface_split,
 
     /// As `material` is drawn by itself.
     pub fn of(scene_pass: ScenePass, material: *const Material) SurfacePipeline {
@@ -96,19 +99,29 @@ pub const SurfacePipeline = enum {
         };
     }
 
+    /// As a surface is drawn with the light entering it split off, for `SubsurfacePass` to spread.
+    pub fn split(scene_pass: ScenePass) SurfacePipeline {
+        return switch (scene_pass) {
+            .world => .world_subsurface_split,
+            .mesh => .mesh_subsurface_split,
+            .skinned => .skinned_subsurface_split,
+        };
+    }
+
     /// Whether it is left out until something needs it, as few scenes do.
     pub fn isSubsurface(which: SurfacePipeline) bool {
         return switch (which) {
             .world_subsurface, .mesh_subsurface, .skinned_subsurface => true,
+            .world_subsurface_split, .mesh_subsurface_split, .skinned_subsurface_split => true,
             else => false,
         };
     }
 
     fn pass(which: SurfacePipeline) ScenePass {
         return switch (which) {
-            .world, .world_masked, .world_detailed, .world_detailed_masked, .world_blended, .world_detailed_blended, .world_glass, .world_glass_tinted, .world_subsurface => .world,
-            .mesh, .mesh_detailed, .mesh_blended, .mesh_detailed_blended, .mesh_glass, .mesh_glass_tinted, .mesh_subsurface => .mesh,
-            .skinned, .skinned_detailed, .skinned_blended, .skinned_detailed_blended, .skinned_glass, .skinned_glass_tinted, .skinned_subsurface => .skinned,
+            .world, .world_masked, .world_detailed, .world_detailed_masked, .world_blended, .world_detailed_blended, .world_glass, .world_glass_tinted, .world_subsurface, .world_subsurface_split => .world,
+            .mesh, .mesh_detailed, .mesh_blended, .mesh_detailed_blended, .mesh_glass, .mesh_glass_tinted, .mesh_subsurface, .mesh_subsurface_split => .mesh,
+            .skinned, .skinned_detailed, .skinned_blended, .skinned_detailed_blended, .skinned_glass, .skinned_glass_tinted, .skinned_subsurface, .skinned_subsurface_split => .skinned,
         };
     }
 
@@ -134,6 +147,7 @@ pub const SurfacePipeline = enum {
             .world_glass => "worldGlass",
             .world_glass_tinted => "worldGlassTinted",
             .world_subsurface => "worldSubsurface",
+            .world_subsurface_split => "worldSubsurfaceSplit",
             .mesh => "meshMain",
             .mesh_detailed => "meshDetailed",
             .mesh_blended => "meshBlended",
@@ -141,6 +155,7 @@ pub const SurfacePipeline = enum {
             .mesh_glass => "meshGlass",
             .mesh_glass_tinted => "meshGlassTinted",
             .mesh_subsurface => "meshSubsurface",
+            .mesh_subsurface_split => "meshSubsurfaceSplit",
             .skinned => "skinnedMain",
             .skinned_detailed => "skinnedDetailed",
             .skinned_blended => "skinnedBlended",
@@ -148,6 +163,7 @@ pub const SurfacePipeline = enum {
             .skinned_glass => "skinnedGlass",
             .skinned_glass_tinted => "skinnedGlassTinted",
             .skinned_subsurface => "skinnedSubsurface",
+            .skinned_subsurface_split => "skinnedSubsurfaceSplit",
         };
     }
 
@@ -165,6 +181,7 @@ pub const SurfacePipeline = enum {
             // These read everything already.
             .world_glass, .mesh_glass, .skinned_glass, .world_glass_tinted, .mesh_glass_tinted, .skinned_glass_tinted => which,
             .world_subsurface, .mesh_subsurface, .skinned_subsurface => which,
+            .world_subsurface_split, .mesh_subsurface_split, .skinned_subsurface_split => which,
         };
     }
 
@@ -172,6 +189,7 @@ pub const SurfacePipeline = enum {
     fn keyFor(which: SurfacePipeline, key: PipelineVariants.Key) PipelineVariants.Key {
         return switch (which) {
             .world_glass_tinted, .mesh_glass_tinted, .skinned_glass_tinted => key.tinted(),
+            .world_subsurface_split, .mesh_subsurface_split, .skinned_subsurface_split => key.splitting(),
             else => if (which.isBlended()) key.blended() else key,
         };
     }

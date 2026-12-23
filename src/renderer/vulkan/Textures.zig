@@ -74,8 +74,12 @@ const glass_descriptor_first = noise_descriptor + 1;
 pub const sky_tables = 3;
 /// Where the sky's tables' descriptors start, after the glass images.
 const sky_descriptor_first = glass_descriptor_first + glass_images_max;
-/// Textures, targets, the noise, glass images, and the sky's tables.
-const descriptor_count = sky_descriptor_first + sky_tables;
+/// How many images light spreading under surfaces goes through can have a descriptor; see `SubsurfaceTargets`.
+pub const subsurface_images_max = 20;
+/// Where their descriptors start, after the sky's tables.
+const subsurface_descriptor_first = sky_descriptor_first + sky_tables;
+/// Textures, targets, the noise, glass images, the sky's tables, and subsurface images.
+const descriptor_count = subsurface_descriptor_first + subsurface_images_max;
 
 /// The texture-array binding in the set; must match `shaders/ousia_quad.slang`.
 const textures_binding = 0;
@@ -453,9 +457,15 @@ pub fn glassDescriptor(slot: u32) u32 {
     return glass_descriptor_first + slot;
 }
 
-/// Points glass image slot `slot` at `view`, sampled in `layout`. No frame in flight may be using it.
-pub fn writeGlass(textures: *const Textures, vkd: vk.DeviceProxy, slot: u32, view: vk.ImageView, layout: vk.ImageLayout) void {
-    textures.writeDescriptorIn(vkd, textures_binding, glassDescriptor(slot), view, layout);
+/// The descriptor-array slot of subsurface image slot `slot`, under `subsurface_images_max`.
+pub fn subsurfaceDescriptor(slot: u32) u32 {
+    return subsurface_descriptor_first + slot;
+}
+
+/// Points `descriptor`, from `glassDescriptor` or `subsurfaceDescriptor`, at
+/// `view`, sampled in `layout`. No frame in flight may be using it.
+pub fn writePassImage(textures: *const Textures, vkd: vk.DeviceProxy, descriptor: u32, view: vk.ImageView, layout: vk.ImageLayout) void {
+    textures.writeDescriptorIn(vkd, textures_binding, descriptor, view, layout);
 }
 
 /// The descriptor-array slot of sky table `table`, under `sky_tables`.

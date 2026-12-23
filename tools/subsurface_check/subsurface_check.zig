@@ -73,11 +73,19 @@ test "all light lands beside the line or on it, less farther away" {
     try testing.expect(before < 0.02);
 }
 
-test "the blur's bins hold all light but what lands beyond its reach, for every colour" {
+test "the blur's bins hold all light but what lands beyond them, for every colour" {
     for ([_]u32{ 5, 12, 24 }) |bins| {
-        const sums = run(.shares, .{ .color = .{ 1, 0.25, 1.0 / 255.0 }, .bins = bins });
+        const ratios: [3]f32 = .{ 1, 0.25, 1.0 / 255.0 };
+        const sums = run(.shares, .{ .color = ratios, .bins = bins, .at = @floatFromInt(bins) });
         try testing.expectApproxEqAbs(0.985, sums[0], 0.005);
         for (sums[1..]) |sum| try testing.expectApproxEqAbs(1, sum, 1e-4);
+
+        for (1..bins) |i| {
+            const start = 9 * std.math.pow(f32, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(bins)), 2);
+            for (ratios, run(.shares, .{ .color = ratios, .bins = bins, .at = @floatFromInt(i) })) |ratio, sum| {
+                try testing.expectApproxEqAbs(1 - run(.outside, .{ .at = start / ratio })[0], sum, 1e-4);
+            }
+        }
     }
 }
 

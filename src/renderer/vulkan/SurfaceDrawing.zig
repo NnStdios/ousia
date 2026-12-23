@@ -8,7 +8,9 @@ const ImageSlot = @import("MaterialConstants.zig").ImageSlot;
 const material_sections = @import("MaterialSections.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
+const MeshParts = @import("MeshParts.zig");
 const Shaders = @import("Shaders.zig");
+const SubsurfacePass = @import("SubsurfacePass.zig");
 const Textures = @import("Textures.zig");
 const Material = @import("../Material.zig");
 const GlassDetail = @import("../GlassDetail.zig");
@@ -41,19 +43,37 @@ peel: material_sections.Peel = .{},
 /// What glass gives up with distance, before each material's own override.
 detail: GlassDetail = .{},
 /// When pipelines for subsurfaces have to be there.
-subsurface: PipelineVariants.Need = .not,
+subsurface: PipelineVariants.SubsurfaceNeed = .{},
+/// Gets what is left out of the solids for its light to be spread; null leaves nothing out.
+spreading: ?*SubsurfacePass = null,
 
-/// What `material` is drawn with in `pass`, glass `tinted` when it reads no
-/// copy of what is behind; null when it has no shader, or one that cannot
-/// be drawn (logged once). Without its subsurface until that is compiled.
-pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, pass: Shaders.ScenePass, tinted: bool) Error!?Pipeline {
+/// What a front `side` of `material` is drawn with in `pass`; null when it
+/// has no shader, or one that cannot be drawn (logged once). Without its
+/// subsurface until that is compiled.
+pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, pass: Shaders.ScenePass, side: MeshParts.Side) Error!?Pipeline {
     const surface = material.shader orelse return null;
+    if (side == .front_split) return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, .split(pass), drawing.key, .now);
     const which: Shaders.SurfacePipeline = .of(pass, material);
     if (which.isSubsurface()) {
-        if (try drawing.shaders.surfacePipeline(drawing.builder, surface.shader, which, drawing.key, drawing.subsurface)) |own| return own;
+        if (try drawing.shaders.surfacePipeline(drawing.builder, surface.shader, which, drawing.key, drawing.subsurface.joined)) |own| return own;
     }
     const usual: Shaders.SurfacePipeline = .usual(pass, material);
-    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (tinted) usual.tinted() else usual, drawing.key, .now);
+    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (side == .front_tinted) usual.tinted() else usual, drawing.key, .now);
+}
+
+/// Whether `piece`, drawn with `material`, is left out of the solids, noted
+/// in `spreading`, which draws it after them and spreads its light. Not
+/// while what it is then drawn with is not compiled: `built_in_ready` says
+/// whether the engine's own is, for materials without a shader.
+pub fn leavesForSpreading(drawing: SurfaceDrawing, material: *const Material, piece: SubsurfacePass.Piece, built_in_ready: bool) Error!bool {
+    const spreading = drawing.spreading orelse return false;
+    if (!SubsurfacePass.spreads(material)) return false;
+    const ready = if (material.shader) |surface|
+        try drawing.shaders.surfacePipeline(drawing.builder, surface.shader, .split(piece.pass), drawing.key, .soon) != null
+    else
+        built_in_ready;
+    if (ready) try spreading.add(piece);
+    return ready;
 }
 
 /// What the shader of `material` reads, written for this frame; 0 for one

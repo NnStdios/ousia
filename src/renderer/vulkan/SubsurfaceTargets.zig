@@ -1,0 +1,134 @@
+//! The images light spreading under surfaces goes through, one set per size
+//! of target: the light that entered them, what it leaves with, their shape,
+//! and the light spread across the screen only. A set is made when the
+//! first such surface is drawn into such a target and freed once none was
+//! for a few frames.
+
+const std = @import("std");
+const core = @import("core");
+const vk = @import("vulkan");
+const Context = @import("Context.zig");
+const FrameSync = @import("FrameSync.zig");
+const GpuAllocator = @import("GpuAllocator.zig");
+const PassImage = @import("PassImage.zig");
+const Textures = @import("Textures.zig");
+
+const log = core.log;
+
+/// Owns the images; free with `deinit` once the GPU is done with them. Main thread only.
+pub const SubsurfaceTargets = @This();
+
+pub const Error = PassImage.Error || std.mem.Allocator.Error;
+
+const light_format: vk.Format = .r16g16b16a16_sfloat;
+
+/// Of `Set.light`, `tint`, and `shape`, drawn into after the scene's colour,
+/// in the order of `SplitOutput` in `shaders/subsurface_light.slang`.
+pub const drawn_formats = [_]vk.Format{ light_format, .r8g8b8a8_srgb, .r32g32_sfloat };
+/// Of `Set.across`.
+pub const across_format = light_format;
+
+const images_per_set = drawn_formats.len + 1;
+/// Enough that a set missing from a frame or two is not made again.
+const unused_frames_max = 8;
+
+/// The images for targets of one size.
+pub const Set = struct {
+    extent: vk.Extent2D,
+    light: PassImage,
+    tint: PassImage,
+    shape: PassImage,
+    across: PassImage,
+    /// Frames submitted when it was last part of one.
+    used_at: u64,
+};
+
+gpa: std.mem.Allocator,
+sets: std.ArrayList(Set) = .empty,
+
+pub fn init(gpa: std.mem.Allocator) SubsurfaceTargets {
+    return .{ .gpa = gpa };
+}
+
+/// Frees every image. The GPU must be done with them.
+pub fn deinit(targets: *SubsurfaceTargets, context: *const Context, allocator: *GpuAllocator) void {
+    for (targets.sets.items) |*set| destroySet(context, allocator, set);
+    targets.sets.deinit(targets.gpa);
+}
+
+/// The set for targets of `extent`, made if it is the first. Call after
+/// waiting for the fence of the frame about to record, `submitted` frames in.
+pub fn get(targets: *SubsurfaceTargets, context: *const Context, allocator: *GpuAllocator, textures: *const Textures, extent: vk.Extent2D, submitted: u64) Error!*Set {
+    for (targets.sets.items) |*set| {
+        if (set.extent.width != extent.width or set.extent.height != extent.height) continue;
+        set.used_at = submitted;
+        return set;
+    }
+    targets.freeUnused(context, allocator, submitted);
+    try targets.sets.ensureUnusedCapacity(targets.gpa, 1);
+    targets.sets.appendAssumeCapacity(try targets.create(context, allocator, textures, extent, submitted));
+    return &targets.sets.items[targets.sets.items.len - 1];
+}
+
+fn freeUnused(targets: *SubsurfaceTargets, context: *const Context, allocator: *GpuAllocator, submitted: u64) void {
+    comptime std.debug.assert(unused_frames_max > FrameSync.frames_in_flight);
+    var i: usize = 0;
+    while (i < targets.sets.items.len) {
+        const set = &targets.sets.items[i];
+        if (set.used_at + unused_frames_max >= submitted) {
+            i += 1;
+            continue;
+        }
+        destroySet(context, allocator, set);
+        _ = targets.sets.swapRemove(i);
+    }
+}
+
+fn create(targets: *const SubsurfaceTargets, context: *const Context, allocator: *GpuAllocator, textures: *const Textures, extent: vk.Extent2D, submitted: u64) Error!Set {
+    const slots = targets.freeSlots() orelse {
+        log.err(.render, "subsurface: every subsurface image descriptor is in use", .{});
+        return error.TargetCreateFailed;
+    };
+    var made: [images_per_set]PassImage = undefined;
+    var count: usize = 0;
+    errdefer for (made[0..count]) |*image| image.deinit(context, allocator);
+    for (&made, drawn_formats ++ .{across_format}, slots) |*image, format, slot| {
+        image.* = try .init(context, allocator, .{
+            .extent = extent,
+            .format = format,
+            .usage = .{ .color_attachment = true, .sampled = true },
+            .slot = slot,
+            .pass = "subsurface",
+        });
+        count += 1;
+        textures.writePassImage(context.device.api(), Textures.subsurfaceDescriptor(slot), image.view, .shader_read_only_optimal);
+    }
+    log.debug(.render, "subsurface images {d}x{d}", .{ extent.width, extent.height });
+    return .{ .extent = extent, .light = made[0], .tint = made[1], .shape = made[2], .across = made[3], .used_at = submitted };
+}
+
+/// A set's worth of free descriptor slots, or null when there are not enough.
+fn freeSlots(targets: *const SubsurfaceTargets) ?[images_per_set]u32 {
+    var used: std.StaticBitSet(Textures.subsurface_images_max) = .empty;
+    for (targets.sets.items) |*set| {
+        for (images(set)) |image| used.set(image.slot);
+    }
+    var free: [images_per_set]u32 = undefined;
+    var found: usize = 0;
+    for (0..Textures.subsurface_images_max) |slot| {
+        if (used.isSet(slot)) continue;
+        free[found] = @intCast(slot);
+        found += 1;
+        if (found == free.len) return free;
+    }
+    return null;
+}
+
+/// Every image of `set`, a `*Set` or `*const Set`.
+fn images(set: anytype) [images_per_set]@TypeOf(&set.light) {
+    return .{ &set.light, &set.tint, &set.shape, &set.across };
+}
+
+fn destroySet(context: *const Context, allocator: *GpuAllocator, set: *Set) void {
+    for (images(set)) |image| image.deinit(context, allocator);
+}

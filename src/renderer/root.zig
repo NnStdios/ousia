@@ -40,6 +40,8 @@ pub const GlassDetail = @import("GlassDetail.zig");
 pub const Sky = @import("Sky.zig");
 /// How the shadows of a sky's suns are drawn; see `Renderer.setSunShadows`.
 pub const SunShadows = @import("SunShadows.zig");
+/// How surfaces scattering light inside are drawn; see `Renderer.setSubsurfaceScattering`.
+pub const SubsurfaceScattering = @import("SubsurfaceScattering.zig");
 /// How shiny surfaces mirror moving things; see `Renderer.setTracedReflections`.
 pub const TracedReflections = @import("TracedReflections.zig");
 /// The most suns of a sky that cast shadows at once; the others light softly.
@@ -134,6 +136,10 @@ test {
     _ = @import("vulkan/TransparentPass.zig");
     _ = @import("vulkan/transparent_order.zig");
     _ = @import("vulkan/GlassPass.zig");
+    _ = @import("SubsurfaceScattering.zig");
+    _ = @import("vulkan/SubsurfaceBlur.zig");
+    _ = @import("vulkan/SubsurfacePass.zig");
+    _ = @import("vulkan/SubsurfaceTargets.zig");
     _ = @import("vulkan/PixelRect.zig");
     _ = @import("vulkan/GlassTargets.zig");
     _ = @import("vulkan/MaterialSections.zig");

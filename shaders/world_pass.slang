@@ -94,6 +94,12 @@ float4 worldSubsurfaceColor(WorldVertex v, Surface surface)
     return float4(joinedLight(worldSplitLight(v, surface, bend)) * gridShade(v, surface), 1.0);
 }
 
+// The same with its light to be spread over the screen.
+SplitOutput worldSplitOutput(WorldVertex v, Surface surface)
+{
+    return splitOutput(draw.scene, worldSplitLight(v, surface, noBend()), surfaceSpread(surface), gridShade(v, surface), v.world);
+}
+
 SplitLight worldSplitLight(WorldVertex v, Surface surface, Bend bend)
 {
     float3 light;
@@ -110,6 +116,13 @@ public float4 worldSubsurface(WorldVertex v, bool front_face)
     Surface surface = readSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
     readSubsurface(draw.sections, v.uv, surface);
     return worldSubsurfaceColor(v, surface);
+}
+
+public SplitOutput worldSubsurfaceSplit(WorldVertex v, bool front_face)
+{
+    Surface surface = readSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
+    readSubsurface(draw.sections, v.uv, surface);
+    return worldSplitOutput(v, surface);
 }
 
 float4 worldGlassColor(WorldVertex v, Surface surface)
@@ -194,6 +207,13 @@ public float4 shadedWorldSubsurface<S : ISurfaceShader>(WorldVertex v, bool fron
     Surface surface = S.surface(worldInput(v, front_face));
     cutOut(draw.material, surface.opacity);
     return worldSubsurfaceColor(v, surface);
+}
+
+public SplitOutput shadedWorldSubsurfaceSplit<S : ISurfaceShader>(WorldVertex v, bool front_face)
+{
+    Surface surface = S.surface(worldInput(v, front_face));
+    cutOut(draw.material, surface.opacity);
+    return worldSplitOutput(v, surface);
 }
 
 public float4 shadedWorldBlended<S : ISurfaceShader, let detailed : bool>(WorldVertex v, bool front_face)

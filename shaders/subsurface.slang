@@ -30,34 +30,89 @@ public float3 throughSlab(float3 color, float3 mean_free_path, float anisotropy,
 // integrated along the line.
 public float3 spreadOutside(float3 u)
 {
-    return 0.5810 * exp(-0.4263 * u) + 0.3547 * exp(-1.6882 * u) + 0.0643 * exp(-14.4392 * u);
+    return outside_weights.x * exp(-outside_rates.x * u) + outside_weights.y * exp(-outside_rates.y * u) + outside_weights.z * exp(-outside_rates.z * u);
 }
+
+static const float3 outside_weights = float3(0.5810, 0.3547, 0.0643);
+static const float3 outside_rates = float3(0.4263, 1.6882, 14.4392);
 
 // How far the blur reaches, in d of the widest colour; 1.5% of the light lands beyond.
 public static const float blur_reach = 9.0;
 
-// Where bin `i` of `bins` to either side begins, in d of the widest colour:
-// narrow near the middle, where most light lands.
-public float binStart(uint i, uint bins)
+// Of `bins` to either side, bin `i` begins at `blur_reach` (i / bins)^2:
+// narrow near the middle, where most light lands. This is the middle of it,
+// as a share of the reach.
+public float binMiddle(uint i, uint bins)
 {
-    float share = float(i) / float(bins);
-    return blur_reach * share * share;
+    return (float(i * (i + 1)) + 0.5) / float(bins * bins);
 }
 
-// The share of light landing in both bins between `low` and `high`, in d of
-// the widest colour, for colours whose own d is `ratios` of it.
-public float3 binShare(float low, float high, float3 ratios)
+// The shares of light landing in one bin after another, both sides together,
+// out from the middle. Rather than by `spreadOutside` of each, which is slow: as
+// the bins start at squares, each exponential is the last one times a factor
+// that itself shrinks by a fixed one.
+public struct BinShares
 {
-    return spreadOutside(low / ratios) - spreadOutside(high / ratios);
+    // The terms of `spreadOutside` where the next bin starts, without their weights.
+    float3 wide;
+    float3 middle;
+    float3 narrow;
+    // What they are multiplied by across the next bin, and what that then is.
+    float3 wide_step;
+    float3 middle_step;
+    float3 narrow_step;
+    float3 wide_shrink;
+    float3 middle_shrink;
+    float3 narrow_shrink;
+
+    public [mutating] float3 next()
+    {
+        float3 share = outside_weights.x * wide * (1.0 - wide_step) + outside_weights.y * middle * (1.0 - middle_step) + outside_weights.z * narrow * (1.0 - narrow_step);
+        wide *= wide_step;
+        middle *= middle_step;
+        narrow *= narrow_step;
+        wide_step *= wide_shrink;
+        middle_step *= middle_shrink;
+        narrow_step *= narrow_shrink;
+        return share;
+    }
+};
+
+// For colours whose own d is `ratios` of the widest.
+public BinShares binShares(uint bins, float3 ratios)
+{
+    // The first bin's width, in each colour's own d.
+    float3 first = blur_reach / (float(bins) * float(bins) * ratios);
+    BinShares shares;
+    shares.wide = float3(1.0);
+    shares.middle = float3(1.0);
+    shares.narrow = float3(1.0);
+    shares.wide_step = exp(-outside_rates.x * first);
+    shares.middle_step = exp(-outside_rates.y * first);
+    shares.narrow_step = exp(-outside_rates.z * first);
+    shares.wide_shrink = shares.wide_step * shares.wide_step;
+    shares.middle_shrink = shares.middle_step * shares.middle_step;
+    shares.narrow_shrink = shares.narrow_step * shares.narrow_step;
+    return shares;
 }
 
 // How much of the light at a sample `across` metres beside a point and
 // `behind` it counts for the point, 1 on one flat surface: the way between
 // them is longer than it looks, as from a nose to the cheek behind it.
-public float3 sameSurface(float across, float behind, float3 spread)
+// `falloff` is from `surfaceFalloff`.
+public float3 sameSurface(float across, float behind, float3 falloff)
 {
     float longer = sqrt(across * across + behind * behind) - abs(across);
-    return exp(-longer / max(3.0 * spread, 1e-6));
+    // About exp(-longer / (3 d)), which took a quarter of the blur's time.
+    float3 share = saturate(1.0 - longer * falloff);
+    share *= share;
+    share *= share;
+    return share * share;
+}
+
+public float3 surfaceFalloff(float3 spread)
+{
+    return 1.0 / max(24.0 * spread, 1e-6);
 }
 
 // The cosine a curved surface is lit with, per colour, for light at `cosine`

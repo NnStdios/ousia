@@ -22,15 +22,18 @@ const MeshParts = @import("MeshParts.zig");
 const ParticlePass = @import("ParticlePass.zig");
 const ParticleView = @import("ParticleView.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
+const PixelRect = @import("PixelRect.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const ReflectionProbeList = @import("ReflectionProbeList.zig");
 const ReflectionRays = @import("ReflectionRays.zig");
 const scene_constants = @import("scene_constants.zig");
+const SceneRendering = @import("SceneRendering.zig");
 const LayerTables = @import("LayerTables.zig");
 const Shaders = @import("Shaders.zig");
 const SkinnedPass = @import("SkinnedPass.zig");
 const SkyPass = @import("SkyPass.zig");
 const SpritePass = @import("SpritePass.zig");
+const SubsurfacePass = @import("SubsurfacePass.zig");
 const SunShadowPass = @import("SunShadowPass.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
@@ -43,7 +46,7 @@ const Mat4 = core.math.Mat4;
 /// Owns the passes; free with `deinit` once the GPU is done with them. Main thread only.
 pub const ScenePasses = @This();
 
-pub const Error = TransparentPass.Error || ParticleView.Error || ReflectionRays.Error;
+pub const Error = TransparentPass.Error || ParticleView.Error || ReflectionRays.Error || SubsurfacePass.Error;
 
 /// A draw list as one camera sees it, its data in the frame's memory.
 pub const Scene = struct {
@@ -69,6 +72,24 @@ pub const Scene = struct {
     particles: ?u32 = null,
     frustum: Frustum,
     view_projection: Mat4,
+    projection: DynamicLights.Projection,
+
+    /// The world-space box of `piece`; null when its mesh was destroyed.
+    fn boxOf(scene: *const Scene, piece: SubsurfacePass.Piece, meshes: *const Meshes) ?core.math.Aabb {
+        const list = scene.list;
+        switch (piece.pass) {
+            .world => return list.world.?.surfaces[piece.index].bounds,
+            .mesh => {
+                const draw = list.meshes.items[piece.index];
+                return (meshes.boundsOf(draw.mesh) orelse return null).placed(draw.transform);
+            },
+            .skinned => {
+                const skinned = list.skinned.items[piece.index];
+                const joints = list.joints.items[skinned.first_joint..][0..skinned.joint_count];
+                return (meshes.boundsOf(skinned.draw.mesh) orelse return null).posed(skinned.draw.transform, joints);
+            },
+        }
+    }
 };
 
 /// Which of a draw list's things have materials that scatter light inside
@@ -77,6 +98,10 @@ const Scattering = struct {
     world: bool = false,
     meshes: bool = false,
     skinned: bool = false,
+
+    fn any(scattering: Scattering) bool {
+        return scattering.world or scattering.meshes or scattering.skinned;
+    }
 
     /// Sets `transparent_too` if a transparent material asks for it in vain.
     fn of(list: *const DrawList, transparent_too: *bool) Scattering {
@@ -116,6 +141,7 @@ sprite_pass: SpritePass = .{},
 world_pass: WorldPass = .{},
 particle_pass: ParticlePass = .{},
 transparent_pass: TransparentPass = .{},
+subsurface: SubsurfacePass,
 dynamic_lights: DynamicLights,
 reflection_probes: ReflectionProbeList,
 layer_tables: LayerTables.Addresses,
@@ -135,16 +161,17 @@ warned_transparent_scattering: bool = false,
 
 /// `layer_tables` are read by every scene's layered materials.
 pub fn init(gpa: std.mem.Allocator, layer_tables: LayerTables.Addresses) std.mem.Allocator.Error!ScenePasses {
-    return .{ .gpa = gpa, .dynamic_lights = try .init(gpa), .reflection_probes = .init(gpa), .layer_tables = layer_tables };
+    return .{ .gpa = gpa, .subsurface = .init(gpa), .dynamic_lights = try .init(gpa), .reflection_probes = .init(gpa), .layer_tables = layer_tables };
 }
 
-pub fn deinit(passes: *ScenePasses, builder: PipelineVariants.Builder) void {
+pub fn deinit(passes: *ScenePasses, context: *const Context, allocator: *GpuAllocator, builder: PipelineVariants.Builder) void {
     passes.mesh_pass.deinit(builder);
     passes.skinned_pass.deinit(builder);
     passes.sprite_pass.deinit(builder);
     passes.world_pass.deinit(builder);
     passes.particle_pass.deinit(builder);
     passes.transparent_pass.deinit(passes.gpa);
+    passes.subsurface.deinit(context, allocator, builder);
     passes.dynamic_lights.deinit();
     passes.reflection_probes.deinit();
     passes.scenes.deinit(passes.gpa);
@@ -154,6 +181,7 @@ pub fn deinit(passes: *ScenePasses, builder: PipelineVariants.Builder) void {
 pub fn reset(passes: *ScenePasses) void {
     passes.scenes.clearRetainingCapacity();
     passes.transparent_pass.reset();
+    passes.subsurface.pieces.clearRetainingCapacity();
 }
 
 /// The index in `scenes` of `list` seen from `camera`, scaled by
@@ -199,6 +227,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .transparent = transparent,
         .view_projection = view_projection,
         .frustum = frustum,
+        .projection = .fromPerspective(projection),
     });
     return @intCast(passes.scenes.items.len - 1);
 }
@@ -233,7 +262,9 @@ pub fn prepareParticles(passes: *ScenePasses, context: *const Context, allocator
 /// Whether recording scene `index` may pause its drawing (`SceneRendering`),
 /// which then has to store the depth.
 pub fn mayPause(passes: *const ScenePasses, index: u32) bool {
-    return passes.transparent_pass.mayPause(passes.scenes.items[index].transparent);
+    const scene = &passes.scenes.items[index];
+    const spreads = passes.subsurface.settings.blur and scene.light == .all and scene.scattering.any();
+    return spreads or passes.transparent_pass.mayPause(scene.transparent);
 }
 
 /// What `record` draws with and into.
@@ -250,6 +281,10 @@ pub const Recording = struct {
     label: []const u8,
     /// Ready for this scene when glass can read what is behind it.
     glass: *GlassPass,
+    /// The targets, which light spreading under surfaces pauses the drawing
+    /// into; null when they are not both a colour and a depth.
+    rendering: ?SceneRendering,
+    gpu: GlassPass.Gpu,
     /// Of the colour target.
     extent: vk.Extent2D,
 };
@@ -258,15 +293,15 @@ pub const Recording = struct {
 pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, index: u32, r: Recording) Error!void {
     const scene = &passes.scenes.items[index];
     const lit_key = key.litBySuns(scene.has_sun_shadows).tracing(scene.has_traced);
-    // Reflection captures are drawn once, so theirs cannot come later.
-    const subsurface: PipelineVariants.Need = if (key.isMask()) .not else if (scene.light == .all) .soon else .now;
+    const spreading = try passes.spreadingFor(builder, key, scene, r);
+    const subsurface = subsurfaceNeed(key, scene, spreading != null);
     const pipelines = try passes.pipelinesFor(builder, key, lit_key, .{
-        .world = if (scene.scattering.world and r.parts.world) subsurface else .not,
-        .meshes = if (scene.scattering.meshes and (r.parts.meshes or r.parts.held)) subsurface else .not,
-        .skinned = if (scene.scattering.skinned and (r.parts.meshes or r.parts.held)) subsurface else .not,
+        .world = if (scene.scattering.world and r.parts.world) subsurface else .{},
+        .meshes = if (scene.scattering.meshes and (r.parts.meshes or r.parts.held)) subsurface else .{},
+        .skinned = if (scene.scattering.skinned and (r.parts.meshes or r.parts.held)) subsurface else .{},
     });
     const particles: ?ParticlePass.Drawing = if (scene.particles) |of| try passes.particle_pass.drawingOf(builder, key, passes.particle_view.?.ordered(of)) else null;
-    const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = lit_key, .subsurface = subsurface };
+    const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = lit_key, .subsurface = subsurface, .spreading = if (spreading != null) &passes.subsurface else null };
     const scissor = rect2d(r.layout.placement.dst);
     const viewport = contentViewport(r.layout);
     const scene_viewport = depth.layerViewport(viewport, .scene);
@@ -279,13 +314,79 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
     var scene_parts = r.parts;
     scene_parts.held = false;
     try passes.recordSolids(pipelines, surfaces, scene, scene_parts, viewport, scissor, r);
+    if (spreading) |s| try passes.recordSubsurface(s, pipelines, surfaces, scene, .scene, viewport, scissor, r);
     if (r.parts.world) try passes.recordSky(builder, key, scene, scene_viewport, scissor, r);
     try passes.recordTransparent(pipelines, surfaces, scene, particles, .scene, viewport, scissor, r);
     if (r.parts.held) {
         try passes.recordSolids(pipelines, surfaces, scene, .only_held, viewport, scissor, r);
+        if (spreading) |s| try passes.recordSubsurface(s, pipelines, surfaces, scene, .held, viewport, scissor, r);
         r.glass.drewSolids();
         try passes.recordTransparent(pipelines, surfaces, scene, null, .held, viewport, scissor, r);
     }
+}
+
+/// What light in `scene`'s surfaces is spread over the screen with; null when
+/// it is not, or not yet as that is being compiled.
+fn spreadingFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, scene: *const Scene, r: Recording) Error!?SubsurfacePass.Recording {
+    if (!passes.subsurface.settings.blur or !scene.scattering.any() or scene.light != .all) return null;
+    return .{
+        .vkd = r.vkd,
+        .command_buffer = r.command_buffer,
+        .context = r.gpu.context,
+        .allocator = r.gpu.allocator,
+        .textures = r.textures,
+        .submitted = r.gpu.submitted,
+        .rendering = r.rendering orelse return null,
+        .pipelines = try passes.subsurface.blur.pipelinesFor(builder, key) orelse return null,
+    };
+}
+
+fn subsurfaceNeed(key: PipelineVariants.Key, scene: *const Scene, spread: bool) PipelineVariants.SubsurfaceNeed {
+    if (key.isMask()) return .{};
+    // Reflection captures are drawn once, so theirs cannot come later.
+    if (scene.light != .all) return .{ .joined = .now };
+    return .{ .joined = .soon, .split = if (spread) .soon else .not };
+}
+
+/// Draws what the solids of `layer` left for its light to be spread, and spreads it.
+fn recordSubsurface(passes: *ScenePasses, spreading: SubsurfacePass.Recording, pipelines: Pipelines, surfaces: SurfaceDrawing, scene: *const Scene, layer: DrawList.Layer, viewport: vk.Viewport, scissor: vk.Rect2D, r: Recording) Error!void {
+    const pieces = &passes.subsurface.pieces;
+    defer pieces.clearRetainingCapacity();
+    const layer_viewport = depth.layerViewport(viewport, layer);
+    var area: PixelRect = .empty;
+    var seen: usize = 0;
+    for (pieces.items) |piece| {
+        const box = scene.boxOf(piece, r.meshes) orelse continue;
+        const covered = SubsurfacePass.areaOf(box, scene.frustum, scene.view_projection, layer_viewport, r.extent);
+        if (covered.isEmpty()) continue;
+        area = area.merged(covered);
+        pieces.items[seen] = piece;
+        seen += 1;
+    }
+    if (seen == 0) return;
+
+    const set = try passes.subsurface.begin(spreading, area);
+    r.vkd.cmdSetViewport(r.command_buffer, 0, &.{layer_viewport});
+    r.vkd.cmdSetScissor(r.command_buffer, 0, &.{scissor});
+    var last: ?Shaders.ScenePass = null;
+    for (pieces.items[0..seen]) |piece| {
+        const first = last != piece.pass;
+        last = piece.pass;
+        switch (piece.pass) {
+            .world => try passes.world_pass.recordOne(pipelines.world, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list.world.?, scene.constants, scene.frustum, piece.index, .front_split),
+            .mesh => {
+                if (first) passes.mesh_pass.beginParts(r.vkd, r.command_buffer, pipelines.mesh, r.textures);
+                try passes.mesh_pass.recordPart(pipelines.mesh, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, scene.draws, scene.constants, piece.index, piece.part, .front_split);
+            },
+            .skinned => {
+                if (first) passes.skinned_pass.beginParts(r.vkd, r.command_buffer, pipelines.skinned, r.textures);
+                try passes.skinned_pass.recordPart(pipelines.skinned, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, scene.skinned, scene.constants, piece.index, piece.part, .front_split);
+            },
+        }
+    }
+    r.timers.mark(r.vkd, r.command_buffer, r.label, "subsurface");
+    passes.subsurface.finish(spreading, set, area, .{ .projection = scene.projection, .viewport = viewport });
+    r.timers.mark(r.vkd, r.command_buffer, r.label, "subsurface blur");
 }
 
 /// Records the sky behind what the scene drew, after its solids, so it is
@@ -344,7 +445,7 @@ fn recordTransparent(passes: *ScenePasses, pipelines: Pipelines, surfaces: Surfa
 }
 
 /// When each pass needs its pipelines for subsurfaces.
-const SubsurfaceNeeds = struct { world: PipelineVariants.Need, meshes: PipelineVariants.Need, skinned: PipelineVariants.Need };
+const SubsurfaceNeeds = struct { world: PipelineVariants.SubsurfaceNeed, meshes: PipelineVariants.SubsurfaceNeed, skinned: PipelineVariants.SubsurfaceNeed };
 
 /// All of them even for a scene without some, so the first sprite of a match
 /// does not wait for its pipeline, but those for subsurfaces.

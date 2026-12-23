@@ -71,11 +71,24 @@ float4 meshSubsurfaceColor(MeshVertex v, Surface surface)
     return float4(joinedLight(split) * gridShade(v, surface), 1.0);
 }
 
+// The same with its light to be spread over the screen.
+SplitOutput meshSplitOutput(MeshVertex v, Surface surface)
+{
+    return splitOutput(draw.scene, splitModelLight(draw.data, draw.scene, surface, v.world, false, noBend()), surfaceSpread(surface), gridShade(v, surface), v.world);
+}
+
 public float4 meshSubsurface(MeshVertex v, bool front_face)
 {
     Surface surface = readSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
     readSubsurface(draw.sections, v.uv, surface);
     return meshSubsurfaceColor(v, surface);
+}
+
+public SplitOutput meshSubsurfaceSplit(MeshVertex v, bool front_face)
+{
+    Surface surface = readSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
+    readSubsurface(draw.sections, v.uv, surface);
+    return meshSplitOutput(v, surface);
 }
 
 public float4 meshLit<let detailed : bool>(MeshVertex v, bool front_face)
@@ -165,6 +178,13 @@ public float4 shadedMeshSubsurface<S : ISurfaceShader>(ShadedMeshVertex v, bool 
     Surface surface = S.surface(meshInput(v, front_face));
     cutOut(draw.material, surface.opacity);
     return meshSubsurfaceColor(v.base, surface);
+}
+
+public SplitOutput shadedMeshSubsurfaceSplit<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)
+{
+    Surface surface = S.surface(meshInput(v, front_face));
+    cutOut(draw.material, surface.opacity);
+    return meshSplitOutput(v.base, surface);
 }
 
 public float4 shadedMeshBlended<S : ISurfaceShader, let detailed : bool>(ShadedMeshVertex v, bool front_face)

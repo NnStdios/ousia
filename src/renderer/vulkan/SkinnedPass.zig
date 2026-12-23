@@ -64,7 +64,7 @@ pub fn deinit(pass: *SkinnedPass, builder: PipelineVariants.Builder) void {
 }
 
 /// The pipelines for targets like `key`, built if they are the first; see `MeshParts.Variants.get`.
-pub fn pipelinesFor(pass: *SkinnedPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32, subsurface: PipelineVariants.Need) PipelineVariants.Error!MeshParts.Pipelines {
+pub fn pipelinesFor(pass: *SkinnedPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Error!MeshParts.Pipelines {
     return pass.pipelines.get(builder, key, pipelineDesc(), roughness_max, subsurface);
 }
 
@@ -100,7 +100,7 @@ pub fn prepare(arena: *FrameArena, list: *const DrawList) FrameArena.Error!Prepa
 }
 
 /// Records every skinned mesh of `list` in the layers of `parts`, but their
-/// transparent parts (see `recordPart`), with the data at `prepared` and the
+/// transparent parts and those left for `SubsurfacePass` (see `recordPart`), with the data at `prepared` and the
 /// scene at `scene`, drawn into `viewport`, each in its layer's share of
 /// the depth range, and clipped to `scissor`.
 /// Destroyed and unskinned meshes are skipped (logged once).
@@ -133,7 +133,7 @@ pub fn record(
         }
         var constants = drawConstants(prepared, scene, mesh, skinned, i);
         vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-        try pass.parts.draw(drawing, mesh.index_count, skinned.draw.parts, &constants);
+        try pass.parts.draw(drawing, mesh.index_count, i, skinned.draw.parts, &constants);
     }
 }
 

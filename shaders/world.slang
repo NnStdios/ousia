@@ -2,6 +2,7 @@
 
 import world_pass;
 import glass;
+import scene;
 
 [shader("vertex")]
 WorldVertex vertexMain(uint vertex_index : SV_VulkanVertexID)
@@ -39,6 +40,13 @@ float4 fragmentDetailedMasked(WorldVertex v, bool front_face : SV_IsFrontFace) :
 float4 fragmentSubsurface(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return worldSubsurface(v, front_face);
+}
+
+// The same, its light left for subsurface_blur.slang to spread.
+[shader("fragment")]
+SplitOutput fragmentSubsurfaceSplit(WorldVertex v, bool front_face : SV_IsFrontFace)
+{
+    return worldSubsurfaceSplit(v, front_face);
 }
 
 // For materials that blend; see `Material.isTransparent`.

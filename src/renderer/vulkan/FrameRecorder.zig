@@ -157,7 +157,7 @@ warned_no_rays: bool = false,
 /// A recorder with nothing built yet.
 pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
     var scenes: ScenePasses = try .init(gpu.gpa, gpu.layer_tables);
-    errdefer scenes.deinit(gpu.builder());
+    errdefer scenes.deinit(gpu.context, gpu.allocator, gpu.builder());
     return .{
         .gpu = gpu,
         .plan = .init(gpu.gpa),
@@ -179,7 +179,7 @@ pub fn deinit(recorder: *FrameRecorder) void {
     const builder = gpu.builder();
     recorder.prepared.deinit(gpu.gpa);
     recorder.shaders.deinit(builder);
-    recorder.scenes.deinit(builder);
+    recorder.scenes.deinit(gpu.context, gpu.allocator, builder);
     if (recorder.sky) |*sky| sky.deinit(gpu.context, gpu.allocator, builder);
     recorder.sun_shadows.deinit(gpu.context, gpu.allocator, builder);
     recorder.shadowed_keys.deinit(gpu.gpa);
@@ -553,12 +553,9 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
         .scene => |work| {
             if (prepared != .scene) return;
             recorder.nears[pass.depth.?.index] = recorder.scenes.scenes.items[prepared.scene].camera.near;
-            if (glassCanCopy(key, color, depth)) {
-                recorder.glass.beginScene(
-                    .{ .context = gpu.context, .allocator = gpu.allocator, .textures = gpu.textures, .pipeline_cache = gpu.pipeline_cache, .submitted = recorder.submitted },
-                    .{ .color = sceneAttachment(color), .depth = sceneAttachment(depth.?), .extent = color.extent },
-                );
-            }
+            const rendering = sceneRendering(key, color, depth);
+            const scene_gpu: GlassPass.Gpu = .{ .context = gpu.context, .allocator = gpu.allocator, .textures = gpu.textures, .pipeline_cache = gpu.pipeline_cache, .submitted = recorder.submitted };
+            if (glassCanCopy(key, color, depth)) recorder.glass.beginScene(scene_gpu, rendering.?);
             defer recorder.glass.endScene();
             try recorder.scenes.record(gpu.builder(), key, prepared.scene, .{
                 .vkd = r.vkd,
@@ -572,6 +569,8 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
                 .parts = work.parts,
                 .label = pass.label,
                 .glass = &recorder.glass,
+                .rendering = rendering,
+                .gpu = scene_gpu,
                 .extent = color.extent,
             });
         },
@@ -604,6 +603,13 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
 /// which is made by sampling it.
 fn glassCanCopy(key: PipelineVariants.Key, color: Surface, depth: ?Surface) bool {
     return !key.isMask() and depth != null and color.descriptor != null;
+}
+
+/// What a pass in the middle of a scene goes on with after pausing it; null
+/// for masks and scenes without a depth.
+fn sceneRendering(key: PipelineVariants.Key, color: Surface, depth: ?Surface) ?SceneRendering {
+    if (key.isMask()) return null;
+    return .{ .color = sceneAttachment(color), .depth = sceneAttachment(depth orelse return null), .extent = color.extent };
 }
 
 fn sceneAttachment(surface_: Surface) SceneRendering.Attachment {

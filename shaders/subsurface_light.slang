@@ -125,6 +125,34 @@ public float3 joinedLight(SplitLight split)
     return split.direct + split.entering * split.leaving;
 }
 
+// What a surface draws whose light is spread over the screen afterwards, by
+// `subsurface_blur.slang`, into the scene and the images of
+// src/renderer/vulkan/SubsurfaceTargets.zig.
+public struct SplitOutput
+{
+    public float4 direct : SV_Target0;
+    // What entered, and in alpha how far away along the view, m, never 0.
+    public float4 entering : SV_Target1;
+    public float4 leaving : SV_Target2;
+    // The widest colour's d, m, and `packRatios`.
+    public float2 shape : SV_Target3;
+};
+
+static const float half_float_max = 65504.0;
+
+// `shade` darkens the surface, at `world`.
+public SplitOutput splitOutput(Scene* scene, SplitLight split, float3 spread, float shade, float3 world)
+{
+    float widest = max(max(spread.r, spread.g), spread.b);
+    SplitOutput output;
+    output.direct = float4(split.direct * shade, 1.0);
+    // In range, or one broken pixel spreads.
+    output.entering = float4(clamp(split.entering, 0.0, half_float_max), mul(float4(world, 1.0), scene.view).z);
+    output.leaving = float4(split.leaving * shade, 1.0);
+    output.shape = float2(widest, packRatios(spread, widest));
+    return output;
+}
+
 // The shares of light a thin wall sends back, and through, by OpenPBR.
 float2 thinShares(float anisotropy)
 {

@@ -13,7 +13,7 @@ const depth = @import("depth.zig");
 const FrameSync = @import("FrameSync.zig");
 const GlassChain = @import("GlassChain.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
-const Targets = @import("Targets.zig");
+const PassImage = @import("PassImage.zig");
 const Textures = @import("Textures.zig");
 
 const log = core.log;
@@ -21,7 +21,7 @@ const log = core.log;
 /// Owns the images; free with `deinit` once the GPU is done with them. Main thread only.
 pub const GlassTargets = @This();
 
-pub const Error = error{TargetCreateFailed} || GlassChain.Error || GpuAllocator.Error || std.mem.Allocator.Error;
+pub const Error = PassImage.Error || GlassChain.Error || std.mem.Allocator.Error;
 
 /// What back faces are drawn into: the depth target's value in red, and
 /// the face's outward normal in green, as `encodeNormal` in `shaders/glass.slang` packs it.
@@ -35,28 +35,17 @@ const images_per_set = 6;
 /// Enough that a set missing from a frame or two is not made again.
 const unused_frames_max = 8;
 
-/// One image of a set.
-pub const Image = struct {
-    handle: vk.Image,
-    view: vk.ImageView,
-    allocation: GpuAllocator.Allocation,
-    /// Among the glass descriptors; see `Textures.glassDescriptor`.
-    slot: u32,
-    /// Of every level.
-    state: Targets.State = .{},
-};
-
 /// The images glass reads in targets of one size and format.
 pub const Set = struct {
     extent: vk.Extent2D,
     color_format: vk.Format,
-    behind: Image,
-    behind_depth: Image,
-    back: Image,
+    behind: PassImage,
+    behind_depth: PassImage,
+    back: PassImage,
     /// Keeps the nearest back face.
-    back_depth: Image,
+    back_depth: PassImage,
     /// Each layer is peeled into one while the last one peeled is read from the other.
-    peel: [2]Image,
+    peel: [2]PassImage,
     behind_levels: u32,
     /// One view per level of `behind`, which `GlassChain` writes through `chain_set`.
     behind_level_views: [behind_levels_max]vk.ImageView,
@@ -125,7 +114,7 @@ fn create(targets: *const GlassTargets, context: *const Context, allocator: *Gpu
     const levels = levelCount(extent);
     const sampled: vk.ImageUsageFlags = .{ .sampled = true };
     var behind = try createImage(context, allocator, extent, GlassChain.format, levels, sampled.merge(.{ .storage = true }), .{ .color = true }, slots[0]);
-    errdefer destroyImage(context, allocator, &behind);
+    errdefer behind.deinit(context, allocator);
     var level_views: [behind_levels_max]vk.ImageView = @splat(.null);
     errdefer destroyViews(context, &level_views);
     for (level_views[0..levels], 0..) |*view, level| view.* = try createLevelView(context, behind.handle, @intCast(level));
@@ -133,14 +122,14 @@ fn create(targets: *const GlassTargets, context: *const Context, allocator: *Gpu
     const chain_set = try chain.allocSet(vkd, level_views[0..levels]);
     errdefer chain.freeSet(vkd, chain_set);
     var behind_depth = try createImage(context, allocator, extent, depth.format, 1, sampled.merge(.{ .transfer_dst = true }), .{ .depth = true }, slots[1]);
-    errdefer destroyImage(context, allocator, &behind_depth);
+    errdefer behind_depth.deinit(context, allocator);
     var back = try createImage(context, allocator, extent, back_format, 1, sampled.merge(.{ .color_attachment = true }), .{ .color = true }, slots[2]);
-    errdefer destroyImage(context, allocator, &back);
+    errdefer back.deinit(context, allocator);
     const depth_attachment = sampled.merge(.{ .depth_stencil_attachment = true });
     var back_depth = try createImage(context, allocator, extent, depth.format, 1, depth_attachment, .{ .depth = true }, slots[3]);
-    errdefer destroyImage(context, allocator, &back_depth);
+    errdefer back_depth.deinit(context, allocator);
     var peel_first = try createImage(context, allocator, extent, depth.format, 1, depth_attachment, .{ .depth = true }, slots[4]);
-    errdefer destroyImage(context, allocator, &peel_first);
+    errdefer peel_first.deinit(context, allocator);
     const peel_second = try createImage(context, allocator, extent, depth.format, 1, depth_attachment, .{ .depth = true }, slots[5]);
     var set: Set = .{
         .extent = extent,
@@ -158,7 +147,7 @@ fn create(targets: *const GlassTargets, context: *const Context, allocator: *Gpu
     for (images(&set)) |image| {
         // `GlassChain` writes the copy behind while it is sampled in between, so it stays in one layout.
         const layout: vk.ImageLayout = if (image == &set.behind) .general else .shader_read_only_optimal;
-        textures.writeGlass(vkd, image.slot, image.view, layout);
+        textures.writePassImage(vkd, Textures.glassDescriptor(image.slot), image.view, layout);
     }
     log.debug(.render, "glass images {d}x{d}", .{ extent.width, extent.height });
     return set;
@@ -181,41 +170,8 @@ fn freeSlots(targets: *const GlassTargets) ?[images_per_set]u32 {
     return null;
 }
 
-fn createImage(
-    context: *const Context,
-    allocator: *GpuAllocator,
-    extent: vk.Extent2D,
-    format: vk.Format,
-    levels: u32,
-    usage: vk.ImageUsageFlags,
-    aspect: vk.ImageAspectFlags,
-    slot: u32,
-) Error!Image {
-    const vkd = context.device.api();
-    const handle = vkd.createImage(&.{
-        .image_type = .@"2d",
-        .format = format,
-        .extent = .{ .width = extent.width, .height = extent.height, .depth = 1 },
-        .mip_levels = levels,
-        .array_layers = 1,
-        .samples = .{ .@"1" = true },
-        .tiling = .optimal,
-        .usage = usage,
-        .sharing_mode = .exclusive,
-        .initial_layout = .undefined,
-    }, null) catch |err| return failed("creating an image", err);
-    errdefer vkd.destroyImage(handle, null);
-    const allocation = try allocator.alloc(vkd.getImageMemoryRequirements(handle), .device_local);
-    errdefer allocator.free(allocation);
-    vkd.bindImageMemory(handle, allocation.memory, allocation.offset) catch |err| return failed("binding its memory", err);
-    const view = vkd.createImageView(&.{
-        .image = handle,
-        .view_type = .@"2d",
-        .format = format,
-        .components = .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
-        .subresource_range = .{ .aspect_mask = aspect, .base_mip_level = 0, .level_count = levels, .base_array_layer = 0, .layer_count = 1 },
-    }, null) catch |err| return failed("creating its view", err);
-    return .{ .handle = handle, .view = view, .allocation = allocation, .slot = slot };
+fn createImage(context: *const Context, allocator: *GpuAllocator, extent: vk.Extent2D, format: vk.Format, levels: u32, usage: vk.ImageUsageFlags, aspect: vk.ImageAspectFlags, slot: u32) Error!PassImage {
+    return .init(context, allocator, .{ .extent = extent, .format = format, .levels = levels, .usage = usage, .aspect = aspect, .slot = slot, .pass = "glass" });
 }
 
 /// Every image of `set`, a `*Set` or `*const Set`.
@@ -226,7 +182,7 @@ fn images(set: anytype) [images_per_set]@TypeOf(&set.behind) {
 fn destroySet(context: *const Context, allocator: *GpuAllocator, chain: *const GlassChain, set: *Set) void {
     chain.freeSet(context.device.api(), set.chain_set);
     destroyViews(context, &set.behind_level_views);
-    for (images(set)) |image| destroyImage(context, allocator, image);
+    for (images(set)) |image| image.deinit(context, allocator);
 }
 
 fn createLevelView(context: *const Context, image: vk.Image, level: u32) Error!vk.ImageView {
@@ -242,13 +198,6 @@ fn createLevelView(context: *const Context, image: vk.Image, level: u32) Error!v
 fn destroyViews(context: *const Context, views: []const vk.ImageView) void {
     const vkd = context.device.api();
     for (views) |view| if (view != .null) vkd.destroyImageView(view, null);
-}
-
-fn destroyImage(context: *const Context, allocator: *GpuAllocator, image: *Image) void {
-    const vkd = context.device.api();
-    vkd.destroyImageView(image.view, null);
-    vkd.destroyImage(image.handle, null);
-    allocator.free(image.allocation);
 }
 
 fn failed(what: []const u8, err: anyerror) Error {

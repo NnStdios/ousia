@@ -6,6 +6,7 @@ import mesh_pass;
 import skinned_pass;
 import world_pass;
 import glass;
+import scene;
 
 struct GameSurface : ISurfaceShader
 {
@@ -160,13 +161,31 @@ float4 worldSubsurface(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Tar
 }
 
 [shader("fragment")]
+SplitOutput worldSubsurfaceSplit(WorldVertex v, bool front_face : SV_IsFrontFace)
+{
+    return shadedWorldSubsurfaceSplit<GameSurface>(v, front_face);
+}
+
+[shader("fragment")]
 float4 meshSubsurface(ShadedMeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return shadedMeshSubsurface<GameSurface>(v, front_face);
 }
 
 [shader("fragment")]
+SplitOutput meshSubsurfaceSplit(ShadedMeshVertex v, bool front_face : SV_IsFrontFace)
+{
+    return shadedMeshSubsurfaceSplit<GameSurface>(v, front_face);
+}
+
+[shader("fragment")]
 float4 skinnedSubsurface(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return shadedSkinnedSubsurface<GameSurface>(v, front_face);
+}
+
+[shader("fragment")]
+SplitOutput skinnedSubsurfaceSplit(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace)
+{
+    return shadedSkinnedSubsurfaceSplit<GameSurface>(v, front_face);
 }

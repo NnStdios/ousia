@@ -26,6 +26,7 @@ const ParticleShape = @import("ParticleShape.zig");
 const ParticleWorld = @import("ParticleWorld.zig");
 const Shader = @import("Shader.zig");
 const Sky = @import("Sky.zig");
+const SubsurfaceScattering = @import("SubsurfaceScattering.zig");
 const SunShadows = @import("SunShadows.zig");
 const TracedReflections = @import("TracedReflections.zig");
 const Texture = @import("Texture.zig");
@@ -244,6 +245,13 @@ pub fn setGlassDetail(renderer: *Renderer, detail: GlassDetail) void {
 /// disperses nothing and is the cheapest. Applies from the next frame.
 pub fn setGlassSpectrumSamples(renderer: *Renderer, count: u32) void {
     renderer.backend.setGlassSpectrumSamples(count);
+}
+
+/// Sets how surfaces that scatter light inside are drawn. Cheap to call every
+/// frame. Applies from the next frame, but the first time some are seen the
+/// light spreads once that is compiled in the background.
+pub fn setSubsurfaceScattering(renderer: *Renderer, scattering: SubsurfaceScattering) void {
+    renderer.backend.setSubsurfaceScattering(scattering);
 }
 
 /// Draws `sky` behind every 3D scene, where nothing else was drawn, and

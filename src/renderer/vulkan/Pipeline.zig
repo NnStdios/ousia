@@ -1,6 +1,6 @@
 //! A graphics pipeline that draws triangles, with
-//! at most one vertex buffer binding, into a single colour attachment and
-//! an optional depth attachment with dynamic rendering.
+//! at most one vertex buffer binding, into a colour attachment, perhaps some
+//! more, and an optional depth attachment with dynamic rendering.
 //! Viewport and scissor are dynamic, so a window resize does not rebuild it.
 
 const std = @import("std");
@@ -34,6 +34,9 @@ pub const Blend = enum {
     tinted,
 };
 
+/// Every GPU draws into this many colour attachments, with the first.
+pub const extra_colors_max = 3;
+
 /// What to build.
 pub const Desc = struct {
     /// One SPIR-V module holding both entry points, or only the vertex one.
@@ -48,6 +51,9 @@ pub const Desc = struct {
     fragment_entry: ?[:0]const u8,
     /// `.undefined` when rendering has no colour attachment.
     color_format: vk.Format = .undefined,
+    /// Of the colour attachments after the first, which `blend` is for too;
+    /// at most `extra_colors_max`. Must outlive the pipeline's making.
+    extra_color_formats: []const vk.Format = &.{},
     /// The depth attachment's format, or `.undefined` when rendering has none.
     depth_format: vk.Format = .undefined,
     /// Tests depth, reverse (nearer is greater); needs `depth_format`.
@@ -117,8 +123,10 @@ pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCac
         .{ .stage = .{ .fragment = true }, .module = fragment_module, .p_name = desc.fragment_entry orelse "" },
     };
     const stage_count: u32 = if (desc.fragment_entry == null) stages.len - 1 else stages.len;
-    const color_formats = [_]vk.Format{desc.color_format};
-    const color_count: u32 = if (desc.color_format == .undefined) 0 else color_formats.len;
+    var color_formats: [1 + extra_colors_max]vk.Format = @splat(.undefined);
+    color_formats[0] = desc.color_format;
+    @memcpy(color_formats[1..][0..desc.extra_color_formats.len], desc.extra_color_formats);
+    const color_count: u32 = if (desc.color_format == .undefined) 0 else @intCast(1 + desc.extra_color_formats.len);
     const rendering: vk.PipelineRenderingCreateInfo = .{
         .view_mask = 0,
         .color_attachment_count = color_count,
@@ -126,7 +134,8 @@ pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCac
         .depth_attachment_format = desc.depth_format,
         .stencil_attachment_format = .undefined,
     };
-    const blend_attachments = [_]vk.PipelineColorBlendAttachmentState{.{
+    // Alike, as not every GPU can blend them apart.
+    const blend_attachments: [1 + extra_colors_max]vk.PipelineColorBlendAttachmentState = @splat(.{
         .blend_enable = if (desc.blend == .none) .false else .true,
         .src_color_blend_factor = switch (desc.blend) {
             .premultiplied, .tinted => .one,
@@ -142,7 +151,7 @@ pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCac
         .dst_alpha_blend_factor = if (desc.blend == .additive) .one else .one_minus_src_alpha,
         .alpha_blend_op = .add,
         .color_write_mask = .{ .r = true, .g = true, .b = true, .a = true },
-    }};
+    });
     const dynamic_states = [_]vk.DynamicState{ .viewport, .scissor, .cull_mode };
     const dynamic_state_count: u32 = if (desc.dynamic_cull_mode) dynamic_states.len else dynamic_states.len - 1;
     const vertex_bindings = [_]vk.VertexInputBindingDescription{.{ .binding = 0, .stride = desc.vertex_stride, .input_rate = if (desc.instanced) .instance else .vertex }};

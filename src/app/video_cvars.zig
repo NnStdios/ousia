@@ -131,6 +131,7 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
         .min = 1,
         .max = renderer.glass_spectrum_samples_max,
     });
+    try registerSubsurface(cvars);
     try registerGlassDetail(cvars);
     try registerSunShadows(cvars);
     try registerTracedReflections(cvars);
@@ -158,6 +159,10 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
     gfx.setDynamicLightsMax(@intCast(cvars.integer("render_dynamic_lights_max")));
     gfx.setGlassRefraction(cvars.boolean("render_glass_refraction"));
     gfx.setGlassSpectrumSamples(@intCast(cvars.integer("render_glass_spectrum_samples")));
+    gfx.setSubsurfaceScattering(.{
+        .blur = cvars.boolean("render_subsurface_blur"),
+        .blur_samples = @intCast(cvars.integer("render_subsurface_blur_samples")),
+    });
     gfx.setGlassDetail(glassDetailFromCvars(cvars));
     gfx.setTransparentLayersMax(@intCast(cvars.integer("render_transparent_layers_max")));
     gfx.setSunShadows(.{
@@ -172,6 +177,24 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
         .distance_max = @floatCast(cvars.get("render_ray_traced_reflections_distance_max").?.value.floating),
     });
     applyLook(cvars, gfx);
+}
+
+fn registerSubsurface(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
+    const defaults: renderer.SubsurfaceScattering = .{};
+    _ = try cvars.register(.{
+        .name = "render_subsurface_blur",
+        .description = "Spread light under skin, wax, and the like, so shadows on them soften and redden; off only softens it around curves, which is cheaper",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = defaults.blur },
+    });
+    _ = try cvars.register(.{
+        .name = "render_subsurface_blur_samples",
+        .description = "Pixels each way that render_subsurface_blur gathers light from, an even number counting as the next odd one; more is smoother close up",
+        .flags = .initOne(.client),
+        .default = .{ .integer = defaults.blur_samples },
+        .min = renderer.SubsurfaceScattering.blur_samples_min,
+        .max = renderer.SubsurfaceScattering.blur_samples_max,
+    });
 }
 
 fn registerTracedReflections(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {

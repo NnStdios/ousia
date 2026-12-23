@@ -64,11 +64,24 @@ float4 skinnedSubsurfaceColor(SkinnedVertex v, Surface surface)
     return float4(joinedLight(splitModelLight(draw.data, draw.scene, surface, v.world, isThinWalled(draw.sections), bend)), 1.0);
 }
 
+// The same with its light to be spread over the screen.
+SplitOutput skinnedSplitOutput(SkinnedVertex v, Surface surface)
+{
+    return splitOutput(draw.scene, splitModelLight(draw.data, draw.scene, surface, v.world, false, noBend()), surfaceSpread(surface), 1.0, v.world);
+}
+
 public float4 skinnedSubsurface(SkinnedVertex v, bool front_face)
 {
     Surface surface = readSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
     readSubsurface(draw.sections, v.uv, surface);
     return skinnedSubsurfaceColor(v, surface);
+}
+
+public SplitOutput skinnedSubsurfaceSplit(SkinnedVertex v, bool front_face)
+{
+    Surface surface = readSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
+    readSubsurface(draw.sections, v.uv, surface);
+    return skinnedSplitOutput(v, surface);
 }
 
 public float4 skinnedLit<let detailed : bool>(SkinnedVertex v, bool front_face)
@@ -158,6 +171,13 @@ public float4 shadedSkinnedSubsurface<S : ISurfaceShader>(ShadedSkinnedVertex v,
     Surface surface = S.surface(skinnedInput(v, front_face));
     cutOut(draw.material, surface.opacity);
     return skinnedSubsurfaceColor(v.base, surface);
+}
+
+public SplitOutput shadedSkinnedSubsurfaceSplit<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)
+{
+    Surface surface = S.surface(skinnedInput(v, front_face));
+    cutOut(draw.material, surface.opacity);
+    return skinnedSplitOutput(v.base, surface);
 }
 
 public float4 shadedSkinnedBlended<S : ISurfaceShader, let detailed : bool>(ShadedSkinnedVertex v, bool front_face)

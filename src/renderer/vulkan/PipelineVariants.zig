@@ -9,6 +9,7 @@ const Frame = @import("../Frame.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineQueue = @import("PipelineQueue.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
+const SubsurfaceTargets = @import("SubsurfaceTargets.zig");
 const Targets = @import("Targets.zig");
 
 /// Owns its pipelines; free with `free` once the GPU is done with them. Main thread only.
@@ -24,6 +25,9 @@ pub const Key = struct {
     sun_shadows: bool = false,
     /// Whether shiny surfaces trace rays for what moves; needs `Pipeline.Desc.traced_spirv`.
     traced: bool = false,
+    /// Whether the light entering surfaces goes into images of its own
+    /// (`SubsurfaceTargets.drawn_formats`) beside the colour.
+    split: bool = false,
 
     /// Whether what is drawn is only marked.
     pub fn isMask(key: Key) bool {
@@ -61,6 +65,14 @@ pub const Key = struct {
         return result;
     }
 
+    /// As surfaces whose light is spread over the screen are drawn into it.
+    /// Masks spread nothing.
+    pub fn splitting(key: Key) Key {
+        var result = key;
+        result.split = !key.isMask();
+        return result;
+    }
+
     /// The entry point scenes are drawn into it with, `usual` unless it is a mask.
     pub fn sceneEntry(key: Key, usual: [:0]const u8) [:0]const u8 {
         return if (key.isMask()) "fragmentMask" else usual;
@@ -84,6 +96,14 @@ pub const Need = enum {
     soon,
     /// For what is drawn only once.
     now,
+};
+
+/// When the pipelines drawing surfaces that scatter light inside are needed.
+pub const SubsurfaceNeed = struct {
+    /// Those drawing their light where it enters.
+    joined: Need = .not,
+    /// Those drawing it apart (`Key.split`), for `SubsurfacePass` to spread.
+    split: Need = .not,
 };
 
 /// Building failures; the reason is logged before returning.
@@ -150,6 +170,7 @@ fn filled(builder: Builder, key: Key, desc: Pipeline.Desc) Pipeline.Desc {
     result.color_format = key.color_format;
     result.depth_format = key.depth_format;
     result.blend = key.blend;
+    if (key.split) result.extra_color_formats = &SubsurfaceTargets.drawn_formats;
     result.sun_shadows = key.sun_shadows;
     if (key.traced) result.fragment_spirv = desc.traced_spirv.?;
     result.set_layout = builder.set_layout;
@@ -159,6 +180,7 @@ fn filled(builder: Builder, key: Key, desc: Pipeline.Desc) Pipeline.Desc {
 test "masks neither trace nor read shadows, and what is blended keeps both" {
     const color: Key = .{ .color_format = .r8g8b8a8_unorm };
     const mask: Key = .{ .color_format = Targets.vulkanFormat(.mask, .undefined) };
+    try std.testing.expect(color.splitting().split and !mask.splitting().split);
     try std.testing.expect(!mask.tracing(true).traced and !mask.litBySuns(true).sun_shadows);
     try std.testing.expect(color.tracing(true).blended().traced);
     try std.testing.expect(color.litBySuns(true).tracing(true).sun_shadows);

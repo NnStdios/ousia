@@ -32,6 +32,7 @@ const Frame = @import("../Frame.zig");
 const Shader = @import("../Shader.zig");
 const Texture = @import("../Texture.zig");
 const Sky = @import("../Sky.zig");
+const SubsurfaceScattering = @import("../SubsurfaceScattering.zig");
 const SunShadows = @import("../SunShadows.zig");
 const TracedReflections = @import("../TracedReflections.zig");
 const Mesh = @import("../Mesh.zig");
@@ -339,6 +340,11 @@ pub fn particleCounts(backend: *const Backend) ParticleCounts {
 /// Sets the wavelengths dispersive glass is followed at; see `Renderer.setGlassSpectrumSamples`.
 pub fn setGlassSpectrumSamples(backend: *Backend, count: u32) void {
     backend.recorder.glass.spectrum_samples = std.math.clamp(count, 1, GlassPass.spectrum_samples_max);
+}
+
+/// Sets how subsurfaces are drawn; see `Renderer.setSubsurfaceScattering`.
+pub fn setSubsurfaceScattering(backend: *Backend, scattering: SubsurfaceScattering) void {
+    backend.recorder.scenes.subsurface.settings = scattering.clamped();
 }
 
 /// The size draw lists are laid out in; see `Renderer.contentSize`.

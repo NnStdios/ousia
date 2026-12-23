@@ -9,7 +9,7 @@ struct Case
     float3 color;
     float3 mean_free_path;
     float anisotropy;
-    // The slab's thickness, m; how far to the side, in d; or a cosine.
+    // The slab's thickness, m; how far to the side, in d; how many bins; or a cosine.
     float at;
     uint bins;
     float3 result;
@@ -40,16 +40,16 @@ void checkOutside(uint3 group : SV_GroupID)
     cases[group.x].result = spreadOutside(float3(cases[group.x].at));
 }
 
-// What the blur's weights add up to for colours of `color` times the widest d,
-// each side read as the blur reads it.
+// What the first `at` of the blur's bins hold for colours of `color` times the widest d.
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void checkShares(uint3 group : SV_GroupID)
 {
     Case c = cases[group.x];
     float3 sum = float3(0.0);
-    for (uint i = 0; i < c.bins; i++)
-        sum += binShare(binStart(i, c.bins), binStart(i + 1, c.bins), c.color);
+    BinShares shares = binShares(c.bins, c.color);
+    for (uint i = 0; i < uint(c.at); i++)
+        sum += shares.next();
     cases[group.x].result = sum;
 }
 
@@ -76,5 +76,5 @@ void checkRatios(uint3 group : SV_GroupID)
 void checkSameSurface(uint3 group : SV_GroupID)
 {
     Case c = cases[group.x];
-    cases[group.x].result = sameSurface(c.mean_free_path.x, c.at, c.color);
+    cases[group.x].result = sameSurface(c.mean_free_path.x, c.at, surfaceFalloff(c.color));
 }

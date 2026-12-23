@@ -51,13 +51,15 @@ const DrawConstants = extern struct {
 /// faces drawn first into `GlassTargets.back_format` (or tinting what is
 /// behind when there is no copy of it), and their layers
 /// peeled when they need ordering per pixel (see `MeshParts.Variant`). Those
-/// with a subsurface are masked or not alike, being few.
+/// with a subsurface are masked or not alike, being few, and `recordOne`
+/// draws them with that light split off for `SubsurfacePass` to spread.
 const Variant = enum {
     plain,
     masked,
     detailed,
     detailed_masked,
     subsurface,
+    subsurface_split,
     blended,
     detailed_blended,
     glass,
@@ -94,6 +96,7 @@ const Variant = enum {
             .detailed => "fragmentDetailed",
             .detailed_masked => "fragmentDetailedMasked",
             .subsurface => "fragmentSubsurface",
+            .subsurface_split => "fragmentSubsurfaceSplit",
             .blended => "fragmentBlended",
             .detailed_blended => "fragmentDetailedBlended",
             .glass => "fragmentGlass",
@@ -106,10 +109,20 @@ const Variant = enum {
     fn key(variant: Variant, pass_key: PipelineVariants.Key) PipelineVariants.Key {
         return switch (variant) {
             .blended, .detailed_blended, .glass => pass_key.blended(),
+            .subsurface_split => pass_key.splitting(),
             .glass_tinted => pass_key.tinted(),
             .glass_back => .{ .color_format = GlassTargets.back_format, .depth_format = pass_key.depth_format },
             .peel => .{ .color_format = .undefined, .depth_format = pass_key.depth_format },
             else => pass_key,
+        };
+    }
+
+    /// Those not for subsurfaces are always needed.
+    fn need(variant: Variant, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Need {
+        return switch (variant) {
+            .subsurface => subsurface.joined,
+            .subsurface_split => subsurface.split,
+            else => .now,
         };
     }
 };
@@ -135,7 +148,7 @@ pub const Pipelines = TraceablePipelines(Variant);
 /// tracing too if it is `traced`, for materials under `roughness_max`, each
 /// compiled in the background once one of those needs it. Those for
 /// subsurfaces are there as soon as `subsurface` says.
-pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32, subsurface: PipelineVariants.Need) PipelineVariants.Error!Pipelines {
+pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Error!Pipelines {
     return .{
         .plain = try pass.pipelineSet(builder, key.tracing(false), subsurface),
         .traced = if (key.traced) try pass.tracedSet(builder, key) else null,
@@ -144,11 +157,10 @@ pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: Pi
     };
 }
 
-fn pipelineSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, subsurface: PipelineVariants.Need) PipelineVariants.Error!Pipelines.Set {
+fn pipelineSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Error!Pipelines.Set {
     var pipelines: Pipelines.Set = undefined;
     for (std.enums.values(Variant)) |variant| {
-        const need = if (variant == .subsurface) subsurface else .now;
-        pipelines.set(variant, try pass.variants.getPtr(variant).getNeeded(builder, variant.key(key), variantDesc(variant, key), need));
+        pipelines.set(variant, try pass.variants.getPtr(variant).getNeeded(builder, variant.key(key), variantDesc(variant, key), variant.need(subsurface)));
     }
     return pipelines;
 }
@@ -166,7 +178,7 @@ fn tracedSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineV
 /// `warm_up`, but those for subsurfaces, as few scenes have any.
 pub fn warmUp(pass: *const WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     for (std.enums.values(Variant)) |variant| {
-        if (variant == .subsurface) continue;
+        if (variant.need(.{}) == .not) continue;
         try pass.variants.getPtrConst(variant).warmUp(builder, variant.key(key), variantDesc(variant, key), warm_up);
     }
 }
@@ -220,7 +232,7 @@ const Recording = struct {
 };
 
 /// Records `world`'s surfaces that `frustum` may see, but the transparent
-/// ones (see `recordOne`), with the scene at
+/// ones and those left for `SubsurfacePass` (see `recordOne`), with the scene at
 /// `scene` (from `scene_constants.write`), drawn into `viewport` and clipped to
 /// `scissor`. A destroyed mesh draws nothing, a destroyed texture or shader is
 /// left out, and a destroyed lightmap draws with the fixed light (each logged once).
@@ -245,18 +257,25 @@ pub fn record(
         if (variant.isTransparent()) continue;
         for (std.enums.values(Pipelines.Choice)) |choice| {
             if (choice == .traced and pipelines.traced == null) continue;
-            for (world.surfaces) |*surface| {
+            for (world.surfaces, 0..) |*surface, i| {
                 const material = surface.material;
                 if (material.shader != null or Variant.of(material) != variant or pipelines.choose(material) != choice) continue;
+                if (try leaves(surfaces, pipelines, material, i)) continue;
                 try pass.recordSurface(&recording, pipelines.get(variant, material), surface);
             }
         }
     }
-    for (world.surfaces) |*surface| {
+    for (world.surfaces, 0..) |*surface, i| {
         if (surface.material.shader == null or surface.material.isTransparent()) continue;
-        const own = try surfaces.pipeline(surface.material, .world, false);
+        if (try leaves(surfaces, pipelines, surface.material, i)) continue;
+        const own = try surfaces.pipeline(surface.material, .world, .front);
         try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material), surface.material), surface);
     }
+}
+
+/// Whether surface `index` is left for `recordOne`; see `SurfaceDrawing.leavesForSpreading`.
+fn leaves(surfaces: SurfaceDrawing, pipelines: Pipelines, material: *const Material, index: usize) SurfaceDrawing.Error!bool {
+    return surfaces.leavesForSpreading(material, .{ .pass = .world, .index = @intCast(index) }, pipelines.plain.get(.subsurface_split) != null);
 }
 
 /// Records `side` of surface `index` of `world`, transparent or not, as
@@ -279,8 +298,9 @@ pub fn recordOne(
     const surface = &world.surfaces[index];
     recording.cull = side.cullMode(surface.material);
     const pipeline = switch (side) {
-        .front => try surfaces.pipeline(surface.material, .world, false) orelse pipelines.get(.of(surface.material), surface.material),
-        .front_tinted => try surfaces.pipeline(surface.material, .world, true) orelse pipelines.get(if (surface.material.letsLightThrough()) .glass_tinted else .of(surface.material), surface.material),
+        .front_split => try surfaces.pipeline(surface.material, .world, side) orelse pipelines.get(.subsurface_split, surface.material),
+        .front => try surfaces.pipeline(surface.material, .world, side) orelse pipelines.get(.of(surface.material), surface.material),
+        .front_tinted => try surfaces.pipeline(surface.material, .world, side) orelse pipelines.get(if (surface.material.letsLightThrough()) .glass_tinted else .of(surface.material), surface.material),
         .glass_back => pipelines.get(.glass_back, surface.material),
         .peel => pipelines.get(.peel, surface.material),
     };

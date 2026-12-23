@@ -2,6 +2,7 @@
 
 import skinned_pass;
 import glass;
+import scene;
 
 [shader("vertex")]
 SkinnedVertex vertexMain(uint vertex_index : SV_VulkanVertexID)
@@ -34,6 +35,13 @@ float4 fragmentDetailed(SkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_
 float4 fragmentSubsurface(SkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return skinnedSubsurface(v, front_face);
+}
+
+// The same, its light left for subsurface_blur.slang to spread.
+[shader("fragment")]
+SplitOutput fragmentSubsurfaceSplit(SkinnedVertex v, bool front_face : SV_IsFrontFace)
+{
+    return skinnedSubsurfaceSplit(v, front_face);
 }
 
 // For materials that blend; see `Material.isTransparent`.

@@ -9,6 +9,7 @@ const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const Shaders = @import("Shaders.zig");
+const SubsurfacePass = @import("SubsurfacePass.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
 const TraceablePipelines = @import("TraceablePipelines.zig").TraceablePipelines;
@@ -20,7 +21,8 @@ const log = core.log;
 
 /// The pipelines of a mesh pass, alike in all but the fragment shader and
 /// blending: detailed ones for `MaterialConstants.isDetailed` materials,
-/// subsurface ones for opaque and masked ones scattering light inside,
+/// subsurface ones for opaque and masked ones scattering light inside, and
+/// those splitting that light off for `SubsurfacePass` to spread,
 /// blended ones for transparent materials, glass for those letting light
 /// through (tinting what is behind when there is no copy of it), their
 /// back faces drawn into `GlassTargets.back_format`, and
@@ -29,6 +31,7 @@ pub const Variant = enum {
     plain,
     detailed,
     subsurface,
+    subsurface_split,
     blended,
     detailed_blended,
     glass,
@@ -53,6 +56,7 @@ pub const Variant = enum {
             .plain => "fragmentMain",
             .detailed => "fragmentDetailed",
             .subsurface => "fragmentSubsurface",
+            .subsurface_split => "fragmentSubsurfaceSplit",
             .blended => "fragmentBlended",
             .detailed_blended => "fragmentDetailedBlended",
             .glass => "fragmentGlass",
@@ -66,6 +70,7 @@ pub const Variant = enum {
     pub fn onSide(material: *const Material, side: Side) Variant {
         return switch (side) {
             .front => .of(material),
+            .front_split => .subsurface_split,
             .front_tinted => if (material.letsLightThrough()) .glass_tinted else .of(material),
             .glass_back => .glass_back,
             .peel => .peel,
@@ -80,6 +85,7 @@ pub const Variant = enum {
         result.fragment_entry = key.sceneEntry(variant.fragmentEntry());
         switch (variant) {
             .plain, .detailed, .subsurface => return .{ result, key },
+            .subsurface_split => return .{ result, key.splitting() },
             .blended, .detailed_blended, .glass => {
                 result.depth_write = false;
                 return .{ result, key.blended() };
@@ -98,6 +104,15 @@ pub const Variant = enum {
                 return .{ result, .{ .color_format = .undefined, .depth_format = key.depth_format } };
             },
         }
+    }
+
+    /// Those not for subsurfaces are always needed.
+    fn need(variant: Variant, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Need {
+        return switch (variant) {
+            .subsurface => subsurface.joined,
+            .subsurface_split => subsurface.split,
+            else => .now,
+        };
     }
 };
 
@@ -118,7 +133,7 @@ pub const Variants = struct {
     /// is `traced`, for materials under `roughness_max`, each compiled in the
     /// background once one of those needs it. Those for subsurfaces are
     /// there as soon as `subsurface` says.
-    pub fn get(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, roughness_max: f32, subsurface: PipelineVariants.Need) PipelineVariants.Error!Pipelines {
+    pub fn get(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, roughness_max: f32, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Error!Pipelines {
         return .{
             .plain = try all.set(builder, key.tracing(false), desc, subsurface),
             .traced = if (key.traced) try all.tracedSet(builder, key, desc) else null,
@@ -127,12 +142,11 @@ pub const Variants = struct {
         };
     }
 
-    fn set(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, subsurface: PipelineVariants.Need) PipelineVariants.Error!Pipelines.Set {
+    fn set(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Error!Pipelines.Set {
         var pipelines: Pipelines.Set = undefined;
         for (std.enums.values(Variant)) |variant| {
             const variant_desc, const variant_key = variant.filled(desc, key);
-            const need = if (variant == .subsurface) subsurface else .now;
-            pipelines.set(variant, try all.variants.getPtr(variant).getNeeded(builder, variant_key, variant_desc, need));
+            pipelines.set(variant, try all.variants.getPtr(variant).getNeeded(builder, variant_key, variant_desc, variant.need(subsurface)));
         }
         return pipelines;
     }
@@ -151,7 +165,7 @@ pub const Variants = struct {
     /// but what is for subsurfaces, as few scenes have any.
     pub fn warmUp(all: *const Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
         for (std.enums.values(Variant)) |variant| {
-            if (variant == .subsurface) continue;
+            if (variant.need(.{}) == .not) continue;
             const variant_desc, const variant_key = variant.filled(desc, key);
             try all.variants.getPtrConst(variant).warmUp(builder, variant_key, variant_desc, warm_up);
         }
@@ -185,20 +199,26 @@ pub const Drawing = struct {
 
 /// `constants` points at a pass's push constants, whose `material`,
 /// `shader_data`, and `sections` are filled in per part. A null `parts` draws all
-/// `index_count` indices plainly. Transparent parts are left for `drawPart`.
-pub fn draw(state: *MeshParts, d: Drawing, index_count: u32, parts: ?[]const DrawList.Part, constants: anytype) SurfaceDrawing.Error!void {
+/// `index_count` indices plainly. Transparent parts are left for `drawPart`,
+/// and so are those of draw `index` whose light is to be spread; see
+/// `SurfaceDrawing.leavesForSpreading`.
+pub fn draw(state: *MeshParts, d: Drawing, index_count: u32, index: usize, parts: ?[]const DrawList.Part, constants: anytype) SurfaceDrawing.Error!void {
     const whole = [_]DrawList.Part{.{ .first_index = 0, .index_count = index_count }};
-    for (parts orelse &whole) |part| {
+    for (parts orelse &whole, 0..) |part, i| {
         if (part.material.isTransparent()) continue;
+        const piece: SubsurfacePass.Piece = .{ .pass = d.pass, .index = @intCast(index), .part = @intCast(i) };
+        if (try d.surfaces.leavesForSpreading(part.material, piece, d.pipelines.plain.get(.subsurface_split) != null)) continue;
         try state.drawPart(d, index_count, part, .front, constants);
     }
 }
 
 /// Which side of a part to draw: the front as its material says, or with
+/// the light entering it split off (`PipelineVariants.Key.split`), or with
 /// glass tinting what is behind as there is no copy of it, the back faces of
 /// glass into `GlassTargets.back`, or the front's depth into a peeled layer.
 pub const Side = enum {
     front,
+    front_split,
     front_tinted,
     glass_back,
     peel,
@@ -208,7 +228,7 @@ pub const Side = enum {
     pub fn cullMode(side: Side, material: *const Material) vk.CullModeFlags {
         return switch (side) {
             .glass_back => .{ .front = true },
-            .front, .front_tinted, .peel => if (material.letsLightThrough() and !material.thin_walled) .{ .back = true } else MaterialConstants.cullMode(material),
+            .front, .front_split, .front_tinted, .peel => if (material.letsLightThrough() and !material.thin_walled) .{ .back = true } else MaterialConstants.cullMode(material),
         };
     }
 };
@@ -230,7 +250,7 @@ pub fn drawPart(state: *MeshParts, d: Drawing, index_count: u32, part: DrawList.
         state.warned_stale_texture = true;
     }
     const pipeline = switch (side) {
-        .front, .front_tinted => try d.surfaces.pipeline(part.material, d.pass, side == .front_tinted) orelse d.pipelines.get(.onSide(part.material, side), part.material),
+        .front, .front_split, .front_tinted => try d.surfaces.pipeline(part.material, d.pass, side) orelse d.pipelines.get(.onSide(part.material, side), part.material),
         .glass_back, .peel => d.pipelines.get(.onSide(part.material, side), part.material),
     };
     if (state.bound != pipeline.handle) {
