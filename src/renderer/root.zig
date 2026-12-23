@@ -52,6 +52,10 @@ pub const transparent_layers_limit = @import("vulkan/TransparentPass.zig").layer
 pub const glass_spectrum_samples_default = @import("vulkan/GlassPass.zig").spectrum_samples_default;
 /// The most wavelengths `Renderer.setGlassSpectrumSamples` takes.
 pub const glass_spectrum_samples_max = @import("vulkan/GlassPass.zig").spectrum_samples_max;
+/// One kind of particles, such as sparks or smoke.
+pub const ParticleEmitter = @import("ParticleEmitter.zig");
+/// Particles of one emitter, all born at once.
+pub const ParticleBurst = @import("ParticleBurst.zig");
 /// Content size and scale modes: how the game's content maps onto the window.
 pub const scaling = @import("scaling.zig");
 
@@ -91,6 +95,8 @@ test {
     std.testing.refAllDecls(ReflectionProbes);
     _ = @import("frame_plan.zig");
     _ = @import("Batcher2d.zig");
+    std.testing.refAllDecls(ParticleEmitter);
+    std.testing.refAllDecls(ParticleBurst);
     _ = &scaling;
     _ = &ktx2;
     _ = &Frustum;

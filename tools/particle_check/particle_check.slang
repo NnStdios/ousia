@@ -1,0 +1,70 @@
+// Runs the functions of `shaders/particle_model.slang` over cases from Zig,
+// compiled to C++ by `shaderc --cpp` for `particle_check.zig`.
+
+import particle_model;
+
+RWStructuredBuffer<ParticleState> particles;
+RWStructuredBuffer<ParticleBurst> bursts;
+RWStructuredBuffer<ParticleCounters> counters;
+RWStructuredBuffer<float> depths;
+RWStructuredBuffer<uint> results;
+uniform ParticleBurst* burst_list;
+uniform float* boundaries;
+// What the entry point in use says.
+uniform uint4 numbers;
+uniform float3 motion;
+
+// Steps each particle by gravity, drag, and seconds in `motion`; `results` says which died.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkStep(uint3 group : SV_GroupID)
+{
+    stepParticle(particles[group.x], motion.x, motion.y, motion.z);
+    results[group.x] = isParticleDead(particles[group.x]) ? 1 : 0;
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkBorn(uint3 group : SV_GroupID)
+{
+    particles[group.x] = bornParticle(bursts[0], group.x);
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkSize(uint3 group : SV_GroupID)
+{
+    depths[group.x] = particleSize(particles[group.x]);
+}
+
+// The burst each particle is of, `numbers.x` of them in `burst_list`.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkBurst(uint3 group : SV_GroupID)
+{
+    results[group.x] = findParticleBurst(burst_list, numbers.x, group.x);
+}
+
+// `numbers.x` requested, at most `numbers.y` alive.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkPlan(uint3 group : SV_GroupID)
+{
+    planParticles(counters[group.x], numbers.x, numbers.y);
+}
+
+// The key of each depth in slot `numbers.x`.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkKey(uint3 group : SV_GroupID)
+{
+    results[group.x] = particleKey(numbers.x, depths[group.x]);
+}
+
+// The gap of each depth between `numbers.x` boundaries.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkGap(uint3 group : SV_GroupID)
+{
+    results[group.x] = particleGap(boundaries, numbers.x, depths[group.x]);
+}

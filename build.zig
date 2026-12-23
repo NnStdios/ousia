@@ -152,6 +152,7 @@ fn addTests(wiring: Wiring) Error!void {
             test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = assetc.root_module })).step);
         }
         test_step.dependOn(&b.addRunArtifact(try addOpenPbrCheck(b)).step);
+        test_step.dependOn(&b.addRunArtifact(try addParticleCheck(b)).step);
     }
     if (wiring.modules[layerIndex("audio").?]) |audio| {
         const test_flac = embedFile(b, test_flac_source);
@@ -701,26 +702,40 @@ fn addShaderCompiler(b: *Build) Error!ShaderCompiler {
 /// to C++, against Adobe's reference, for the build machine.
 fn addOpenPbrCheck(b: *Build) Error!*Build.Step.Compile {
     const reference = try b.dependencyLazy("openpbr_bsdf", .{});
-    const compile = Build.Step.Run.create(b, "shaderc --cpp openpbr_check");
+    const module = try shaderCheckModule(b, "openpbr_check", reference.path(""));
+    const tables = b.createModule(.{ .root_source_file = b.path("src/renderer/openpbr_tables.zig") });
+    tables.addImport("openpbr_data", try openPbrData(b));
+    module.addImport("openpbr_tables", tables);
+    return b.addTest(.{ .root_module = module });
+}
+
+/// The tests of `tools/particle_check`: the particle shaders' maths,
+/// compiled to C++, for the build machine.
+fn addParticleCheck(b: *Build) Error!*Build.Step.Compile {
+    return b.addTest(.{ .root_module = try shaderCheckModule(b, "particle_check", b.path("shaders")) });
+}
+
+/// `tools/<name>/<name>.zig` with `<name>.slang` beside it, compiled to C++
+/// and included by its `runner.cpp`. The shader's `#include`s are also
+/// looked for in `include`.
+fn shaderCheckModule(b: *Build, name: []const u8, include: Build.LazyPath) Error!*Build.Module {
+    const compile = Build.Step.Run.create(b, b.fmt("shaderc --cpp {s}", .{name}));
     compile.addFileArg2(try shaderCompiler(b), .{});
     compile.addArg("--cpp");
-    compile.addDirectoryArg2(reference.path(""), .{});
-    compile.addFileArg2(b.path("tools/openpbr_check/openpbr_check.slang"), .{});
-    const cpp = compile.addOutputFileArg2("openpbr_check.cpp", .{});
-    _ = compile.addDepFileOutputArg2("openpbr_check.d", .{});
+    compile.addDirectoryArg2(include, .{});
+    compile.addFileArg2(b.path(b.fmt("tools/{0s}/{0s}.slang", .{name})), .{});
+    const cpp = compile.addOutputFileArg2(b.fmt("{s}.cpp", .{name}), .{});
+    _ = compile.addDepFileOutputArg2(b.fmt("{s}.d", .{name}), .{});
     compile.addDirectoryArg2(b.path("shaders"), .{});
     const module = b.createModule(.{
-        .root_source_file = b.path("tools/openpbr_check/openpbr_check.zig"),
+        .root_source_file = b.path(b.fmt("tools/{0s}/{0s}.zig", .{name})),
         .target = b.graph.host,
         .optimize = .ReleaseSafe,
         .link_libcpp = true,
     });
     module.addIncludePath(cpp.dirname());
-    const tables = b.createModule(.{ .root_source_file = b.path("src/renderer/openpbr_tables.zig") });
-    tables.addImport("openpbr_data", try openPbrData(b));
-    module.addImport("openpbr_tables", tables);
-    module.addCSourceFile(.{ .file = b.path("tools/openpbr_check/runner.cpp"), .flags = &.{ "-std=c++17", "-w" } });
-    return b.addTest(.{ .root_module = module });
+    module.addCSourceFile(.{ .file = b.path(b.fmt("tools/{s}/runner.cpp", .{name})), .flags = &.{ "-std=c++17", "-w" } });
+    return module;
 }
 
 /// The fallback font built into `ui`, so text works with no files

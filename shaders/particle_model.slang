@@ -1,0 +1,234 @@
+// How particles are born, move, look, and are ordered, as functions of plain
+// data: no resources, atomics, or barriers, so that it also compiles to C++
+// for `tools/particle_check`.
+
+static const float tau = 6.28318530718;
+
+// One particle. Must match `ParticleState` in src/renderer/vulkan/ParticlePool.zig.
+public struct ParticleState
+{
+    public float3 position;
+    // Seconds.
+    public float age;
+    public float3 velocity;
+    public float lifetime;
+    // Radians, and radians per second.
+    public float rotation;
+    public float spin;
+    // Width at birth and at death, as half floats.
+    public uint sizes;
+    // Index among the frame's kinds.
+    public uint kind;
+};
+
+// What the living particles of a burst share. Must match `GpuKind` in
+// src/renderer/vulkan/ParticleKinds.zig.
+public struct ParticleKind
+{
+    public float4 color_start;
+    public float4 color_end;
+    public float gravity;
+    public float drag;
+    // Slot in `textures`.
+    public uint texture;
+    // 1 adds its light to what is behind, 0 covers it by its alpha.
+    public uint additive;
+};
+
+// Particles to be born; ranges are the least and the most. Must match
+// `GpuBurst` in src/renderer/vulkan/ParticlePool.zig.
+public struct ParticleBurst
+{
+    public float3 origin;
+    // How many the bursts before it ask for.
+    public uint first;
+    public uint count;
+    public uint kind;
+    public uint seed;
+    // Since it was played.
+    public float seconds;
+    public float2 lifetime;
+    public float2 speed;
+    public float2 start_radius;
+    public float2 size_start;
+    public float2 size_end;
+    public float2 spin;
+    public float2 padding[2];
+};
+
+// How the pool is filled. Must match `Counters` in src/renderer/vulkan/ParticlePool.zig.
+public struct ParticleCounters
+{
+    // In the alive list last written.
+    public uint alive;
+    // In the alive list being written.
+    public uint survivors;
+    // Free slots, in the dead list.
+    public uint dead;
+    // How many of the frame's bursts' are born, and where they go in the
+    // alive list and are taken from in the dead one.
+    public uint accepted;
+    public uint alive_base;
+    public uint dead_base;
+    // Never born for want of room, since the pool was emptied.
+    public uint dropped;
+    // This frame's: drawn over every scene, and drawn before one they are nearer than.
+    public uint visible;
+    public uint misordered;
+    public uint padding[3];
+};
+
+// PCG (Jarzynski and Olano, "Hash Functions for GPU Rendering"), its output from its state.
+uint pcgOutput(uint state)
+{
+    uint word = ((state >> ((state >> 28) + 4)) ^ state) * 277803737u;
+    return (word >> 22) ^ word;
+}
+
+uint pcgNext(uint state)
+{
+    return state * 747796405u + 2891336453u;
+}
+
+public struct ParticleRandom
+{
+    uint state;
+
+    public __init(uint seed, uint index)
+    {
+        state = pcgOutput(pcgNext(seed)) + index;
+    }
+
+    // From 0 up to but not including 1.
+    [mutating]
+    public float next()
+    {
+        state = pcgNext(state);
+        return float(pcgOutput(state) >> 8) * (1.0 / 16777216.0);
+    }
+
+    [mutating]
+    public float pick(float2 range)
+    {
+        return range.x + (range.y - range.x) * next();
+    }
+};
+
+// Which burst born particle `index` is of: the last whose `first` is not
+// after it. Bursts hold at least one particle each.
+public uint findParticleBurst(ParticleBurst* bursts, uint burst_count, uint index)
+{
+    uint low = 0;
+    uint high = burst_count;
+    while (high - low > 1)
+    {
+        uint middle = (low + high) / 2;
+        if (bursts[middle].first <= index)
+            low = middle;
+        else
+            high = middle;
+    }
+    return low;
+}
+
+// Particle `index` of `burst`, just born.
+public ParticleState bornParticle(ParticleBurst burst, uint index)
+{
+    ParticleRandom random = ParticleRandom(burst.seed, index);
+    float y = random.next() * 2.0 - 1.0;
+    float angle = random.next() * tau;
+    float ring = sqrt(max(1.0 - y * y, 0.0));
+    float3 direction = float3(ring * cos(angle), y, ring * sin(angle));
+    ParticleState particle;
+    particle.age = 0.0;
+    particle.position = burst.origin + direction * random.pick(burst.start_radius);
+    float spin = random.pick(burst.spin);
+    particle.velocity = direction * random.pick(burst.speed);
+    particle.lifetime = random.pick(burst.lifetime);
+    float size_start = random.pick(burst.size_start);
+    float size_end = random.pick(burst.size_end);
+    // Not `f32tof16`: it needs the 16-bit capabilities, which the device does not enable.
+    particle.sizes = packHalf2x16(float2(size_start, size_end));
+    particle.rotation = random.next() * tau;
+    particle.spin = random.next() < 0.5 ? spin : -spin;
+    particle.kind = burst.kind;
+    return particle;
+}
+
+public void stepParticle(inout ParticleState particle, float gravity, float drag, float seconds)
+{
+    particle.age += seconds;
+    particle.velocity.y -= gravity * seconds;
+    particle.velocity *= exp(-drag * seconds);
+    particle.position += particle.velocity * seconds;
+    particle.rotation += particle.spin * seconds;
+}
+
+public bool isParticleDead(ParticleState particle)
+{
+    return particle.age >= particle.lifetime;
+}
+
+// Width and height, metres.
+public float particleSize(ParticleState particle)
+{
+    float2 sizes = unpackHalf2x16ToFloat(particle.sizes);
+    return lerp(sizes.x, sizes.y, particle.age / particle.lifetime);
+}
+
+public float4 particleColor(ParticleState particle, ParticleKind kind)
+{
+    return lerp(kind.color_start, kind.color_end, particle.age / particle.lifetime);
+}
+
+// How far a particle turned any way reaches from its middle.
+public float particleRadius(float size)
+{
+    return 0.70710678 * abs(size);
+}
+
+// Works out how many of the `requested` particles are born into a pool whose
+// dead were just taken out, leaving at most `alive_max` alive.
+public void planParticles(inout ParticleCounters counters, uint requested, uint alive_max)
+{
+    uint room = alive_max > counters.survivors ? alive_max - counters.survivors : 0;
+    counters.accepted = min(requested, min(room, counters.dead));
+    counters.dropped += requested - counters.accepted;
+    counters.alive_base = counters.survivors;
+    counters.dead_base = counters.dead;
+    counters.alive = counters.survivors + counters.accepted;
+    counters.dead -= counters.accepted;
+    counters.survivors = 0;
+    counters.visible = 0;
+    counters.misordered = 0;
+}
+
+static const uint depth_key_bits = 20;
+static const uint depth_key_max = (1u << depth_key_bits) - 1;
+// Depths are told apart from here to 2^20 times as far, metres.
+static const float depth_key_near = 0.01;
+
+// Sorts particles by `slot`, and those of one slot far to near. `depth` is
+// along the view direction, metres.
+public uint particleKey(uint slot, float depth)
+{
+    float nearness = saturate(log2(max(depth, depth_key_near) / depth_key_near) / float(depth_key_bits));
+    return (slot << depth_key_bits) | (depth_key_max - uint(nearness * float(depth_key_max)));
+}
+
+// Which gap between `boundaries`, depths far to near, something at `depth`
+// is drawn in: gap i is before boundary i. At the same depth it is drawn after.
+public uint particleGap(float* boundaries, uint boundary_count, float depth)
+{
+    uint low = 0;
+    uint high = boundary_count;
+    while (low < high)
+    {
+        uint middle = (low + high) / 2;
+        if (boundaries[middle] >= depth)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    return low;
+}
