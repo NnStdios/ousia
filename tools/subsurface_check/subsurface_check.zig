@@ -1,0 +1,109 @@
+//! Checks `shaders/subsurface.slang`, compiled to C++, against what Cycles'
+//! random walk (Blender 5.4, on the CPU) made of OpenPBR subsurface of a mean
+//! free path of 1 with no specular.
+
+const std = @import("std");
+const testing = std.testing;
+
+/// Must match `Case` in subsurface_check.slang.
+const Case = extern struct {
+    color: [3]f32 = @splat(0),
+    mean_free_path: [3]f32 = @splat(1),
+    anisotropy: f32 = 0,
+    at: f32 = 0,
+    bins: u32 = 0,
+    result: [3]f32 = @splat(0),
+};
+
+/// In the order of `entries` in runner.cpp.
+const Check = enum(u32) { spread, through, outside, shares, wrapped, ratios, same_surface };
+
+extern fn subsurface_check_run(check: Check, cases: [*]Case, count: u32) void;
+
+fn run(check: Check, case: Case) [3]f32 {
+    var cases = [_]Case{case};
+    subsurface_check_run(check, &cases, cases.len);
+    return cases[0].result;
+}
+
+test "light spreads as far as in Cycles, which a hard shadow's edge on a thick block showed" {
+    const colors = [_]f32{ 0.2, 0.35, 0.5, 0.65, 0.8, 0.95 };
+    const spreads = [_]f32{ 0.314, 0.424, 0.559, 0.737, 0.983, 1.247 };
+    for (colors, spreads) |color, spread| {
+        try testing.expectApproxEqRel(spread, run(.spread, .{ .color = @splat(color) })[0], 0.03);
+        try testing.expectApproxEqRel(2.5 * spread, run(.spread, .{ .color = @splat(color), .anisotropy = 0.6 })[0], 0.03);
+    }
+    // Far more than any material needs, but finite.
+    try testing.expect(run(.spread, .{ .color = @splat(1), .anisotropy = 1 })[0] < 200);
+    try testing.expectEqual(0, run(.spread, .{ .color = @splat(1), .mean_free_path = @splat(0) })[0]);
+}
+
+test "as much light crosses a slab as in Cycles" {
+    const thicknesses = [_]f32{ 0.25, 1, 2, 4, 8 };
+    const dark = [_]f32{ 0.83, 0.46, 0.20, 0.04, 0.00 };
+    const middle = [_]f32{ 0.87, 0.58, 0.35, 0.13, 0.02 };
+    const bright = [_]f32{ 0.88, 0.64, 0.45, 0.27, 0.12 };
+    for (thicknesses, dark, middle, bright) |thickness, a, b, c| {
+        const through = run(.through, .{ .color = .{ 0.2, 0.5, 0.8 }, .at = thickness });
+        // The measurements have two decimals.
+        for ([_]f32{ a, b, c }, through) |expected, share| try testing.expectApproxEqAbs(expected, share, 0.015);
+    }
+}
+
+test "all light crosses no thickness, and less each longer way" {
+    var before: [3]f32 = @splat(1);
+    for (0..40) |i| {
+        const through = run(.through, .{ .color = .{ 0, 0.5, 1 }, .at = @as(f32, @floatFromInt(i)) * 0.25 });
+        for (&before, through) |*last, share| {
+            if (i == 0) try testing.expectApproxEqAbs(1, share, 1e-6) else try testing.expect(share < last.*);
+            last.* = share;
+        }
+    }
+    try testing.expectEqual([3]f32{ 0, 0, 0 }, run(.through, .{ .color = @splat(0.5), .mean_free_path = @splat(0), .at = 0.01 }));
+}
+
+test "all light lands beside the line or on it, less farther away" {
+    try testing.expectApproxEqAbs(1, run(.outside, .{})[0], 1e-4);
+    var before: f32 = 1.001;
+    for (0..100) |i| {
+        const share = run(.outside, .{ .at = @as(f32, @floatFromInt(i)) * 0.1 })[0];
+        try testing.expect(share < before);
+        before = share;
+    }
+    try testing.expect(before < 0.02);
+}
+
+test "the blur's bins hold all light but what lands beyond its reach, for every colour" {
+    for ([_]u32{ 5, 12, 24 }) |bins| {
+        const sums = run(.shares, .{ .color = .{ 1, 0.25, 1.0 / 255.0 }, .bins = bins });
+        try testing.expectApproxEqAbs(0.985, sums[0], 0.005);
+        for (sums[1..]) |sum| try testing.expectApproxEqAbs(1, sum, 1e-4);
+    }
+}
+
+test "light around a bend adds none over all directions, and none is plain diffuse" {
+    const widths = [3]f32{ 0, 0.3, 1 };
+    const steps = 2000;
+    var sums: [3]f64 = @splat(0);
+    for (0..steps) |i| {
+        const cosine = (@as(f32, @floatFromInt(i)) + 0.5) / steps * 2 - 1;
+        const wrapped = run(.wrapped, .{ .color = widths, .at = cosine });
+        try testing.expectApproxEqAbs(@max(cosine, 0), wrapped[0], 1e-6);
+        for (&sums, wrapped) |*sum, value| sum.* += value * 2.0 / steps;
+    }
+    for (sums) |sum| try testing.expectApproxEqAbs(0.5, sum, 1e-3);
+}
+
+test "each colour's share of the widest spread survives packing, never as none" {
+    const ratios = run(.ratios, .{ .color = .{ 0.02, 0.01, 0.0025 } });
+    for ([_]f32{ 1, 0.5, 0.125 }, ratios) |expected, ratio| try testing.expectApproxEqAbs(expected, ratio, 0.5 / 255.0 + 1e-6);
+    try testing.expectEqual([3]f32{ 1.0 / 255.0, 1, 1.0 / 255.0 }, run(.ratios, .{ .color = .{ 0, 1, 0 } }));
+    try testing.expectEqual([3]f32{ 1, 1, 1 }, run(.ratios, .{}));
+}
+
+test "light on the same flat surface counts in full, and hardly any from far behind it" {
+    const beside = run(.same_surface, .{ .color = .{ 0.01, 0.005, 0 }, .mean_free_path = .{ 0.02, 0, 0 } });
+    try testing.expectEqual([3]f32{ 1, 1, 1 }, beside);
+    const behind = run(.same_surface, .{ .color = .{ 0.01, 0.005, 0 }, .mean_free_path = .{ 0.02, 0, 0 }, .at = 0.2 });
+    try testing.expect(behind[0] < 0.01 and behind[1] < behind[0] and behind[2] == 0);
+}

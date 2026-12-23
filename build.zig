@@ -153,6 +153,7 @@ fn addTests(wiring: Wiring) Error!void {
         }
         test_step.dependOn(&b.addRunArtifact(try addOpenPbrCheck(b)).step);
         test_step.dependOn(&b.addRunArtifact(try addParticleCheck(b)).step);
+        test_step.dependOn(&b.addRunArtifact(try addSubsurfaceCheck(b)).step);
     }
     if (wiring.modules[layerIndex("audio").?]) |audio| {
         const test_flac = embedFile(b, test_flac_source);
@@ -720,6 +721,12 @@ fn addParticleCheck(b: *Build) Error!*Build.Step.Compile {
         .imports = &.{.{ .name = "core", .module = core }},
     }));
     return b.addTest(.{ .root_module = module });
+}
+
+/// The tests of `tools/subsurface_check`: how light spreads under a
+/// subsurface, compiled to C++, for the build machine.
+fn addSubsurfaceCheck(b: *Build) Error!*Build.Step.Compile {
+    return b.addTest(.{ .root_module = try shaderCheckModule(b, "subsurface_check", b.path("shaders")) });
 }
 
 /// `tools/<name>/<name>.zig` with `<name>.slang` beside it, compiled to C++
