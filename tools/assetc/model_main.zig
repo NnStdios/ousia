@@ -51,6 +51,7 @@ test {
     _ = @import("material_source.zig");
     _ = @import("material_textures.zig");
     _ = @import("materialx.zig");
+    _ = @import("relief.zig");
     _ = @import("texture_packing.zig");
     _ = @import("xml.zig");
 }
