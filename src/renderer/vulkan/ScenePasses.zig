@@ -143,8 +143,9 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
     const transparent = try passes.transparent_pass.prepare(passes.gpa, list, clouds, camera.view, view_projection, frustum, DynamicLights.Projection.fromPerspective(projection).scale_y);
     const sun_shadows: SunShadowPass.ForScene = if (passes.sun_shadows) |shadows| shadows.forScene(list, light) else .{};
     const draws = try MeshPass.prepare(arena, list);
+    const skinned = try SkinnedPass.prepare(arena, list);
     const traced: ReflectionRays.ForScene = if (passes.rays) |rays|
-        (if (light == .all) try rays.prepareScene(context, allocator, arena, meshes, textures, list, draws, submitted) else .{})
+        (if (light == .all) try rays.prepareScene(context, allocator, arena, meshes, textures, .{ .list = list, .draws = draws, .skinned = skinned }, submitted) else .{})
     else
         .{};
     // Every probe, until things are matched to the probes whose surfaces could mirror them.
@@ -159,7 +160,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .has_traced = traced.address != 0,
         .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, traced.address, brightness, @floatCast(list.time_seconds)),
         .draws = draws,
-        .skinned = try SkinnedPass.prepare(arena, list),
+        .skinned = skinned,
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),
         .transparent = transparent,
         .view_projection = view_projection,

@@ -3,7 +3,7 @@
 //! polishes the wall ahead instead, which then fills the view. `--wall` puts
 //! a wall in front of the figure, `--rough X` makes what is polished rougher,
 //! `--figures N` draws more figures, `--hidden` puts them where nothing
-//! mirrors them, and `--no-rays` leaves the reflection probe alone. `--at
+//! mirrors them, `--skinned` moves their arms by joints, and `--no-rays` leaves the reflection probe alone. `--at
 //! SECONDS` stops the clock there, for comparing pictures, and `--profile`
 //! logs the frame and each GPU pass's time twice a second, without vsync.
 
@@ -28,6 +28,7 @@ pub fn main(init: std.process.Init) !void {
         .wall = flag(args, "--wall"),
         .mirror = flag(args, "--mirror"),
         .hidden = flag(args, "--hidden"),
+        .skinned = flag(args, "--skinned"),
         .roughness = try option(args, "--rough") orelse 0.05,
         .figures = @intFromFloat(try option(args, "--figures") orelse 1),
     });

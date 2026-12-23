@@ -46,6 +46,11 @@ const DrawConstants = extern struct {
 pub const Prepared = struct {
     draws: vk.DeviceAddress,
     joints: vk.DeviceAddress,
+
+    /// Where the joint matrices of `skinned`, one of the list, are.
+    pub fn jointsOf(prepared: Prepared, skinned: DrawList.SkinnedDraw) vk.DeviceAddress {
+        return prepared.joints + @as(u64, skinned.first_joint) * @sizeOf(Mat4);
+    }
 };
 
 pipelines: MeshParts.Variants = .{},
@@ -167,7 +172,7 @@ fn drawConstants(prepared: Prepared, scene: vk.DeviceAddress, mesh: Meshes.Drawa
         .draw = prepared.draws + index * @sizeOf(DrawData),
         .vertices = mesh.vertices,
         .skin = mesh.skin,
-        .joints = prepared.joints + @as(u64, skinned.first_joint) * @sizeOf(Mat4),
+        .joints = prepared.jointsOf(skinned),
         .scene = scene,
     };
 }

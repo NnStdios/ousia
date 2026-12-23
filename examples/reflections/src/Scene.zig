@@ -24,6 +24,8 @@ pub const Options = struct {
     figures: u32 = 1,
     /// Puts the figures behind the wall ahead, near what mirrors but never in it.
     hidden: bool = false,
+    /// Lets the figures wave their left arms, moved by joints.
+    skinned: bool = false,
 };
 
 const half_width = 5;
@@ -66,7 +68,7 @@ pub fn init(gfx: *renderer.Renderer, options: Options) !Scene {
         .options = options,
         .room = room_mesh,
         .box = box_mesh,
-        .figure = try createFigure(gfx),
+        .figure = try createFigure(gfx, options.skinned),
         .polished = .{ .base_color = .gray(0.9), .base_metalness = .of(1), .specular_roughness = .of(options.roughness) },
     };
 }
@@ -115,7 +117,8 @@ pub fn draw(scene: *Scene, list: *DrawList, seconds: f32) !void {
             .{ .x = 1.5 * (column - 2) + sway, .y = 0, .z = half_width + 1 + row }
         else
             .{ .x = 0.7 + 0.8 * column * (if (i % 2 == 0) @as(f32, 1) else -1) + sway, .y = 0, .z = -3.5 - 0.3 * row };
-        try list.drawMesh(.{ .mesh = scene.figure, .transform = .fromTranslation(position), .parts = &scene.figure_part });
+        const figure: DrawList.MeshDraw = .{ .mesh = scene.figure, .transform = .fromTranslation(position), .parts = &scene.figure_part };
+        if (scene.options.skinned) try list.drawSkinned(figure, &.{ .identity, waving(seconds * 3 + column) }) else try list.drawMesh(figure);
     }
     if (scene.options.mirror) return;
     scene.box_part = .{.{ .first_index = 0, .index_count = box_indices, .material = &scene.polished }};
@@ -125,9 +128,18 @@ pub fn draw(scene: *Scene, list: *DrawList, seconds: f32) !void {
 }
 
 const figure_boxes = 5;
+/// The box of the arm that waves.
+const arm_box = 3;
+const shoulder: Vec3 = .{ .x = -0.32, .y = 1.45, .z = 0 };
+
+/// How the arm is moved at `phase`: up and to the side, and to and fro.
+fn waving(phase: f32) Mat4 {
+    const raised: Quat = .fromAxisAngle(.{ .x = 0, .y = 0, .z = 1 }, -2.4 + 0.4 * @sin(phase));
+    return Mat4.fromTranslation(shoulder.neg()).mul(.fromQuat(raised)).mul(.fromTranslation(shoulder));
+}
 
 /// Red, with a blue left arm to tell its sides by, facing +Z.
-fn createFigure(gfx: *renderer.Renderer) !Mesh {
+fn createFigure(gfx: *renderer.Renderer, skinned: bool) !Mesh {
     var figure: Boxes(figure_boxes) = .{};
     const red: [6]u24 = @splat(0xe02010);
     figure.addBox(.fromCenterHalf(.{ .x = 0, .y = 1.2, .z = 0 }, .{ .x = 0.22, .y = 0.32, .z = 0.12 }), red, false);
@@ -135,7 +147,9 @@ fn createFigure(gfx: *renderer.Renderer) !Mesh {
     figure.addBox(.fromCenterHalf(.{ .x = 0, .y = 0.44, .z = 0 }, .{ .x = 0.18, .y = 0.44, .z = 0.1 }), @splat(0x401008), false);
     figure.addBox(.fromCenterHalf(.{ .x = -0.32, .y = 1.2, .z = 0 }, .{ .x = 0.08, .y = 0.32, .z = 0.08 }), @splat(0x1030e0), false);
     figure.addBox(.fromCenterHalf(.{ .x = 0.32, .y = 1.2, .z = 0 }, .{ .x = 0.08, .y = 0.32, .z = 0.08 }), red, false);
-    return gfx.createMesh(.{ .vertices = &figure.vertices, .indices = &figure.indices, .name = "figure" });
+    var skin: [figure.vertices.len]Mesh.SkinWeights = undefined;
+    for (&skin, 0..) |*weights, i| weights.* = .{ .joints = .{ if (i / 24 == arm_box) 1 else 0, 0, 0, 0 }, .weights = .{ 65535, 0, 0, 0 } };
+    return gfx.createMesh(.{ .vertices = &figure.vertices, .indices = &figure.indices, .skin = if (skinned) &skin else &.{}, .name = "figure" });
 }
 
 /// Boxes, each face with its own vertices and colour, in the order +X, -X,

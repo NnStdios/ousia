@@ -8,14 +8,19 @@ const vk = @import("vulkan");
 const AccelerationStructure = @import("AccelerationStructure.zig");
 const BottomLevels = @import("BottomLevels.zig");
 const Context = @import("Context.zig");
+const DeformedMeshes = @import("DeformedMeshes.zig");
 const FrameArena = @import("FrameArena.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const GpuBuffer = @import("GpuBuffer.zig");
 const GpuTimers = @import("GpuTimers.zig");
 const Meshes = @import("Meshes.zig");
 const MeshPass = @import("MeshPass.zig");
+const PipelineVariants = @import("PipelineVariants.zig");
+const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const Retired = @import("Retired.zig").Retired;
+const SkinnedPass = @import("SkinnedPass.zig");
 const Textures = @import("Textures.zig");
+const TriangleBuilds = @import("TriangleBuilds.zig");
 const DrawList = @import("../DrawList.zig");
 const TracedReflections = @import("../TracedReflections.zig");
 const barrier = @import("barrier.zig");
@@ -29,7 +34,7 @@ const TracedThing = traced_things.TracedThing;
 /// with `deinit` once the GPU is done with it. Main thread only.
 pub const ReflectionRays = @This();
 
-pub const Error = AccelerationStructure.Error || FrameArena.Error;
+pub const Error = DeformedMeshes.Error || FrameArena.Error;
 
 /// The fewest instances a scene's structure is made for.
 const instances_min = 32;
@@ -62,6 +67,7 @@ settings: TracedReflections = .{},
 /// Where scratch memory for each build must start.
 scratch_alignment: u64,
 bottoms: BottomLevels,
+deformed: DeformedMeshes,
 tops: std.ArrayList(TopLevel) = .empty,
 scenes: std.ArrayList(Scene) = .empty,
 scratch: ?GpuBuffer = null,
@@ -71,7 +77,7 @@ retired_buffers: Retired(GpuBuffer) = .{},
 instances: std.ArrayList(vk.AccelerationStructureInstanceKHR) = .empty,
 things: std.ArrayList(TracedThing) = .empty,
 parts: std.ArrayList(TracedPart) = .empty,
-ranges: std.ArrayList(BottomLevels.Range) = .empty,
+ranges: std.ArrayList(TriangleBuilds.Range) = .empty,
 
 pub fn init(gpa: std.mem.Allocator, context: *const Context) ReflectionRays {
     var structures: vk.PhysicalDeviceAccelerationStructurePropertiesKHR = undefined;
@@ -82,6 +88,7 @@ pub fn init(gpa: std.mem.Allocator, context: *const Context) ReflectionRays {
     return .{
         .gpa = gpa,
         .bottoms = .init(gpa),
+        .deformed = .init(gpa),
         .scratch_alignment = structures.min_acceleration_structure_scratch_offset_alignment,
     };
 }
@@ -89,6 +96,7 @@ pub fn init(gpa: std.mem.Allocator, context: *const Context) ReflectionRays {
 pub fn deinit(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator) void {
     const gpa = rays.gpa;
     rays.bottoms.deinit(context, allocator);
+    rays.deformed.deinit(context, allocator);
     for (rays.tops.items) |*top| top.structure.deinit(context, allocator);
     rays.tops.deinit(gpa);
     rays.scenes.deinit(gpa);
@@ -101,6 +109,16 @@ pub fn deinit(rays: *ReflectionRays, context: *const Context, allocator: *GpuAll
     rays.ranges.deinit(gpa);
 }
 
+/// Adds what it computes with to `warm_up`.
+pub fn warmUp(rays: *const ReflectionRays, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    try rays.deformed.warmUp(warm_up);
+}
+
+/// Readies what it computes with, before the first `prepareScene`.
+pub fn ready(rays: *ReflectionRays, builder: PipelineVariants.Builder) Error!void {
+    try rays.deformed.ready(builder);
+}
+
 /// Forgets the last frame's scenes and frees what no frame in flight uses
 /// any more. Call for every frame, after waiting for the fence of the one
 /// about to record, `submitted` frames in.
@@ -109,30 +127,58 @@ pub fn begin(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllo
     rays.retired_structures.collect(context, allocator, submitted);
     rays.retired_buffers.collect(context, allocator, submitted);
     try rays.bottoms.collect(context, allocator, meshes, submitted);
+    try rays.deformed.begin(context, allocator, meshes, submitted);
     if (!rays.settings.on) try rays.clear(submitted);
 }
 
 /// Gives up all GPU memory.
 fn clear(rays: *ReflectionRays, submitted: u64) Error!void {
     try rays.bottoms.clear(submitted);
+    try rays.deformed.clear(submitted);
     try rays.retired_structures.reserve(rays.gpa, rays.tops.items.len);
     for (rays.tops.items) |top| rays.retired_structures.add(top.structure, submitted);
     rays.tops.clearRetainingCapacity();
     try rays.dropScratch(submitted);
 }
 
-/// Lists what moves in `list`, whose mesh draws' data is at `draws` (from
-/// `MeshPass.prepare`), as the frame's next scene. One where nothing does
-/// costs no more.
-pub fn prepareScene(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator, arena: *FrameArena, meshes: *const Meshes, textures: *const Textures, list: *const DrawList, draws: vk.DeviceAddress, submitted: u64) Error!ForScene {
+/// A scene as its passes draw it.
+pub const Source = struct {
+    list: *const DrawList,
+    /// Of its mesh draws, from `MeshPass.prepare`.
+    draws: vk.DeviceAddress,
+    skinned: SkinnedPass.Prepared,
+};
+
+/// Something that moves, as a pass draws it.
+const Moving = struct {
+    draw: DrawList.MeshDraw,
+    drawable: Meshes.Drawable,
+    /// Its `MeshPass.DrawData`.
+    data: vk.DeviceAddress,
+    /// Its joint matrices; null for a mesh that keeps its shape.
+    joints: ?vk.DeviceAddress = null,
+};
+
+/// Lists what moves in `source` as the frame's next scene. One where nothing
+/// does costs no more.
+pub fn prepareScene(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator, arena: *FrameArena, meshes: *const Meshes, textures: *const Textures, source: Source, submitted: u64) Error!ForScene {
     rays.instances.clearRetainingCapacity();
     rays.things.clearRetainingCapacity();
     rays.parts.clearRetainingCapacity();
+    const list = source.list;
     for (list.meshes.items, 0..) |draw, i| {
-        // A held thing is not where it seems to be.
-        if (draw.layer != .scene) continue;
         const drawable = meshes.get(draw.mesh) orelse continue;
-        try rays.addThing(context, allocator, textures, draw, drawable, draws + i * @sizeOf(MeshPass.DrawData));
+        try rays.addThing(context, allocator, textures, .{ .draw = draw, .drawable = drawable, .data = source.draws + i * @sizeOf(MeshPass.DrawData) });
+    }
+    for (list.skinned.items, 0..) |skinned, i| {
+        const drawable = meshes.get(skinned.draw.mesh) orelse continue;
+        if (drawable.skin == 0) continue;
+        try rays.addThing(context, allocator, textures, .{
+            .draw = skinned.draw,
+            .drawable = drawable,
+            .data = source.skinned.draws + i * @sizeOf(MeshPass.DrawData),
+            .joints = source.skinned.jointsOf(skinned),
+        });
     }
     if (rays.things.items.len == 0) return .{};
     if (list.world) |world| try rays.addBlocker(context, allocator, meshes, world);
@@ -155,8 +201,12 @@ pub fn prepareScene(rays: *ReflectionRays, context: *const Context, allocator: *
     return .{ .address = (try arena.write(std.mem.asBytes(&scene))).address, .count = @intCast(rays.things.items.len) };
 }
 
-/// Adds the solid parts of `draw`, unless it has none.
-fn addThing(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator, textures: *const Textures, draw: DrawList.MeshDraw, drawable: Meshes.Drawable, data: vk.DeviceAddress) Error!void {
+/// Adds the solid parts of `moving`, unless it has none.
+fn addThing(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator, textures: *const Textures, moving: Moving) Error!void {
+    const draw = moving.draw;
+    const drawable = moving.drawable;
+    // A held thing is not where it seems to be.
+    if (draw.layer != .scene) return;
     const whole = [_]DrawList.Part{.{ .first_index = 0, .index_count = drawable.index_count }};
     const first_part = rays.parts.items.len;
     var double_sided = false;
@@ -170,11 +220,14 @@ fn addThing(rays: *ReflectionRays, context: *const Context, allocator: *GpuAlloc
         double_sided = double_sided or part.material.double_sided;
     }
     if (rays.ranges.items.len == 0) return;
-    const structure = try rays.bottoms.get(context, allocator, draw.mesh, drawable, rays.ranges.items);
-    try rays.instances.append(rays.gpa, traced_things.instanceOf(draw.transform, structure, @intCast(rays.things.items.len), .{ .moving = true }, double_sided));
+    const met: DeformedMeshes.Posed = if (moving.joints) |joints|
+        try rays.deformed.get(context, allocator, draw.mesh, drawable, rays.ranges.items, joints)
+    else
+        .{ .structure = try rays.bottoms.get(context, allocator, draw.mesh, drawable, rays.ranges.items), .vertices = drawable.vertices };
+    try rays.instances.append(rays.gpa, traced_things.instanceOf(draw.transform, met.structure, @intCast(rays.things.items.len), .{ .moving = true }, double_sided));
     try rays.things.append(rays.gpa, .{
-        .draw = data,
-        .vertices = drawable.vertices,
+        .draw = moving.data,
+        .vertices = met.vertices,
         .indices = drawable.vertices + drawable.index_offset,
         .first_part = @intCast(first_part),
         .first_light = 0,
@@ -215,10 +268,12 @@ fn topFor(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocat
 /// Readies the memory `record` builds with, once every scene is prepared.
 pub fn readyScratch(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator, submitted: u64) Error!void {
     if (rays.scenes.items.len == 0) return;
+    rays.deformed.chooseRebuild();
     var tops_size: u64 = 0;
     for (rays.tops.items[0..rays.scenes.items.len]) |top| tops_size += std.mem.alignForward(u64, top.scratch_size, rays.scratch_alignment);
     // The top levels are built after the bottom ones, in the same memory.
-    const needed = @max(tops_size, rays.bottoms.scratchSize(rays.scratch_alignment)) + rays.scratch_alignment;
+    const bottoms_size = rays.bottoms.scratchSize(rays.scratch_alignment) + rays.deformed.scratchSize(rays.scratch_alignment);
+    const needed = @max(tops_size, bottoms_size) + rays.scratch_alignment;
     if (rays.scratch) |scratch| if (traced_things.fitsScratch(scratch.allocation.size, needed)) return;
     try rays.dropScratch(submitted);
     rays.scratch = try .init(context, allocator, needed, .device_local, "ray tracing scratch");
@@ -236,14 +291,27 @@ fn dropScratch(rays: *ReflectionRays, submitted: u64) Error!void {
 pub fn record(rays: *ReflectionRays, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, timers: *GpuTimers) Error!void {
     if (rays.scenes.items.len == 0) return;
     const scratch = std.mem.alignForward(u64, rays.scratch.?.address, rays.scratch_alignment);
-    // The last frame still reads the structures overwritten here, and wrote the same scratch memory.
+    // The last frame still reads the vertices and structures overwritten here, and wrote the same scratch memory.
     barrier.memory(vkd, command_buffer, .{
-        .src_stage_mask = .{ .fragment_shader = true, .acceleration_structure_build_khr = true },
-        .src_access_mask = .{ .acceleration_structure_write_khr = true },
-        .dst_stage_mask = .{ .acceleration_structure_build_khr = true },
-        .dst_access_mask = .{ .acceleration_structure_read_khr = true, .acceleration_structure_write_khr = true },
+        .src_stage_mask = .{ .compute_shader = true, .fragment_shader = true, .acceleration_structure_build_khr = true },
+        .src_access_mask = .{ .shader_storage_write = true, .acceleration_structure_write_khr = true },
+        .dst_stage_mask = .{ .compute_shader = true, .acceleration_structure_build_khr = true },
+        .dst_access_mask = .{ .shader_storage_write = true, .acceleration_structure_read_khr = true, .acceleration_structure_write_khr = true },
     });
-    if (try rays.bottoms.recordBuilds(vkd, command_buffer, scratch, rays.scratch_alignment)) {
+    const any_posed = rays.deformed.recordPosing(vkd, command_buffer);
+    if (any_posed) {
+        barrier.memory(vkd, command_buffer, .{
+            .src_stage_mask = .{ .compute_shader = true },
+            .src_access_mask = .{ .shader_storage_write = true },
+            .dst_stage_mask = .{ .acceleration_structure_build_khr = true, .fragment_shader = true },
+            .dst_access_mask = .{ .shader_read = true },
+        });
+        timers.mark(vkd, command_buffer, "rays", "skinning");
+    }
+    const deformed_scratch = scratch + rays.bottoms.scratchSize(rays.scratch_alignment);
+    const any_built = try rays.bottoms.recordBuilds(vkd, command_buffer, scratch, rays.scratch_alignment);
+    try rays.deformed.recordBuilds(vkd, command_buffer, deformed_scratch, rays.scratch_alignment);
+    if (any_posed or any_built) {
         barrier.memory(vkd, command_buffer, .{
             .src_stage_mask = .{ .acceleration_structure_build_khr = true },
             .src_access_mask = .{ .acceleration_structure_write_khr = true },

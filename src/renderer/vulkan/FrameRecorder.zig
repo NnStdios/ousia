@@ -392,7 +392,9 @@ fn readyRays(recorder: *FrameRecorder, frame: *const Frame, submitted: u64) Refl
     const rays = if (recorder.rays) |*rays| rays else return;
     rays.settings = settings;
     try rays.begin(gpu.context, gpu.allocator, gpu.meshes, submitted);
-    if (wanted and try recorder.readyTraced(frame)) recorder.scenes.rays = rays;
+    if (!wanted or !try recorder.readyTraced(frame, rays)) return;
+    try rays.ready(gpu.builder());
+    recorder.scenes.rays = rays;
 }
 
 /// Whether shiny surfaces are to trace rays, and the GPU can.
@@ -403,7 +405,7 @@ fn tracesRays(recorder: *const FrameRecorder) bool {
 /// Whether `frame` can trace rays without waiting for pipelines. The first
 /// time a scene does into a kind of target, compiles what that needs in the
 /// background, as `readyShadows`.
-fn readyTraced(recorder: *FrameRecorder, frame: *const Frame) std.mem.Allocator.Error!bool {
+fn readyTraced(recorder: *FrameRecorder, frame: *const Frame, rays: *const ReflectionRays) std.mem.Allocator.Error!bool {
     const warm_up = recorder.gpu.warm_up;
     const scenes = &recorder.scenes;
     for (recorder.plan.groups.items) |group| {
@@ -414,6 +416,7 @@ fn readyTraced(recorder: *FrameRecorder, frame: *const Frame) std.mem.Allocator.
             if (pass.work != .scene or pass.work.scene.light != .all or !recorder.plan.isLive(i)) continue;
             try scenes.traced_keys.append(recorder.gpu.gpa, key.tracing(true));
             try scenes.warmUpLit(recorder.gpu.builder(), &recorder.shaders, key.tracing(true), warm_up);
+            try rays.warmUp(warm_up);
             warm_up.start();
             recorder.compiles_rays = true;
             break;
