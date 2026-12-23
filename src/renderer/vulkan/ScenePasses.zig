@@ -144,12 +144,14 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
     const sun_shadows: SunShadowPass.ForScene = if (passes.sun_shadows) |shadows| shadows.forScene(list, light) else .{};
     const draws = try MeshPass.prepare(arena, list);
     const skinned = try SkinnedPass.prepare(arena, list);
-    const traced: ReflectionRays.ForScene = if (passes.rays) |rays|
-        (if (light == .all) try rays.prepareScene(context, allocator, arena, meshes, textures, .{ .list = list, .draws = draws, .skinned = skinned }, submitted) else .{})
-    else
-        .{};
-    // Every probe, until things are matched to the probes whose surfaces could mirror them.
-    for (passes.reflection_probes.probes.items) |*probe| probe.moving_count = traced.count;
+    const traced: vk.DeviceAddress = if (passes.rays) |rays| (if (light == .all) try rays.prepareScene(context, allocator, arena, meshes, textures, .{
+        .list = list,
+        .draws = draws,
+        .skinned = skinned,
+        .frustum = frustum,
+        .probes = passes.reflection_probes.probes.items,
+        .lights = if (passes.dynamic_lights_max == 0) &.{} else list.lights.items,
+    }, submitted) else 0) else 0;
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,
@@ -157,8 +159,8 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .brightness = brightness,
         .light = light,
         .has_sun_shadows = sun_shadows.address != 0,
-        .has_traced = traced.address != 0,
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, traced.address, brightness, @floatCast(list.time_seconds)),
+        .has_traced = traced != 0,
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, traced, brightness, @floatCast(list.time_seconds)),
         .draws = draws,
         .skinned = skinned,
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),

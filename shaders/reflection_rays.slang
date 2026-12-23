@@ -12,8 +12,9 @@ public struct TracedPart
 {
     Material material;
     uint first_index;
-    uint padding;
-    // Glass only: what one front face lets through, and what the inside takes per metre.
+    // Glass only: whether back faces tint too, what one face lets through,
+    // and what the inside takes per metre.
+    uint tints_from_behind;
     float3 tint;
     float padding2;
     float3 absorption;
@@ -73,7 +74,8 @@ RayHit nearestThing(TracedScene* t, float3 origin, float3 direction)
 {
     RayHit hit = { t.distance_max, 0, 0, 0, float2(0.0), false };
     RayDesc ray = { origin, 0.0, direction, t.distance_max };
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
+    // A thing may have parts of glass, which only tint.
+    RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
     query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, mask_moving, ray);
     query.Proceed();
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
@@ -116,7 +118,7 @@ float3 glassTint(TracedScene* t, float3 origin, float3 direction, float distance
     float3 tint = float3(1.0);
     float3 absorbed = float3(0.0);
     RayDesc ray = { origin, 0.0, direction, distance };
-    RayQuery<RAY_FLAG_NONE> query;
+    RayQuery<RAY_FLAG_CULL_OPAQUE> query;
     query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, masks, ray);
     while (query.Proceed())
     {
@@ -126,7 +128,7 @@ float3 glassTint(TracedScene* t, float3 origin, float3 direction, float distance
         TracedPart* part = &t.parts[thing.first_part + query.CandidateGeometryIndex()];
         bool enters = query.CandidateTriangleFrontFace();
         absorbed += part.absorption * (enters ? -query.CandidateTriangleRayT() : query.CandidateTriangleRayT());
-        if (enters)
+        if (enters || part.tints_from_behind != 0)
             tint *= part.tint;
     }
     return tint * exp(-max(absorbed, 0.0));
@@ -313,8 +315,9 @@ public float3 mirroredLight(Scene* scene, float3 world, float3 direction, float 
         return light;
     float3 origin = world + face * ray_offset;
     SeenThing seen = thingAlong(scene, origin, direction);
-    // The probe holds the map's own glass already.
-    if ((t.glass_masks & mask_moving_glass) != 0)
-        light *= glassTint(t, origin, direction, wallDistance(t, origin, direction), mask_moving_glass);
+    // The probe holds the map's own glass already. Few rays cross any that
+    // moves, so only those look for the wall it may be behind.
+    if (any(glassTint(t, origin, direction, t.distance_max, mask_moving_glass) != float3(1.0)))
+        light *= lerp(float3(1.0), glassTint(t, origin, direction, wallDistance(t, origin, direction), mask_moving_glass), sharp);
     return lerp(light, seen.light, seen.coverage * sharp);
 }

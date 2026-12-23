@@ -15,6 +15,14 @@ pub const TriangleBuilds = @This();
 pub const Range = struct {
     first_index: u32,
     index_count: u32,
+    kind: Surface = .solid,
+
+    pub const Surface = enum {
+        /// Ends a ray.
+        solid,
+        /// Tints a ray, which goes on.
+        glass,
+    };
 
     pub fn eql(a: []const Range, b: []const Range) bool {
         if (a.len != b.len) return false;
@@ -92,7 +100,11 @@ fn describe(builds: *TriangleBuilds, triangles: Triangles) std.mem.Allocator.Err
                 .index_data = .{ .device_address = triangles.indices },
                 .transform_data = .{ .device_address = 0 },
             } },
-            .flags = .{ .opaque_khr = true },
+            .flags = switch (range.kind) {
+                .solid => .{ .opaque_khr = true },
+                // Or a pane may tint a ray twice.
+                .glass => .{ .no_duplicate_any_hit_invocation_khr = true },
+            },
         });
         try builds.spans.append(builds.gpa, .{
             .primitive_count = range.index_count / 3,
@@ -133,4 +145,5 @@ test "ranges are the same only in the same order" {
     try std.testing.expect(Range.eql(&ranges, &ranges));
     try std.testing.expect(!Range.eql(&ranges, ranges[0..1]));
     try std.testing.expect(!Range.eql(&ranges, &.{ ranges[1], ranges[0] }));
+    try std.testing.expect(!Range.eql(ranges[0..1], &.{.{ .first_index = 0, .index_count = 6, .kind = .glass }}));
 }

@@ -5,9 +5,15 @@ const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const MaterialConstants = @import("MaterialConstants.zig").MaterialConstants;
+const GpuProbe = @import("ReflectionProbeList.zig").GpuProbe;
+const Range = @import("TriangleBuilds.zig").Range;
 const DrawList = @import("../DrawList.zig");
+const DynamicLights = @import("../DynamicLights.zig");
+const Material = @import("../Material.zig");
 
+const Aabb = core.math.Aabb;
 const Mat4 = core.math.Mat4;
+const Vec3 = core.math.Vec3;
 
 /// What a ray asks for; an instance is met only by rays asking for its kind.
 /// Must match `mask_moving` and the rest in `shaders/reflection_rays.slang`.
@@ -55,20 +61,98 @@ pub const TracedThing = extern struct {
 pub const TracedPart = extern struct {
     material: MaterialConstants,
     first_index: u32,
-    padding: u32 = 0,
-    /// For glass: what one front face lets through.
-    tint: [3]f32 = @splat(1),
-    padding_2: f32 = 0,
-    /// For glass: what the inside takes, per metre.
-    absorption: [3]f32 = @splat(0),
-    padding_3: f32 = 0,
+    glass: Glass = .none,
 };
 
-/// Whether `part` of a mesh of `index_count` indices is drawn whole and
-/// solid, holes cut by an alpha cutoff left out of account.
-pub fn isSolid(part: DrawList.Part, index_count: u32) bool {
-    if (part.index_count == 0 or @as(u64, part.first_index) + part.index_count > index_count) return false;
-    return !part.material.isTransparent();
+/// What light crossing glass loses: images on its colour and weight, its
+/// murk, and what its faces reflect are left out. Must match the end of
+/// `TracedPart` there.
+pub const Glass = extern struct {
+    /// 1 for a sheet that shows both its sides, whose back faces tint as well.
+    tints_from_behind: u32 = 0,
+    /// What one front face lets through.
+    tint: [3]f32,
+    padding: f32 = 0,
+    /// What the inside takes, per metre.
+    absorption: [3]f32 = @splat(0),
+    padding_2: f32 = 0,
+
+    pub const none: Glass = .{ .tint = @splat(1) };
+
+    /// As `tintOf` in `shaders/glass.slang` tints what is behind it.
+    pub fn of(material: *const Material) Glass {
+        const transmission = material.transmission orelse return .none;
+        const opacity = material.geometry_opacity.value;
+        const passed = opacity * transmission.weight.value;
+        const color = transmission.color.value;
+        const depth = transmission.depth.value;
+        var glass: Glass = .none;
+        glass.tints_from_behind = @intFromBool(material.thin_walled and material.double_sided);
+        const colors_inside = depth > 0 and !material.thin_walled;
+        for (&glass.tint, &glass.absorption, color) |*tint, *absorption, c| {
+            tint.* = 1 - opacity + passed * if (colors_inside) 1 else c;
+            if (colors_inside) absorption.* = -@log(@max(c, color_min)) / depth;
+        }
+        return glass;
+    }
+
+    /// As `mediumOf` there, so that the logarithm is finite.
+    const color_min = 1e-4;
+};
+
+/// How rays meet triangles of `material` at `first_index..first_index +
+/// index_count` of a mesh of `mesh_index_count` indices: null for those
+/// outside it, and for those only blended by opacity. Holes cut by an alpha
+/// cutoff are left out of account.
+pub fn rangeOf(first_index: u32, index_count: u32, material: *const Material, mesh_index_count: u32) ?Range {
+    if (index_count == 0 or @as(u64, first_index) + index_count > mesh_index_count) return null;
+    if (material.isTransparent() and !material.letsLightThrough()) return null;
+    return .{ .first_index = first_index, .index_count = index_count, .kind = if (material.letsLightThrough()) .glass else .solid };
+}
+
+/// `box` with all that a ray reaching `distance` could see it from.
+pub fn seenFrom(box: Aabb, distance: f32) Aabb {
+    const margin: Vec3 = .{ .x = distance, .y = distance, .z = distance };
+    return .{ .min = box.min.sub(margin), .max = box.max.add(margin) };
+}
+
+/// Counts a moving thing for each of `probes` whose box it is seen from
+/// (`seenFrom`), as a surface in that box may mirror it.
+pub fn countFor(probes: []GpuProbe, seen_from: Aabb) void {
+    const min = [3]f32{ seen_from.min.x, seen_from.min.y, seen_from.min.z };
+    const max = [3]f32{ seen_from.max.x, seen_from.max.y, seen_from.max.z };
+    for (probes) |*probe| {
+        const meets = for (min, max, probe.box_min, probe.box_max) |low, high, probe_low, probe_high| {
+            if (low > probe_high or high < probe_low) break false;
+        } else true;
+        if (meets) probe.moving_count += 1;
+    }
+}
+
+/// The most lights a hit is lit by.
+pub const lights_max = 8;
+
+/// The nearest of `lights` to the middle of `box` that reach it, at most
+/// `picked.len`, in `picked`, however they stand to the camera.
+pub fn pickLights(lights: []const DrawList.Light, box: Aabb, picked: *[lights_max]*const DrawList.Light) []*const DrawList.Light {
+    const center = box.min.add(box.max).scale(0.5);
+    var count: usize = 0;
+    for (lights) |*light| {
+        if (!seenFrom(box, light.range).contains(light.position)) continue;
+        var at = count;
+        while (at > 0 and distanceSquared(picked[at - 1].position, center) > distanceSquared(light.position, center)) at -= 1;
+        if (at == lights_max) continue;
+        count = @min(count + 1, lights_max);
+        var i = count - 1;
+        while (i > at) : (i -= 1) picked[i] = picked[i - 1];
+        picked[at] = light;
+    }
+    return picked[0..count];
+}
+
+fn distanceSquared(a: Vec3, b: Vec3) f32 {
+    const offset = a.sub(b);
+    return offset.dot(offset);
 }
 
 /// `structure` placed by `transform`, met by rays asking for `mask`, a hit
@@ -111,7 +195,8 @@ pub fn fitsScratch(size: u64, needed: u64) bool {
 comptime {
     std.debug.assert(@sizeOf(TracedScene) == 48 and @offsetOf(TracedScene, "things") == 24);
     std.debug.assert(@sizeOf(TracedThing) == 40 and @offsetOf(TracedThing, "first_part") == 24);
-    std.debug.assert(@sizeOf(TracedPart) == 112 and @offsetOf(TracedPart, "tint") == 80 and @offsetOf(TracedPart, "absorption") == 96);
+    std.debug.assert(@sizeOf(TracedPart) == 112 and @offsetOf(TracedPart, "glass") == 76);
+    std.debug.assert(@offsetOf(Glass, "tint") == 4 and @offsetOf(Glass, "absorption") == 20);
 }
 
 test "masks are the bits the shader asks for" {
@@ -139,13 +224,76 @@ test "an instance names its thing and what it is, and shows its back only if dou
     try std.testing.expectEqual(0, instanceOf(.identity, 0, 0, .{}, false).instance_shader_binding_table_record_offset_and_flags.flags);
 }
 
-test "rays meet solid and masked parts inside the mesh, not those seen through" {
-    try std.testing.expect(isSolid(.{ .first_index = 3, .index_count = 6 }, 9));
-    try std.testing.expect(isSolid(.{ .first_index = 0, .index_count = 9, .material = &.{ .alpha_cutoff = 0.5 } }, 9));
-    try std.testing.expect(!isSolid(.{ .first_index = 6, .index_count = 6 }, 9));
-    try std.testing.expect(!isSolid(.{ .first_index = 0, .index_count = 0 }, 9));
-    try std.testing.expect(!isSolid(.{ .first_index = 0, .index_count = 9, .material = &.{ .blend = true } }, 9));
-    try std.testing.expect(!isSolid(.{ .first_index = 0, .index_count = 9, .material = &.{ .transmission = .{} } }, 9));
+test "rays meet solid, masked, and glass parts inside the mesh, not those only blended" {
+    const solid: Range = .{ .first_index = 3, .index_count = 6 };
+    try std.testing.expectEqual(solid, rangeOf(3, 6, &.{}, 9).?);
+    try std.testing.expectEqual(solid, rangeOf(3, 6, &.{ .alpha_cutoff = 0.5 }, 9).?);
+    try std.testing.expectEqual(.glass, rangeOf(0, 9, &.{ .transmission = .{} }, 9).?.kind);
+    try std.testing.expectEqual(.glass, rangeOf(0, 9, &.{ .blend = true, .transmission = .{} }, 9).?.kind);
+    try std.testing.expectEqual(null, rangeOf(6, 6, &.{}, 9));
+    try std.testing.expectEqual(null, rangeOf(0, 0, &.{}, 9));
+    try std.testing.expectEqual(null, rangeOf(0, 9, &.{ .blend = true }, 9));
+}
+
+fn expectNear(expected: [3]f32, actual: [3]f32) !void {
+    for (expected, actual) |e, a| try std.testing.expectApproxEqAbs(e, a, 1e-5);
+}
+
+test "thin glass tints at its faces, thick glass by the way inside" {
+    const red: Material.Transmission = .{ .color = .{ .value = .{ 1, 0.25, 0 } } };
+    const pane: Glass = .of(&.{ .transmission = red });
+    try expectNear(.{ 1, 0.25, 0 }, pane.tint);
+    try expectNear(@splat(0), pane.absorption);
+    // A metre of it takes what 10 cm do, ten times over.
+    var deep = red;
+    deep.depth = .of(0.1);
+    const block: Glass = .of(&.{ .transmission = deep });
+    try expectNear(@splat(1), block.tint);
+    try std.testing.expectApproxEqAbs(0.25, @exp(-block.absorption[1] * 0.1), 1e-5);
+    try std.testing.expect(std.math.isFinite(block.absorption[2]));
+    // Thin-walled glass has no inside.
+    try expectNear(.{ 1, 0.25, 0 }, Glass.of(&.{ .transmission = deep, .thin_walled = true }).tint);
+    // Where it is half open, half the light goes by untouched.
+    try expectNear(.{ 1, 0.625, 0.5 }, Glass.of(&.{ .transmission = red, .geometry_opacity = .of(0.5) }).tint);
+    // What scatters instead of going through is lost.
+    var frosted = red;
+    frosted.weight = .of(0.5);
+    try expectNear(.{ 0.5, 0.125, 0 }, Glass.of(&.{ .transmission = frosted }).tint);
+}
+
+test "only a sheet showing both sides tints from behind" {
+    try std.testing.expectEqual(1, Glass.of(&.{ .transmission = .{}, .thin_walled = true, .double_sided = true }).tints_from_behind);
+    try std.testing.expectEqual(0, Glass.of(&.{ .transmission = .{}, .double_sided = true }).tints_from_behind);
+    try std.testing.expectEqual(0, Glass.of(&.{ .transmission = .{}, .thin_walled = true }).tints_from_behind);
+}
+
+test "a thing counts for the probes whose boxes rays could see it from" {
+    const box: Aabb = .{ .min = .{ .x = 0, .y = 0, .z = 0 }, .max = .{ .x = 1, .y = 2, .z = 1 } };
+    var probes: [4]GpuProbe = undefined;
+    // Around it, 9 m away, 11 m away, and away only along Y.
+    for (&probes, [_][2][3]f32{
+        .{ @splat(-5), @splat(5) },
+        .{ .{ 10, 0, 0 }, .{ 20, 5, 5 } },
+        .{ .{ -20, 0, 0 }, .{ -11, 5, 5 } },
+        .{ .{ -5, 13, -5 }, .{ 5, 20, 5 } },
+    }) |*probe, ends| probe.* = .{ .position = @splat(0), .blend_distance = 0, .box_min = ends[0], .cube = 0, .box_max = ends[1], .last_level = 0, .ambient = @splat(0) };
+    countFor(&probes, seenFrom(box, 10));
+    countFor(&probes, seenFrom(box, 10));
+    for ([_]u32{ 2, 2, 0, 0 }, probes) |expected, probe| try std.testing.expectEqual(expected, probe.moving_count);
+}
+
+test "a hit gets the nearest lights that reach it, nearest first" {
+    const box: Aabb = .fromCenterHalf(.zero, .{ .x = 0.5, .y = 1, .z = 0.5 });
+    var lights: [lights_max + 4]DrawList.Light = undefined;
+    // Farther and farther, but listed the farthest first.
+    for (&lights, 0..) |*light, i| light.* = .{ .position = .{ .x = 0, .y = 0, .z = @floatFromInt(lights.len - i) }, .intensity = 1, .range = 50 };
+    lights[lights.len - 1].range = 0.4;
+    var picked: [lights_max]*const DrawList.Light = undefined;
+    const kept = pickLights(&lights, box, &picked);
+    try std.testing.expectEqual(lights_max, kept.len);
+    // The nearest does not reach it.
+    for (kept, 0..) |light, i| try std.testing.expectEqual(@as(f32, @floatFromInt(i + 2)), light.position.z);
+    try std.testing.expectEqual(0, pickLights(lights[lights.len - 1 ..], box, &picked).len);
 }
 
 test "structures grow by doubling" {

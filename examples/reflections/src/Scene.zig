@@ -17,6 +17,12 @@ pub const Scene = @This();
 pub const Options = struct {
     /// Puts a wall between the figure and what mirrors it.
     wall: bool = false,
+    /// Puts a red pane of the map there, half across.
+    glass: bool = false,
+    /// Puts a green pane there that slides to and fro.
+    moving_glass: bool = false,
+    /// Lights the figures from the front.
+    lamp: bool = false,
     /// Polishes the wall ahead, which then fills the view.
     mirror: bool = false,
     /// How rough what is polished is.
@@ -32,6 +38,8 @@ const half_width = 5;
 const height = 4;
 /// From the floor to the ceiling, across the room, between the viewer and the figure.
 const wall_at: Aabb = .{ .min = .{ .x = -half_width, .y = 0, .z = -2.4 }, .max = .{ .x = half_width, .y = height, .z = -2.2 } };
+/// Hides half of a lone figure.
+const pane_at: Aabb = .{ .min = .{ .x = -half_width, .y = 0, .z = -2.75 }, .max = .{ .x = 0.7, .y = height, .z = -2.7 } };
 const eye_height = 1.6;
 const up: Vec3 = .{ .x = 0, .y = 1, .z = 0 };
 
@@ -44,21 +52,29 @@ const figure_height = 1.8;
 gfx: *renderer.Renderer,
 options: Options,
 room: Mesh,
+/// The room and its wall, if there is one, which hide what is behind them.
+blocker: Mesh,
 box: Mesh,
 figure: Mesh,
 matte: DrawList.Material = .{ .specular_roughness = .of(0.9), .grid = true },
 polished: DrawList.Material,
+red_glass: DrawList.Material = .{ .specular_roughness = .of(0.02), .transmission = .{ .color = .{ .value = .{ 1, 0.1, 0.05 } } } },
+green_glass: DrawList.Material = .{ .specular_roughness = .of(0.02), .transmission = .{ .color = .{ .value = .{ 0.1, 1, 0.1 } } } },
 clothes: DrawList.Material = .{ .base_color = .gray(1), .specular_roughness = .of(0.7) },
-surfaces: [7]DrawList.World.Surface = undefined,
+surfaces: [8]DrawList.World.Surface = undefined,
+pane_part: [1]DrawList.Part = undefined,
 box_part: [1]DrawList.Part = undefined,
 figure_part: [1]DrawList.Part = undefined,
 
 pub fn init(gfx: *renderer.Renderer, options: Options) !Scene {
-    var room: Boxes(2) = .{};
+    var room: Boxes(3) = .{};
     room.addBox(room_box, room_colors, true);
     room.addBox(wall_at, @splat(0xc0c0c0), false);
-    const room_mesh = try gfx.createMesh(.{ .vertices = &room.vertices, .indices = room.indices[0..if (options.wall) 2 * box_indices else box_indices], .name = "room" });
+    room.addBox(pane_at, @splat(0xffffff), false);
+    const room_mesh = try gfx.createMesh(.{ .vertices = &room.vertices, .indices = &room.indices, .name = "room" });
     errdefer gfx.destroyMesh(room_mesh);
+    const blocker = try gfx.createMesh(.{ .vertices = &room.vertices, .indices = room.indices[0..if (options.wall) 2 * box_indices else box_indices], .name = "blocker" });
+    errdefer gfx.destroyMesh(blocker);
     var box: Boxes(1) = .{};
     box.addBox(.fromCenterHalf(.zero, .{ .x = 0.5, .y = 0.5, .z = 0.5 }), @splat(0xffffff), false);
     const box_mesh = try gfx.createMesh(.{ .vertices = &box.vertices, .indices = &box.indices, .name = "box" });
@@ -67,6 +83,7 @@ pub fn init(gfx: *renderer.Renderer, options: Options) !Scene {
         .gfx = gfx,
         .options = options,
         .room = room_mesh,
+        .blocker = blocker,
         .box = box_mesh,
         .figure = try createFigure(gfx, options.skinned),
         .polished = .{ .base_color = .gray(0.9), .base_metalness = .of(1), .specular_roughness = .of(options.roughness) },
@@ -76,6 +93,7 @@ pub fn init(gfx: *renderer.Renderer, options: Options) !Scene {
 pub fn deinit(scene: *Scene) void {
     scene.gfx.destroyMesh(scene.figure);
     scene.gfx.destroyMesh(scene.box);
+    scene.gfx.destroyMesh(scene.blocker);
     scene.gfx.destroyMesh(scene.room);
 }
 
@@ -105,8 +123,22 @@ pub fn draw(scene: *Scene, list: *DrawList, seconds: f32) !void {
         const is_ahead = face == 4;
         surface.* = .{ .first_index = @intCast(face * face_indices), .index_count = face_indices, .bounds = room_box, .material = if (is_ahead and scene.options.mirror) &scene.polished else &scene.matte };
     }
-    scene.surfaces[6] = .{ .first_index = box_indices, .index_count = box_indices, .bounds = wall_at, .material = &scene.matte };
-    list.world = .{ .mesh = scene.room, .surfaces = scene.surfaces[0..if (scene.options.wall) 7 else 6], .blocker = scene.room };
+    var count: usize = 6;
+    if (scene.options.wall) {
+        scene.surfaces[count] = .{ .first_index = box_indices, .index_count = box_indices, .bounds = wall_at, .material = &scene.matte };
+        count += 1;
+    }
+    if (scene.options.glass) {
+        scene.surfaces[count] = .{ .first_index = 2 * box_indices, .index_count = box_indices, .bounds = pane_at, .material = &scene.red_glass, .front_layers = 1 };
+        count += 1;
+    }
+    list.world = .{ .mesh = scene.room, .surfaces = scene.surfaces[0..count], .blocker = scene.blocker };
+    if (scene.options.lamp) try list.lights.append(list.gpa, .{ .position = .{ .x = 0.7, .y = 2, .z = -1.8 }, .color = .{ 1, 0.8, 0.4 }, .intensity = 12, .range = 4 });
+    if (scene.options.moving_glass) {
+        scene.pane_part = .{.{ .first_index = 0, .index_count = box_indices, .material = &scene.green_glass, .front_layers = 1 }};
+        const at: Vec3 = .{ .x = 0.6 + 0.6 * @sin(seconds), .y = 1.3, .z = -2.9 };
+        try list.drawMesh(.{ .mesh = scene.box, .transform = Mat4.fromScale(.{ .x = 0.6, .y = 0.8, .z = 0.04 }).mul(.fromTranslation(at)), .parts = &scene.pane_part });
+    }
 
     scene.figure_part = .{.{ .first_index = 0, .index_count = figure_boxes * box_indices, .material = &scene.clothes }};
     for (0..scene.options.figures) |i| {

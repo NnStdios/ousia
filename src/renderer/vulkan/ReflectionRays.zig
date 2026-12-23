@@ -17,16 +17,20 @@ const Meshes = @import("Meshes.zig");
 const MeshPass = @import("MeshPass.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
+const GpuProbe = @import("ReflectionProbeList.zig").GpuProbe;
 const Retired = @import("Retired.zig").Retired;
 const SkinnedPass = @import("SkinnedPass.zig");
 const Textures = @import("Textures.zig");
 const TriangleBuilds = @import("TriangleBuilds.zig");
 const DrawList = @import("../DrawList.zig");
+const DynamicLights = @import("../DynamicLights.zig");
+const Frustum = @import("../Frustum.zig");
+const Material = @import("../Material.zig");
 const TracedReflections = @import("../TracedReflections.zig");
 const barrier = @import("barrier.zig");
 const traced_things = @import("traced_things.zig");
 
-const Mat4 = core.math.Mat4;
+const Aabb = core.math.Aabb;
 const TracedPart = traced_things.TracedPart;
 const TracedThing = traced_things.TracedThing;
 
@@ -54,14 +58,6 @@ const Scene = struct {
     instance_count: u32,
 };
 
-/// What a scene mirrors, for its constants.
-pub const ForScene = struct {
-    /// Of its `traced_things.TracedScene`; 0 when nothing in it moves.
-    address: vk.DeviceAddress = 0,
-    /// How many moving things it has.
-    count: u32 = 0,
-};
-
 gpa: std.mem.Allocator,
 settings: TracedReflections = .{},
 /// Where scratch memory for each build must start.
@@ -77,6 +73,9 @@ retired_buffers: Retired(GpuBuffer) = .{},
 instances: std.ArrayList(vk.AccelerationStructureInstanceKHR) = .empty,
 things: std.ArrayList(TracedThing) = .empty,
 parts: std.ArrayList(TracedPart) = .empty,
+lights: std.ArrayList(DynamicLights.GpuLight) = .empty,
+/// The glass there is any of.
+glass: traced_things.Mask = .{},
 ranges: std.ArrayList(TriangleBuilds.Range) = .empty,
 
 pub fn init(gpa: std.mem.Allocator, context: *const Context) ReflectionRays {
@@ -106,6 +105,7 @@ pub fn deinit(rays: *ReflectionRays, context: *const Context, allocator: *GpuAll
     rays.instances.deinit(gpa);
     rays.things.deinit(gpa);
     rays.parts.deinit(gpa);
+    rays.lights.deinit(gpa);
     rays.ranges.deinit(gpa);
 }
 
@@ -147,41 +147,61 @@ pub const Source = struct {
     /// Of its mesh draws, from `MeshPass.prepare`.
     draws: vk.DeviceAddress,
     skinned: SkinnedPass.Prepared,
+    frustum: Frustum,
+    /// Those it draws with; each gets its `moving_count`.
+    probes: []GpuProbe,
+    /// What may light its things, seen by the camera or not.
+    lights: []const DrawList.Light,
 };
 
 /// Something that moves, as a pass draws it.
 const Moving = struct {
     draw: DrawList.MeshDraw,
     drawable: Meshes.Drawable,
+    /// World-space box around it.
+    bounds: Aabb,
     /// Its `MeshPass.DrawData`.
     data: vk.DeviceAddress,
     /// Its joint matrices; null for a mesh that keeps its shape.
     joints: ?vk.DeviceAddress = null,
 };
 
-/// Lists what moves in `source` as the frame's next scene. One where nothing
-/// does costs no more.
-pub fn prepareScene(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator, arena: *FrameArena, meshes: *const Meshes, textures: *const Textures, source: Source, submitted: u64) Error!ForScene {
+/// Lists what moves in `source`, near enough to what it draws to be mirrored,
+/// as the frame's next scene. Gives the address of its
+/// `traced_things.TracedScene`, or 0 without any, which costs no more.
+pub fn prepareScene(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator, arena: *FrameArena, meshes: *const Meshes, textures: *const Textures, source: Source, submitted: u64) Error!vk.DeviceAddress {
     rays.instances.clearRetainingCapacity();
     rays.things.clearRetainingCapacity();
     rays.parts.clearRetainingCapacity();
+    rays.lights.clearRetainingCapacity();
+    rays.glass = .{};
     const list = source.list;
     for (list.meshes.items, 0..) |draw, i| {
         const drawable = meshes.get(draw.mesh) orelse continue;
-        try rays.addThing(context, allocator, textures, .{ .draw = draw, .drawable = drawable, .data = source.draws + i * @sizeOf(MeshPass.DrawData) });
+        try rays.addThing(context, allocator, textures, source, .{
+            .draw = draw,
+            .drawable = drawable,
+            .bounds = meshes.boundsOf(draw.mesh).?.placed(draw.transform),
+            .data = source.draws + i * @sizeOf(MeshPass.DrawData),
+        });
     }
     for (list.skinned.items, 0..) |skinned, i| {
         const drawable = meshes.get(skinned.draw.mesh) orelse continue;
         if (drawable.skin == 0) continue;
-        try rays.addThing(context, allocator, textures, .{
+        const joints = list.joints.items[skinned.first_joint..][0..skinned.joint_count];
+        try rays.addThing(context, allocator, textures, source, .{
             .draw = skinned.draw,
             .drawable = drawable,
+            .bounds = meshes.boundsOf(skinned.draw.mesh).?.posed(skinned.draw.transform, joints),
             .data = source.skinned.draws + i * @sizeOf(MeshPass.DrawData),
             .joints = source.skinned.jointsOf(skinned),
         });
     }
-    if (rays.things.items.len == 0) return .{};
-    if (list.world) |world| try rays.addBlocker(context, allocator, meshes, world);
+    if (rays.things.items.len == 0) return 0;
+    if (list.world) |world| {
+        try rays.addBlocker(context, allocator, meshes, world);
+        try rays.addMapGlass(context, allocator, meshes, textures, world);
+    }
 
     const instances = try arena.write(std.mem.sliceAsBytes(rays.instances.items));
     const count: u32 = @intCast(rays.instances.items.len);
@@ -193,46 +213,64 @@ pub fn prepareScene(rays: *ReflectionRays, context: *const Context, allocator: *
         .distance_max = rays.settings.distance_max,
         .roughness_max = rays.settings.roughness_max,
         .bounces = rays.settings.bounces,
-        .glass_masks = 0,
+        .glass_masks = @as(u8, @bitCast(rays.glass)),
         .things = (try arena.write(std.mem.sliceAsBytes(rays.things.items))).address,
         .parts = (try arena.write(std.mem.sliceAsBytes(rays.parts.items))).address,
-        .lights = 0,
+        .lights = (try arena.write(std.mem.sliceAsBytes(rays.lights.items))).address,
     };
-    return .{ .address = (try arena.write(std.mem.asBytes(&scene))).address, .count = @intCast(rays.things.items.len) };
+    return (try arena.write(std.mem.asBytes(&scene))).address;
 }
 
-/// Adds the solid parts of `moving`, unless it has none.
-fn addThing(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator, textures: *const Textures, moving: Moving) Error!void {
+/// Adds `moving`, unless nothing drawn could mirror it.
+fn addThing(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator, textures: *const Textures, source: Source, moving: Moving) Error!void {
     const draw = moving.draw;
     const drawable = moving.drawable;
     // A held thing is not where it seems to be.
     if (draw.layer != .scene) return;
+    const seen_from = traced_things.seenFrom(moving.bounds, rays.settings.distance_max);
+    if (!source.frustum.intersects(seen_from)) return;
+
     const whole = [_]DrawList.Part{.{ .first_index = 0, .index_count = drawable.index_count }};
     const first_part = rays.parts.items.len;
+    var mask: traced_things.Mask = .{};
     var double_sided = false;
     rays.ranges.clearRetainingCapacity();
     for (draw.parts orelse &whole) |part| {
-        if (!traced_things.isSolid(part, drawable.index_count)) continue;
-        // The pass drawing it logs a destroyed texture.
-        var stale = false;
-        try rays.ranges.append(rays.gpa, .{ .first_index = part.first_index, .index_count = part.index_count });
-        try rays.parts.append(rays.gpa, .{ .material = .init(part.material, textures, &stale), .first_index = part.first_index });
+        const range = traced_things.rangeOf(part.first_index, part.index_count, part.material, drawable.index_count) orelse continue;
+        switch (range.kind) {
+            .solid => mask.moving = true,
+            .glass => mask.moving_glass = true,
+        }
         double_sided = double_sided or part.material.double_sided;
+        try rays.addPart(textures, range, part.material);
     }
     if (rays.ranges.items.len == 0) return;
+    if (mask.moving_glass) rays.glass.moving_glass = true;
+    traced_things.countFor(source.probes, seen_from);
+
     const met: DeformedMeshes.Posed = if (moving.joints) |joints|
         try rays.deformed.get(context, allocator, draw.mesh, drawable, rays.ranges.items, joints)
     else
         .{ .structure = try rays.bottoms.get(context, allocator, draw.mesh, drawable, rays.ranges.items), .vertices = drawable.vertices };
-    try rays.instances.append(rays.gpa, traced_things.instanceOf(draw.transform, met.structure, @intCast(rays.things.items.len), .{ .moving = true }, double_sided));
+    try rays.instances.append(rays.gpa, traced_things.instanceOf(draw.transform, met.structure, @intCast(rays.things.items.len), mask, double_sided));
+    var picked: [traced_things.lights_max]*const DrawList.Light = undefined;
+    const lights = traced_things.pickLights(source.lights, moving.bounds, &picked);
     try rays.things.append(rays.gpa, .{
         .draw = moving.data,
         .vertices = met.vertices,
         .indices = drawable.vertices + drawable.index_offset,
         .first_part = @intCast(first_part),
-        .first_light = 0,
-        .light_count = 0,
+        .first_light = @intCast(rays.lights.items.len),
+        .light_count = @intCast(lights.len),
     });
+    for (lights) |light| try rays.lights.append(rays.gpa, DynamicLights.gpuLight(light.*));
+}
+
+fn addPart(rays: *ReflectionRays, textures: *const Textures, range: TriangleBuilds.Range, material: *const Material) std.mem.Allocator.Error!void {
+    // The pass drawing it logs a destroyed texture.
+    var stale = false;
+    try rays.ranges.append(rays.gpa, range);
+    try rays.parts.append(rays.gpa, .{ .material = .init(material, textures, &stale), .first_index = range.first_index, .glass = .of(material) });
 }
 
 fn addBlocker(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator, meshes: *const Meshes, world: DrawList.World) Error!void {
@@ -240,6 +278,32 @@ fn addBlocker(rays: *ReflectionRays, context: *const Context, allocator: *GpuAll
     const drawable = meshes.get(mesh) orelse return;
     const structure = try rays.bottoms.get(context, allocator, mesh, drawable, &.{.{ .first_index = 0, .index_count = drawable.index_count }});
     try rays.instances.append(rays.gpa, traced_things.instanceOf(.identity, structure, 0, .{ .blocker = true }, false));
+}
+
+/// Adds the surfaces of `world` that let light through, which tint what is
+/// mirrored behind them.
+fn addMapGlass(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator, meshes: *const Meshes, textures: *const Textures, world: DrawList.World) Error!void {
+    const drawable = meshes.get(world.mesh) orelse return;
+    const first_part = rays.parts.items.len;
+    rays.ranges.clearRetainingCapacity();
+    for (world.surfaces) |surface| {
+        if (!surface.material.letsLightThrough()) continue;
+        const range = traced_things.rangeOf(surface.first_index, surface.index_count, surface.material, drawable.index_count) orelse continue;
+        try rays.addPart(textures, range, surface.material);
+    }
+    if (rays.ranges.items.len == 0) return;
+    rays.glass.map_glass = true;
+    const structure = try rays.bottoms.get(context, allocator, world.mesh, drawable, rays.ranges.items);
+    try rays.instances.append(rays.gpa, traced_things.instanceOf(.identity, structure, @intCast(rays.things.items.len), .{ .map_glass = true }, false));
+    try rays.things.append(rays.gpa, .{
+        // No hit is shaded on it.
+        .draw = 0,
+        .vertices = drawable.vertices,
+        .indices = drawable.vertices + drawable.index_offset,
+        .first_part = @intCast(first_part),
+        .first_light = 0,
+        .light_count = 0,
+    });
 }
 
 /// The top level of the frame's scene `index`, with room for `count` instances.

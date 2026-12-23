@@ -1,7 +1,8 @@
 //! Shiny surfaces mirroring what moves, by tracing rays: a polished block in
 //! the viewer's hands shows a red figure standing behind them. `--mirror`
 //! polishes the wall ahead instead, which then fills the view. `--wall` puts
-//! a wall in front of the figure, `--rough X` makes what is polished rougher,
+//! a wall in front of the figure, `--glass` a red pane there, `--moving-glass`
+//! a green one that moves, `--lamp` lights the figure's front, `--rough X` makes what is polished rougher,
 //! `--figures N` draws more figures, `--hidden` puts them where nothing
 //! mirrors them, `--skinned` moves their arms by joints, and `--no-rays` leaves the reflection probe alone. `--at
 //! SECONDS` stops the clock there, for comparing pictures, and `--profile`
@@ -26,6 +27,9 @@ pub fn main(init: std.process.Init) !void {
     defer app.deinit();
     var scene: Scene = try .init(&app.gfx, .{
         .wall = flag(args, "--wall"),
+        .glass = flag(args, "--glass"),
+        .moving_glass = flag(args, "--moving-glass"),
+        .lamp = flag(args, "--lamp"),
         .mirror = flag(args, "--mirror"),
         .hidden = flag(args, "--hidden"),
         .skinned = flag(args, "--skinned"),

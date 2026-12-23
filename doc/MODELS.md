@@ -117,6 +117,7 @@ Anisotropy, diffuse roughness, tinted specular, a coat, fuzz, or thin film, and 
 - Glass drawn earlier is in the screen copy that glass behind it reads, but not in its depth, so a ray bent behind a neighbouring glass shows that glass instead of what is behind it, as patches of colour near a sphere's rim.
 - A ray bent off screen, or past everything to the sky, reads the reflection probe. Outside a map, where there is none, it is flat gray, as in the upper half of rough spheres.
 - Murky glass blurs what is behind it and lightens with the light scattered forward, by OpenPBR's medium; Cycles keeps what is behind it sharp and darkens instead.
+- Traced reflections (`render_ray_traced_reflections`) tint moving things seen through glass by its transmission colour, weight, depth, and opacity alone: images on them, scatter, and what its faces reflect are left out.
 
 **Coat, fuzz, and thin film** follow Adobe's OpenPBR reference (`openpbr-bsdf`, for OpenPBR 1.1.1), and `zig build test` checks them against it, both compiled from the same Slang, for many views and lights: the coat is within about 2% of its light, the fuzz within 4%, and thin film within 1% over metal and 7% over a dielectric, where the difference is the base's own (below). Where the spec leaves the choice to the renderer, the reference's is used: fuzz roughens the coat and the coat roughens the base (the IOR-aware form), and a coat denser than the base does not reflect it totally at grazing angles, as the coat does not bend rays. Two choices differ from the reference:
 

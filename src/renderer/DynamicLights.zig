@@ -248,7 +248,8 @@ fn tileRange(low: f32, high: f32, z0: f32, z1: f32, scale: f32, count: u32) ?[2]
 /// Depth below which a box counts as touching the camera, m.
 const min_depth = 1e-3;
 
-fn gpuLight(light: DrawList.Light) GpuLight {
+/// `light` as shaders read it.
+pub fn gpuLight(light: DrawList.Light) GpuLight {
     const color = light.color;
     const scale = light.intensity / std.math.pi;
     const spot: [2]f32, const direction: Vec3 = if (light.spot) |spot| spot: {
