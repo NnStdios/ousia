@@ -33,10 +33,10 @@ pub const Boundary = struct {
     depth: f32,
 };
 
-/// Appends the boundaries among `items` of `list`, with their `groups`, far
-/// to near: the surfaces drawn by themselves and the batches of groups that
-/// share pixels with one of `clouds`. Held things are not among them, as
-/// they are drawn after all particles.
+/// Appends the boundaries among `items` of `list`, with their `groups`, none
+/// where they are not peeled, far to near: the surfaces drawn by themselves
+/// and the batches of groups that share pixels with one of `clouds`. Held
+/// things are not among them, as they are drawn after all particles.
 pub fn appendBoundaries(
     gpa: std.mem.Allocator,
     boundaries: *std.ArrayList(Boundary),
@@ -54,7 +54,7 @@ pub fn appendBoundaries(
     const start = boundaries.items.len;
     for (items, 0..) |item, i| {
         if (item.layer == .held) break;
-        const is_boundary = if (item.group != transparent_order.no_group)
+        const is_boundary = if (groups.len > 0 and item.group != transparent_order.no_group)
             groups[item.group].first == i and batchOverlapsAny(groups, item.group, reaches)
         else
             item.kind != .sprite and overlapsAny(transparent_order.reachOf(list, item, view, view_projection), reaches);
@@ -153,6 +153,21 @@ test "glass a cloud shares pixels with bounds it, far to near, before or behind"
     try testing.expectEqual(3, found[1].depth);
     try testing.expectEqual(1, ordered.items.items[found[0].item].index);
     try testing.expectEqual(0, ordered.items.items[found[1].item].index);
+}
+
+test "every surface of a group bounds particles where it is not peeled" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    try addPane(&list, .{ .x = 0, .y = 0, .z = 5 }, .scene);
+    try addPane(&list, .{ .x = 0, .y = 0, .z = 5.2 }, .scene);
+    const items = [_]Item{
+        .{ .kind = .mesh, .index = 1, .depth = 5.2, .group = 0 },
+        .{ .kind = .mesh, .index = 0, .depth = 5, .group = 0 },
+    };
+    var boundaries: std.ArrayList(Boundary) = .empty;
+    defer boundaries.deinit(testing.allocator);
+    try appendBoundaries(testing.allocator, &boundaries, &items, &.{}, &.{cloudAt(.{ .x = 0, .y = 0, .z = 5 })}, &list, looking_along_z, projected);
+    try testing.expectEqualSlices(Boundary, &.{ .{ .item = 0, .depth = 5.2 }, .{ .item = 1, .depth = 5 } }, boundaries.items);
 }
 
 test "a batch of groups a cloud shares pixels with is one boundary, where it is drawn" {

@@ -188,7 +188,8 @@ pub fn cloudsNow(view: *const ParticleView) []const Aabb {
 
 /// The index in `scenes` of the particles of `list`, seen by `camera_view`
 /// and `view_projection` among its transparent `items` and `groups`, which
-/// were grouped with `cloudsNow`; null when it can see none.
+/// were grouped with `cloudsNow`; null when it can see none. No `groups`
+/// where they are not peeled: each particle then goes by its depth alone.
 pub fn prepare(
     view: *ParticleView,
     context: *const Context,

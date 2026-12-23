@@ -158,13 +158,14 @@ pub fn find(passes: *const ScenePasses, list: *const DrawList) ?*const Scene {
     return null;
 }
 
-/// Readies the particles of scene `index`, unless they are already or it can see none.
-pub fn prepareParticles(passes: *ScenePasses, context: *const Context, allocator: *GpuAllocator, arena: *FrameArena, index: u32, submitted: u64) ParticleView.Error!void {
+/// Readies the particles of scene `index`, unless they are already or it can
+/// see none, to cross its groups if those are `peeled` where it is drawn.
+pub fn prepareParticles(passes: *ScenePasses, context: *const Context, allocator: *GpuAllocator, arena: *FrameArena, index: u32, peeled: bool, submitted: u64) ParticleView.Error!void {
     const view = passes.particle_view orelse return;
     const scene = &passes.scenes.items[index];
     if (scene.particles != null) return;
     const items = passes.transparent_pass.order(scene.transparent);
-    const groups = passes.transparent_pass.groupsOf(scene.transparent);
+    const groups = if (peeled) passes.transparent_pass.groupsOf(scene.transparent) else &.{};
     scene.particles = try view.prepare(context, allocator, arena, scene.list, items, groups, scene.camera.view, scene.view_projection, scene.frustum, submitted);
 }
 

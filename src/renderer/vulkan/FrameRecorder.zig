@@ -314,7 +314,9 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
         const camera = work.camera orelse work.list.camera orelse continue;
         const content = view.layout(frame.targetInfo(pass.output).desc.size).content;
         const scene = try recorder.scenes.prepare(&recorder.arena, gpu.textures, work.list, camera, content, if (work.dim) work.list.sceneBrightness() else 1, work.light);
-        if (showsParticles(work.list, work.parts)) try recorder.scenes.prepareParticles(gpu.context, gpu.allocator, &recorder.arena, scene, submitted);
+        // The window's own image cannot be copied, so glass drawn into it is not peeled.
+        const peeled = recorder.plan.imageOf(pass.output) != null;
+        if (showsParticles(work.list, work.parts)) try recorder.scenes.prepareParticles(gpu.context, gpu.allocator, &recorder.arena, scene, peeled, submitted);
         prepared.* = .{ .scene = scene };
     }
     try recorder.targets.ready(gpu.context, gpu.allocator, gpu.textures, recorder.plan.images.items, recorder.screen_format, submitted);
