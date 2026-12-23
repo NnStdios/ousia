@@ -31,6 +31,8 @@ const frame_plan = @import("../frame_plan.zig");
 const scaling = @import("../scaling.zig");
 
 const SkyPass = @import("SkyPass.zig");
+const SunShadowPass = @import("SunShadowPass.zig");
+const scene_constants = @import("scene_constants.zig");
 const Sky = @import("../Sky.zig");
 
 const log = core.log;
@@ -42,7 +44,7 @@ const Target = Frame.Target;
 pub const FrameRecorder = @This();
 
 /// Failures that end rendering; the reason is logged before returning.
-pub const Error = FrameArena.Error || Targets.Error || PipelineVariants.Error || ScenePasses.Error || SkyPass.Error;
+pub const Error = FrameArena.Error || Targets.Error || PipelineVariants.Error || ScenePasses.Error || SkyPass.Error || SunShadowPass.Error;
 
 /// What the recorder uses and the backend owns; all must outlive it.
 pub const Gpu = struct {
@@ -108,6 +110,7 @@ glass: GlassPass,
 shaders: Shaders,
 /// Made with the first frame drawn under a sky.
 sky: ?SkyPass = null,
+sun_shadows: SunShadowPass,
 /// See `setSky`.
 wanted_sky: ?Sky = null,
 /// Frames submitted, as `begin` was told.
@@ -125,6 +128,7 @@ barriers: BarrierBatch = .{},
 warned_stale_texture: bool = false,
 warned_no_blit: bool = false,
 warned_bad_keep: bool = false,
+warned_many_suns: bool = false,
 
 /// A recorder with nothing built yet.
 pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
@@ -138,6 +142,7 @@ pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
         .batcher = .init(gpu.gpa),
         .scenes = scenes,
         .glass = .init(gpu.gpa),
+        .sun_shadows = .init(gpu.gpa, gpu.context),
         .shaders = try .init(gpu.gpa),
     };
 }
@@ -150,6 +155,7 @@ pub fn deinit(recorder: *FrameRecorder) void {
     recorder.shaders.deinit(builder);
     recorder.scenes.deinit(builder);
     if (recorder.sky) |*sky| sky.deinit(gpu.context, gpu.allocator, builder);
+    recorder.sun_shadows.deinit(gpu.context, gpu.allocator, builder);
     recorder.glass.deinit(gpu.context, gpu.allocator);
     recorder.quad_pass.deinit(builder);
     recorder.batcher.deinit();
@@ -180,7 +186,10 @@ pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.Vi
         };
         for (frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
             if (recorder.plan.isLive(i)) switch (pass.work) {
-                .scene => try recorder.scenes.warmUp(builder, &recorder.shaders, key, warm_up),
+                .scene => {
+                    try recorder.scenes.warmUp(builder, &recorder.shaders, key, warm_up);
+                    try recorder.sun_shadows.warmUp(builder, warm_up);
+                },
                 .quads => try recorder.quad_pass.warmUp(builder, &recorder.shaders, QuadPass.pipelineKey(key.color_format, key.depth_format), warm_up),
                 .fullscreen => |work| try recorder.shaders.warmUp(builder, work.shader, .fullscreen, FullscreenPass.pipelineKey(key.color_format, work.blend), warm_up),
                 .copy, .keep => unreachable, // a group of its own
@@ -222,6 +231,9 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
     const gpu = recorder.gpu;
     recorder.scenes.reset();
     try recorder.readySky();
+    const sky = if (recorder.sky) |*sky| sky.wanted else null;
+    try recorder.sun_shadows.prepare(gpu.context, gpu.allocator, gpu.textures, gpu.meshes, &recorder.arena, sky, recorder.shadowSource(frame), submitted);
+    recorder.scenes.sun_shadows = &recorder.sun_shadows;
     for (frame.passes.items, recorder.prepared.items, 0..) |*pass, *prepared, i| {
         if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
         const work = pass.work.scene;
@@ -240,9 +252,33 @@ fn readySky(recorder: *FrameRecorder) SkyPass.Error!void {
     }
     recorder.scenes.sky = null;
     const sky = if (recorder.sky) |*sky| sky else return;
-    // Nothing draws shadow maps yet, so shadowed suns light softly.
-    sky.wanted = if (recorder.wanted_sky) |wanted| wanted.drawable(false) else null;
-    if (recorder.wanted_sky != null) recorder.scenes.sky = sky;
+    const wanted = recorder.wanted_sky orelse {
+        sky.wanted = null;
+        return;
+    };
+    const shadows = recorder.sun_shadows.settings.enabled;
+    sky.wanted = wanted.drawable(shadows);
+    recorder.scenes.sky = sky;
+    if (shadows and !recorder.warned_many_suns and !std.meta.eql(wanted, sky.wanted.?)) {
+        log.warn(.render, "only {d} suns of a sky cast shadows at once; the others light softly (logged once)", .{Sky.shadowed_suns_max});
+        recorder.warned_many_suns = true;
+    }
+}
+
+/// The scene the suns' shadow maps are drawn around: the first with all its
+/// light and a world, else the first.
+fn shadowSource(recorder: *const FrameRecorder, frame: *const Frame) ?SunShadowPass.Source {
+    var first: ?SunShadowPass.Source = null;
+    for (frame.passes.items, 0..) |*pass, i| {
+        if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
+        const work = pass.work.scene;
+        const camera = work.camera orelse work.list.camera orelse continue;
+        const eye = scene_constants.cameraPosition(camera.view);
+        const source: SunShadowPass.Source = .{ .list = work.list, .camera = .{ .x = eye[0], .y = eye[1], .z = eye[2] } };
+        if (work.light == .all and work.parts.world and work.list.world != null) return source;
+        if (first == null) first = source;
+    }
+    return first;
 }
 
 /// Records the prepared frame, leaving `window` ready to present.
@@ -253,6 +289,11 @@ pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame:
     if (recorder.sky) |*sky| {
         sky.update(vkd, command_buffer, recorder.gpu.textures);
         timers.mark(vkd, command_buffer, "sky", "");
+    }
+    if (recorder.sun_shadows.source) |source| {
+        if (recorder.scenes.find(source.list)) |scene| {
+            try recorder.sun_shadows.record(vkd, command_buffer, recorder.gpu.builder(), recorder.gpu.textures, recorder.gpu.meshes, scene.draws, scene.skinned, timers);
+        }
     }
     var screen_drawn = false;
     for (recorder.plan.groups.items) |group| {

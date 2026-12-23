@@ -19,6 +19,8 @@ pub const Key = struct {
     /// `.undefined` when rendering has no depth.
     depth_format: vk.Format = .undefined,
     blend: Pipeline.Blend = .none,
+    /// See `Pipeline.Desc.sun_shadows`.
+    sun_shadows: bool = false,
 
     /// Whether what is drawn is only marked.
     pub fn isMask(key: Key) bool {
@@ -37,6 +39,14 @@ pub const Key = struct {
     pub fn tinted(key: Key) Key {
         var result = key;
         result.blend = if (key.isMask()) .premultiplied else .tinted;
+        return result;
+    }
+
+    /// As lit surfaces of a scene are drawn into it, reading suns' shadow maps
+    /// if the scene has any. Masks are not lit.
+    pub fn litBySuns(key: Key, has_shadow_maps: bool) Key {
+        var result = key;
+        result.sun_shadows = has_shadow_maps and !key.isMask();
         return result;
     }
 
@@ -78,12 +88,12 @@ pub fn find(all: *const PipelineVariants, key: Key) ?Pipeline {
     return null;
 }
 
-/// The pipeline for `key`, built from `desc` (whose formats and blend are
-/// filled in here) if it was not yet.
+/// The pipeline for `key`, built from `desc` (whose formats, blend, and
+/// `sun_shadows` are filled in here) if it was not yet.
 pub fn get(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.Desc) Error!Pipeline {
     if (all.find(key)) |pipeline| return pipeline;
     try all.variants.ensureUnusedCapacity(builder.gpa, 1);
-    const pipeline = try Pipeline.init(builder.device, builder.cache, filled(builder, key, desc));
+    const pipeline = try Pipeline.init(builder.gpa, builder.device, builder.cache, filled(builder, key, desc));
     all.variants.appendAssumeCapacity(.{ .key = key, .pipeline = pipeline });
     return pipeline;
 }
@@ -98,6 +108,7 @@ fn filled(builder: Builder, key: Key, desc: Pipeline.Desc) Pipeline.Desc {
     result.color_format = key.color_format;
     result.depth_format = key.depth_format;
     result.blend = key.blend;
+    result.sun_shadows = key.sun_shadows;
     result.set_layout = builder.set_layout;
     return result;
 }

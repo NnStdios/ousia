@@ -38,6 +38,8 @@ pub const dynamic_lights_max = @import("DynamicLights.zig").lights_max;
 pub const GlassDetail = @import("GlassDetail.zig");
 /// A sky drawn behind 3D scenes and lighting them; see `Renderer.setSky`.
 pub const Sky = @import("Sky.zig");
+/// How the shadows of a sky's suns are drawn; see `Renderer.setSunShadows`.
+pub const SunShadows = @import("SunShadows.zig");
 /// The most suns of a sky that cast shadows at once; the others light softly.
 pub const shadowed_suns_max = Sky.shadowed_suns_max;
 /// Equirectangular sky images on the CPU: reading `.hdr` files, their mip chain, and their sun.
@@ -77,6 +79,8 @@ test {
     _ = @import("vulkan/Targets.zig");
     _ = @import("vulkan/FrameRecorder.zig");
     _ = @import("vulkan/SkyPass.zig");
+    _ = @import("vulkan/spirv.zig");
+    _ = @import("vulkan/SunShadowPass.zig");
     _ = @import("Sky.zig");
     _ = @import("sky_image.zig");
     _ = @import("vulkan/scene_constants.zig");

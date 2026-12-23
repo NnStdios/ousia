@@ -30,6 +30,7 @@ const Frame = @import("../Frame.zig");
 const Shader = @import("../Shader.zig");
 const Texture = @import("../Texture.zig");
 const Sky = @import("../Sky.zig");
+const SunShadows = @import("../SunShadows.zig");
 const Mesh = @import("../Mesh.zig");
 const frame_plan = @import("../frame_plan.zig");
 const WarmUpProgress = @import("../WarmUpProgress.zig");
@@ -265,11 +266,17 @@ pub fn setGlassDetail(backend: *Backend, detail: GlassDetail) void {
     backend.recorder.scenes.transparent_pass.detail = detail;
 }
 
-/// Sets the wavelengths dispersive glass is followed at; see `Renderer.setGlassSpectrumSamples`.
+/// Sets the sky drawn behind scenes; see `Renderer.setSky`.
 pub fn setSky(backend: *Backend, sky: ?Sky) void {
     backend.recorder.setSky(sky);
 }
 
+/// Sets how suns' shadows are drawn; see `Renderer.setSunShadows`.
+pub fn setSunShadows(backend: *Backend, shadows: SunShadows) void {
+    backend.recorder.sun_shadows.settings = shadows.clamped();
+}
+
+/// Sets the wavelengths dispersive glass is followed at; see `Renderer.setGlassSpectrumSamples`.
 pub fn setGlassSpectrumSamples(backend: *Backend, count: u32) void {
     backend.recorder.glass.spectrum_samples = std.math.clamp(count, 1, GlassPass.spectrum_samples_max);
 }

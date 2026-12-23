@@ -19,6 +19,7 @@ pub const PipelineWarmUp = @This();
 /// More would mostly wait for the few slowest pipelines.
 const workers_max = 8;
 
+/// Must be thread-safe.
 gpa: std.mem.Allocator,
 io: std.Io,
 device: *const Device,
@@ -135,7 +136,7 @@ fn work(warm_up: *PipelineWarmUp, worker: *Worker) void {
 
 fn build(warm_up: *PipelineWarmUp, desc: Pipeline.Desc) void {
     // A failure was logged, and drawing with it fails and is handled there.
-    var pipeline = Pipeline.init(warm_up.device, warm_up.cache, desc) catch return;
+    var pipeline = Pipeline.init(warm_up.gpa, warm_up.device, warm_up.cache, desc) catch return;
     pipeline.deinit(warm_up.device);
 }
 

@@ -22,6 +22,7 @@ const GlassDetail = @import("GlassDetail.zig");
 const Mesh = @import("Mesh.zig");
 const Shader = @import("Shader.zig");
 const Sky = @import("Sky.zig");
+const SunShadows = @import("SunShadows.zig");
 const Texture = @import("Texture.zig");
 const WarmUpProgress = @import("WarmUpProgress.zig");
 const passes = @import("passes.zig");
@@ -245,6 +246,14 @@ pub fn setGlassSpectrumSamples(renderer: *Renderer, count: u32) void {
 /// costs a few dispatches. Applies from the next frame.
 pub fn setSky(renderer: *Renderer, sky: ?Sky) void {
     renderer.backend.setSky(sky);
+}
+
+/// Sets how the shadows of the sky's suns are drawn, for those casting them
+/// (`Sky.Sun.Use.shadowed`). Cheap to call every frame; a new size makes the
+/// shadow maps anew. Turned off or on, what was captured of the scene
+/// (`ReflectionProbes`) must be captured again to match. From the next frame.
+pub fn setSunShadows(renderer: *Renderer, shadows: SunShadows) void {
+    renderer.backend.setSunShadows(shadows);
 }
 
 /// The size draw lists are laid out in, in content pixels: the scaling's

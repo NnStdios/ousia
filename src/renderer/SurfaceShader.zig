@@ -1,4 +1,6 @@
-//! A game's shader on a `Material`, with what it reads.
+//! A game's shader on a `Material`, with what it reads. Shadows are cast by
+//! the plain material, as if it had no shader: holes only the shader cuts do
+//! not show in them.
 
 const Material = @import("Material.zig");
 const Shader = @import("Shader.zig");

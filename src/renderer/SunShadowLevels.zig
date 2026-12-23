@@ -162,6 +162,11 @@ pub const Level = struct {
         return rect;
     }
 
+    /// Whether anything in `box` can shade what the level holds.
+    pub fn sees(level: Level, box: Aabb) bool {
+        return level.rectOf(box).touches(0);
+    }
+
     /// How out of date it is as level `index` of `count`: 0 for not at all,
     /// infinity when it cannot wait its turn.
     fn staleness(level: Level, view: View, count: u32, index: u32) f32 {

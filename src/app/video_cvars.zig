@@ -132,6 +132,7 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
         .max = renderer.glass_spectrum_samples_max,
     });
     try registerGlassDetail(cvars);
+    try registerSunShadows(cvars);
     _ = try cvars.register(.{
         .name = "render_transparent_layers_max",
         .description = "Layers of crossing or hollow transparent things sorted per pixel, so they overlap right; 0 sorts only whole things and is the cheapest",
@@ -158,7 +159,40 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
     gfx.setGlassSpectrumSamples(@intCast(cvars.integer("render_glass_spectrum_samples")));
     gfx.setGlassDetail(glassDetailFromCvars(cvars));
     gfx.setTransparentLayersMax(@intCast(cvars.integer("render_transparent_layers_max")));
+    gfx.setSunShadows(.{
+        .enabled = cvars.boolean("render_sun_shadows"),
+        .size = @intCast(cvars.integer("render_sun_shadow_size")),
+        .filter = @intCast(cvars.integer("render_sun_shadow_filter")),
+    });
     applyLook(cvars, gfx);
+}
+
+fn registerSunShadows(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
+    const defaults: renderer.SunShadows = .{};
+    _ = try cvars.register(.{
+        .name = "render_sun_shadows",
+        .description = "Draw the shadows of suns that cast them; off lights the map softly by those suns, without shadows, and costs nothing",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = defaults.enabled },
+    });
+    _ = try cvars.register(.{
+        .name = "render_sun_shadow_size",
+        .description = "Pixels along each side of a sun's shadow maps; larger is sharper, and twice as large takes four times the memory",
+        .flags = .initOne(.client),
+        .default = .{ .integer = defaults.size },
+        .min = 1024,
+        .max = renderer.SunShadows.size_max,
+        .step = 1024,
+    });
+    _ = try cvars.register(.{
+        .name = "render_sun_shadow_filter",
+        .description = "How soft the edges of suns' shadows are: 0 the sharpest and cheapest, 3 the softest",
+        .flags = .initOne(.client),
+        .default = .{ .integer = defaults.filter },
+        .min = 0,
+        .max = renderer.SunShadows.filter_max,
+        .choices = &.{ "sharp", "slightly soft", "soft", "very soft" },
+    });
 }
 
 /// The parts glass gives up with distance, each with its cvars, and what

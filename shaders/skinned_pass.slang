@@ -6,11 +6,6 @@ import scene;
 import glass;
 __exported import ousia_surface;
 
-struct Joint
-{
-    float4x4 matrix;
-};
-
 // Must match `DrawConstants` in src/renderer/vulkan/SkinnedPass.zig.
 struct DrawConstants
 {
@@ -39,25 +34,10 @@ public struct SkinnedVertex
     public float2 uv : TEXCOORD0;
 };
 
-uint4 unpackHalves(uint2 packed)
-{
-    return uint4(packed.x & 0xffff, packed.x >> 16, packed.y & 0xffff, packed.y >> 16);
-}
-
-float4x4 skinMatrix(SkinWeights skin)
-{
-    uint4 joints = unpackHalves(skin.joints);
-    public float4 weights = float4(unpackHalves(skin.weights)) / 65535.0;
-    return draw.joints[joints.x].matrix * weights.x
-        + draw.joints[joints.y].matrix * weights.y
-        + draw.joints[joints.z].matrix * weights.z
-        + draw.joints[joints.w].matrix * weights.w;
-}
-
 public SkinnedVertex skinnedVertex(uint vertex_index)
 {
     Vertex v = draw.vertices[vertex_index];
-    float4x4 skin = skinMatrix(draw.skin[vertex_index]);
+    float4x4 skin = skinMatrix(draw.joints, draw.skin[vertex_index]);
     float4 world = mul(mul(float4(v.position, 1.0), skin), draw.data.model);
     SkinnedVertex output;
     output.position = mul(world, draw.scene.view_projection);

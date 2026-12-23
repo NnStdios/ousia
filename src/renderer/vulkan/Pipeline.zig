@@ -7,6 +7,7 @@ const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const Device = @import("Device.zig");
+const spirv_code = @import("spirv.zig");
 
 const log = core.log;
 
@@ -15,7 +16,7 @@ const log = core.log;
 pub const Pipeline = @This();
 
 /// Creation failures; the reason is logged before returning.
-pub const Error = error{PipelineCreateFailed};
+pub const Error = error{PipelineCreateFailed} || std.mem.Allocator.Error;
 
 /// How output combines with the target.
 pub const Blend = enum {
@@ -71,20 +72,27 @@ pub const Desc = struct {
     /// The descriptor set the shaders read.
     set_layout: vk.DescriptorSetLayout = .null,
     blend: Blend = .none,
+    /// Whether the fragment stage reads suns' shadow maps. Built in, not
+    /// branched on, as only having that code slows a surface by about a fifth.
+    sun_shadows: bool = false,
     /// For the log.
     name: []const u8,
 };
 
+/// Must match `sun_shadows_on` in `shaders/sun_shadows.slang`.
+const sun_shadows_constant = 0;
+
 handle: vk.Pipeline,
 layout: vk.PipelineLayout,
 
-/// Builds the pipeline through `cache`, so a cached build is fast. Any thread may.
-pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pipeline {
+/// Builds the pipeline through `cache`, so a cached build is fast. Any thread
+/// may, if `gpa` allows it, which is only used during the call.
+pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pipeline {
     const vkd = device.api();
     // A shader module is only read while pipelines are created.
-    const module = try createModule(vkd, desc.spirv, desc.name);
+    const module = try createModule(gpa, vkd, desc.spirv, desc);
     defer vkd.destroyShaderModule(module, null);
-    const fragment_module = if (desc.fragment_spirv) |spirv| try createModule(vkd, spirv, desc.name) else module;
+    const fragment_module = if (desc.fragment_spirv) |spirv| try createModule(gpa, vkd, spirv, desc) else module;
     defer if (fragment_module != module) vkd.destroyShaderModule(fragment_module, null);
 
     const push_constants = [_]vk.PushConstantRange{.{
@@ -198,11 +206,15 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
     return .{ .handle = handle, .layout = layout };
 }
 
-fn createModule(vkd: vk.DeviceProxy, spirv: []align(4) const u8, name: []const u8) Error!vk.ShaderModule {
+fn createModule(gpa: std.mem.Allocator, vkd: vk.DeviceProxy, spirv: []align(4) const u8, desc: Desc) Error!vk.ShaderModule {
+    // Not `VkSpecializationInfo`: the validation layers check a module with
+    // specialization constants again for each pipeline, half a second for a scene's.
+    const words = try spirv_code.frozen(gpa, @ptrCast(spirv), sun_shadows_constant, desc.sun_shadows);
+    defer gpa.free(words);
     return vkd.createShaderModule(&.{
-        .code_size = spirv.len,
-        .p_code = @ptrCast(spirv.ptr),
-    }, null) catch |err| failed(name, "vkCreateShaderModule", err);
+        .code_size = words.len * @sizeOf(u32),
+        .p_code = words.ptr,
+    }, null) catch |err| failed(desc.name, "vkCreateShaderModule", err);
 }
 
 const no_stencil: vk.StencilOpState = .{

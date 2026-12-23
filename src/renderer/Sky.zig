@@ -99,7 +99,8 @@ pub const Sun = struct {
     /// Linear RGB light from the sun before any layer in front of it, as a
     /// Blender Sun's strength (W/m^2): 3 to 5 is daylight.
     illuminance: [3]f32 = @splat(3),
-    /// The disc as seen from the ground, degrees (the real sun is about 0.53).
+    /// The disc as seen from the ground, degrees (the real sun is about
+    /// 0.53). Does not change how soft its shadows are; `SunShadows.filter` does.
     angular_diameter_degrees: f32 = 0.53,
     /// How it lights the scene. Its disc, and the light an atmosphere
     /// scatters from it, are the same for all.

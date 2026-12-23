@@ -1,13 +1,14 @@
 // What the 3D scene's shaders share: the vertex, scene, and material layouts,
 // the bindless textures, colour decoding, reading materials, clustered
-// dynamic lights, the sky's light (`SkyLight`), and the fixed sun and sky
-// light for whatever has no baked light when there is no sky.
+// dynamic lights, the sky's light (`SkyLight`), its suns' shadowed light, and
+// the fixed sun and sky light for whatever has no baked light when there is no sky.
 //
 // Matrices compile row-major (zslang's default), matching `Mat4`'s memory
 // order, and points are row vectors: `mul(p, M)` is `Mat4.transformPoint`.
 
 __exported import openpbr;
 __exported import material_sections;
+__exported import sun_shadows;
 
 // Must match `Mesh.Vertex` in src/renderer/Mesh.zig.
 public struct Vertex
@@ -29,6 +30,11 @@ public struct SkinWeights
 {
     public uint2 joints;
     public uint2 weights;
+};
+
+public struct Joint
+{
+    public float4x4 matrix;
 };
 
 // Must match `MeshPass.DrawData` in src/renderer/vulkan/MeshPass.zig.
@@ -140,6 +146,12 @@ public struct Scene
     public uint has_sky;
     public LayerTables layer_tables;
     public SkyLight* sky;
+    // One per shadow slot, for the suns with `SkySun.light.w` set; only when `sun_shadows_on`.
+    public SunShadow* sun_shadows;
+    // See `sunVisibility`.
+    public uint sun_shadow_filter;
+    // 1 when the moving things in the shadow maps are this scene's.
+    public uint moving_shadows;
 };
 
 // Must match `MaterialConstants` in src/renderer/vulkan/MaterialConstants.zig,
@@ -220,8 +232,25 @@ public float4 unpackColor(uint packed)
     return float4(packed & 0xff, (packed >> 8) & 0xff, (packed >> 16) & 0xff, packed >> 24) / 255.0;
 }
 
+uint4 unpackHalves(uint2 packed)
+{
+    return uint4(packed.x & 0xffff, packed.x >> 16, packed.y & 0xffff, packed.y >> 16);
+}
+
+// How `joints` move a vertex weighted by `skin`.
+public float4x4 skinMatrix(Joint* joints, SkinWeights skin)
+{
+    uint4 which = unpackHalves(skin.joints);
+    float4 weights = float4(unpackHalves(skin.weights)) / 65535.0;
+    return joints[which.x].matrix * weights.x
+        + joints[which.y].matrix * weights.y
+        + joints[which.z].matrix * weights.z
+        + joints[which.w].matrix * weights.w;
+}
+
 // The light reaching a surface facing `n` (unit length) with nothing around
-// it: the open sky and its sun, or without a sky, a fixed one.
+// it: the open sky and its suns, but those `sunLight` adds with shadows, or
+// without a sky, a fixed one.
 public float3 sceneLight(Scene* scene, float3 n)
 {
     SkyLight* sky = scene.sky;
@@ -229,7 +258,11 @@ public float3 sceneLight(Scene* scene, float3 n)
     {
         float3 light = openSkyLight(sky, n);
         for (uint i = 0; i < sky.sun_count; i++)
+        {
+            if (sun_shadows_on && sky.suns[i].light.w != 0.0)
+                continue;
             light += sky.suns[i].light.rgb * saturate(dot(n, sky.suns[i].direction.xyz)) / pi;
+        }
         return light;
     }
     float3 ambient = lerp(ground_ambient, sky_ambient, n.y * 0.5 + 0.5);
@@ -552,6 +585,31 @@ float3 dynamicLight<let detailed : bool>(Scene* scene, Surface surface, Response
     return sum;
 }
 
+// The light of the suns casting shadows, sent from `surface` at `world` toward the camera.
+float3 sunLight<let detailed : bool>(Scene* scene, Surface surface, Response response, float3 world, float3 v)
+{
+    // The real face, as a normal map must not move where the maps are read.
+    float3 face = cross(ddx(world), ddy(world));
+    face *= rsqrt(max(dot(face, face), 1e-30));
+    if (dot(face, surface.normal) < 0.0)
+        face = -face;
+    SkyLight* sky = scene.sky;
+    float3 sum = float3(0.0);
+    for (uint i = 0; i < sky.sun_count; i++)
+    {
+        SkySun sun = sky.suns[i];
+        float3 direction = sun.direction.xyz;
+        float cosine = dot(surface.normal, direction);
+        if (sun.light.w == 0.0 || cosine <= 0.0 || all(sun.light.rgb <= 0.0))
+            continue;
+        SunShadow* shadow = &scene.sun_shadows[uint(sun.light.w) - 1];
+        float visibility = sunVisibility(shadow, world, face, dot(face, direction), scene.sun_shadow_filter, scene.moving_shadows != 0);
+        if (visibility > 0.0)
+            sum += sun.light.rgb * (cosine * visibility / pi) * reflectLight<detailed>(surface, response, v, direction, cosine);
+    }
+    return sum;
+}
+
 // The final colour of `surface` at `world`, given the baked light reaching it
 // (`diffuse_light`) and the baked light it mirrors toward the camera
 // (`reflected_light`).
@@ -581,7 +639,10 @@ public float3 shadeScattering<let detailed : bool>(Scene* scene, Surface surface
         emission *= layers_through;
         through *= luminance(layers_through * coatPassage(surface.coat_color, surface.coat_weight, surface.coat_ior, response.coat_n_dot_v));
     }
-    return (emission + baked + dynamicLight<detailed>(scene, surface, response, world, v)) * scene.brightness;
+    float3 live = dynamicLight<detailed>(scene, surface, response, world, v);
+    if (sun_shadows_on)
+        live += sunLight<detailed>(scene, surface, response, world, v);
+    return (emission + baked + live) * scene.brightness;
 }
 
 // The baked light the coat mirrors toward `v`: the reflection probes along

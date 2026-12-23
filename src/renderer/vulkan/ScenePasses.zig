@@ -25,6 +25,7 @@ const Shaders = @import("Shaders.zig");
 const SkinnedPass = @import("SkinnedPass.zig");
 const SkyPass = @import("SkyPass.zig");
 const SpritePass = @import("SpritePass.zig");
+const SunShadowPass = @import("SunShadowPass.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
 const TransparentPass = @import("TransparentPass.zig");
@@ -45,6 +46,8 @@ pub const Scene = struct {
     aspect: f32,
     brightness: f32,
     light: Frame.SceneLight,
+    /// Whether it reads suns' shadow maps.
+    has_sun_shadows: bool,
     /// The scene constants.
     constants: vk.DeviceAddress,
     /// The mesh draws' data, from `MeshPass.prepare`.
@@ -79,6 +82,8 @@ dynamic_lights_max: u32 = DynamicLights.lights_max,
 scenes: std.ArrayList(Scene) = .empty,
 /// Drawn behind every scene and lighting it; null for none.
 sky: ?*SkyPass = null,
+/// The frame's shadows of the sky's suns; null for none.
+sun_shadows: ?*const SunShadowPass = null,
 
 /// `layer_tables` are read by every scene's layered materials.
 pub fn init(gpa: std.mem.Allocator, layer_tables: LayerTables.Addresses) std.mem.Allocator.Error!ScenePasses {
@@ -117,13 +122,15 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
     try passes.dynamic_lights.build(if (dynamic) list.lights.items else &.{}, camera.view, .fromPerspective(projection), passes.dynamic_lights_max);
     try passes.reflection_probes.build(if (reflected) list.reflection_probes else &.{}, textures, frustum);
     const transparent = try passes.transparent_pass.prepare(passes.gpa, list, camera.view, view_projection, frustum, DynamicLights.Projection.fromPerspective(projection).scale_y);
+    const sun_shadows: SunShadowPass.ForScene = if (passes.sun_shadows) |shadows| shadows.forScene(list, light) else .{};
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,
         .aspect = aspect,
         .brightness = brightness,
         .light = light,
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, brightness, @floatCast(list.time_seconds)),
+        .has_sun_shadows = sun_shadows.address != 0,
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, brightness, @floatCast(list.time_seconds)),
         .draws = try MeshPass.prepare(arena, list),
         .skinned = try SkinnedPass.prepare(arena, list),
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),
@@ -132,6 +139,12 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
         .frustum = frustum,
     });
     return @intCast(passes.scenes.items.len - 1);
+}
+
+/// A prepared scene drawing `list`, whichever camera sees it; null for none.
+pub fn find(passes: *const ScenePasses, list: *const DrawList) ?*const Scene {
+    for (passes.scenes.items) |*scene| if (scene.list == list) return scene;
+    return null;
 }
 
 /// What `record` draws with and into.
@@ -154,9 +167,10 @@ pub const Recording = struct {
 
 /// Records scene `index` of `scenes` into targets like `key`.
 pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, index: u32, r: Recording) Error!void {
-    const pipelines = try passes.pipelinesFor(builder, key);
     const scene = &passes.scenes.items[index];
-    const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = key };
+    const lit_key = key.litBySuns(scene.has_sun_shadows);
+    const pipelines = try passes.pipelinesFor(builder, key, lit_key);
+    const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = lit_key };
     const scissor = rect2d(r.layout.placement.dst);
     const viewport = contentViewport(r.layout);
     const scene_viewport = depth.layerViewport(viewport, .scene);
@@ -232,24 +246,28 @@ fn recordTransparent(passes: *ScenePasses, pipelines: Pipelines, surfaces: Surfa
 }
 
 /// All of them even for a scene without some, so the first sprite of a match does not wait for its pipeline.
-fn pipelinesFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipelines {
+fn pipelinesFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, lit_key: PipelineVariants.Key) PipelineVariants.Error!Pipelines {
     return .{
-        .world = try passes.world_pass.pipelinesFor(builder, key),
-        .mesh = try passes.mesh_pass.pipelinesFor(builder, key),
-        .skinned = try passes.skinned_pass.pipelinesFor(builder, key),
+        .world = try passes.world_pass.pipelinesFor(builder, lit_key),
+        .mesh = try passes.mesh_pass.pipelinesFor(builder, lit_key),
+        .skinned = try passes.skinned_pass.pipelinesFor(builder, lit_key),
         .sprites = try passes.sprite_pass.pipelinePair(builder, key),
     };
 }
 
 /// Adds what `record` draws with into targets like `key` to `warm_up`.
 pub fn warmUp(passes: *const ScenePasses, builder: PipelineVariants.Builder, shaders: *Shaders, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
-    // The slowest first, so the last one is not left to a single thread.
-    try passes.skinned_pass.warmUp(builder, key, warm_up);
-    try passes.mesh_pass.warmUp(builder, key, warm_up);
-    try passes.world_pass.warmUp(builder, key, warm_up);
+    // Both kinds, so turning shadows on or off does not wait; and the slowest
+    // first, so the last one is not left to a single thread.
+    for ([_]bool{ false, true }) |has_shadow_maps| {
+        const lit_key = key.litBySuns(has_shadow_maps);
+        try passes.skinned_pass.warmUp(builder, lit_key, warm_up);
+        try passes.mesh_pass.warmUp(builder, lit_key, warm_up);
+        try passes.world_pass.warmUp(builder, lit_key, warm_up);
+        try shaders.warmUpSurfaces(builder, lit_key, warm_up);
+    }
     try passes.sprite_pass.warmUp(builder, key, warm_up);
     if (passes.sky) |sky| try sky.warmUp(builder, key, warm_up);
-    try shaders.warmUpSurfaces(builder, key, warm_up);
 }
 
 /// The whole content laid out as `layout` lays out the part it shows.
