@@ -385,11 +385,22 @@ pub fn overlaps(world: *const CollisionWorld, box: Box, origin: Vec3) bool {
     return world.overlapsIgnoring(box, origin, null);
 }
 
+/// As `overlaps`, with the static map alone: moving bodies do not count.
+pub fn overlapsStatic(world: *const CollisionWorld, box: Box, origin: Vec3) bool {
+    var filter = b3.defaultQueryFilter();
+    filter.maskBits = static_category;
+    return world.overlapsFiltered(box, origin, filter, null);
+}
+
 fn overlapsIgnoring(world: *const CollisionWorld, box: Box, origin: Vec3, ignored: ?BodyId) bool {
+    return world.overlapsFiltered(box, origin, b3.defaultQueryFilter(), ignored);
+}
+
+fn overlapsFiltered(world: *const CollisionWorld, box: Box, origin: Vec3, filter: b3.QueryFilter, ignored: ?BodyId) bool {
     var points: BoxPoints = undefined;
     const proxy = points.proxy(box);
     var search: OverlapSearch = .{ .ignored = ignored };
-    _ = world.world.overlapShape(convert.toPos(origin), &proxy, b3.defaultQueryFilter(), OverlapSearch.visit, &search);
+    _ = world.world.overlapShape(convert.toPos(origin), &proxy, filter, OverlapSearch.visit, &search);
     return search.found;
 }
 
@@ -780,6 +791,8 @@ test "overlap finds boxes crossing a surface and ignores free space" {
     try testing.expect(!world.overlaps(box, v(0, -2, -3)));
     try testing.expect(!world.overlaps(player, v(0, 0.003, -3)));
     try testing.expect(world.overlaps(player, v(4.7, 1, -3)));
+    try testing.expect(world.overlapsStatic(player, v(4.7, 1, -3)));
+    try testing.expect(!world.overlapsStatic(box, v(0, 2, -3)));
 }
 
 test "addMesh rejects empty meshes and out-of-range indices" {
@@ -940,6 +953,7 @@ test "a disabled body is out of every query and an ignored one out of moves" {
     try testing.expect(world.castBox(unit_box, v(0, 1, 0), down) != null);
     try testing.expect(world.overlaps(unit_box, v(0, 0, 0)));
     try testing.expect(world.overlapsBody(id, unit_box, v(0, 0, 0)));
+    try testing.expect(!world.overlapsStatic(unit_box, v(0, 0, 0)));
     try testing.expect(!world.overlapsBody(id, unit_box, v(0, 1, 0)));
     try testing.expectEqual(v(0, -1, 0), world.moveBoxIgnoring(unit_box, v(0, 1, 0), down, .zero, 0, id).position);
 
