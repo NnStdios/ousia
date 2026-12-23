@@ -23,6 +23,7 @@ const core = @import("core");
 const material_sections = @import("MaterialSections.zig");
 const Meshes = @import("Meshes.zig");
 const ParticlePass = @import("ParticlePass.zig");
+const PixelRect = @import("PixelRect.zig");
 const MeshParts = @import("MeshParts.zig");
 const MeshPass = @import("MeshPass.zig");
 const particle_order = @import("particle_order.zig");
@@ -102,6 +103,12 @@ pub fn prepare(pass: *TransparentPass, gpa: std.mem.Allocator, list: *const Draw
 /// The order `prepared` holds.
 pub fn order(pass: *const TransparentPass, prepared: Prepared) []const Item {
     return pass.items.items[prepared.first..][0..prepared.count];
+}
+
+/// Whether drawing `prepared` may pause the scene's drawing, for glass or for peeling.
+pub fn mayPause(pass: *const TransparentPass, prepared: Prepared) bool {
+    for (pass.order(prepared)) |item| if (item.kind != .sprite) return true;
+    return false;
 }
 
 /// The groups `prepared` holds.
@@ -200,7 +207,7 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, layer: DrawList.
 const Cloud = struct {
     reach: transparent_order.Reach,
     /// The pixels they may cover.
-    rect: GlassPass.Rect,
+    rect: PixelRect,
 };
 
 /// A group in a batch drawn together.
@@ -210,7 +217,7 @@ const Member = struct {
     /// Of the particles crossing it; null when none may.
     particle_gap: ?u32,
     /// The pixels it and they may cover.
-    rect: GlassPass.Rect,
+    rect: PixelRect,
     /// The descriptor slot of its last layer peeled, 0 before the first.
     farther: u32 = 0,
 
@@ -369,7 +376,7 @@ const Drawing = struct {
     /// of those peeled are cleared.
     fn batchLayer(d: *Drawing, batched: []Member, layer: u32, start: usize) Error!void {
         const r = d.r;
-        var rects_buffer: [transparent_order.batch_groups_max]GlassPass.Rect = undefined;
+        var rects_buffer: [transparent_order.batch_groups_max]PixelRect = undefined;
         var rect_count: usize = 0;
         var any_sprites = false;
         var glass_reads = false;
@@ -441,7 +448,7 @@ const Drawing = struct {
     /// Draws what is left of group `id`, `the_group`, covering `rect`: its
     /// surfaces nearer than the layer in `farther`, all at once, so in no
     /// order among themselves.
-    fn rest(d: *Drawing, the_group: Group, id: u32, first: usize, rect: GlassPass.Rect, farther: u32) Error!void {
+    fn rest(d: *Drawing, the_group: Group, id: u32, first: usize, rect: PixelRect, farther: u32) Error!void {
         const r = d.r;
         switch (the_group.rest) {
             .none => {},
@@ -528,8 +535,8 @@ const Drawing = struct {
     }
 
     /// The pixels group `id` may cover, its first item `first`.
-    fn groupRect(d: *const Drawing, id: u32, first: usize) GlassPass.Rect {
-        var rect: GlassPass.Rect = .empty;
+    fn groupRect(d: *const Drawing, id: u32, first: usize) PixelRect {
+        var rect: PixelRect = .empty;
         for (d.items[first..]) |item| {
             if (item.group != id) continue;
             const covered = if (item.kind == .sprite) spriteRect(d.r, d.r.list.sprites.items[item.index]) else itemRect(d.r, item);
@@ -565,9 +572,9 @@ fn placedBounds(r: Recording, item: Item) ?struct { box: Aabb, oriented: ?DrawLi
 }
 
 /// The pixels `item` may cover; all of them when its part has no bounds.
-fn itemRect(r: Recording, item: Item) GlassPass.Rect {
+fn itemRect(r: Recording, item: Item) PixelRect {
     const placed = placedBounds(r, item) orelse return .whole(r.extent);
-    return GlassPass.pixelRect(placed.box, placed.transform, r.view_projection, depth.layerViewport(r.viewport, item.layer), r.extent);
+    return PixelRect.of(placed.box, placed.transform, r.view_projection, depth.layerViewport(r.viewport, item.layer), r.extent);
 }
 
 /// The tightest box `item` has, for glass tinting what is behind it, or
@@ -578,8 +585,8 @@ fn boxOf(r: Recording, item: Item) material_sections.Box {
 }
 
 /// The pixels `sprite` may cover, turned any way.
-fn spriteRect(r: Recording, sprite: DrawList.Sprite) GlassPass.Rect {
-    return GlassPass.pixelRect(transparent_order.spriteBox(sprite), .identity, r.view_projection, r.viewport, r.extent);
+fn spriteRect(r: Recording, sprite: DrawList.Sprite) PixelRect {
+    return PixelRect.of(transparent_order.spriteBox(sprite), .identity, r.view_projection, r.viewport, r.extent);
 }
 
 /// The clouds holding all of `particles`, in `buffer`.
@@ -587,15 +594,15 @@ fn cloudsOf(r: Recording, particles: ParticlePass.Drawing, buffer: *[particle_or
     const boxes = particles.ordered.clouds;
     for (boxes, buffer[0..boxes.len]) |box, *cloud| cloud.* = .{
         .reach = .of(box, .identity, r.view, r.view_projection),
-        .rect = GlassPass.pixelRect(box, .identity, r.view_projection, depth.layerViewport(r.viewport, .scene), r.extent),
+        .rect = PixelRect.of(box, .identity, r.view_projection, depth.layerViewport(r.viewport, .scene), r.extent),
     };
     return buffer[0..boxes.len];
 }
 
 /// The pixels particles `near` to `far` deep may cover; empty when none can
 /// be that deep. A hair wider in depth, as the GPU rounds depths its own way.
-fn cloudsRect(clouds: []const Cloud, near: f32, far: f32) GlassPass.Rect {
-    var rect: GlassPass.Rect = .empty;
+fn cloudsRect(clouds: []const Cloud, near: f32, far: f32) PixelRect {
+    var rect: PixelRect = .empty;
     for (clouds) |cloud| {
         const slack = 1e-3 + 1e-5 * @abs(cloud.reach.far);
         if (cloud.reach.far + slack >= near and cloud.reach.near - slack <= far) rect = rect.merged(cloud.rect);
@@ -665,8 +672,8 @@ test "a run of sprites ends at another blend, kind, or a group" {
 }
 
 test "a gap is drawn over the clouds that are as deep as it is, and only those" {
-    const near_rect: GlassPass.Rect = .whole(.{ .width = 4, .height = 4 });
-    const far_rect: GlassPass.Rect = .whole(.{ .width = 9, .height = 2 });
+    const near_rect: PixelRect = .whole(.{ .width = 4, .height = 4 });
+    const far_rect: PixelRect = .whole(.{ .width = 9, .height = 2 });
     const reach: transparent_order.Reach = .{ .low = @splat(-1), .high = @splat(1), .near = 1, .far = 2, .size = 1 };
     var clouds: [2]Cloud = .{ .{ .reach = reach, .rect = near_rect }, .{ .reach = reach, .rect = far_rect } };
     clouds[1].reach.near = 8;

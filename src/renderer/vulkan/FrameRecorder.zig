@@ -20,6 +20,7 @@ const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const QuadPass = @import("QuadPass.zig");
 const ReflectionRays = @import("ReflectionRays.zig");
 const ScenePasses = @import("ScenePasses.zig");
+const SceneRendering = @import("SceneRendering.zig");
 const LayerTables = @import("LayerTables.zig");
 const Shaders = @import("Shaders.zig");
 const GlassPass = @import("GlassPass.zig");
@@ -517,7 +518,9 @@ fn recordGroup(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) 
 
     const bars = group.color == Target.screen and recorder.plan.imageOf(.screen) == null and r.view.placement.hasBars(r.view.window);
     const clear_color = if (group.color == Target.screen) r.frame.clear_color else r.frame.targetInfo(group.color).desc.clear;
-    beginRendering(r, color, if (bars) bar_color else clear_color, depth, group);
+    var stored = group;
+    stored.depth_store = group.depth_store or recorder.mayPause(r.frame, group);
+    beginRendering(r, color, if (bars) bar_color else clear_color, depth, stored);
     if (bars and group.color_load == .clear) {
         r.vkd.cmdClearAttachments(r.command_buffer, &.{.{
             .aspect_mask = .{ .color = true },
@@ -535,6 +538,14 @@ fn recordGroup(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) 
     r.vkd.cmdEndRendering(r.command_buffer);
 }
 
+/// Whether a pass of `group` may pause its rendering, to go on with the depth it left.
+fn mayPause(recorder: *const FrameRecorder, frame: *const Frame, group: frame_plan.Group) bool {
+    for (frame.passes.items[group.first..][0..group.count], recorder.prepared.items[group.first..][0..group.count], group.first..) |*pass, prepared, i| {
+        if (pass.work == .scene and prepared == .scene and recorder.plan.isLive(i) and recorder.scenes.mayPause(prepared.scene)) return true;
+    }
+    return false;
+}
+
 fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, prepared: Prepared, key: PipelineVariants.Key, color: Surface, depth: ?Surface) Error!void {
     const gpu = recorder.gpu;
     const layout = color.layout;
@@ -545,7 +556,7 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
             if (glassCanCopy(key, color, depth)) {
                 recorder.glass.beginScene(
                     .{ .context = gpu.context, .allocator = gpu.allocator, .textures = gpu.textures, .pipeline_cache = gpu.pipeline_cache, .submitted = recorder.submitted },
-                    .{ .color = glassAttachment(color), .depth = glassAttachment(depth.?), .extent = color.extent },
+                    .{ .color = sceneAttachment(color), .depth = sceneAttachment(depth.?), .extent = color.extent },
                 );
             }
             defer recorder.glass.endScene();
@@ -589,16 +600,14 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
     }
 }
 
-/// Whether glass drawn into `color` can copy what is behind it: not into
-/// masks, and into the window only when it can be copied from.
 /// Whether glass in a scene drawn into `color` can read a copy of it,
 /// which is made by sampling it.
 fn glassCanCopy(key: PipelineVariants.Key, color: Surface, depth: ?Surface) bool {
     return !key.isMask() and depth != null and color.descriptor != null;
 }
 
-fn glassAttachment(surface_: Surface) GlassPass.Attachment {
-    return .{ .image = surface_.image, .view = surface_.view, .format = surface_.format, .state = surface_.state, .descriptor = surface_.descriptor orelse 0 };
+fn sceneAttachment(surface_: Surface) SceneRendering.Attachment {
+    return .{ .image = surface_.image, .view = surface_.view, .format = surface_.format, .state = surface_.state, .descriptor = surface_.descriptor };
 }
 
 fn recordCopy(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) void {

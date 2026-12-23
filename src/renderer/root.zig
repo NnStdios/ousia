@@ -134,6 +134,7 @@ test {
     _ = @import("vulkan/TransparentPass.zig");
     _ = @import("vulkan/transparent_order.zig");
     _ = @import("vulkan/GlassPass.zig");
+    _ = @import("vulkan/PixelRect.zig");
     _ = @import("vulkan/GlassTargets.zig");
     _ = @import("vulkan/MaterialSections.zig");
 }

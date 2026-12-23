@@ -230,6 +230,12 @@ pub fn prepareParticles(passes: *ScenePasses, context: *const Context, allocator
     scene.particles = try view.prepare(context, allocator, arena, scene.list, items, groups, scene.camera.view, scene.view_projection, scene.frustum, submitted);
 }
 
+/// Whether recording scene `index` may pause its drawing (`SceneRendering`),
+/// which then has to store the depth.
+pub fn mayPause(passes: *const ScenePasses, index: u32) bool {
+    return passes.transparent_pass.mayPause(passes.scenes.items[index].transparent);
+}
+
 /// What `record` draws with and into.
 pub const Recording = struct {
     vkd: vk.DeviceProxy,
