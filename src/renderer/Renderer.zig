@@ -248,10 +248,10 @@ pub fn setGlassSpectrumSamples(renderer: *Renderer, count: u32) void {
 }
 
 /// Lets the relief of materials that hold its horizons
-/// (`Material.horizons_even`) shade them from live lights (the default); off
-/// draws them as any other, at no cost. Cheap to call every frame. Applies
-/// from the next frame, but the first time such a material is seen its
-/// shader is compiled in the background.
+/// (`Material.horizons_even`) shade them from live lights and suns casting
+/// shadows (the default); off draws them as any other, at no cost. Cheap to
+/// call every frame. Applies from the next frame, but the first time such a
+/// material is seen its shader is compiled in the background.
 pub fn setReliefShadows(renderer: *Renderer, on: bool) void {
     renderer.backend.setReliefShadows(on);
 }

@@ -60,7 +60,7 @@ pub const Tangent = struct {
 };
 
 /// How high the material's own relief stands around each point, so that it
-/// shades itself from live lights; see `core.material_format.Horizons`.
+/// shades itself from live lights and suns; see `core.material_format.Horizons`.
 pub const Horizons = struct {
     image: ?Image = null,
 };

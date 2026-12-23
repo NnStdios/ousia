@@ -528,7 +528,7 @@ Relief readRelief(uint slots, float2 uv, float3 n, float4 tangent)
     return reliefOf(sampleImage(even, uv), sampleImage(odd, uv), n, tangent);
 }
 
-// How much of a live light from along `direction` (unit length, toward it)
+// How much of a live light or a sun from along `direction` (unit length, toward it)
 // gets past the relief of `surface`: 0 to 1.
 float pastRelief(Surface surface, float3 direction)
 {
@@ -666,8 +666,11 @@ float3 sunLight<let detailed : bool>(Scene* scene, Surface surface, Response res
         float cosine = dot(surface.normal, direction);
         if (sun.light.w == 0.0 || cosine <= 0.0 || all(sun.light.rgb <= 0.0))
             continue;
+        float visibility = pastRelief(surface, direction);
+        if (visibility <= 0.0)
+            continue;
         SunShadow* shadow = &scene.sun_shadows[uint(sun.light.w) - 1];
-        float visibility = sunVisibility(shadow, world, face, dot(face, direction), filter, scene.moving_shadows != 0);
+        visibility *= sunVisibility(shadow, world, face, dot(face, direction), filter, scene.moving_shadows != 0);
         if (visibility > 0.0)
             sum += sun.light.rgb * (cosine * visibility / pi) * reflectLight<detailed>(surface, response, v, direction, cosine);
     }
