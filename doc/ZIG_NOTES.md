@@ -180,3 +180,4 @@ When unsure about any std function, grep the std source for its definition befor
 - **The self-hosted ELF linker ignores `compress_debug_sections`:** Debug binaries keep plain DWARF, so the setting does not shrink them.
 - **Slang struct names are shared by every module a shader imports:** two `Layers` in `sky.slang` and `material_sections.slang` are ambiguous where both are imported, so give shader structs specific names (`SkyLayers`).
 - **Plain `zig build` in Ousia does not compile the shaders; `zig build test` does,** so a Slang error shows only there.
+- **A floating Clay element takes the pointer from what it floats over**, even when it is a caret in its own field; give it `.pointer_capture_mode = .passthrough`.

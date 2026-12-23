@@ -141,5 +141,6 @@ Own protocol over UDP, written in Zig, no C dependency. What a game sends over i
 ## Tooling
 
 - Source-style developer console with cvars, built with our own UI.
+- Text is selected and copied wherever it shows. `ui/LineEdit` holds one line's text, caret, selection, and scroll without drawing, and fields, the console's input, and `ui/TextSelection` (any text no widget takes the press on, one row at a time) share it; `ui/ScrollbackSelection` spans the console's lines. `ui` cannot reach `platform`, so `app` hands it the system clipboard as a `ui.Clipboard`.
 - Cvars cover engine and server configuration; server config files and environment variables map onto cvars. Cvars flagged `cheat` (testing aids that would be unfair) stay at their defaults unless `sv_cheats` is on, and go back to them when it is turned off.
 - Frame profiling is our own: `core.FrameProfile` averages CPU zones, the renderer adds each pass' GPU time from timestamp queries, under the pass' label, and `hud_frame_profile` shows them and logs them. Tracy stays optional (ask human first).
