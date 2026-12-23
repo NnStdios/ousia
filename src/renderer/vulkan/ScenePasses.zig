@@ -141,7 +141,7 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
         .brightness = brightness,
         .light = light,
         .has_sun_shadows = sun_shadows.address != 0,
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, brightness, @floatCast(list.time_seconds)),
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, 0, brightness, @floatCast(list.time_seconds)),
         .draws = try MeshPass.prepare(arena, list),
         .skinned = try SkinnedPass.prepare(arena, list),
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),

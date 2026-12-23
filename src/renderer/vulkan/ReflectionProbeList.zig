@@ -29,7 +29,9 @@ pub const GpuProbe = extern struct {
     last_level: f32,
     /// The luminance of the light at `position`, per direction as `DrawList.AmbientCube`.
     ambient: [6]f32,
-    padding: [2]f32 = @splat(0),
+    /// Moving things a reflection in its box could show; see `traced_things`.
+    moving_count: u32 = 0,
+    padding: u32 = 0,
     /// How each face answers the sky: `DrawList.SkyResponse.direction` in
     /// xyz, the luminance of its colour in w.
     sky: [6][4]f32 = @splat(@splat(0)),

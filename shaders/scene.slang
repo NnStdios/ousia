@@ -5,6 +5,9 @@
 //
 // Matrices compile row-major (zslang's default), matching `Mat4`'s memory
 // order, and points are row vectors: `mul(p, M)` is `Mat4.transformPoint`.
+module scene;
+
+__include reflection_rays;
 
 __exported import openpbr;
 __exported import material_sections;
@@ -82,7 +85,9 @@ public struct ReflectionProbe
     public float last_level;
     // The luminance of the light at `position`, per ambient cube direction.
     public float ambient[6];
-    float2 padding;
+    // Moving things a reflection in its box could show; see `reflection_rays`.
+    public uint moving_count;
+    uint padding;
     // How each face answers the sky, as `DrawData.sky_color` and
     // `sky_direction`: the direction in xyz, the colour's luminance in w.
     public float4 sky[6];
@@ -152,6 +157,10 @@ public struct Scene
     public uint sun_shadow_filter;
     // 1 when the moving things in the shadow maps are this scene's.
     public uint moving_shadows;
+    // What rays may meet; null without `has_traced`.
+    public TracedScene* traced;
+    public uint has_traced;
+    public uint padding;
 };
 
 // Must match `MaterialConstants` in src/renderer/vulkan/MaterialConstants.zig,
@@ -555,44 +564,52 @@ void readUncommonImages(Material material, float2 uv, inout ImageCache cache, in
     surface.specular_color = readColor(material, surface.specular_color, specular_color_image, uv);
 }
 
-// The light the scene's dynamic lights send from `surface` at `world` toward
-// the camera, with the same falloff and cone as baked lights.
+// The light of the scene's dynamic lights that `surface` at `world` sends toward the camera.
 float3 dynamicLight<let detailed : bool>(Scene* scene, Surface surface, Response response, float3 world, float3 v)
 {
     float3 view = mul(float4(world, 1.0), scene.view).xyz;
     ClusterRange range = scene.clusters[clusterOf(scene, view)];
     float3 sum = float3(0.0);
     for (uint i = 0; i < range.count; i++)
-    {
-        Light light = scene.lights[scene.light_indices[range.offset + i]];
-        float3 to_light = light.position - world;
-        float distance_sq = dot(to_light, to_light);
-        float range_sq = light.range * light.range;
-        if (distance_sq >= range_sq)
-            continue;
-        float3 direction = to_light * rsqrt(max(distance_sq, 1e-8));
-        float cosine = dot(surface.normal, direction);
-        if (cosine <= 0.0)
-            continue;
-        float ratio_sq = distance_sq / range_sq;
-        float window = saturate(1.0 - ratio_sq * ratio_sq);
-        float spot = saturate(dot(light.direction, -direction) * light.spot_scale + light.spot_offset);
-        // The 1 cm floor keeps a surface touching the light finite.
-        float3 received = light.color * (cosine * window * window * spot * spot / max(distance_sq, min_light_distance_sq));
-        // `light.color` is over pi already.
-        sum += received * reflectLight<detailed>(surface, response, v, direction, cosine);
-    }
+        sum += lightFrom<detailed>(scene.lights[scene.light_indices[range.offset + i]], surface, response, world, v);
     return sum;
 }
 
-// The light of the suns casting shadows, sent from `surface` at `world` toward the camera.
-float3 sunLight<let detailed : bool>(Scene* scene, Surface surface, Response response, float3 world, float3 v)
+// The light of `light` that `surface` at `world` sends along `v`, with the
+// same falloff and cone as baked lights.
+float3 lightFrom<let detailed : bool>(Light light, Surface surface, Response response, float3 world, float3 v)
 {
-    // The real face, as a normal map must not move where the maps are read.
+    float3 to_light = light.position - world;
+    float distance_sq = dot(to_light, to_light);
+    float range_sq = light.range * light.range;
+    if (distance_sq >= range_sq)
+        return float3(0.0);
+    float3 direction = to_light * rsqrt(max(distance_sq, 1e-8));
+    float cosine = dot(surface.normal, direction);
+    if (cosine <= 0.0)
+        return float3(0.0);
+    float ratio_sq = distance_sq / range_sq;
+    float window = saturate(1.0 - ratio_sq * ratio_sq);
+    float spot = saturate(dot(light.direction, -direction) * light.spot_scale + light.spot_offset);
+    // The 1 cm floor keeps a surface touching the light finite.
+    float3 received = light.color * (cosine * window * window * spot * spot / max(distance_sq, min_light_distance_sq));
+    // `light.color` is over pi already.
+    return received * reflectLight<detailed>(surface, response, v, direction, cosine);
+}
+
+// The real face of the drawn surface at `world`, on the side of `n`, as a
+// normal map must not move where shadow maps are read.
+float3 drawnFace(float3 world, float3 n)
+{
     float3 face = cross(ddx(world), ddy(world));
     face *= rsqrt(max(dot(face, face), 1e-30));
-    if (dot(face, surface.normal) < 0.0)
-        face = -face;
+    return dot(face, n) < 0.0 ? -face : face;
+}
+
+// The light of the suns casting shadows that `surface` at `world` sends along
+// `v`. `face` is its normal without a normal map, and `filter` that of `sunVisibility`.
+float3 sunLight<let detailed : bool>(Scene* scene, Surface surface, Response response, float3 world, float3 v, float3 face, uint filter)
+{
     SkyLight* sky = scene.sky;
     float3 sum = float3(0.0);
     for (uint i = 0; i < sky.sun_count; i++)
@@ -603,7 +620,7 @@ float3 sunLight<let detailed : bool>(Scene* scene, Surface surface, Response res
         if (sun.light.w == 0.0 || cosine <= 0.0 || all(sun.light.rgb <= 0.0))
             continue;
         SunShadow* shadow = &scene.sun_shadows[uint(sun.light.w) - 1];
-        float visibility = sunVisibility(shadow, world, face, dot(face, direction), scene.sun_shadow_filter, scene.moving_shadows != 0);
+        float visibility = sunVisibility(shadow, world, face, dot(face, direction), filter, scene.moving_shadows != 0);
         if (visibility > 0.0)
             sum += sun.light.rgb * (cosine * visibility / pi) * reflectLight<detailed>(surface, response, v, direction, cosine);
     }
@@ -641,16 +658,17 @@ public float3 shadeScattering<let detailed : bool>(Scene* scene, Surface surface
     }
     float3 live = dynamicLight<detailed>(scene, surface, response, world, v);
     if (sun_shadows_on)
-        live += sunLight<detailed>(scene, surface, response, world, v);
+        live += sunLight<detailed>(scene, surface, response, world, v, drawnFace(world, surface.normal), scene.sun_shadow_filter);
     return (emission + baked + live) * scene.brightness;
 }
 
 // The baked light the coat mirrors toward `v`: the reflection probes along
-// its own normal and roughness, the base's `reflected_light` where none covers it.
+// its own normal and roughness, the base's `reflected_light` where none
+// covers it, with moving things in front.
 float3 coatReflectedLight(Scene* scene, Surface surface, float3 world, float3 v, float3 diffuse_light, float3 reflected_light)
 {
     float3 direction = reflect(-v, surface.coat_normal);
-    return probeLight(scene, world, direction, surface.coat_roughness, surface.coat_normal, luminance(diffuse_light), reflected_light);
+    return mirroredLight(scene, world, direction, surface.coat_roughness, surface.coat_normal, luminance(diffuse_light), reflected_light);
 }
 
 // `base`, the baked light the base sends toward the viewer, under the coat
@@ -719,10 +737,11 @@ float probeWeight(ReflectionProbe probe, float3 world)
 
 // The light `surface` at `world` mirrors: the reflection probes it is in,
 // smallest box first, each scaled by the surface's own light (`diffuse_light`)
-// over its probe's, and `fallback` for what no probe covers.
+// over its probe's, and `fallback` for what no probe covers, with moving
+// things in front.
 public float3 reflectedLight(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 fallback)
 {
-    return probeLight(scene, world, reflectionOf(scene, surface, world), surface.roughness, surface.normal, luminance(diffuse_light), fallback);
+    return mirroredLight(scene, world, reflectionOf(scene, surface, world), surface.roughness, surface.normal, luminance(diffuse_light), fallback);
 }
 
 // The light the reflection probes hold coming toward `world` from along

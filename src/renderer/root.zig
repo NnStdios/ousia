@@ -98,6 +98,7 @@ test {
     _ = @import("Sky.zig");
     _ = @import("sky_image.zig");
     _ = @import("vulkan/scene_constants.zig");
+    _ = @import("vulkan/traced_things.zig");
     _ = @import("vulkan/ReflectionProbeList.zig");
     _ = &Frame;
     _ = &passes;

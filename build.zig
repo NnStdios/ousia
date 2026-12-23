@@ -58,7 +58,7 @@ const Wiring = struct {
 
 /// The renderer's shaders, compiled to SPIR-V at build time; each reaches it
 /// as `@import("shaders").<name>`.
-const shader_sources = [_][]const u8{ "shaders/quad.slang", "shaders/mesh.slang", "shaders/skinned.slang", "shaders/world.slang", "shaders/sprite.slang", "shaders/fullscreen.slang", "shaders/tone_map.slang", "shaders/bloom_down.slang", "shaders/bloom_up.slang", "shaders/reflection_filter.slang", "shaders/glass_chain.slang", "shaders/sky.slang", "shaders/shadow.slang", "shaders/particle_simulate.slang", "shaders/particle_view.slang", "shaders/particle_sort.slang", "shaders/particle_sprite.slang" };
+const shader_sources = [_][]const u8{ "shaders/quad.slang", "shaders/mesh.slang", "shaders/skinned.slang", "shaders/world.slang", "shaders/mesh_traced.slang", "shaders/skinned_traced.slang", "shaders/world_traced.slang", "shaders/sprite.slang", "shaders/fullscreen.slang", "shaders/tone_map.slang", "shaders/bloom_down.slang", "shaders/bloom_up.slang", "shaders/reflection_filter.slang", "shaders/glass_chain.slang", "shaders/sky.slang", "shaders/shadow.slang", "shaders/particle_simulate.slang", "shaders/particle_view.slang", "shaders/particle_sort.slang", "shaders/particle_sprite.slang" };
 
 /// The sounds the audio tests decode.
 const test_flac_source = "assets/test/test_tone.flac";

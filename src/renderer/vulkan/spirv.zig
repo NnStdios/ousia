@@ -1,6 +1,7 @@
 //! Edits compiled shaders.
 
 const std = @import("std");
+const shaders = @import("shaders");
 
 const header_words = 5;
 const op_name = 5;
@@ -8,6 +9,7 @@ const op_member_name = 6;
 const op_line = 8;
 const op_entry_point = 15;
 const op_execution_mode = 16;
+const op_capability = 17;
 const op_constant_true = 41;
 const op_constant_false = 42;
 const op_spec_constant_true = 48;
@@ -31,6 +33,7 @@ const op_switch = 251;
 const op_execution_mode_id = 331;
 const op_decorate_id = 332;
 const decoration_spec_id = 1;
+const capability_ray_query = 4472;
 
 /// A copy of the SPIR-V module `words` whose boolean specialization constant
 /// `constant_id` is the plain constant `value`, or no different without one
@@ -180,6 +183,22 @@ fn resultOf(instruction: []const u32) ?u32 {
         // After its type.
         else => if (instruction.len > 2) instruction[2] else null,
     };
+}
+
+/// Whether a device must have ray queries to load the module `words`.
+fn needsRayQueries(words: []const u32) bool {
+    var each: Instructions = .{ .words = words };
+    while (each.next()) |instruction| {
+        if (opcode(instruction) == op_capability and instruction[1] == capability_ray_query) return true;
+    }
+    return false;
+}
+
+test "only the traced modules need ray queries, so GPUs without them can load the rest" {
+    inline for (.{ "mesh", "skinned", "world" }) |name| {
+        try std.testing.expect(!needsRayQueries(@ptrCast(&@field(shaders, name))));
+        try std.testing.expect(needsRayQueries(@ptrCast(&@field(shaders, name ++ "_traced"))));
+    }
 }
 
 const test_header = [header_words]u32{ 0x07230203, 0x10600, 0, 100, 0 };
