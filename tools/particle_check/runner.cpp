@@ -10,6 +10,7 @@ struct Inputs
     float* depths;
     uint32_t* results;
     float* boundaries;
+    ParticleCrossing_0* crossings;
     uint32_t numbers[2];
     float motion[3];
 };
@@ -17,7 +18,7 @@ struct Inputs
 using Entry = void (*)(ComputeThreadVaryingInput*, void*, void*);
 
 // In the order of `Check` in particle_check.zig.
-static const Entry entries[] = { checkStep_Thread, checkBorn_Thread, checkSize_Thread, checkBurst_Thread, checkPlan_Thread, checkKey_Thread, checkGap_Thread };
+static const Entry entries[] = { checkStep_Thread, checkBorn_Thread, checkSize_Thread, checkBurst_Thread, checkPlan_Thread, checkKey_Thread, checkGap_Thread, checkCrossing_Thread };
 
 extern "C" void particle_check_run(uint32_t check, uint32_t count, const Inputs* inputs)
 {
@@ -29,6 +30,7 @@ extern "C" void particle_check_run(uint32_t check, uint32_t count, const Inputs*
     globals.results_0 = { inputs->results, count };
     globals.burst_list_0 = inputs->bursts;
     globals.boundaries_0 = inputs->boundaries;
+    globals.crossings_0 = inputs->crossings;
     globals.numbers_0 = Vector<uint32_t, 4>(inputs->numbers[0], inputs->numbers[1], 0, 0);
     globals.motion_0 = Vector<float, 3>(inputs->motion[0], inputs->motion[1], inputs->motion[2]);
     for (uint32_t i = 0; i < count; i++)

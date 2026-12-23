@@ -235,3 +235,38 @@ public uint particleGap(float* boundaries, uint boundary_count, float depth)
     }
     return low;
 }
+
+// A group of transparent surfaces whose layers particles are drawn between:
+// its box in normalised device x and y, and its depths, metres. Must match
+// `Crossing` in src/renderer/vulkan/ParticleView.zig.
+public struct ParticleCrossing
+{
+    public float2 low;
+    public float2 high;
+    public float near;
+    public float far;
+    public uint2 padding;
+};
+
+// Which of `crossings` a particle crosses, the one it covers most of the
+// screen with if several; `count` when none. `clip` is its middle in clip
+// space, w in z, and `reach` how far it extends there. It faces the camera,
+// so it is all at one depth.
+public uint particleCrossing(ParticleCrossing* crossings, uint count, float3 clip, float2 reach)
+{
+    uint best = count;
+    float best_area = 0.0;
+    for (uint i = 0; i < count; i++)
+    {
+        ParticleCrossing crossing = crossings[i];
+        if (clip.z < crossing.near || clip.z > crossing.far)
+            continue;
+        float2 shared = min(clip.xy + reach, crossing.high * clip.z) - max(clip.xy - reach, crossing.low * clip.z);
+        float area = shared.x * shared.y;
+        if (any(shared <= 0.0) || area < best_area)
+            continue;
+        best = i;
+        best_area = area;
+    }
+    return best;
+}

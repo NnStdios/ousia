@@ -3,6 +3,7 @@
 // covers nothing.
 
 import scene;
+import glass;
 import particle_model;
 
 // Must match `Constants` in src/renderer/vulkan/ParticlePass.zig.
@@ -13,6 +14,10 @@ struct ParticleDrawConstants
     uint* visible;
     ParticleKind* kinds;
     Scene* scene;
+    // Which of their fragments are drawn, between two layers peeled from
+    // the transparent things they cross; see `Peel`.
+    uint peel_farther;
+    uint peel_nearer;
     // 1 when the target holds nothing over 1.
     uint saturates;
 };
@@ -68,6 +73,9 @@ float4 particleSample(VertexOutput input)
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target
 {
+    Peel peel = { draw.peel_farther, draw.peel_nearer, 0, 0 };
+    if (!peelKeeps(peel, input.position))
+        discard;
     float4 color = particleSample(input);
     // Blending clamps to such a target only after alpha is multiplied in here.
     if (draw.saturates != 0)

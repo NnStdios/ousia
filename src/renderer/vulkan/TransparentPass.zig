@@ -1,10 +1,11 @@
 //! Draws a scene's transparent things in `transparent_order`'s order, each
 //! by the pass that draws its kind, after everything solid, with particles
-//! in the gaps `particle_order` leaves between them. Glass is drawn
+//! in the gaps `particle_order` leaves between them and in the groups they
+//! cross. Glass is drawn
 //! after `GlassPass` copied what is behind it and drew its back faces.
 //! Groups of things one order cannot get right are drawn layer by layer,
 //! far to near: each layer's depth is peeled first, then the group's sprites
-//! behind it are drawn, then the layer itself, as glass reading what is
+//! and particles behind it are drawn, then the layer itself, as glass reading what is
 //! behind it so far; groups apart on screen share each layer's pause. With
 //! refraction off, or where nothing can be copied, glass tints what is
 //! behind it by blending instead, and nothing is copied.
@@ -82,13 +83,13 @@ pub fn reset(pass: *TransparentPass) void {
 }
 
 /// Orders and groups the transparent things of `list` as `view` and
-/// `view_projection` see them, for `record`.
-pub fn prepare(pass: *TransparentPass, gpa: std.mem.Allocator, list: *const DrawList, view: Mat4, view_projection: Mat4, frustum: Frustum, projection_scale: f32) std.mem.Allocator.Error!Prepared {
+/// `view_projection` see them, for `record`, with particles only in `clouds`.
+pub fn prepare(pass: *TransparentPass, gpa: std.mem.Allocator, list: *const DrawList, clouds: []const Aabb, view: Mat4, view_projection: Mat4, frustum: Frustum, projection_scale: f32) std.mem.Allocator.Error!Prepared {
     const first = pass.items.items.len;
     const first_group = pass.groups.items.len;
     const distances: transparent_order.Distances = .{ .detail = pass.detail, .projection_scale = projection_scale };
     try transparent_order.collect(gpa, &pass.items, list, view, view_projection, frustum, distances);
-    try transparent_order.group(gpa, pass.items.items[first..], &pass.groups, &pass.scratch, list, view, view_projection, pass.layers_max, distances);
+    try transparent_order.group(gpa, pass.items.items[first..], &pass.groups, &pass.scratch, list, clouds, view, view_projection, pass.layers_max, distances);
     return .{
         .first = @intCast(first),
         .count = @intCast(pass.items.items.len - first),
@@ -133,6 +134,7 @@ pub const Recording = struct {
     /// Drawn in the scene's layer, with the sprites; null for none.
     particles: ?ParticlePass.Drawing,
     frustum: Frustum,
+    view: Mat4,
     view_projection: Mat4,
     viewport: vk.Viewport,
     scissor: vk.Rect2D,
@@ -178,6 +180,7 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, layer: DrawList.
             i += 1;
             continue;
         }
+        if (item.group != transparent_order.no_group and groups[item.group].first == i) d.crossingParticles(item.group);
         if (item.kind == .sprite) {
             const count = d.spriteRun(i);
             d.sprites(i, d.sprite_instance, count, .{});
@@ -195,13 +198,20 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, layer: DrawList.
 const Member = struct {
     id: u32,
     group: Group,
-    /// The pixels it may cover.
+    /// Of the particles crossing it; null when none may.
+    particle_gap: ?u32,
+    /// The pixels it and they may cover.
     rect: GlassPass.Rect,
     /// The descriptor slot of its last layer peeled, 0 before the first.
     farther: u32 = 0,
 
     fn has(member: Member, layer: u32) bool {
         return layer < member.group.layers;
+    }
+
+    /// Whether anything is drawn between its layers.
+    fn isCrossed(member: Member) bool {
+        return member.group.sprites or member.particle_gap != null;
     }
 };
 
@@ -238,11 +248,23 @@ const Drawing = struct {
     }
 
     fn particleGap(d: *Drawing, particles: ParticlePass.Drawing) void {
-        const r = d.r;
-        d.state.use(r, .sprite, .scene);
-        particles.record(r.vkd, r.command_buffer, r.textures, r.scene, d.particle_gap);
-        r.glass.drew(d.particle_rect);
+        d.particlesIn(particles, d.particle_gap, .{});
+        d.r.glass.drew(d.particle_rect);
         d.particle_gap += 1;
+    }
+
+    /// Draws all particles crossing group `id` where its layers are not
+    /// peeled, and which of them are behind which surface is not known.
+    fn crossingParticles(d: *Drawing, id: u32) void {
+        const particles = d.particles orelse return;
+        d.particlesIn(particles, particles.ordered.gapIn(id) orelse return, .{});
+        d.r.glass.drew(d.particle_rect);
+    }
+
+    /// Draws the particles of gap `gap`, only their fragments `between`.
+    fn particlesIn(d: *Drawing, particles: ParticlePass.Drawing, gap: u32, between: SpritePass.Between) void {
+        d.state.use(d.r, .sprite, .scene);
+        particles.record(d.r.vkd, d.r.command_buffer, d.r.textures, d.r.scene, gap, between);
     }
 
     fn isGrouped(d: *const Drawing, item: Item) bool {
@@ -295,17 +317,36 @@ const Drawing = struct {
         var layers: u32 = 0;
         for (groups[leader..], leader..) |the_group, id| {
             if (the_group.batch != leader) continue;
-            buffer[count] = .{ .id = @intCast(id), .group = the_group, .rect = d.groupRect(@intCast(id), start) };
+            buffer[count] = d.memberOf(the_group, @intCast(id), start);
             count += 1;
             layers = @max(layers, the_group.layers);
         }
         const batched = buffer[0..count];
         for (0..layers) |layer| try d.batchLayer(batched, @intCast(layer), start);
         for (batched) |member| {
-            d.groupSprites(member.id, start, .{ .farther = member.farther });
+            d.memberSprites(member, start, .{ .farther = member.farther });
             try d.rest(member.group, member.id, start, member.rect, member.farther);
             d.r.glass.drew(member.rect);
         }
+    }
+
+    /// Group `id`, `the_group`, none of its layers drawn yet, of items from `start` on.
+    fn memberOf(d: *const Drawing, the_group: Group, id: u32, start: usize) Member {
+        var member: Member = .{ .id = id, .group = the_group, .particle_gap = null, .rect = d.groupRect(id, start) };
+        const particles = d.particles orelse return member;
+        member.particle_gap = particles.ordered.gapIn(id) orelse return member;
+        for (particles.ordered.clouds) |cloud| {
+            const reach: transparent_order.Reach = .of(cloud, .identity, d.r.view, d.r.view_projection);
+            if (reach.overlaps(the_group.reach)) member.rect = member.rect.merged(cloudRect(d.r, cloud));
+        }
+        return member;
+    }
+
+    /// Draws the sprites, then the particles, that cross `member`, of items
+    /// from `start` on, only their fragments `between`.
+    fn memberSprites(d: *Drawing, member: Member, start: usize, between: SpritePass.Between) void {
+        if (member.group.sprites) d.groupSprites(member.id, start, between);
+        if (member.particle_gap) |gap| d.particlesIn(d.particles.?, gap, between);
     }
 
     /// Peels and draws layer `layer` of the groups in `batched` that have
@@ -321,7 +362,7 @@ const Drawing = struct {
             if (!member.has(layer)) continue;
             rects_buffer[rect_count] = member.rect;
             rect_count += 1;
-            any_sprites = any_sprites or member.group.sprites;
+            any_sprites = any_sprites or member.isCrossed();
             glass_reads = glass_reads or d.reads(member.group);
         }
         const rects = rects_buffer[0..rect_count];
@@ -338,8 +379,8 @@ const Drawing = struct {
             r.glass.proceed(r.vkd, r.command_buffer);
             d.state = .{};
             for (batched) |member| {
-                if (!member.has(layer) or !member.group.sprites) continue;
-                d.groupSprites(member.id, start, .{ .farther = member.farther, .nearer = nearer });
+                if (!member.has(layer) or !member.isCrossed()) continue;
+                d.memberSprites(member, start, .{ .farther = member.farther, .nearer = nearer });
                 r.glass.drew(member.rect);
             }
             if (glass_reads) try r.glass.pause(r.vkd, r.command_buffer);
@@ -529,8 +570,13 @@ fn spriteRect(r: Recording, sprite: DrawList.Sprite) GlassPass.Rect {
 /// The pixels `particles` may cover.
 fn particleRect(r: Recording, particles: ParticlePass.Drawing) GlassPass.Rect {
     var rect: GlassPass.Rect = .empty;
-    for (particles.ordered.clouds) |cloud| rect = rect.merged(GlassPass.pixelRect(cloud, .identity, r.view_projection, depth.layerViewport(r.viewport, .scene), r.extent));
+    for (particles.ordered.clouds) |cloud| rect = rect.merged(cloudRect(r, cloud));
     return rect;
+}
+
+/// The pixels the particles in `cloud` may cover.
+fn cloudRect(r: Recording, cloud: Aabb) GlassPass.Rect {
+    return GlassPass.pixelRect(cloud, .identity, r.view_projection, depth.layerViewport(r.viewport, .scene), r.extent);
 }
 
 /// Where held things start in `items`, which has them after the rest.

@@ -1,6 +1,7 @@
 //! Draws the particles `ParticleView` ordered, one indirect draw for each
-//! gap between transparent surfaces: depth-tested but not written, like
-//! sprites, whatever their blend and texture.
+//! gap between transparent surfaces, or one for each layer of those they
+//! cross: depth-tested but not written, like sprites, whatever their blend
+//! and texture.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -9,6 +10,7 @@ const ParticleView = @import("ParticleView.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
+const SpritePass = @import("SpritePass.zig");
 const Targets = @import("Targets.zig");
 const Textures = @import("Textures.zig");
 
@@ -21,11 +23,13 @@ const Constants = extern struct {
     visible: vk.DeviceAddress,
     kinds: vk.DeviceAddress,
     scene: vk.DeviceAddress,
+    peel_farther: u32,
+    peel_nearer: u32,
     saturates: u32,
     padding: u32 = 0,
 };
 
-/// The fragment stage reads `saturates`.
+/// The fragment stage reads what follows the addresses.
 const push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true, .fragment = true };
 
 pipelines: PipelineVariants = .{},
@@ -59,16 +63,19 @@ pub const Drawing = struct {
     ordered: ParticleView.Ordered,
     saturates: bool,
 
-    /// Records those in gap `gap`, before boundary `gap` of
-    /// `ordered.boundaries`, with the scene at `scene`. The viewport and
-    /// scissor must be set.
-    pub fn record(drawing: Drawing, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, textures: *const Textures, scene: vk.DeviceAddress, gap: u32) void {
+    /// Records those in gap `gap` (before boundary `gap` of
+    /// `ordered.boundaries`, or from `ordered.gapIn`), with the scene at
+    /// `scene`, only their fragments `between`. The viewport and scissor
+    /// must be set.
+    pub fn record(drawing: Drawing, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, textures: *const Textures, scene: vk.DeviceAddress, gap: u32, between: SpritePass.Between) void {
         const layout = drawing.pipeline.layout;
         const constants: Constants = .{
             .particles = drawing.ordered.living.particles,
             .visible = drawing.ordered.visible,
             .kinds = drawing.ordered.living.kinds,
             .scene = scene,
+            .peel_farther = between.farther,
+            .peel_nearer = between.nearer,
             .saturates = @intFromBool(drawing.saturates),
         };
         vkd.cmdBindPipeline(command_buffer, .graphics, drawing.pipeline.handle);

@@ -1,7 +1,7 @@
 //! Which particles each scene shows, in the order it draws them: each
 //! frame, `shaders/particle_view.slang` picks those the camera sees and puts
-//! each in its gap between the scene's transparent surfaces
-//! (`particle_order`), then `ParticleSort` sorts every gap far to near. A
+//! each in its gap between the scene's transparent surfaces, or in that of
+//! the group of them it crosses (`particle_order`), then `ParticleSort` sorts every gap far to near. A
 //! scene no living burst can be seen in records nothing.
 
 const std = @import("std");
@@ -35,16 +35,41 @@ pub const ParticleView = @This();
 
 pub const Error = ParticleSort.Error || FrameArena.Error;
 
-/// The most gaps: one before each boundary, and one nearer than all.
-const gaps_max = particle_order.boundaries_max + 1;
+/// The most gaps: one before each boundary, one nearer than all, and one
+/// in each group particles cross.
+const gaps_max = particle_order.boundaries_max + 1 + particle_order.crossed_max;
 
 /// Must match `Viewpoint` in `shaders/particle_view.slang`.
 const Viewpoint = extern struct {
     planes: [5][4]f32,
     depth: [4]f32,
-    boundaries: vk.DeviceAddress,
+    clip_x: [4]f32,
+    clip_y: [4]f32,
+    clip_scale: [2]f32,
     boundary_count: u32,
-    padding: u32 = 0,
+    crossing_count: u32,
+    boundaries: vk.DeviceAddress,
+    crossings: vk.DeviceAddress,
+};
+
+/// Must match `ParticleCrossing` in `shaders/particle_model.slang`.
+const Crossing = extern struct {
+    low: [2]f32,
+    high: [2]f32,
+    near: f32,
+    far: f32,
+    padding: [2]u32 = @splat(0),
+
+    /// Farther than anything is, for groups that may be anywhere: a
+    /// shader need not know infinity.
+    const everywhere = 1e30;
+
+    fn of(reach: transparent_order.Reach) Crossing {
+        var crossing: Crossing = .{ .low = undefined, .high = undefined, .near = @max(reach.near, -everywhere), .far = @min(reach.far, everywhere) };
+        for (&crossing.low, reach.low) |*low, value| low.* = @max(value - transparent_order.Reach.margin, -everywhere);
+        for (&crossing.high, reach.high) |*high, value| high.* = @min(value + transparent_order.Reach.margin, everywhere);
+        return crossing;
+    }
 };
 
 /// Must match `ViewConstants` in `shaders/particle_view.slang`.
@@ -78,9 +103,16 @@ pub const Prepared = struct {
     /// Its run of `boundaries`.
     first_boundary: u32,
     boundary_count: u32,
+    /// Its run of `crossed`.
+    first_crossed: u32,
+    crossed_count: u32,
     /// Its run of `clouds`: those it may see.
     first_cloud: u32,
     cloud_count: u32,
+
+    fn gapCount(scene: Prepared) u32 {
+        return scene.boundary_count + 1 + scene.crossed_count;
+    }
 };
 
 gpa: std.mem.Allocator,
@@ -101,6 +133,8 @@ all_cloud_count: usize = 0,
 /// This frame's scenes showing particles.
 scenes: std.ArrayList(Prepared) = .empty,
 boundaries: std.ArrayList(particle_order.Boundary) = .empty,
+/// Among a scene's groups, those particles cross.
+crossed: std.ArrayList(u32) = .empty,
 clouds: std.ArrayList(Aabb) = .empty,
 
 pub fn init(gpa: std.mem.Allocator) ParticleView {
@@ -116,6 +150,7 @@ pub fn deinit(view: *ParticleView, context: *const Context, allocator: *GpuAlloc
     view.programs.deinit(&context.device);
     view.scenes.deinit(view.gpa);
     view.boundaries.deinit(view.gpa);
+    view.crossed.deinit(view.gpa);
     view.clouds.deinit(view.gpa);
 }
 
@@ -130,6 +165,7 @@ pub fn warmUp(view: *const ParticleView, warm_up: *PipelineWarmUp) std.mem.Alloc
 pub fn begin(view: *ParticleView, context: *const Context, allocator: *GpuAllocator, builder: PipelineVariants.Builder, living: ?ParticlePool.Living, bursts: *const ParticleBursts, submitted: u64) Error!void {
     view.scenes.clearRetainingCapacity();
     view.boundaries.clearRetainingCapacity();
+    view.crossed.clearRetainingCapacity();
     view.clouds.clearRetainingCapacity();
     view.retired.collect(context, allocator, submitted);
     view.living = living;
@@ -144,9 +180,15 @@ pub fn begin(view: *ParticleView, context: *const Context, allocator: *GpuAlloca
     }
 }
 
+/// Boxes holding all of this frame's particles; none before `begin`.
+pub fn cloudsNow(view: *const ParticleView) []const Aabb {
+    if (view.living == null) return &.{};
+    return view.all_clouds[0..view.all_cloud_count];
+}
+
 /// The index in `scenes` of the particles of `list`, seen by `camera_view`
-/// and `view_projection` among its transparent `items` and `groups`; null
-/// when it can see none.
+/// and `view_projection` among its transparent `items` and `groups`, which
+/// were grouped with `cloudsNow`; null when it can see none.
 pub fn prepare(
     view: *ParticleView,
     context: *const Context,
@@ -162,7 +204,7 @@ pub fn prepare(
 ) Error!?u32 {
     const living = view.living orelse return null;
     const first_cloud = view.clouds.items.len;
-    for (view.all_clouds[0..view.all_cloud_count]) |cloud| {
+    for (view.cloudsNow()) |cloud| {
         if (frustum.intersects(cloud)) try view.clouds.append(view.gpa, cloud);
     }
     const clouds = view.clouds.items[first_cloud..];
@@ -170,26 +212,43 @@ pub fn prepare(
     const first_boundary = view.boundaries.items.len;
     try particle_order.appendBoundaries(view.gpa, &view.boundaries, items, groups, clouds, list, camera_view, view_projection);
     const boundaries = view.boundaries.items[first_boundary..];
+    const first_crossed = view.crossed.items.len;
+    try particle_order.appendCrossed(view.gpa, &view.crossed, groups);
+    const crossed = view.crossed.items[first_crossed..];
     try view.readyOrder(context, allocator, view.scenes.items.len, living.capacity, submitted);
 
     const depths = try arena.alloc(boundaries.len * @sizeOf(f32));
     for (@as([]f32, @alignCast(std.mem.bytesAsSlice(f32, depths.bytes))), boundaries) |*depth, boundary| depth.* = boundary.depth;
+    const crossings = try arena.alloc(crossed.len * @sizeOf(Crossing));
+    for (@as([]Crossing, @alignCast(std.mem.bytesAsSlice(Crossing, crossings.bytes))), crossed) |*crossing, id| crossing.* = .of(groups[id].reach);
     const m = camera_view.m;
+    const clip = view_projection.m;
     var viewpoint: Viewpoint = .{
         .planes = undefined,
         .depth = .{ m[2], m[6], m[10], m[14] },
-        .boundaries = depths.address,
+        .clip_x = .{ clip[0], clip[4], clip[8], clip[12] },
+        .clip_y = .{ clip[1], clip[5], clip[9], clip[13] },
+        .clip_scale = .{ rowLength(clip[0], clip[4], clip[8]), rowLength(clip[1], clip[5], clip[9]) },
         .boundary_count = @intCast(boundaries.len),
+        .crossing_count = @intCast(crossed.len),
+        .boundaries = depths.address,
+        .crossings = crossings.address,
     };
     for (frustum.planes, &viewpoint.planes) |plane, *gpu| gpu.* = .{ plane.normal.x, plane.normal.y, plane.normal.z, plane.d };
     try view.scenes.append(view.gpa, .{
         .viewpoint = (try arena.write(std.mem.asBytes(&viewpoint))).address,
         .first_boundary = @intCast(first_boundary),
         .boundary_count = @intCast(boundaries.len),
+        .first_crossed = @intCast(first_crossed),
+        .crossed_count = @intCast(crossed.len),
         .first_cloud = @intCast(first_cloud),
         .cloud_count = @intCast(clouds.len),
     });
     return @intCast(view.scenes.items.len - 1);
+}
+
+fn rowLength(x: f32, y: f32, z: f32) f32 {
+    return @sqrt(x * x + y * y + z * z);
 }
 
 /// Makes the buffer of the `index`-th scene, or a larger one, with room for `capacity` particles.
@@ -213,7 +272,7 @@ pub fn record(view: *ParticleView, vkd: vk.DeviceProxy, command_buffer: vk.Comma
     if (view.needs_clear) view.recordClear(vkd, command_buffer);
     for (view.scenes.items, view.orders.items[0..view.scenes.items.len]) |scene, order| {
         const visible = order.buffer.address + Order.visible_offset;
-        const plan: ParticleSort.Plan = .of(living.count_max, scene.boundary_count + 1);
+        const plan: ParticleSort.Plan = .of(living.count_max, scene.gapCount());
         const input = view.sort.input(plan, visible);
         const constants: Constants = .{
             .particles = living.particles,
@@ -262,8 +321,17 @@ pub const Ordered = struct {
     /// A `vk.DrawIndirectCommand` for each gap, from its start.
     draws: vk.Buffer,
     boundaries: []const particle_order.Boundary,
+    /// Among the scene's groups, those particles cross, in the order of
+    /// their gaps, which come after those of the boundaries.
+    crossed: []const u32,
     /// Boxes holding all of them.
     clouds: []const Aabb,
+
+    /// The gap of the particles crossing group `id`; null when none may.
+    pub fn gapIn(ordered_: Ordered, id: u32) ?u32 {
+        const at = std.mem.findScalar(u32, ordered_.crossed, id) orelse return null;
+        return @intCast(ordered_.boundaries.len + 1 + at);
+    }
 };
 
 /// Scene `index` of `scenes`, as `record` orders it; valid until the next frame.
@@ -275,11 +343,13 @@ pub fn ordered(view: *const ParticleView, index: u32) Ordered {
         .visible = buffer.address + Order.visible_offset,
         .draws = buffer.handle,
         .boundaries = view.boundaries.items[scene.first_boundary..][0..scene.boundary_count],
+        .crossed = view.crossed.items[scene.first_crossed..][0..scene.crossed_count],
         .clouds = view.clouds.items[scene.first_cloud..][0..scene.cloud_count],
     };
 }
 
 comptime {
-    std.debug.assert(@offsetOf(Viewpoint, "boundaries") == 96 and @sizeOf(Viewpoint) == 112);
+    std.debug.assert(@offsetOf(Viewpoint, "boundaries") == 144 and @sizeOf(Viewpoint) == 160);
+    std.debug.assert(@sizeOf(Crossing) == 32);
     std.debug.assert(@sizeOf(vk.DrawIndirectCommand) == 16);
 }

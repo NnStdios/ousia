@@ -12,10 +12,17 @@ struct Viewpoint
     float4 planes[5];
     // Gives the depth along the view direction, metres.
     float4 depth;
+    // Give clip space's x and y, whose w is the depth.
+    float4 clip_x;
+    float4 clip_y;
+    // How much of clip space's x and y a metre facing the camera takes.
+    float2 clip_scale;
+    uint boundary_count;
+    uint crossing_count;
     // Depths of the surfaces particles go between, far to near.
     float* boundaries;
-    uint boundary_count;
-    uint padding;
+    // Groups of surfaces particles cross, far to near.
+    ParticleCrossing* crossings;
 };
 
 // Must match `vk.DrawIndirectCommand`.
@@ -37,7 +44,8 @@ struct ViewConstants
     uint* keys;
     // Particles' slots in the pool.
     uint* values;
-    // Particles in each gap between boundaries; 0 before and after a scene.
+    // Particles in each gap: those between boundaries, then those of the
+    // crossings; 0 before and after a scene.
     uint* gap_counts;
     SortCounts* sort;
     // One for each gap.
@@ -66,7 +74,13 @@ void view(uint3 thread : SV_DispatchThreadID)
             return;
     }
     float depth = dot(view_pass.viewpoint.depth, position);
-    uint gap = particleGap(view_pass.viewpoint.boundaries, view_pass.viewpoint.boundary_count, depth);
+    uint boundary_count = view_pass.viewpoint.boundary_count;
+    uint crossing_count = view_pass.viewpoint.crossing_count;
+    float3 clip = float3(dot(view_pass.viewpoint.clip_x, position), dot(view_pass.viewpoint.clip_y, position), depth);
+    uint crossing = particleCrossing(view_pass.viewpoint.crossings, crossing_count, clip, radius * view_pass.viewpoint.clip_scale);
+    uint gap = crossing < crossing_count
+        ? boundary_count + 1 + crossing
+        : particleGap(view_pass.viewpoint.boundaries, boundary_count, depth);
     uint at;
     InterlockedAdd(view_pass.gap_counts[gap], 1);
     InterlockedAdd(view_pass.sort.appended, 1, at);
@@ -80,7 +94,8 @@ void view(uint3 thread : SV_DispatchThreadID)
 void ranges()
 {
     uint first = 0;
-    for (uint gap = 0; gap <= view_pass.viewpoint.boundary_count; gap++)
+    uint gap_count = view_pass.viewpoint.boundary_count + 1 + view_pass.viewpoint.crossing_count;
+    for (uint gap = 0; gap < gap_count; gap++)
     {
         uint count = view_pass.gap_counts[gap];
         view_pass.gap_counts[gap] = 0;

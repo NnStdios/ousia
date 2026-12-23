@@ -47,8 +47,17 @@ const Counters = extern struct {
     padding: [3]u32 = @splat(0),
 };
 
+/// Must match `ParticleCrossing` in `shaders/particle_model.slang`.
+const Crossing = extern struct {
+    low: [2]f32,
+    high: [2]f32,
+    near: f32,
+    far: f32,
+    padding: [2]u32 = @splat(0),
+};
+
 /// In the order of `entries` in runner.cpp.
-const Check = enum(u32) { step, born, size, burst, plan, key, gap };
+const Check = enum(u32) { step, born, size, burst, plan, key, gap, crossing };
 
 /// Must match `Inputs` in runner.cpp; an entry point reads and writes only some.
 const Inputs = extern struct {
@@ -58,6 +67,7 @@ const Inputs = extern struct {
     depths: ?[*]f32 = null,
     results: ?[*]u32 = null,
     boundaries: ?[*]const f32 = null,
+    crossings: ?[*]const Crossing = null,
     numbers: [2]u32 = @splat(0),
     motion: [3]f32 = @splat(0),
 };
@@ -264,4 +274,30 @@ test "a particle goes before every boundary nearer than it, and after those as n
         try testing.expectEqual(gap, gapOf(&boundaries, depth));
     }
     try testing.expectEqual(0, gapOf(&.{}, 4));
+}
+
+test "a particle crosses the group at its depth that it covers most of the screen with, the nearer of two alike" {
+    const crossings = [_]Crossing{
+        .{ .low = .{ -1e30, -1e30 }, .high = .{ 1e30, 1e30 }, .near = 5, .far = 9 },
+        .{ .low = .{ 0, 0 }, .high = .{ 0.5, 0.5 }, .near = 4, .far = 6 },
+    };
+    // Position on screen and depth, then the group.
+    const cases = [_]struct { [3]f32, u32 }{
+        .{ .{ 0.25, 0.25, 5 }, 1 },
+        .{ .{ 0.25, 0.25, 6 }, 1 },
+        .{ .{ 0.25, 0.25, 6.01 }, 0 },
+        .{ .{ 0.25, 0.25, 3.99 }, 2 },
+        .{ .{ -0.09, 0.25, 5 }, 0 },
+        .{ .{ -0.09, 0.25, 4.5 }, 1 },
+        .{ .{ -0.11, 0.25, 4.5 }, 2 },
+        .{ .{ 0.25, 0.61, 4.5 }, 2 },
+    };
+    for (cases) |case| {
+        const at = case[0];
+        var state: State = .{ .position = .{ at[0] * at[2], at[1] * at[2], at[2] }, .age = 0, .velocity = @splat(0), .lifetime = 1, .rotation = 0, .spin = 0, .sizes = 0, .kind = 0 };
+        var found: u32 = undefined;
+        const reach = 0.1 * at[2];
+        particle_check_run(.crossing, 1, &.{ .particles = (&state)[0..1], .results = (&found)[0..1], .crossings = &crossings, .numbers = .{ crossings.len, 0 }, .motion = .{ reach, reach, 0 } });
+        try testing.expectEqual(case[1], found);
+    }
 }

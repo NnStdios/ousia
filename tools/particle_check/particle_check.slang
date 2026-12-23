@@ -10,6 +10,7 @@ RWStructuredBuffer<float> depths;
 RWStructuredBuffer<uint> results;
 uniform ParticleBurst* burst_list;
 uniform float* boundaries;
+uniform ParticleCrossing* crossings;
 // What the entry point in use says.
 uniform uint4 numbers;
 uniform float3 motion;
@@ -67,4 +68,13 @@ void checkKey(uint3 group : SV_GroupID)
 void checkGap(uint3 group : SV_GroupID)
 {
     results[group.x] = particleGap(boundaries, numbers.x, depths[group.x]);
+}
+
+// Which of `numbers.x` crossings each particle crosses, its position being
+// its middle in clip space and `motion` how far it extends.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkCrossing(uint3 group : SV_GroupID)
+{
+    results[group.x] = particleCrossing(crossings, numbers.x, particles[group.x].position, motion.xy);
 }

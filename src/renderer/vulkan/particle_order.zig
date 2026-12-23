@@ -1,8 +1,9 @@
 //! Where particles go among a scene's transparent things. Only the GPU knows
 //! where each is, so here are the depths to place them by: those of the
-//! surfaces that may be behind one particle and in front of another. Each
-//! particle then finds its own gap between them (`particleGap` in
-//! `shaders/particle_model.slang`).
+//! surfaces that may be behind one particle and in front of another, and
+//! the groups peeled because particles may cross them. Each particle then
+//! finds the group it is in (`particleCrossing` in
+//! `shaders/particle_model.slang`), or its gap between the rest (`particleGap`).
 
 const std = @import("std");
 const core = @import("core");
@@ -20,6 +21,9 @@ pub const clouds_max = 64;
 /// The most surfaces particles are placed between; the rest, farther, are
 /// drawn before all particles.
 pub const boundaries_max = 500;
+/// The most groups particles are drawn among the layers of; the rest,
+/// farther, are drawn as if no particle crossed them.
+pub const crossed_max = 500;
 
 /// A transparent surface, or a batch of groups, particles are drawn before or after.
 pub const Boundary = struct {
@@ -30,10 +34,9 @@ pub const Boundary = struct {
 };
 
 /// Appends the boundaries among `items` of `list`, with their `groups`, far
-/// to near: surfaces drawn by themselves that share pixels with one of
-/// `clouds`, and every batch of groups, whose particles go before or after
-/// it as a whole. Held things are not among them, as they are drawn after
-/// all particles.
+/// to near: the surfaces drawn by themselves and the batches of groups that
+/// share pixels with one of `clouds`. Held things are not among them, as
+/// they are drawn after all particles.
 pub fn appendBoundaries(
     gpa: std.mem.Allocator,
     boundaries: *std.ArrayList(Boundary),
@@ -52,13 +55,30 @@ pub fn appendBoundaries(
     for (items, 0..) |item, i| {
         if (item.layer == .held) break;
         const is_boundary = if (item.group != transparent_order.no_group)
-            groups[item.group].batch == item.group and groups[item.group].first == i
+            groups[item.group].first == i and batchOverlapsAny(groups, item.group, reaches)
         else
             item.kind != .sprite and overlapsAny(transparent_order.reachOf(list, item, view, view_projection), reaches);
         if (is_boundary) try boundaries.append(gpa, .{ .item = @intCast(i), .depth = item.depth });
     }
     const found = boundaries.items.len - start;
     if (found > boundaries_max) boundaries.replaceRangeAssumeCapacity(start, found - boundaries_max, &.{});
+}
+
+/// Whether a group of the batch group `leader` leads, if it leads one,
+/// shares pixels with one of `others`.
+fn batchOverlapsAny(groups: []const Group, leader: u32, others: []const Reach) bool {
+    for (groups[leader..]) |group| {
+        if (group.batch == leader and overlapsAny(group.reach, others)) return true;
+    }
+    return false;
+}
+
+/// Appends which of `groups` particles may cross, far to near.
+pub fn appendCrossed(gpa: std.mem.Allocator, crossed: *std.ArrayList(u32), groups: []const Group) std.mem.Allocator.Error!void {
+    const start = crossed.items.len;
+    for (groups, 0..) |group, id| if (group.particles) try crossed.append(gpa, @intCast(id));
+    const found = crossed.items.len - start;
+    if (found > crossed_max) crossed.replaceRangeAssumeCapacity(start, found - crossed_max, &.{});
 }
 
 fn overlapsAny(reach: Reach, others: []const Reach) bool {
@@ -135,24 +155,42 @@ test "glass a cloud shares pixels with bounds it, far to near, before or behind"
     try testing.expectEqual(0, ordered.items.items[found[1].item].index);
 }
 
-test "a batch of groups is one boundary, where it is drawn" {
+test "a batch of groups a cloud shares pixels with is one boundary, where it is drawn" {
     const items = [_]Item{
         .{ .kind = .sprite, .index = 0, .depth = 9, .group = 0 },
         .{ .kind = .mesh, .index = 0, .depth = 8, .group = 0 },
         .{ .kind = .mesh, .index = 1, .depth = 7, .group = 1 },
         .{ .kind = .mesh, .index = 2, .depth = 6, .group = 2 },
     };
-    const group: Group = .{ .first = 0, .layers = 1, .rest = .none, .glass = true, .sprites = false, .bends = true, .batch = 0 };
+    const clear_of_it: Reach = .{ .low = @splat(0.8), .high = @splat(0.9), .near = 6, .far = 9, .size = 1 };
+    const over_it: Reach = .{ .low = @splat(-0.1), .high = @splat(0.1), .near = 6, .far = 9, .size = 1 };
+    const group: Group = .{ .first = 0, .layers = 1, .rest = .none, .glass = true, .sprites = false, .particles = false, .reach = clear_of_it, .bends = true, .batch = 0 };
     var groups: [3]Group = @splat(group);
     groups[1].first = 2;
+    groups[1].reach = over_it;
     groups[2].first = 3;
     groups[2].batch = 2;
     var list: DrawList = .init(testing.allocator);
     defer list.deinit();
     var boundaries: std.ArrayList(Boundary) = .empty;
     defer boundaries.deinit(testing.allocator);
-    try appendBoundaries(testing.allocator, &boundaries, &items, &groups, &.{}, &list, looking_along_z, projected);
-    try testing.expectEqualSlices(Boundary, &.{ .{ .item = 0, .depth = 9 }, .{ .item = 3, .depth = 6 } }, boundaries.items);
+    try appendBoundaries(testing.allocator, &boundaries, &items, &groups, &.{cloudAt(.{ .x = 0, .y = 0, .z = 5 })}, &list, looking_along_z, projected);
+    try testing.expectEqualSlices(Boundary, &.{.{ .item = 0, .depth = 9 }}, boundaries.items);
+    groups[2].reach = over_it;
+    try appendBoundaries(testing.allocator, &boundaries, &items, &groups, &.{cloudAt(.{ .x = 0, .y = 0, .z = 5 })}, &list, looking_along_z, projected);
+    try testing.expectEqualSlices(Boundary, &.{ .{ .item = 0, .depth = 9 }, .{ .item = 3, .depth = 6 } }, boundaries.items[1..]);
+}
+
+test "of too many groups particles cross, the nearest are kept" {
+    const group: Group = .{ .first = 0, .layers = 1, .rest = .none, .glass = true, .sprites = false, .particles = true, .reach = .of(cloudAt(.{ .x = 0, .y = 0, .z = 5 }), .identity, looking_along_z, projected), .bends = true, .batch = 0 };
+    var groups: [crossed_max + 3]Group = @splat(group);
+    groups[5].particles = false;
+    var crossed: std.ArrayList(u32) = .empty;
+    defer crossed.deinit(testing.allocator);
+    try appendCrossed(testing.allocator, &crossed, &groups);
+    try testing.expectEqual(crossed_max, crossed.items.len);
+    try testing.expectEqualSlices(u32, &.{ 2, 3, 4, 6 }, crossed.items[0..4]);
+    try testing.expectEqual(crossed_max + 2, crossed.items[crossed_max - 1]);
 }
 
 test "of too many surfaces, the nearest bound particles" {

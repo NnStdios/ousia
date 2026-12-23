@@ -2,8 +2,9 @@
 //! and skinned parts, and sprites in one list, far to near, so each is
 //! drawn over everything behind it. Things that one such order cannot get
 //! right everywhere (concave surfaces, surfaces crossing each other, and
-//! sprites crossing them) are put in groups, whose layers are peeled one at
-//! a time so they are in order per pixel.
+//! sprites and particles crossing them) are put in groups, whose layers are
+//! peeled one at a time so they are in order per pixel. Where each particle
+//! is only the GPU knows: here are boxes holding them (`clouds`).
 
 const std = @import("std");
 const core = @import("core");
@@ -146,6 +147,10 @@ pub const Group = struct {
     glass: bool,
     /// Whether sprites cross it, drawn between its layers.
     sprites: bool,
+    /// Whether particles may cross it, drawn between its layers.
+    particles: bool,
+    /// Where its surfaces may be.
+    reach: Reach,
     /// Whether some of its glass still bends what is behind it; see `Item.bends`.
     bends: bool,
     /// Of the scene's groups, the first of those drawn together with it,
@@ -165,8 +170,10 @@ pub const Scratch = struct {
     counts: std.ArrayList(Counts) = .empty,
     /// Of each surface, the layers a line of sight through it may cross.
     layers: std.ArrayList(u32) = .empty,
-    /// Of each group, where its things may be.
+    /// Of each group, where its things and the clouds crossing it may be.
     group_reaches: std.ArrayList(Reach) = .empty,
+    /// Of each cloud of particles on screen.
+    clouds: std.ArrayList(Reach) = .empty,
 
     pub fn deinit(scratch: *Scratch, gpa: std.mem.Allocator) void {
         scratch.reaches.deinit(gpa);
@@ -175,6 +182,7 @@ pub const Scratch = struct {
         scratch.counts.deinit(gpa);
         scratch.layers.deinit(gpa);
         scratch.group_reaches.deinit(gpa);
+        scratch.clouds.deinit(gpa);
     }
 
     fn root(scratch: *Scratch, index: u32) u32 {
@@ -198,6 +206,8 @@ pub const Scratch = struct {
 const Counts = struct {
     surfaces: u32 = 0,
     sprites: u32 = 0,
+    /// Whether particles may cross it.
+    particles: bool = false,
     /// Front faces a line of sight may cross, summed and capped.
     layers: u32 = 0,
     concave: bool = false,
@@ -216,7 +226,7 @@ const Counts = struct {
 
     fn peeled(counts: Counts) bool {
         if (counts.surfaces == 0) return false;
-        return counts.surfaces > 1 or counts.layers > 1 or counts.sprites > 0;
+        return counts.surfaces > 1 or counts.layers > 1 or counts.sprites > 0 or counts.particles;
     }
 };
 
@@ -239,9 +249,10 @@ pub const Reach = struct {
     };
 
     /// About a pixel of a large target, for the edge pixels a triangle touches.
-    const margin = 2e-3;
+    pub const margin = 2e-3;
 
-    fn overlaps(a: Reach, b: Reach) bool {
+    /// Whether they may share a pixel and a depth.
+    pub fn overlaps(a: Reach, b: Reach) bool {
         return a.overlapsOnScreen(b) and a.near <= b.far and b.near <= a.far;
     }
 
@@ -274,6 +285,14 @@ pub const Reach = struct {
             .far = @max(a.far, b.far),
             .size = @max(a.size, b.size),
         };
+    }
+
+    /// `reach`, on screen as wide as both and as deep as before.
+    fn widened(reach: Reach, other: Reach) Reach {
+        var both = reach.merged(other);
+        both.near = reach.near;
+        both.far = reach.far;
+        return both;
     }
 
     /// Of `box` placed by `transform`, as `view` and `view_projection` see it.
@@ -311,15 +330,17 @@ pub const Reach = struct {
 /// Puts the things of `items` (`collect`ed from `list`) that need their
 /// layers peeled into groups, appended to `groups`: surfaces that may be
 /// seen through themselves, those that cross others on screen and in depth,
-/// and sprites crossing them. At most `layers_max` layers are peeled, fewer
-/// far away as `distances` says; 0 peels none. Items' `group` counts from the
-/// first group this appends, so each scene's groups are numbered from 0.
+/// sprites crossing them, and those particles in one of the boxes `clouds`
+/// may cross. At most `layers_max` layers are peeled, fewer far away as
+/// `distances` says; 0 peels none. Items' `group` counts from the first
+/// group this appends, so each scene's groups are numbered from 0.
 pub fn group(
     gpa: std.mem.Allocator,
     items: []Item,
     groups: *std.ArrayList(Group),
     scratch: *Scratch,
     list: *const DrawList,
+    clouds: []const Aabb,
     view: Mat4,
     view_projection: Mat4,
     layers_max: u32,
@@ -337,9 +358,17 @@ pub fn group(
         parent.* = @intCast(i);
     }
     @memcpy(scratch.joined.items, scratch.reaches.items);
+    for (items, scratch.layers.items) |item, *layers| layers.* = if (item.kind == .sprite) 0 else layersOf(list, item, layers_max);
+    scratch.clouds.clearRetainingCapacity();
+    for (clouds) |cloud| {
+        const reach: Reach = .of(cloud, .identity, view, view_projection);
+        if (reach.isOnScreen()) try scratch.clouds.append(gpa, reach);
+    }
     while (true) {
         joinSurfaces(items, scratch);
-        if (!joinSprites(items, scratch)) break;
+        const joined_by_sprites = joinSprites(items, scratch);
+        const joined_by_clouds = joinClouds(items, scratch, layers_max);
+        if (!joined_by_sprites and !joined_by_clouds) break;
     }
     @memset(scratch.counts.items, .{});
     for (items, 0..) |item, i| {
@@ -356,10 +385,11 @@ pub fn group(
         const front_layers = frontLayers(list, item);
         counts.concave = counts.concave or front_layers != 1;
         counts.unknown = counts.unknown or front_layers == 0;
-        scratch.layers.items[i] = if (front_layers == 0) layers_max else front_layers * faceLayers(material);
         counts.layers = @min(counts.layers + scratch.layers.items[i], layers_max + 1);
     }
     for (scratch.counts.items, 0..) |*counts, root| {
+        if (counts.surfaces == 0) continue;
+        if (items[root].layer == .scene) counts.particles = overlapsAny(scratch.joined.items[root], scratch.clouds.items);
         if (counts.surfaces > 1 and counts.surfaces <= stacked_surfaces_max) counts.layers = @min(counts.layers, mostStacked(items, scratch, @intCast(root)));
     }
     for (items, 0..) |*item, i| {
@@ -374,6 +404,8 @@ pub fn group(
                 .rest = counts.rest(layers),
                 .glass = counts.glass,
                 .sprites = counts.sprites > 0,
+                .particles = counts.particles,
+                .reach = scratch.joined.items[scratch.root(@intCast(i))],
                 .bends = counts.bends,
                 .batch = counts.id,
             });
@@ -387,20 +419,32 @@ pub fn group(
         if (item.group == no_group) continue;
         scratch.group_reaches.items[item.group] = scratch.group_reaches.items[item.group].merged(reach);
     }
-    batch(items, scene_groups, scratch.group_reaches.items, scratch.reaches.items);
+    for (scene_groups, scratch.group_reaches.items) |the_group, *reach| {
+        if (!the_group.particles) continue;
+        for (scratch.clouds.items) |cloud| {
+            if (cloud.overlaps(the_group.reach)) reach.* = reach.widened(cloud);
+        }
+    }
+    batch(items, scene_groups, scratch);
+}
+
+/// Whether `reach` overlaps one of `others`.
+fn overlapsAny(reach: Reach, others: []const Reach) bool {
+    for (others) |other| if (reach.overlaps(other)) return true;
+    return false;
 }
 
 /// Draws groups apart on screen together: each joins the batch of the first
 /// group before it that it overlaps neither on screen nor with anything
 /// drawn between them, so nothing wholly behind it is drawn after it.
-fn batch(items: []const Item, groups: []Group, group_reaches: []const Reach, item_reaches: []const Reach) void {
+fn batch(items: []const Item, groups: []Group, scratch: *const Scratch) void {
     for (groups, 0..) |leader, a| {
         if (leader.batch != a) continue;
         var count: u32 = 1;
         for (groups[a + 1 ..], a + 1..) |*candidate, b| {
             if (count == batch_groups_max) break;
             if (candidate.batch != b or items[candidate.first].layer != items[leader.first].layer) continue;
-            if (!fitsBatch(items, groups, group_reaches, item_reaches, @intCast(a), @intCast(b))) continue;
+            if (!fitsBatch(items, groups, scratch, @intCast(a), @intCast(b))) continue;
             candidate.batch = @intCast(a);
             count += 1;
         }
@@ -408,16 +452,21 @@ fn batch(items: []const Item, groups: []Group, group_reaches: []const Reach, ite
 }
 
 /// Whether group `b` may be drawn in the batch group `a` leads.
-fn fitsBatch(items: []const Item, groups: []const Group, group_reaches: []const Reach, item_reaches: []const Reach, a: u32, b: u32) bool {
-    const reach = group_reaches[b];
-    for (groups[a..b], group_reaches[a..b]) |member, member_reach| {
+fn fitsBatch(items: []const Item, groups: []const Group, scratch: *const Scratch, a: u32, b: u32) bool {
+    const reach = scratch.group_reaches.items[b];
+    for (groups[a..b], scratch.group_reaches.items[a..b]) |member, member_reach| {
         if (member.batch == a and reach.overlapsOnScreen(member_reach)) return false;
     }
     const start = groups[a].first;
     const end = groups[b].first;
-    for (items[start..end], item_reaches[start..end]) |item, item_reach| {
+    for (items[start..end], scratch.reaches.items[start..end]) |item, item_reach| {
         if (item.group != no_group and groups[item.group].batch == a) continue;
         if (reach.overlapsOnScreen(item_reach)) return false;
+    }
+    // Particles nearer than where the batch is drawn are drawn after it, also those behind `b`.
+    const behind = groups[b].reach;
+    for (scratch.clouds.items) |cloud| {
+        if (cloud.far > behind.far and cloud.near < items[start].depth and cloud.overlapsOnScreen(behind)) return false;
     }
     return true;
 }
@@ -488,6 +537,43 @@ fn joinSprites(items: []const Item, scratch: *Scratch) bool {
         }
     }
     return joined_groups;
+}
+
+/// Joins the groups each cloud crosses, as a particle crossing two is drawn
+/// among the layers of only one; whether that joined any. Not where they
+/// have more than `layers_max` layers in all, or a cloud as large as a room
+/// would have all glass in it peeled together, most of it never.
+fn joinClouds(items: []const Item, scratch: *Scratch, layers_max: u32) bool {
+    var joined_any = false;
+    for (scratch.clouds.items) |cloud| {
+        var layers: u32 = 0;
+        for (items, scratch.layers.items, 0..) |item, item_layers, i| {
+            if (crossedRoot(item, scratch, @intCast(i), cloud) != null) layers +|= item_layers;
+        }
+        if (layers > layers_max) continue;
+        var into: ?u32 = null;
+        for (items, 0..) |item, i| {
+            const root = crossedRoot(item, scratch, @intCast(i), cloud) orelse continue;
+            if (into == null) into = root;
+            if (root == into.?) continue;
+            scratch.join(into.?, root);
+            joined_any = true;
+        }
+    }
+    return joined_any;
+}
+
+/// The root of the group of surface `item`, the `index`-th, if `cloud` crosses it.
+fn crossedRoot(item: Item, scratch: *Scratch, index: u32, cloud: Reach) ?u32 {
+    if (item.kind == .sprite or item.layer != .scene) return null;
+    const root = scratch.root(index);
+    return if (scratch.joined.items[root].overlaps(cloud)) root else null;
+}
+
+/// Layers a line of sight through surface `item` may cross, `layers_max` when not known.
+fn layersOf(list: *const DrawList, item: Item, layers_max: u32) u32 {
+    const front_layers = frontLayers(list, item);
+    return if (front_layers == 0) layers_max else front_layers * faceLayers(materialOf(list, item));
 }
 
 /// Layers each front face a line of sight crosses makes with `material`:
@@ -661,11 +747,15 @@ fn groupTest(list: *const DrawList, items: *std.ArrayList(Item), groups: *std.Ar
 }
 
 fn groupTestAt(list: *const DrawList, items: *std.ArrayList(Item), groups: *std.ArrayList(Group), layers_max: u32, distances: Distances) !void {
+    try groupTestAmong(list, items, groups, &.{}, layers_max, distances);
+}
+
+fn groupTestAmong(list: *const DrawList, items: *std.ArrayList(Item), groups: *std.ArrayList(Group), clouds: []const Aabb, layers_max: u32, distances: Distances) !void {
     var scratch: Scratch = .{};
     defer scratch.deinit(testing.allocator);
     const view_projection = looking_along_z.mul(.perspective(1.5, 1, 0.1));
     try collect(testing.allocator, items, list, looking_along_z, view_projection, testFrustum(looking_along_z), distances);
-    try group(testing.allocator, items.items, groups, &scratch, list, looking_along_z, view_projection, layers_max, distances);
+    try group(testing.allocator, items.items, groups, &scratch, list, clouds, looking_along_z, view_projection, layers_max, distances);
 }
 
 /// A thin pane facing the camera at `x`, from `z` to `z + depth`.
@@ -978,5 +1068,92 @@ test "no layers allowed peels nothing" {
     defer groups.deinit(testing.allocator);
     try groupTest(&list, &items, &groups, 0);
 
+    try testing.expectEqual(0, groups.items.len);
+}
+
+fn cube(half: f32) Vec3 {
+    return .{ .x = half, .y = half, .z = half };
+}
+
+/// Panes 1 m deep, `apart` on screen, the second nearer.
+fn twoPanes(apart: f32) [2]DrawList.Part {
+    return .{
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(-apart, 10, 1), .front_layers = 1 },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(apart, 5, 1), .front_layers = 1 },
+    };
+}
+
+test "a cloud crossing a pane has it peeled; one behind it or beside it does not" {
+    for ([_]Vec3{ .{ .x = 0, .y = 0, .z = 5 }, .{ .x = 0, .y = 0, .z = 9 }, .{ .x = 3, .y = 0, .z = 5 } }, [_]usize{ 1, 0, 0 }) |position, expected| {
+        var list: DrawList = .init(testing.allocator);
+        defer list.deinit();
+        const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .front_layers = 1 }};
+        try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+        var items: std.ArrayList(Item) = .empty;
+        defer items.deinit(testing.allocator);
+        var groups: std.ArrayList(Group) = .empty;
+        defer groups.deinit(testing.allocator);
+        try groupTestAmong(&list, &items, &groups, &.{.fromCenterHalf(position, cube(0.5))}, 4, .{});
+
+        try testing.expectEqual(expected, groups.items.len);
+        if (expected == 0) continue;
+        try testing.expect(groups.items[0].particles);
+        try testing.expect(!groups.items[0].sprites);
+        try testing.expectEqual(1, groups.items[0].layers);
+        try testing.expectEqual(4, groups.items[0].reach.near);
+    }
+}
+
+test "a cloud crossing two panes joins them; one crossing more layers than are peeled does not, nor their batches" {
+    for ([_]u32{ 2, 1 }, [_]usize{ 1, 2 }) |layers_max, expected| {
+        var list: DrawList = .init(testing.allocator);
+        defer list.deinit();
+        const parts = twoPanes(2);
+        try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+        var items: std.ArrayList(Item) = .empty;
+        defer items.deinit(testing.allocator);
+        var groups: std.ArrayList(Group) = .empty;
+        defer groups.deinit(testing.allocator);
+        try groupTestAmong(&list, &items, &groups, &.{.fromCenterHalf(.{ .x = 0, .y = 0, .z = 8 }, cube(6))}, layers_max, .{});
+
+        try testing.expectEqual(expected, groups.items.len);
+        for (groups.items, 0..) |the_group, i| {
+            try testing.expect(the_group.particles);
+            try testing.expectEqual(1, the_group.layers);
+            try testing.expectEqual(i, the_group.batch);
+        }
+    }
+}
+
+test "clouds each crossing their own pane leave them one batch; one behind the nearer pane does not" {
+    const beside: [2]Aabb = .{ .fromCenterHalf(.{ .x = -2, .y = 0, .z = 10 }, cube(0.2)), .fromCenterHalf(.{ .x = 2, .y = 0, .z = 5 }, cube(0.2)) };
+    const behind: Aabb = .fromCenterHalf(.{ .x = 3, .y = 0, .z = 8 }, cube(0.2));
+    for ([_][]const Aabb{ &beside, &(beside ++ .{behind}) }, [_]u32{ 0, 1 }) |clouds, second_batch| {
+        var list: DrawList = .init(testing.allocator);
+        defer list.deinit();
+        const parts = twoPanes(2);
+        try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+        var items: std.ArrayList(Item) = .empty;
+        defer items.deinit(testing.allocator);
+        var groups: std.ArrayList(Group) = .empty;
+        defer groups.deinit(testing.allocator);
+        try groupTestAmong(&list, &items, &groups, clouds, 4, .{});
+
+        try testing.expectEqual(2, groups.items.len);
+        try testing.expectEqual(0, groups.items[0].batch);
+        try testing.expectEqual(second_batch, groups.items[1].batch);
+    }
+}
+
+test "particles never cross held glass" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const parts = [_]DrawList.Part{.{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, 4, 2), .front_layers = 1 }};
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts, .layer = .held });
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(testing.allocator);
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(testing.allocator);
+    try groupTestAmong(&list, &items, &groups, &.{.fromCenterHalf(.{ .x = 0, .y = 0, .z = 5 }, cube(1))}, 4, .{});
     try testing.expectEqual(0, groups.items.len);
 }
