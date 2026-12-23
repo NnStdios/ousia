@@ -160,7 +160,7 @@ pub fn pause(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBu
     vkd.cmdEndRendering(command_buffer);
     if (scene.set == null) {
         const gpu = scene.gpu;
-        if (pass.chain == null) pass.chain = try .init(&gpu.context.device, gpu.pipeline_cache, gpu.textures.set_layout);
+        if (pass.chain == null) pass.chain = try .init(pass.targets.gpa, &gpu.context.device, gpu.pipeline_cache, gpu.textures.set_layout);
         scene.set = try pass.targets.get(gpu.context, gpu.allocator, gpu.textures, &pass.chain.?, scene.rendering.extent, scene.rendering.color.format, gpu.submitted);
     }
     if (!scene.depth_copied) {

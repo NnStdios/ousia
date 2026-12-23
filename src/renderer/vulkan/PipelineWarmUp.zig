@@ -5,6 +5,7 @@
 const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
+const ComputePipeline = @import("ComputePipeline.zig");
 const Device = @import("Device.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineQueue = @import("PipelineQueue.zig");
@@ -53,7 +54,7 @@ pub fn deinit(warm_up: *PipelineWarmUp) void {
 }
 
 /// Adds a pipeline for the next `start`, unless it was added before.
-pub fn add(warm_up: *PipelineWarmUp, desc: Pipeline.Desc) std.mem.Allocator.Error!void {
+pub fn add(warm_up: *PipelineWarmUp, desc: PipelineQueue.Desc) std.mem.Allocator.Error!void {
     warm_up.mutex.lockUncancelable(warm_up.io);
     defer warm_up.mutex.unlock(warm_up.io);
     try warm_up.queue.add(warm_up.gpa, desc);
@@ -109,7 +110,7 @@ pub fn forget(warm_up: *PipelineWarmUp, fragment_spirv: []align(4) const u8) voi
 
 /// Hands over the pipeline built from `desc`, which the caller then owns;
 /// null when it was not built, or was handed over before.
-pub fn takeBuilt(warm_up: *PipelineWarmUp, desc: Pipeline.Desc) ?Pipeline {
+pub fn takeBuilt(warm_up: *PipelineWarmUp, desc: PipelineQueue.Desc) ?PipelineQueue.Built {
     warm_up.mutex.lockUncancelable(warm_up.io);
     defer warm_up.mutex.unlock(warm_up.io);
     return warm_up.queue.takeBuilt(desc);
@@ -148,9 +149,12 @@ fn work(warm_up: *PipelineWarmUp, worker: *Worker) void {
     warm_up.active -= 1;
 }
 
-fn build(warm_up: *PipelineWarmUp, desc: Pipeline.Desc) ?Pipeline {
+fn build(warm_up: *PipelineWarmUp, desc: PipelineQueue.Desc) ?PipelineQueue.Built {
     // A failure was logged, and drawing with it fails and is handled there.
-    return Pipeline.init(warm_up.gpa, warm_up.device, warm_up.cache, desc) catch null;
+    return switch (desc) {
+        .graphics => |graphics| .{ .graphics = Pipeline.init(warm_up.gpa, warm_up.device, warm_up.cache, graphics) catch return null },
+        .compute => |compute| .{ .compute = ComputePipeline.init(warm_up.gpa, warm_up.device, warm_up.cache, compute) catch return null },
+    };
 }
 
 fn msSince(io: std.Io, from: std.Io.Timestamp) f64 {

@@ -154,8 +154,8 @@ images_ready: bool = false,
 tables_made: bool = false,
 
 /// Builds the images, buffer, and compute pipelines through `cache`;
-/// `textures` gets the tables' descriptors.
-pub fn init(context: *const Context, allocator: *GpuAllocator, textures: *const Textures, cache: vk.PipelineCache) Error!SkyPass {
+/// `textures` gets the tables' descriptors. `gpa` is only used during the call.
+pub fn init(gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllocator, textures: *const Textures, cache: vk.PipelineCache) Error!SkyPass {
     const vkd = context.device.api();
     var images: std.EnumArray(Table, Image) = undefined;
     var made_images: usize = 0;
@@ -206,7 +206,7 @@ pub fn init(context: *const Context, allocator: *GpuAllocator, textures: *const 
     var made_computes: usize = 0;
     errdefer for (std.enums.values(Compute)[0..made_computes]) |compute| computes.getPtr(compute).deinit(&context.device);
     for (std.enums.values(Compute)) |compute| {
-        computes.set(compute, try .init(&context.device, cache, .{
+        computes.set(compute, try .init(gpa, &context.device, cache, .{
             .spirv = &shaders.sky,
             .entry = switch (compute) {
                 .transmittance => "computeTransmittance",

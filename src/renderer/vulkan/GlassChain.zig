@@ -47,8 +47,8 @@ set_layout: vk.DescriptorSetLayout,
 pool: vk.DescriptorPool,
 
 /// Builds the pipeline through `cache`; `textures_layout` is the bindless
-/// set's, which it reads the scene's colour through.
-pub fn init(device: *const Device, cache: vk.PipelineCache, textures_layout: vk.DescriptorSetLayout) Error!GlassChain {
+/// set's, which it reads the scene's colour through. `gpa` is only used during the call.
+pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCache, textures_layout: vk.DescriptorSetLayout) Error!GlassChain {
     const vkd = device.api();
     const bindings = [_]vk.DescriptorSetLayoutBinding{.{
         .binding = 0,
@@ -73,7 +73,7 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, textures_layout: vk.
         .p_pool_sizes = &pool_sizes,
     }, null) catch |err| return failed("creating its descriptor pool", err);
     errdefer vkd.destroyDescriptorPool(pool, null);
-    const pipeline = try ComputePipeline.init(device, cache, .{
+    const pipeline = try ComputePipeline.init(gpa, device, cache, .{
         .spirv = &shaders.glass_chain,
         .entry = "computeMain",
         .push_constant_size = @sizeOf(Constants),

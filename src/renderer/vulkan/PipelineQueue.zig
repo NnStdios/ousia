@@ -2,17 +2,37 @@
 //! at the same time. Knows nothing of threads or the GPU.
 
 const std = @import("std");
+const ComputePipeline = @import("ComputePipeline.zig");
+const Device = @import("Device.zig");
 const Pipeline = @import("Pipeline.zig");
 const WarmUpProgress = @import("../WarmUpProgress.zig");
 
 /// Not thread-safe; its owner locks. Free with `deinit`.
 pub const PipelineQueue = @This();
 
+/// What to build, of either kind.
+pub const Desc = union(enum) {
+    graphics: Pipeline.Desc,
+    compute: ComputePipeline.Desc,
+};
+
+/// What was built from the `Desc` of the same kind.
+pub const Built = union(enum) {
+    graphics: Pipeline,
+    compute: ComputePipeline,
+
+    pub fn deinit(built: *Built, device: *const Device) void {
+        switch (built.*) {
+            inline else => |*pipeline| pipeline.deinit(device),
+        }
+    }
+};
+
 const Job = struct {
-    desc: Pipeline.Desc,
+    desc: Desc,
     state: enum { waiting, running, done, forgotten } = .waiting,
     /// Once done, until `takeBuilt`; null when it could not be built.
-    built: ?Pipeline = null,
+    built: ?Built = null,
 };
 
 /// Every pipeline asked for, so none is built twice.
@@ -26,7 +46,7 @@ pub fn deinit(queue: *PipelineQueue, gpa: std.mem.Allocator) void {
 
 /// Adds a pipeline unless it was asked for before. What `desc` points at must
 /// stay valid until it is built or forgotten.
-pub fn add(queue: *PipelineQueue, gpa: std.mem.Allocator, desc: Pipeline.Desc) std.mem.Allocator.Error!void {
+pub fn add(queue: *PipelineQueue, gpa: std.mem.Allocator, desc: Desc) std.mem.Allocator.Error!void {
     for (queue.jobs.items) |job| {
         if (job.state != .forgotten and std.meta.eql(job.desc, desc)) return;
     }
@@ -47,13 +67,13 @@ pub fn take(queue: *PipelineQueue) ?usize {
 }
 
 /// Marks what `take` gave as built, into `built`; null when that failed.
-pub fn finish(queue: *PipelineQueue, index: usize, built: ?Pipeline) void {
+pub fn finish(queue: *PipelineQueue, index: usize, built: ?Built) void {
     queue.jobs.items[index].state = .done;
     queue.jobs.items[index].built = built;
 }
 
 /// Hands over what was built from `desc`, once; null when nothing was.
-pub fn takeBuilt(queue: *PipelineQueue, desc: Pipeline.Desc) ?Pipeline {
+pub fn takeBuilt(queue: *PipelineQueue, desc: Desc) ?Built {
     for (queue.jobs.items) |*job| {
         if (job.built == null or !std.meta.eql(job.desc, desc)) continue;
         defer job.built = null;
@@ -63,7 +83,7 @@ pub fn takeBuilt(queue: *PipelineQueue, desc: Pipeline.Desc) ?Pipeline {
 }
 
 /// Hands over a pipeline of a forgotten job, to be freed; null when none is left.
-pub fn takeForgotten(queue: *PipelineQueue) ?Pipeline {
+pub fn takeForgotten(queue: *PipelineQueue) ?Built {
     for (queue.jobs.items) |*job| {
         if (job.state != .forgotten or job.built == null) continue;
         defer job.built = null;
@@ -89,7 +109,10 @@ pub fn dropWaiting(queue: *PipelineQueue) void {
 pub fn forget(queue: *PipelineQueue, fragment_spirv: []align(4) const u8) bool {
     var forgotten = true;
     for (queue.jobs.items) |*job| {
-        const own = job.desc.fragment_spirv orelse continue;
+        const own = switch (job.desc) {
+            .graphics => |desc| desc.fragment_spirv orelse continue,
+            .compute => continue,
+        };
         if (own.ptr != fragment_spirv.ptr) continue;
         if (job.state == .running) forgotten = false else job.state = .forgotten;
     }
@@ -117,14 +140,20 @@ fn startOver(queue: *PipelineQueue) void {
     queue.counted_from = kept;
 }
 
-fn isRunning(queue: *const PipelineQueue, desc: Pipeline.Desc) bool {
+fn isRunning(queue: *const PipelineQueue, desc: Desc) bool {
     for (queue.jobs.items) |job| {
         if (job.state == .running and sameCode(job.desc, desc)) return true;
     }
     return false;
 }
 
-fn sameCode(a: Pipeline.Desc, b: Pipeline.Desc) bool {
+fn sameCode(a: Desc, b: Desc) bool {
+    // A compute pipeline has no target, so its code is asked for only once.
+    if (a != .graphics or b != .graphics) return false;
+    return sameStages(a.graphics, b.graphics);
+}
+
+fn sameStages(a: Pipeline.Desc, b: Pipeline.Desc) bool {
     return a.spirv.ptr == b.spirv.ptr and a.sun_shadows == b.sun_shadows and std.meta.eql(a.fragment_spirv, b.fragment_spirv) and
         std.mem.eql(u8, a.vertex_entry, b.vertex_entry) and
         std.mem.eql(u8, a.fragment_entry orelse "", b.fragment_entry orelse "");
@@ -132,18 +161,18 @@ fn sameCode(a: Pipeline.Desc, b: Pipeline.Desc) bool {
 
 const test_codes: [3][4]u8 align(4) = .{ @splat(0), @splat(1), @splat(2) };
 
-fn testDesc(code: usize, format: @FieldType(Pipeline.Desc, "color_format")) Pipeline.Desc {
-    return .{
+fn testDesc(code: usize, format: @FieldType(Pipeline.Desc, "color_format")) Desc {
+    return .{ .graphics = .{
         .spirv = &test_codes[0],
         .fragment_spirv = @alignCast(&test_codes[code]),
         .vertex_entry = "vertexMain",
         .fragment_entry = "fragmentMain",
         .color_format = format,
         .name = "test",
-    };
+    } };
 }
 
-const test_pipeline: Pipeline = .{ .handle = .null, .layout = .null };
+const test_pipeline: Built = .{ .graphics = .{ .handle = .null, .layout = .null } };
 
 test "what was built is handed over once, to who asks for the same" {
     const gpa = std.testing.allocator;
@@ -193,7 +222,7 @@ test "a destroyed shader is forgotten once nothing builds it, and can be asked f
     try queue.add(gpa, testDesc(1, .r8_unorm));
     try queue.add(gpa, testDesc(1, .r8g8b8a8_srgb));
     const running = queue.take().?;
-    const spirv = testDesc(1, .r8_unorm).fragment_spirv.?;
+    const spirv = testDesc(1, .r8_unorm).graphics.fragment_spirv.?;
     try std.testing.expect(!queue.forget(spirv));
     try std.testing.expect(!queue.hasWaiting());
     queue.finish(running, test_pipeline);

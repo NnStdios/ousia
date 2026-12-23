@@ -299,7 +299,7 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
 fn readySky(recorder: *FrameRecorder) SkyPass.Error!void {
     const gpu = recorder.gpu;
     if (recorder.wanted_sky != null and recorder.sky == null) {
-        recorder.sky = try .init(gpu.context, gpu.allocator, gpu.textures, gpu.pipeline_cache);
+        recorder.sky = try .init(gpu.gpa, gpu.context, gpu.allocator, gpu.textures, gpu.pipeline_cache);
     }
     recorder.scenes.sky = null;
     const sky = if (recorder.sky) |*sky| sky else return;

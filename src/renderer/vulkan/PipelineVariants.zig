@@ -96,14 +96,14 @@ pub fn get(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.De
     if (all.find(key)) |pipeline| return pipeline;
     try all.variants.ensureUnusedCapacity(builder.gpa, 1);
     const wanted = filled(builder, key, desc);
-    const pipeline = builder.warm_up.takeBuilt(wanted) orelse try Pipeline.init(builder.gpa, builder.device, builder.cache, wanted);
+    const pipeline = if (builder.warm_up.takeBuilt(.{ .graphics = wanted })) |built| built.graphics else try Pipeline.init(builder.gpa, builder.device, builder.cache, wanted);
     all.variants.appendAssumeCapacity(.{ .key = key, .pipeline = pipeline });
     return pipeline;
 }
 
 /// Adds what `get` would build to `warm_up`.
 pub fn warmUp(all: *const PipelineVariants, builder: Builder, key: Key, desc: Pipeline.Desc, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
-    if (all.find(key) == null) try warm_up.add(filled(builder, key, desc));
+    if (all.find(key) == null) try warm_up.add(.{ .graphics = filled(builder, key, desc) });
 }
 
 fn filled(builder: Builder, key: Key, desc: Pipeline.Desc) Pipeline.Desc {

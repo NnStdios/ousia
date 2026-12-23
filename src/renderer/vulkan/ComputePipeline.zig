@@ -4,6 +4,7 @@ const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const Device = @import("Device.zig");
+const spirv_code = @import("spirv.zig");
 
 const log = core.log;
 
@@ -12,7 +13,7 @@ const log = core.log;
 pub const ComputePipeline = @This();
 
 /// Creation failures; the reason is logged before returning.
-pub const Error = error{PipelineCreateFailed};
+pub const Error = error{PipelineCreateFailed} || std.mem.Allocator.Error;
 
 /// What to build.
 pub const Desc = struct {
@@ -29,12 +30,15 @@ pub const Desc = struct {
 handle: vk.Pipeline,
 layout: vk.PipelineLayout,
 
-/// Builds the pipeline through `cache`, so a cached build is fast. Any thread may.
-pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!ComputePipeline {
+/// Builds the pipeline through `cache`, so a cached build is fast. Any thread
+/// may, if `gpa` allows it, which is only used during the call.
+pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!ComputePipeline {
     const vkd = device.api();
+    const words = try spirv_code.onlyEntry(gpa, @ptrCast(desc.spirv), desc.entry);
+    defer gpa.free(words);
     const module = vkd.createShaderModule(&.{
-        .code_size = desc.spirv.len,
-        .p_code = @ptrCast(desc.spirv.ptr),
+        .code_size = words.len * @sizeOf(u32),
+        .p_code = words.ptr,
     }, null) catch |err| return failed(desc.name, "vkCreateShaderModule", err);
     defer vkd.destroyShaderModule(module, null);
 
