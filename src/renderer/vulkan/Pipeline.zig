@@ -84,12 +84,16 @@ pub const Desc = struct {
     /// Whether the fragment stage reads suns' shadow maps. Built in, not
     /// branched on, as only having that code slows a surface by about a fifth.
     sun_shadows: bool = false,
+    /// Whether the material's relief shades the surface. Built in for the same reason.
+    relief_shadows: bool = false,
     /// For the log.
     name: []const u8,
 };
 
 /// Must match `sun_shadows_on` in `shaders/sun_shadows.slang`.
 const sun_shadows_constant = 0;
+/// Must match `relief_shadows_on` in `shaders/scene.slang`.
+const relief_shadows_constant = 1;
 
 handle: vk.Pipeline,
 layout: vk.PipelineLayout,
@@ -223,7 +227,9 @@ fn createModule(gpa: std.mem.Allocator, vkd: vk.DeviceProxy, spirv: []align(4) c
     defer gpa.free(own);
     // Not `VkSpecializationInfo`: the validation layers check a module with
     // specialization constants again for each pipeline, half a second for a scene's.
-    const words = try spirv_code.frozen(gpa, own, sun_shadows_constant, desc.sun_shadows);
+    const with_suns = try spirv_code.frozen(gpa, own, sun_shadows_constant, desc.sun_shadows);
+    defer gpa.free(with_suns);
+    const words = try spirv_code.frozen(gpa, with_suns, relief_shadows_constant, desc.relief_shadows);
     defer gpa.free(words);
     return vkd.createShaderModule(&.{
         .code_size = words.len * @sizeOf(u32),

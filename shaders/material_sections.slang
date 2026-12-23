@@ -64,6 +64,11 @@ public struct Sections
     public Peel peel;
     public Layers layers;
     public Subsurface subsurface;
+    // The horizons' images, even in the low 16 bits and odd in the high; see `Relief`.
+    public uint relief;
+    uint padding1;
+    uint padding2;
+    uint padding3;
 };
 
 // Must match `Bits` in src/renderer/vulkan/MaterialSections.zig.

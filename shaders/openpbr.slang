@@ -7,6 +7,7 @@
 // roughness, tinted specular, and the layers.
 
 __exported import openpbr_layers;
+__exported import relief;
 
 // What a material makes of one point of a surface.
 public struct Surface
@@ -58,9 +59,13 @@ public struct Surface
     public float3 subsurface_radius;
     // -1 (back toward the light) to 1 (on along its way).
     public float subsurface_anisotropy;
+
+    // Its own relief, shading it from live lights. Drawn only with materials
+    // that have horizon images; see `noLayers`.
+    public Relief relief;
 };
 
-// Sets `surface`'s layers to OpenPBR's defaults, all of weight 0.
+// Sets `surface`'s layers to OpenPBR's defaults, all of weight 0, over no relief.
 public void noLayers(inout Surface surface)
 {
     surface.coat_weight = 0.0;
@@ -77,6 +82,7 @@ public void noLayers(inout Surface surface)
     surface.thin_film_weight = 0.0;
     surface.thin_film_thickness = 0.5;
     surface.thin_film_ior = 1.4;
+    surface.relief = noRelief();
 }
 
 // Sets `surface`'s subsurface to OpenPBR's defaults, of weight 0.

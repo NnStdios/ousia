@@ -147,6 +147,8 @@ reflection_probes: ReflectionProbeList,
 layer_tables: LayerTables.Addresses,
 /// The most dynamic lights drawn at once; see `Renderer.setDynamicLightsMax`.
 dynamic_lights_max: u32 = DynamicLights.lights_max,
+/// See `Renderer.setReliefShadows`.
+relief_shadows: bool = true,
 /// The frame's scenes, so one drawn in several passes is prepared once.
 scenes: std.ArrayList(Scene) = .empty,
 /// Drawn behind every scene and lighting it; null for none.
@@ -292,7 +294,9 @@ pub const Recording = struct {
 /// Records scene `index` of `scenes` into targets like `key`.
 pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, index: u32, r: Recording) Error!void {
     const scene = &passes.scenes.items[index];
-    const lit_key = key.litBySuns(scene.has_sun_shadows).tracing(scene.has_traced);
+    // Relief shades only live lights, which captures of baked light have none of.
+    const shades_relief = passes.relief_shadows and scene.light == .all;
+    const lit_key = key.litBySuns(scene.has_sun_shadows).tracing(scene.has_traced).shadingRelief(shades_relief);
     const apart = try passes.subsurfacesApart(builder, key, scene, r);
     const subsurface = subsurfaceNeed(key, scene, if (apart) |a| a.blur != null else false);
     const pipelines = try passes.pipelinesFor(builder, key, lit_key, .{

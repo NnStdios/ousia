@@ -154,6 +154,7 @@ fn addTests(wiring: Wiring) Error!void {
         test_step.dependOn(&b.addRunArtifact(try addOpenPbrCheck(b)).step);
         test_step.dependOn(&b.addRunArtifact(try addParticleCheck(b)).step);
         test_step.dependOn(&b.addRunArtifact(try addSubsurfaceCheck(b)).step);
+        test_step.dependOn(&b.addRunArtifact(try addReliefCheck(b)).step);
     }
     if (wiring.modules[layerIndex("audio").?]) |audio| {
         const test_flac = embedFile(b, test_flac_source);
@@ -727,6 +728,12 @@ fn addParticleCheck(b: *Build) Error!*Build.Step.Compile {
 /// subsurface, compiled to C++, for the build machine.
 fn addSubsurfaceCheck(b: *Build) Error!*Build.Step.Compile {
     return b.addTest(.{ .root_module = try shaderCheckModule(b, "subsurface_check", b.path("shaders")) });
+}
+
+/// The tests of `tools/relief_check`: how horizons are read, compiled to C++,
+/// for the build machine.
+fn addReliefCheck(b: *Build) Error!*Build.Step.Compile {
+    return b.addTest(.{ .root_module = try shaderCheckModule(b, "relief_check", b.path("shaders")) });
 }
 
 /// `tools/<name>/<name>.zig` with `<name>.slang` beside it, compiled to C++

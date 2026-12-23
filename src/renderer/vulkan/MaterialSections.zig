@@ -1,7 +1,7 @@
 //! The parts of a material only some have, as the scene shaders read them
 //! from the frame's memory: push constants have no room for them. Written
 //! per draw, and only for materials that have one: transparent ones and
-//! those with layers or a subsurface.
+//! those with layers, a subsurface, or relief.
 
 const std = @import("std");
 const ImageSlot = @import("MaterialConstants.zig").ImageSlot;
@@ -29,6 +29,9 @@ pub const MaterialSections = extern struct {
     peel: Peel,
     layers: Layers,
     subsurface: Subsurface,
+    /// The images of `Material.horizons_even` and `Material.horizons_odd`.
+    relief: [2]ImageSlot,
+    padding: [3]u32 = @splat(0),
 
     /// `material`'s sections, seen through `glass` and kept to `peel`, giving
     /// up parts with distance as `detail` and the material's own override say.
@@ -67,14 +70,15 @@ pub const MaterialSections = extern struct {
             .peel = peel,
             .layers = .init(material, textures, stale),
             .subsurface = .init(material, textures, stale),
+            .relief = .{ .of(material.horizons_even.image, textures, stale), .of(material.horizons_odd.image, textures, stale) },
         };
     }
 
     /// Whether draws of `material` need sections written: transparent
     /// ones all do, so their shaders never check for none, and those with
-    /// layers or a subsurface.
-    pub fn has(material: *const Material) bool {
-        return material.isTransparent() or material.hasLayers() or material.scattersInside();
+    /// layers or a subsurface, or with relief if `shades_relief`.
+    pub fn has(material: *const Material, shades_relief: bool) bool {
+        return material.isTransparent() or material.hasLayers() or material.scattersInside() or (shades_relief and material.hasRelief());
     }
 };
 
@@ -347,6 +351,7 @@ comptime {
     std.debug.assert(@offsetOf(MaterialSections, "peel") == 240 and @offsetOf(MaterialSections, "layers") == 256);
     std.debug.assert(@offsetOf(Layers, "coat_turn") == 64 and @offsetOf(Layers, "images") == 80 and @sizeOf(Layers) == 112);
     std.debug.assert(@offsetOf(MaterialSections, "subsurface") == 368 and @offsetOf(Subsurface, "images") == 48 and @sizeOf(Subsurface) == 64);
+    std.debug.assert(@offsetOf(MaterialSections, "relief") == 432 and @sizeOf(MaterialSections) == 448);
 }
 
 test "a placed box's axes reach its faces, turned and scaled with it" {
@@ -361,12 +366,15 @@ test "a placed box's axes reach its faces, turned and scaled with it" {
 }
 
 test "only transparent and layered materials, and those with a subsurface, have sections" {
-    try std.testing.expect(!MaterialSections.has(&.{}));
-    try std.testing.expect(!MaterialSections.has(&.{ .transmission = .{ .weight = .of(0) } }));
-    try std.testing.expect(!MaterialSections.has(&.{ .coat = .{ .weight = .of(0) }, .thin_film = .{ .weight = .of(0) } }));
-    try std.testing.expect(MaterialSections.has(&.{ .blend = true }));
-    try std.testing.expect(MaterialSections.has(&.{ .transmission = .{} }));
-    try std.testing.expect(MaterialSections.has(&.{ .thin_film = .{} }));
-    try std.testing.expect(MaterialSections.has(&.{ .subsurface = .{} }));
-    try std.testing.expect(!MaterialSections.has(&.{ .subsurface = .{ .weight = .of(0) } }));
+    try std.testing.expect(!MaterialSections.has(&.{}, true));
+    try std.testing.expect(!MaterialSections.has(&.{ .transmission = .{ .weight = .of(0) } }, true));
+    try std.testing.expect(!MaterialSections.has(&.{ .coat = .{ .weight = .of(0) }, .thin_film = .{ .weight = .of(0) } }, true));
+    try std.testing.expect(MaterialSections.has(&.{ .blend = true }, true));
+    try std.testing.expect(MaterialSections.has(&.{ .transmission = .{} }, true));
+    try std.testing.expect(MaterialSections.has(&.{ .thin_film = .{} }, true));
+    try std.testing.expect(MaterialSections.has(&.{ .subsurface = .{} }, true));
+    try std.testing.expect(!MaterialSections.has(&.{ .subsurface = .{ .weight = .of(0) } }, true));
+    const image: Material.Image = .{ .texture = undefined };
+    const wall: Material = .{ .horizons_even = .{ .image = image }, .horizons_odd = .{ .image = image } };
+    try std.testing.expect(MaterialSections.has(&wall, true) and !MaterialSections.has(&wall, false));
 }

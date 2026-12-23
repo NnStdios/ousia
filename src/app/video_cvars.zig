@@ -131,6 +131,12 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
         .min = 1,
         .max = renderer.glass_spectrum_samples_max,
     });
+    _ = try cvars.register(.{
+        .name = "render_relief_shadows",
+        .description = "Let the grooves and bumps of materials made for it shade themselves as lights move; off is cheaper",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = true },
+    });
     try registerSubsurface(cvars);
     try registerGlassDetail(cvars);
     try registerSunShadows(cvars);
@@ -159,6 +165,7 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
     gfx.setDynamicLightsMax(@intCast(cvars.integer("render_dynamic_lights_max")));
     gfx.setGlassRefraction(cvars.boolean("render_glass_refraction"));
     gfx.setGlassSpectrumSamples(@intCast(cvars.integer("render_glass_spectrum_samples")));
+    gfx.setReliefShadows(cvars.boolean("render_relief_shadows"));
     gfx.setSubsurfaceScattering(.{
         .blur = cvars.boolean("render_subsurface_blur"),
         .blur_samples = @intCast(cvars.integer("render_subsurface_blur_samples")),

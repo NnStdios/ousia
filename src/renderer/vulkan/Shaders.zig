@@ -7,6 +7,7 @@ const zpool = @import("zpool");
 const FrameSync = @import("FrameSync.zig");
 const FullscreenPass = @import("FullscreenPass.zig");
 const MaterialConstants = @import("MaterialConstants.zig").MaterialConstants;
+const Extra = @import("MaterialPipelines.zig").Extra;
 const MeshPass = @import("MeshPass.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
@@ -302,18 +303,20 @@ pub fn warmUpSurfaces(shaders: *Shaders, builder: PipelineVariants.Builder, key:
 }
 
 /// The pipeline drawing surfaces with `shader` into targets like `key`, built
-/// if it is the first; one that traces only once it is compiled in the
-/// background. Null (logged once) for one destroyed or of another kind, and
-/// for one not compiled in the background yet when `need` is `.soon`.
+/// if it is the first; one that traces or shades relief only once it is
+/// compiled in the background. Null (logged once) for one destroyed or of
+/// another kind, and for one not compiled in the background yet when `need`
+/// is `.soon`.
 pub fn surfacePipeline(shaders: *Shaders, builder: PipelineVariants.Builder, shader: Shader, wanted: SurfacePipeline, key: PipelineVariants.Key, need: PipelineVariants.Need) PipelineVariants.Error!?Pipeline {
     if (!shaders.isUsable(shader, .surface)) return null;
     const desc = shaders.slots.getColumnAssumeLive(shader.handle, .desc);
     const which = wanted.withDetails(desc);
     const variants = shaders.slots.getColumnPtrAssumeLive(shader.handle, .surface_pipelines).getPtr(which);
-    if (key.traced and desc.traced_spirv != null) {
-        if (try variants.getCompiled(builder, which.keyFor(key), surfaceDesc(desc, which, key))) |traced| return traced;
+    const own = key.tracing(key.traced and desc.traced_spirv != null);
+    if (own.traced or own.relief_shadows) {
+        if (try variants.getCompiled(builder, which.keyFor(own), surfaceDesc(desc, which, own))) |compiled| return compiled;
     }
-    const plain = key.tracing(false);
+    const plain = Extra.none.only(key);
     return variants.getNeeded(builder, which.keyFor(plain), surfaceDesc(desc, which, plain), need);
 }
 

@@ -229,6 +229,12 @@ static const uint slices = 24;
 
 static const float pi = 3.14159265358979;
 
+// Whether the surface is shaded by its material's relief. Compute nothing from
+// it but branches, as from `sun_shadows_on`. Must match `relief_shadows_constant`
+// in src/renderer/vulkan/Pipeline.zig.
+[[vk::constant_id(1)]]
+const bool relief_shadows_on = false;
+
 static const float3 sun_direction = normalize(float3(0.45, 0.8, -0.35));
 static const float3 sun_color = float3(1.0, 0.95, 0.85);
 static const float3 sky_ambient = float3(0.32, 0.36, 0.45);
@@ -505,7 +511,28 @@ Surface readRest<let detailed : bool>(Material material, Sections* sections, flo
     noSubsurface(surface);
     if (detailed && (material.bits & bit_layers) != 0)
         readLayers(sections.layers, uv, mesh_normal, tangent, front_face, surface);
+    // Seen from behind, what stands out goes in.
+    if (relief_shadows_on && front_face)
+        surface.relief = readRelief(sections.relief, uv, mesh_normal, tangent);
     return surface;
+}
+
+// The relief of a surface at `uv` from its horizons in `slots` (as
+// `Sections.relief`), on a mesh facing `n`; none unless both images are there.
+Relief readRelief(uint slots, float2 uv, float3 n, float4 tangent)
+{
+    uint even = slots & 0xffff;
+    uint odd = slots >> 16;
+    if (even == 0 || odd == 0)
+        return noRelief();
+    return reliefOf(sampleImage(even, uv), sampleImage(odd, uv), n, tangent);
+}
+
+// How much of a live light from along `direction` (unit length, toward it)
+// gets past the relief of `surface`: 0 to 1.
+float pastRelief(Surface surface, float3 direction)
+{
+    return relief_shadows_on ? reliefVisibility(surface.relief, direction) : 1.0;
 }
 
 // `n`, the mesh's unit normal, turned by the tangent-space normal image in
@@ -592,7 +619,10 @@ float3 lightFrom<let detailed : bool>(Light light, Surface surface, Response res
     float cosine = dot(surface.normal, direction);
     if (cosine <= 0.0)
         return float3(0.0);
-    return receivedLight(light, direction, distance_sq, cosine) * reflectLight<detailed>(surface, response, v, direction, cosine);
+    float visibility = pastRelief(surface, direction);
+    if (visibility <= 0.0)
+        return float3(0.0);
+    return visibility * receivedLight(light, direction, distance_sq, cosine) * reflectLight<detailed>(surface, response, v, direction, cosine);
 }
 
 // Whether `world` is in the range of `light`, the unit `direction` toward it, and how far it is, squared.

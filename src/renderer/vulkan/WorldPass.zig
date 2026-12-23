@@ -7,13 +7,14 @@ const core = @import("core");
 const vk = @import("vulkan");
 const shaders = @import("shaders");
 const MaterialConstants = @import("MaterialConstants.zig").MaterialConstants;
+const Extra = @import("MaterialPipelines.zig").Extra;
+const MaterialPipelines = @import("MaterialPipelines.zig").MaterialPipelines;
 const Meshes = @import("Meshes.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
-const TraceablePipelines = @import("TraceablePipelines.zig").TraceablePipelines;
 const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
 const Texture = @import("../Texture.zig");
@@ -128,8 +129,8 @@ const Variant = enum {
 };
 
 variants: std.EnumArray(Variant, PipelineVariants) = .initFill(.{}),
-/// Those that a surface needed to trace with.
-traced_wanted: Pipelines.Wanted = .empty,
+/// Those that a surface needed extras in.
+wanted: Pipelines.Wanted = .initFill(.empty),
 /// Each set once its problem was logged, so a bad list does not flood the log.
 warned_stale_mesh: bool = false,
 warned_stale_texture: bool = false,
@@ -142,36 +143,34 @@ pub fn deinit(pass: *WorldPass, builder: PipelineVariants.Builder) void {
 }
 
 /// One pipeline per kind of surface.
-pub const Pipelines = TraceablePipelines(Variant);
+pub const Pipelines = MaterialPipelines(Variant);
 
 /// The pipelines for targets like `key`, built if they are the first; those
-/// tracing too if it is `traced`, for materials under `roughness_max`, each
-/// compiled in the background once one of those needs it. Those for
-/// subsurfaces are there as soon as `subsurface` says.
+/// tracing too if it is `traced`, for materials under `roughness_max`, and
+/// those shading relief if it says so, each compiled in the background once a
+/// material needs it. Those for subsurfaces are there as soon as `subsurface`
+/// says.
 pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Error!Pipelines {
     return .{
-        .plain = try pass.pipelineSet(builder, key.tracing(false), subsurface),
-        .traced = if (key.traced) try pass.tracedSet(builder, key) else null,
-        .wanted = &pass.traced_wanted,
+        .sets = try pass.sets(builder, key, subsurface),
+        .wanted = &pass.wanted,
+        .traces = key.traced,
         .roughness_max = roughness_max,
+        .shades_relief = key.relief_shadows,
     };
 }
 
-fn pipelineSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Error!Pipelines.Set {
-    var pipelines: Pipelines.Set = undefined;
-    for (std.enums.values(Variant)) |variant| {
-        pipelines.set(variant, try pass.variants.getPtr(variant).getNeeded(builder, variant.key(key), variantDesc(variant, key), variant.need(subsurface)));
+fn sets(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Error!Pipelines.Sets {
+    var all: Pipelines.Sets = .initFill(.initFill(null));
+    for (std.enums.values(Extra)) |extra| {
+        if (!extra.isIn(key)) continue;
+        const own_key = extra.only(key);
+        for (std.enums.values(Variant)) |variant| {
+            const need: PipelineVariants.Need = if (extra == .none) variant.need(subsurface) else if (pass.wanted.get(extra).contains(variant)) .soon else .not;
+            all.getPtr(extra).set(variant, try pass.variants.getPtr(variant).getNeeded(builder, variant.key(own_key), variantDesc(variant, own_key), need));
+        }
     }
-    return pipelines;
-}
-
-fn tracedSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) std.mem.Allocator.Error!Pipelines.Set {
-    var pipelines: Pipelines.Set = .initFill(null);
-    var wanted = pass.traced_wanted.iterator();
-    while (wanted.next()) |variant| {
-        pipelines.set(variant, try pass.variants.getPtr(variant).getCompiled(builder, variant.key(key), variantDesc(variant, key)));
-    }
-    return pipelines;
+    return all;
 }
 
 /// Adds the pipelines for targets like `key`, which does not trace, to
@@ -253,13 +252,15 @@ pub fn record(
     vkd.cmdSetViewport(command_buffer, 0, &.{viewport});
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
     var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world, scene, frustum) orelse return;
+    // Those drawn alike together, as changing pipelines costs.
+    const present: Present = .of(world.surfaces, pipelines);
     for (std.enums.values(Variant)) |variant| {
         if (variant.isTransparent()) continue;
-        for (std.enums.values(Pipelines.Choice)) |choice| {
-            if (choice == .traced and pipelines.traced == null) continue;
+        for (std.enums.values(Extra)) |extra| {
+            if (!present.variants.get(extra).contains(variant)) continue;
             for (world.surfaces, 0..) |*surface, i| {
                 const material = surface.material;
-                if (material.shader != null or Variant.of(material) != variant or pipelines.choose(material) != choice) continue;
+                if (material.shader != null or Variant.of(material) != variant or pipelines.extraOf(material) != extra) continue;
                 if (try leaves(surfaces, pipelines, material, i)) continue;
                 try pass.recordSurface(&recording, pipelines.get(variant, material), surface);
             }
@@ -272,6 +273,21 @@ pub fn record(
         try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material), surface.material), surface);
     }
 }
+
+/// What surfaces without a game's shader are drawn with, so that they are not
+/// searched for what none of them is.
+const Present = struct {
+    variants: std.EnumArray(Extra, std.EnumSet(Variant)) = .initFill(.empty),
+
+    fn of(surfaces: []const DrawList.World.Surface, pipelines: Pipelines) Present {
+        var present: Present = .{};
+        for (surfaces) |surface| {
+            if (surface.material.shader != null) continue;
+            present.variants.getPtr(pipelines.extraOf(surface.material)).insert(.of(surface.material));
+        }
+        return present;
+    }
+};
 
 /// Whether surface `index` is left for `recordOne`; see `SurfaceDrawing.leavesApart`.
 fn leaves(surfaces: SurfaceDrawing, pipelines: Pipelines, material: *const Material, index: usize) SurfaceDrawing.Error!bool {

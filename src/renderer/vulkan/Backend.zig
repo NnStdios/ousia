@@ -342,6 +342,11 @@ pub fn setGlassSpectrumSamples(backend: *Backend, count: u32) void {
     backend.recorder.glass.spectrum_samples = std.math.clamp(count, 1, GlassPass.spectrum_samples_max);
 }
 
+/// See `Renderer.setReliefShadows`.
+pub fn setReliefShadows(backend: *Backend, on: bool) void {
+    backend.recorder.scenes.relief_shadows = on;
+}
+
 /// Sets how subsurfaces are drawn; see `Renderer.setSubsurfaceScattering`.
 pub fn setSubsurfaceScattering(backend: *Backend, scattering: SubsurfaceScattering) void {
     backend.recorder.scenes.subsurface.settings = scattering.clamped();

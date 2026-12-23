@@ -25,6 +25,8 @@ pub const Key = struct {
     sun_shadows: bool = false,
     /// Whether shiny surfaces trace rays for what moves; needs `Pipeline.Desc.traced_spirv`.
     traced: bool = false,
+    /// See `Pipeline.Desc.relief_shadows`.
+    relief_shadows: bool = false,
     /// Whether the light entering surfaces goes into images of its own
     /// (`SubsurfaceTargets.drawn_formats`) beside the colour.
     split: bool = false,
@@ -62,6 +64,14 @@ pub const Key = struct {
     pub fn tracing(key: Key, traces: bool) Key {
         var result = key;
         result.traced = traces and !key.isMask();
+        return result;
+    }
+
+    /// As surfaces of a scene are drawn into it, those with relief shaded by
+    /// it if `shades`. Masks are not lit.
+    pub fn shadingRelief(key: Key, shades: bool) Key {
+        var result = key;
+        result.relief_shadows = shades and !key.isMask();
         return result;
     }
 
@@ -131,7 +141,7 @@ pub fn find(all: *const PipelineVariants, key: Key) ?Pipeline {
 }
 
 /// The pipeline for `key`, built from `desc` (whose formats, blend,
-/// `sun_shadows`, and tracing are filled in here) if it was not yet.
+/// `sun_shadows`, `relief_shadows`, and tracing are filled in here) if it was not yet.
 pub fn get(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.Desc) Error!Pipeline {
     if (all.find(key)) |pipeline| return pipeline;
     try all.variants.ensureUnusedCapacity(builder.gpa, 1);
@@ -172,6 +182,7 @@ fn filled(builder: Builder, key: Key, desc: Pipeline.Desc) Pipeline.Desc {
     result.blend = key.blend;
     if (key.split) result.extra_color_formats = &SubsurfaceTargets.drawn_formats;
     result.sun_shadows = key.sun_shadows;
+    result.relief_shadows = key.relief_shadows;
     if (key.traced) result.fragment_spirv = desc.traced_spirv.?;
     result.set_layout = builder.set_layout;
     return result;
@@ -181,7 +192,7 @@ test "masks neither trace nor read shadows, and what is blended keeps both" {
     const color: Key = .{ .color_format = .r8g8b8a8_unorm };
     const mask: Key = .{ .color_format = Targets.vulkanFormat(.mask, .undefined) };
     try std.testing.expect(color.splitting().split and !mask.splitting().split);
-    try std.testing.expect(!mask.tracing(true).traced and !mask.litBySuns(true).sun_shadows);
+    try std.testing.expect(!mask.tracing(true).traced and !mask.litBySuns(true).sun_shadows and !mask.shadingRelief(true).relief_shadows);
     try std.testing.expect(color.tracing(true).blended().traced);
     try std.testing.expect(color.litBySuns(true).tracing(true).sun_shadows);
     try std.testing.expect(!color.tracing(true).tracing(false).traced);

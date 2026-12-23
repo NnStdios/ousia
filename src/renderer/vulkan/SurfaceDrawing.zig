@@ -53,13 +53,18 @@ apart: ?*SubsurfacePass = null,
 /// subsurface until that is compiled.
 pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, pass: Shaders.ScenePass, side: MeshParts.Side) Error!?Pipeline {
     const surface = material.shader orelse return null;
-    if (side == .front_split) return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, .split(pass), drawing.key, .now);
+    if (side == .front_split) return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, .split(pass), drawing.keyOf(material), .now);
     const which: Shaders.SurfacePipeline = .of(pass, material);
     if (which.isSubsurface()) {
-        if (try drawing.shaders.surfacePipeline(drawing.builder, surface.shader, which, drawing.key, drawing.subsurface.joined)) |own| return own;
+        if (try drawing.shaders.surfacePipeline(drawing.builder, surface.shader, which, drawing.keyOf(material), drawing.subsurface.joined)) |own| return own;
     }
     const usual: Shaders.SurfacePipeline = .usual(pass, material);
-    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (side == .front_tinted) usual.tinted() else usual, drawing.key, .now);
+    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (side == .front_tinted) usual.tinted() else usual, drawing.keyOf(material), .now);
+}
+
+/// Of its pipeline, which shades relief only for a material that has some.
+fn keyOf(drawing: SurfaceDrawing, material: *const Material) PipelineVariants.Key {
+    return drawing.key.shadingRelief(drawing.key.relief_shadows and material.hasRelief());
 }
 
 /// Whether `piece`, drawn with `material`, is left out of the solids, noted
@@ -70,9 +75,9 @@ pub fn leavesApart(drawing: SurfaceDrawing, material: *const Material, piece: Su
     if (!SubsurfacePass.takes(material)) return false;
     const spread = apart.side == .front_split;
     const ready = if (material.shader) |surface|
-        try drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (spread) .split(piece.pass) else .of(piece.pass, material), drawing.key, .soon) != null
+        try drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (spread) .split(piece.pass) else .of(piece.pass, material), drawing.keyOf(material), .soon) != null
     else
-        pipelines.plain.get(if (spread) .subsurface_split else .subsurface) != null;
+        pipelines.plain(if (spread) .subsurface_split else .subsurface) != null;
     if (ready) try apart.add(piece);
     return ready;
 }
@@ -92,7 +97,7 @@ pub fn data(drawing: SurfaceDrawing, material: *const Material, stale: *bool) Er
 /// The sections of `material` (see `MaterialSections`), written for this
 /// frame; 0 for one without. A destroyed image sets `stale`, for the caller to log once.
 pub fn sections(drawing: SurfaceDrawing, material: *const Material, stale: *bool) Error!vk.DeviceAddress {
-    if (!material_sections.MaterialSections.has(material)) return 0;
+    if (!material_sections.MaterialSections.has(material, drawing.key.relief_shadows)) return 0;
     const written: material_sections.MaterialSections = .init(material, drawing.textures, drawing.glass, drawing.peel, drawing.detail, stale);
     return (try drawing.arena.write(std.mem.asBytes(&written))).address;
 }

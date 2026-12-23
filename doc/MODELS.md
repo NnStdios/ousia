@@ -168,3 +168,6 @@ A normal map turns light but casts nothing: grooves between bricks look equally 
 - It is ignored, with a warning, on materials without a normal map or with a flat one, on transparent ones, and on those with a subsurface.
 - It adds two images a quarter of the normal map's size per side (no smaller than 128, unless the normal map is), about 4% on top of a material with colour, normal, and roughness images, and build time: some 5 seconds for a 2048 normal map, 20 for a 4096 one.
 - Very steep steps in a normal map come out lower than they were, and so do their shadows.
+- Only live lights cast these shadows: not the sun, baked light, or reflections. They also darken the surface alone, never what lies on it or beside it, and its outline stays flat.
+- Shadows are as long as the normal map's scale says, so UVs stretched one way stretch them too, and far away, where the images blur, they fade into a general darkening.
+- `render_relief_shadows` turns them off. A game drawing its own meshes needs tangents on them, as for the normal map.

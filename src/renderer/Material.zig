@@ -59,6 +59,12 @@ pub const Tangent = struct {
     rotation: f32 = 0,
 };
 
+/// How high the material's own relief stands around each point, so that it
+/// shades itself from live lights; see `core.material_format.Horizons`.
+pub const Horizons = struct {
+    image: ?Image = null,
+};
+
 /// Light passing through the surface into what is behind it, bent and
 /// tinted, as through glass or water.
 pub const Transmission = struct {
@@ -145,6 +151,12 @@ emission_color: Color = .gray(1),
 geometry_opacity: Value = .of(1),
 geometry_normal: Normal = .{},
 geometry_tangent: Tangent = .{},
+/// At 0, 90, 180, and 270 deg from +U toward up the image. Its relief shades
+/// it once this and `horizons_odd` have images, but not if it lets light
+/// through or scatters it inside.
+horizons_even: Horizons = .{},
+/// At 45, 135, 225, and 315 deg.
+horizons_odd: Horizons = .{},
 /// Pixels with opacity below this are not drawn; 0 draws them all.
 alpha_cutoff: f32 = 0,
 /// Drawn over what is behind it by `geometry_opacity`, after everything
@@ -188,6 +200,12 @@ pub fn letsLightThrough(material: *const Material) bool {
 pub fn scattersInside(material: *const Material) bool {
     const subsurface = material.subsurface orelse return false;
     return subsurface.weight.value > 0;
+}
+
+/// Whether its own relief shades it; see `horizons_even`.
+pub fn hasRelief(material: *const Material) bool {
+    return material.horizons_even.image != null and material.horizons_odd.image != null and
+        !material.letsLightThrough() and !material.scattersInside();
 }
 
 /// Without its subsurface, the base made about as bright and coloured as both
@@ -247,6 +265,19 @@ test "without its subsurface a material keeps the colour both had together" {
     const none: Material = .{ .base_weight = .of(0.5), .subsurface = .{ .weight = .of(0) } };
     try std.testing.expect(!none.scattersInside());
     try std.testing.expectEqual(0.5, none.withoutSubsurface().base_weight.value);
+}
+
+test "relief shades a material with both its images, unless light goes into it" {
+    const image: Image = .{ .texture = undefined };
+    var wall: Material = .{ .horizons_even = .{ .image = image } };
+    try std.testing.expect(!wall.hasRelief());
+    wall.horizons_odd.image = image;
+    try std.testing.expect(wall.hasRelief());
+    wall.transmission = .{};
+    try std.testing.expect(!wall.hasRelief());
+    wall.transmission = null;
+    wall.subsurface = .{};
+    try std.testing.expect(!wall.hasRelief());
 }
 
 test "a surface can mirror by a smooth base, a smooth coat that shows, or an image of either" {
