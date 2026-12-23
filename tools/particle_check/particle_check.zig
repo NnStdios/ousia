@@ -1,9 +1,11 @@
 //! Checks `shaders/particle_model.slang`, compiled to C++: how particles are
-//! born, move, die, and are ordered. How they collide is in `collision_check.zig`.
+//! born, move, die, and are ordered. How they collide is in `collision_check.zig`, and
+//! weather in `weather_check.zig`.
 
 const std = @import("std");
 const testing = std.testing;
 const collision_check = @import("collision_check.zig");
+const weather_check = @import("weather_check.zig");
 
 /// Must match `ParticleState` in `shaders/particle_model.slang`.
 pub const State = extern struct {
@@ -58,7 +60,7 @@ const Crossing = extern struct {
 };
 
 /// In the order of `entries` in runner.cpp.
-pub const Check = enum(u32) { step, born, size, burst, plan, key, gap, crossing, trace, collide };
+pub const Check = enum(u32) { step, born, size, burst, plan, key, gap, crossing, trace, collide, weather_start, weather, weather_share };
 
 /// Must match `Inputs` in runner.cpp; an entry point reads and writes only some.
 pub const Inputs = extern struct {
@@ -79,6 +81,7 @@ pub extern fn particle_check_run(check: Check, count: u32, inputs: *const Inputs
 
 test {
     _ = collision_check;
+    _ = weather_check;
 }
 
 fn length(v: [3]f32) f32 {

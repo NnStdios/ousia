@@ -20,7 +20,7 @@ struct Inputs
 using Entry = void (*)(ComputeThreadVaryingInput*, void*, void*);
 
 // In the order of `Check` in particle_check.zig.
-static const Entry entries[] = { checkStep_Thread, checkBorn_Thread, checkSize_Thread, checkBurst_Thread, checkPlan_Thread, checkKey_Thread, checkGap_Thread, checkCrossing_Thread, checkTrace_Thread, checkCollide_Thread };
+static const Entry entries[] = { checkStep_Thread, checkBorn_Thread, checkSize_Thread, checkBurst_Thread, checkPlan_Thread, checkKey_Thread, checkGap_Thread, checkCrossing_Thread, checkTrace_Thread, checkCollide_Thread, checkWeatherStart_Thread, checkWeather_Thread, checkWeatherShare_Thread };
 
 extern "C" void particle_check_run(uint32_t check, uint32_t count, const Inputs* inputs)
 {

@@ -130,6 +130,9 @@ living: ?ParticlePool.Living = null,
 /// Boxes holding this frame's particles.
 all_clouds: [particle_order.clouds_max]Aabb = undefined,
 all_cloud_count: usize = 0,
+/// Whether the last of them holds weather, which nothing is peeled for: it
+/// is all round, and that would be every glass.
+has_weather: bool = false,
 /// This frame's scenes showing particles.
 scenes: std.ArrayList(Prepared) = .empty,
 boundaries: std.ArrayList(particle_order.Boundary) = .empty,
@@ -170,7 +173,13 @@ pub fn begin(view: *ParticleView, context: *const Context, allocator: *GpuAlloca
     view.retired.collect(context, allocator, submitted);
     view.living = living;
     const particles = living orelse return;
-    view.all_cloud_count = bursts.clouds(&view.all_clouds).len;
+    view.all_cloud_count = bursts.clouds(view.all_clouds[0 .. particle_order.clouds_max - 1]).len;
+    view.has_weather = false;
+    if (bursts.weatherCloud()) |cloud| {
+        view.all_clouds[view.all_cloud_count] = cloud;
+        view.all_cloud_count += 1;
+        view.has_weather = true;
+    }
     try view.programs.ready(builder);
     try view.retired.reserve(view.gpa, 1);
     if (try view.sort.ready(context, allocator, builder, particles.capacity, &view.retired, submitted)) view.needs_clear = true;
@@ -180,10 +189,11 @@ pub fn begin(view: *ParticleView, context: *const Context, allocator: *GpuAlloca
     }
 }
 
-/// Boxes holding all of this frame's particles; none before `begin`.
+/// Boxes holding this frame's particles but for weather, whose crossing
+/// glass is to be peeled; none before `begin`.
 pub fn cloudsNow(view: *const ParticleView) []const Aabb {
     if (view.living == null) return &.{};
-    return view.all_clouds[0..view.all_cloud_count];
+    return view.all_clouds[0 .. view.all_cloud_count - @intFromBool(view.has_weather)];
 }
 
 /// The index in `scenes` of the particles of `list`, seen by `camera_view`
@@ -205,7 +215,7 @@ pub fn prepare(
 ) Error!?u32 {
     const living = view.living orelse return null;
     const first_cloud = view.clouds.items.len;
-    for (view.cloudsNow()) |cloud| {
+    for (view.all_clouds[0..view.all_cloud_count]) |cloud| {
         if (frustum.intersects(cloud)) try view.clouds.append(view.gpa, cloud);
     }
     const clouds = view.clouds.items[first_cloud..];

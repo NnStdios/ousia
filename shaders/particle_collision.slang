@@ -309,10 +309,15 @@ float3 meetShape(inout float3 position, inout float3 normal, ParticleWorld world
 }
 
 // Steps a particle of a kind that collides, by `seconds`, up to when the
-// shapes of `world` are at their end.
-public void stepCollidingParticle(inout ParticleState particle, ParticleKind kind, ParticleWorld world, float seconds)
+// shapes of `world` are at their end, in air that moves at `air`. One that
+// the map holds as hard as it is pushed lies still, unturned, until a shape
+// meets it.
+public void stepCollidingParticle(inout ParticleState particle, ParticleKind kind, ParticleWorld world, float seconds, float3 air = float3(0.0))
 {
-    ageParticle(particle, kind.gravity, kind.drag, seconds);
+    if ((particle.kind & particle_resting) != 0)
+        particle.age += seconds;
+    else
+        ageParticle(particle, kind.gravity, kind.drag, seconds, air);
     // What a frame's gravity alone gives a particle at rest must not make it bounce.
     float rest = rest_speed + abs(kind.gravity) * seconds;
     CollisionGrid map = world.grids[0];
@@ -342,10 +347,55 @@ public void stepCollidingParticle(inout ParticleState particle, ParticleKind kin
         left -= left * end.share;
         if (!end.hit)
             return;
+        particle.kind &= ~particle_resting;
         float3 surface = float3(0.0);
         float3 normal = end.normal;
+        bool pressed = hit_shape == world.shape_count && -dot(particle.velocity, normal) <= rest;
         if (hit_shape < world.shape_count)
             surface = meetShape(particle.position, normal, world, hit_shape, left, end.lift, i + 1 == hits_max);
         particle.velocity = bounceOff(particle.velocity, surface, normal, kind, rest);
+        if (pressed && all(particle.velocity == 0.0))
+        {
+            particle.kind |= particle_resting;
+            return;
+        }
     }
+}
+
+// Parts of a long path looked into one after the other by `isCovered`.
+static const uint cover_paths_max = 16;
+
+// Whether something is between `position` and the open sky, back along
+// `velocity`, or straight up if that does not fall.
+public bool isCovered(ParticleWorld world, float3 position, float3 velocity)
+{
+    CollisionGrid map = world.grids[0];
+    float height = map.low.y + float(map.counts.y) * map.cell_size - position.y;
+    if (map.counts.x == 0 || height <= 0.0)
+        return false;
+    // Flatter than this it is taken as straight, for paths would never end.
+    float3 down = velocity.y < -0.05 * length(velocity) ? velocity / -velocity.y : float3(0.0, -1.0, 0.0);
+    float3 path = down * height;
+    float3 from = position - path;
+    for (uint i = 0; i < world.shape_count; i++)
+    {
+        CollisionShape shape = world.shapes[i];
+        if (!nearsShape(shape, from, path))
+            continue;
+        ShapePose pose = poseAt(shape, 1.0);
+        float3 start = pose.unapply(from);
+        if (traceShape(world.grids, shape, start, pose.unapply(position) - start).hit)
+            return true;
+    }
+    for (uint i = 0; i < cover_paths_max; i++)
+    {
+        PathEnd end = traceGrid(map, from, path);
+        if (end.hit)
+            return true;
+        if (end.share >= 1.0)
+            return false;
+        from += path * end.share;
+        path *= 1.0 - end.share;
+    }
+    return true;
 }

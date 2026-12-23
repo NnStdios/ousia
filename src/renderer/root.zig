@@ -60,6 +60,8 @@ pub const glass_spectrum_samples_max = @import("vulkan/GlassPass.zig").spectrum_
 pub const ParticleEmitter = @import("ParticleEmitter.zig");
 /// Particles of one emitter, all born at once.
 pub const ParticleBurst = @import("ParticleBurst.zig");
+/// Particles in the air all round the view, such as snow; see `Renderer.setWeather`.
+pub const Weather = @import("Weather.zig");
 /// What particles collide with that does not change; see `Renderer.setParticleWorld`.
 pub const ParticleWorld = @import("ParticleWorld.zig");
 /// Something moving that particles collide with; see `Renderer.setParticleShapes`.
@@ -120,6 +122,7 @@ test {
     _ = @import("Batcher2d.zig");
     std.testing.refAllDecls(ParticleEmitter);
     std.testing.refAllDecls(ParticleBurst);
+    std.testing.refAllDecls(Weather);
     _ = @import("CollisionGrid.zig");
     _ = &GroundFog;
     _ = &GroundFogQuality;

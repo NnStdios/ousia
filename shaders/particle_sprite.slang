@@ -7,6 +7,7 @@ import glass;
 import ground_fog;
 import ground_fogs;
 import particle_model;
+import particle_weather;
 
 // Must match `Constants` in src/renderer/vulkan/ParticlePass.zig.
 struct ParticleDrawConstants
@@ -43,11 +44,32 @@ static const float2 corners[6] = {
     float2(-1.0, -1.0), float2(1.0, 1.0), float2(-1.0, 1.0),
 };
 
+static const float pi = 3.14159265358979;
+
+// The mean light on a small ball in the open. Suns casting no shadows are
+// in what was baked, if anything was.
+float3 weatherLight(ParticleKind kind)
+{
+    SkyLight* sky = draw.scene.sky;
+    if (kind.has_light == 0)
+        return meanOpenLight(sky, draw.scene.has_sky != 0, false);
+    float3 light = kind.light;
+    if (draw.scene.has_sky == 0)
+        return light;
+    light += sky.ambient.rgb;
+    for (uint i = 0; i < sky.sun_count; i++)
+    {
+        if (sky.suns[i].light.w != 0.0)
+            light += sky.suns[i].light.rgb * (0.25 / pi);
+    }
+    return light;
+}
+
 [shader("vertex")]
 VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
 {
     ParticleState particle = draw.particles[draw.visible[vertex_index / 6]];
-    ParticleKind kind = draw.kinds[particle.kind];
+    ParticleKind kind = draw.kinds[particleKind(particle)];
     float2 corner = corners[vertex_index % 6];
     float2 half_extent = corner * particleSize(particle) * 0.5;
     float sine = sin(particle.rotation);
@@ -57,8 +79,15 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
     float4x4 view = draw.scene.view;
     float3 right = float3(view[0][0], view[1][0], view[2][0]);
     float3 up = float3(view[0][1], view[1][1], view[2][1]);
-    float3 world = particle.position + right * turned.x + up * turned.y;
+    float3 world = particleMiddle(particle) + right * turned.x + up * turned.y;
     float4 color = particleColor(particle, kind);
+    if (kind.weather != 0)
+    {
+        color.a *= weatherShare(particle, kind, draw.scene.camera.xyz);
+        // What covers is lit, as a small ball in the open; what adds is light itself.
+        if (kind.additive == 0)
+            color.rgb *= weatherLight(kind);
+    }
     VertexOutput output;
     output.position = mul(float4(world, 1.0), draw.scene.view_projection);
     output.color = float4(color.rgb * draw.scene.brightness, color.a);

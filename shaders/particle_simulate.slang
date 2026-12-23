@@ -5,6 +5,7 @@
 
 import particle_model;
 import particle_collision;
+import particle_weather;
 
 // Must match `Constants` in src/renderer/vulkan/ParticlePool.zig.
 struct PoolConstants
@@ -58,9 +59,12 @@ void reset(uint3 thread : SV_DispatchThreadID)
 
 // Moves a particle; without `Colliding` the whole search for what is around
 // it is left out of the pass, so those that fly through it all pay nothing.
+// Weather always collides.
 void move<let Colliding : bool>(inout ParticleState particle, ParticleKind kind, float seconds)
 {
-    if (Colliding && kind.collides != 0)
+    if (Colliding && kind.weather != 0)
+        stepWeatherParticle(particle, kind, *pool.world, seconds);
+    else if (Colliding && kind.collides != 0)
         stepCollidingParticle(particle, kind, *pool.world, seconds);
     else
         stepParticle(particle, kind.gravity, kind.drag, seconds);
@@ -72,7 +76,7 @@ void simulateOne<let Colliding : bool>(uint index)
         return;
     uint slot = pool.alive_before[index];
     ParticleState particle = pool.particles[slot];
-    move<Colliding>(particle, pool.kinds[particle.kind], pool.seconds);
+    move<Colliding>(particle, pool.kinds[particleKind(particle)], pool.seconds);
     uint at;
     if (isParticleDead(particle))
     {
@@ -117,7 +121,11 @@ void spawnOne<let Colliding : bool>(uint index)
         return;
     ParticleBurst burst = pool.bursts[findParticleBurst(pool.bursts, pool.burst_count, index)];
     ParticleState particle = bornParticle(burst, index - burst.first);
-    move<Colliding>(particle, pool.kinds[burst.kind], burst.seconds);
+    ParticleKind kind = pool.kinds[burst.kind];
+    if (Colliding && kind.weather != 0)
+        startWeatherParticle(particle, kind, *pool.world, burst.seed, index - burst.first);
+    else
+        move<Colliding>(particle, kind, burst.seconds);
     uint slot = pool.dead[pool.counters.dead_base - 1 - index];
     pool.particles[slot] = particle;
     pool.alive[pool.counters.alive_base + index] = slot;

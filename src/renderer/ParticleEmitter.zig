@@ -1,5 +1,5 @@
 //! One kind of short-lived camera-facing sprites, such as sparks or smoke,
-//! flying out every way from a point. An effect is a list of these.
+//! flying out every way from a point. An effect is a list of these, and so is `Weather`.
 
 const DrawList = @import("DrawList.zig");
 const Texture = @import("Texture.zig");

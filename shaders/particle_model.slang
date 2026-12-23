@@ -20,9 +20,20 @@ public struct ParticleState
     public float spin;
     // Width at birth and at death, as half floats.
     public uint sizes;
-    // Index among the frame's kinds.
+    // Index among the frame's kinds in the low half, `particleKind`, and
+    // `particle_resting` and `particle_hidden`.
     public uint kind;
 };
+
+// Set in `ParticleState.kind` while a surface of the map holds it still.
+public static const uint particle_resting = 1u << 31;
+// Weather where something is between it and the sky: not drawn, and flies through everything.
+public static const uint particle_hidden = 1u << 30;
+
+public uint particleKind(ParticleState particle)
+{
+    return particle.kind & 0xffff;
+}
 
 // What the living particles of a burst share. Must match `GpuKind` in
 // src/renderer/vulkan/ParticleKinds.zig.
@@ -42,7 +53,18 @@ public struct ParticleKind
     public float bounce;
     // How much speed along a surface it loses for each m/s into or off it.
     public float friction;
+    // Whether it is weather, and how it goes on: `weather_on` and the others
+    // in `particle_weather.slang`, or 0. The rest is only used for weather.
+    public uint weather;
+    // It is all round this place.
+    public float3 center;
+    public float reach;
+    public float3 wind;
     public uint padding;
+    // Baked, but for the sky's.
+    public float3 light;
+    // 1 where anything is baked, suns that cast no shadows included.
+    public uint has_light;
 };
 
 // Particles to be born; ranges are the least and the most. Must match
@@ -165,12 +187,12 @@ public ParticleState bornParticle(ParticleBurst burst, uint index)
     return particle;
 }
 
-// All of a step but the move itself.
-public void ageParticle(inout ParticleState particle, float gravity, float drag, float seconds)
+// All of a step but the move itself, in air that moves at `air`.
+public void ageParticle(inout ParticleState particle, float gravity, float drag, float seconds, float3 air = float3(0.0))
 {
     particle.age += seconds;
     particle.velocity.y -= gravity * seconds;
-    particle.velocity *= exp(-drag * seconds);
+    particle.velocity = air + (particle.velocity - air) * exp(-drag * seconds);
     particle.rotation += particle.spin * seconds;
 }
 
@@ -190,6 +212,13 @@ public float particleSize(ParticleState particle)
 {
     float2 sizes = unpackHalf2x16ToFloat(particle.sizes);
     return lerp(sizes.x, sizes.y, particle.age / particle.lifetime);
+}
+
+// The middle of what is drawn: one at rest stands on what it rests on.
+public float3 particleMiddle(ParticleState particle)
+{
+    float raised = (particle.kind & particle_resting) != 0 ? 0.5 * particleSize(particle) : 0.0;
+    return particle.position + float3(0.0, raised, 0.0);
 }
 
 public float4 particleColor(ParticleState particle, ParticleKind kind)

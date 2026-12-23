@@ -1,9 +1,10 @@
-// Runs the functions of `shaders/particle_model.slang` and
-// `shaders/particle_collision.slang` over cases from Zig,
-// compiled to C++ by `shaderc --cpp` for `particle_check.zig`.
+// Runs the functions of `shaders/particle_model.slang`,
+// `shaders/particle_collision.slang`, and `shaders/particle_weather.slang`
+// over cases from Zig, compiled to C++ by `shaderc --cpp` for `particle_check.zig`.
 
 import particle_model;
 import particle_collision;
+import particle_weather;
 
 RWStructuredBuffer<ParticleState> particles;
 RWStructuredBuffer<ParticleBurst> bursts;
@@ -102,5 +103,30 @@ void checkTrace(uint3 group : SV_GroupID)
 void checkCollide(uint3 group : SV_GroupID)
 {
     for (uint i = 0; i < numbers.x; i++)
-        stepCollidingParticle(particles[group.x], kinds[particles[group.x].kind], *world, motion.z);
+        stepCollidingParticle(particles[group.x], kinds[particleKind(particles[group.x])], *world, motion.z);
+}
+
+// Makes each particle one of weather, the `numbers.x`-th seed's.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkWeatherStart(uint3 group : SV_GroupID)
+{
+    startWeatherParticle(particles[group.x], kinds[particleKind(particles[group.x])], *world, numbers.x, group.x);
+}
+
+// Moves each `numbers.x` times by `motion.z` seconds.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkWeather(uint3 group : SV_GroupID)
+{
+    for (uint i = 0; i < numbers.x; i++)
+        stepWeatherParticle(particles[group.x], kinds[particleKind(particles[group.x])], *world, motion.z);
+}
+
+// The share of each particle's alpha as seen from `motion`.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkWeatherShare(uint3 group : SV_GroupID)
+{
+    depths[group.x] = weatherShare(particles[group.x], kinds[particleKind(particles[group.x])], motion);
 }

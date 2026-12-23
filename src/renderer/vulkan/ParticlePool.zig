@@ -25,6 +25,8 @@ const Textures = @import("Textures.zig");
 const ParticleBurst = @import("../ParticleBurst.zig");
 const ParticleBursts = @import("../ParticleBursts.zig");
 const ParticleCounts = @import("../ParticleCounts.zig");
+const ParticleEmitter = @import("../ParticleEmitter.zig");
+const Weather = @import("../Weather.zig");
 
 const log = core.log;
 
@@ -175,6 +177,21 @@ pub const Living = struct {
     count_max: u32,
 };
 
+/// The weather going on.
+const RunningWeather = struct {
+    emitters: [Weather.emitters_max]ParticleEmitter = undefined,
+    counts: [Weather.emitters_max]u32 = undefined,
+    /// Null for what got none.
+    kinds: [Weather.emitters_max]?u32 = undefined,
+    len: usize = 0,
+
+    fn isOf(running: *const RunningWeather, emitters: []const ParticleEmitter) bool {
+        if (running.len != emitters.len) return false;
+        for (running.emitters[0..running.len], emitters) |a, b| if (!std.meta.eql(a, b)) return false;
+        return true;
+    }
+};
+
 /// The counters of a frame slot's last frame, for the CPU to read.
 const Readback = struct {
     buffer: GpuBuffer,
@@ -186,6 +203,7 @@ gpa: std.mem.Allocator,
 programs: ComputePrograms(Entry, Constants) = .{ .spirv = &shaders.particle_simulate, .name = "particles" },
 kinds: ParticleKinds,
 bursts: ParticleBursts,
+weather: RunningWeather = .{},
 collisions: ParticleCollisions,
 /// See `Renderer.setParticlesMax`.
 alive_max: u32 = particles_max_default,
@@ -223,8 +241,49 @@ pub fn play(pool: *ParticlePool, burst: ParticleBurst) std.mem.Allocator.Error!v
     try pool.bursts.play(burst, kind);
 }
 
+/// Has `weather` go on, moved if it did already; see `Renderer.setWeather`.
+pub fn setWeather(pool: *ParticlePool, weather: Weather) std.mem.Allocator.Error!void {
+    const emitters = weather.emitters[0..@min(weather.emitters.len, Weather.emitters_max)];
+    var buffer: [Weather.emitters_max]u32 = undefined;
+    const counts = Weather.counts(emitters, pool.alive_max, &buffer);
+    const running = &pool.weather;
+    pool.bursts.weather_center = weather.center;
+    if (!running.isOf(emitters)) {
+        pool.stopWeather(.ending);
+    } else if (!std.mem.eql(u32, running.counts[0..running.len], counts)) {
+        pool.stopWeather(.gone);
+    }
+    pool.kinds.moveWeather(weather.center, weather.wind, weather.baked_light);
+    for (emitters[running.len..], counts[running.len..]) |emitter, count| {
+        std.debug.assert(emitter.lifetime_seconds.min > 0 and emitter.start_radius.max > 0);
+        const i = running.len;
+        running.emitters[i] = emitter;
+        running.counts[i] = count;
+        running.kinds[i] = null;
+        running.len += 1;
+        if (count == 0) continue;
+        const kind = try pool.kinds.takeWeather(emitter, .{ .course = .on, .center = weather.center, .wind = weather.wind, .baked_light = weather.baked_light }, pool.bursts.clock) orelse continue;
+        var fewer = emitter;
+        fewer.count = count;
+        try pool.bursts.playWeather(.{ .emitter = fewer, .origin = weather.center, .seed = kind }, kind);
+        running.kinds[i] = kind;
+    }
+}
+
+fn stopWeather(pool: *ParticlePool, course: ParticleKinds.Weather.Course) void {
+    const running = &pool.weather;
+    for (running.kinds[0..running.len], running.emitters[0..running.len]) |taken, emitter| {
+        const kind = taken orelse continue;
+        pool.bursts.stopWeather(kind, course == .gone);
+        // Not sooner for those gone at once, as the next frame may be long in coming.
+        pool.kinds.endWeather(kind, course, pool.bursts.endOf(emitter));
+    }
+    running.len = 0;
+}
+
 /// Removes every particle; see `Renderer.clearParticles`.
 pub fn clear(pool: *ParticlePool) void {
+    pool.weather.len = 0;
     pool.bursts.clear();
     pool.kinds.clear();
     pool.counts = .{};
@@ -309,7 +368,10 @@ fn readyStorage(pool: *ParticlePool, context: *const Context, allocator: *GpuAll
     try pool.retired.reserve(pool.gpa, 1);
     const offsets: Offsets = .of(capacity);
     const buffer: GpuBuffer = try .init(context, allocator, offsets.size, .device_local, "particle");
-    if (pool.storage) |old| pool.retired.add(old.buffer, submitted);
+    if (pool.storage) |old| {
+        pool.retired.add(old.buffer, submitted);
+        try pool.bursts.restartWeather();
+    }
     pool.storage = .{ .buffer = buffer, .capacity = capacity, .offsets = offsets };
 }
 

@@ -43,6 +43,7 @@ const ParticleShape = @import("../ParticleShape.zig");
 const GroundFog = @import("../GroundFog.zig");
 const GroundFogQuality = @import("../GroundFogQuality.zig");
 const ParticleWorld = @import("../ParticleWorld.zig");
+const Weather = @import("../Weather.zig");
 const frame_plan = @import("../frame_plan.zig");
 const WarmUpProgress = @import("../WarmUpProgress.zig");
 const scaling = @import("../scaling.zig");
@@ -312,6 +313,11 @@ pub fn tracesReflections(backend: *const Backend) bool {
 /// Plays particles; see `Renderer.playParticles`.
 pub fn playParticles(backend: *Backend, burst: ParticleBurst) std.mem.Allocator.Error!void {
     return backend.recorder.particles.play(burst);
+}
+
+/// Has weather go on; see `Renderer.setWeather`.
+pub fn setWeather(backend: *Backend, weather: Weather) std.mem.Allocator.Error!void {
+    return backend.recorder.particles.setWeather(weather);
 }
 
 /// Moves the particles; see `Renderer.stepParticles`.

@@ -9,6 +9,8 @@ const ParticleEmitter = @import("../ParticleEmitter.zig");
 const Texture = @import("../Texture.zig");
 const Textures = @import("Textures.zig");
 
+const Vec3 = core.math.Vec3;
+
 const log = core.log;
 
 /// Owns the table; free with `deinit`. Main thread only.
@@ -28,8 +30,36 @@ pub const GpuKind = extern struct {
     collides: u32,
     bounce: f32,
     friction: f32,
+    /// A `Weather.Course`, or 0.
+    weather: u32,
+    center: Vec3,
+    reach: f32,
+    wind: Vec3,
     padding: u32 = 0,
+    light: [3]f32,
+    has_light: u32,
 };
+
+/// What only the particles of weather need, and may change while they live.
+pub const Weather = struct {
+    pub const Course = enum(u32) {
+        /// Those that die are born again.
+        on = 1,
+        /// Those alive live on to their end.
+        ending,
+        /// None is left.
+        gone,
+    };
+
+    course: Course,
+    /// See `renderer.Weather`.
+    center: Vec3,
+    wind: Vec3,
+    baked_light: ?[3]f32,
+};
+
+/// How weather that says nothing of collision lands: it stays where it is.
+const dead_landing: ParticleEmitter.Collision = .{ .bounce = 0, .friction = 20 };
 
 /// The part of an emitter its living particles still need.
 const Look = struct {
@@ -40,6 +70,8 @@ const Look = struct {
     gravity: f32,
     drag: f32,
     collision: ?ParticleEmitter.Collision,
+    /// Another number for each weather, which shares its kind with nothing; 0 for bursts.
+    weather: u32 = 0,
 
     fn of(emitter: ParticleEmitter) Look {
         return .{
@@ -58,10 +90,14 @@ const Record = struct {
     look: Look,
     /// When its last particle is dead.
     ends: f64,
+    weather: ?Weather = null,
+    reach: f32 = 0,
 };
 
 gpa: std.mem.Allocator,
 records: std.ArrayList(Record) = .empty,
+/// How many were weather so far.
+weathers: u32 = 0,
 /// Each set once its problem was logged.
 warned_full: bool = false,
 warned_stale_texture: bool = false,
@@ -77,7 +113,37 @@ pub fn deinit(kinds: *ParticleKinds) void {
 /// The index of `emitter`'s kind, kept until `ends`, at time `now`. Null
 /// (logged once) when too many others are alive.
 pub fn take(kinds: *ParticleKinds, emitter: ParticleEmitter, now: f64, ends: f64) std.mem.Allocator.Error!?u32 {
-    const look: Look = .of(emitter);
+    return kinds.takeLook(.of(emitter), now, ends);
+}
+
+/// The same for `emitter` as weather, kept until `endWeather`.
+pub fn takeWeather(kinds: *ParticleKinds, emitter: ParticleEmitter, weather: Weather, now: f64) std.mem.Allocator.Error!?u32 {
+    kinds.weathers += 1;
+    var look: Look = .of(emitter);
+    look.weather = kinds.weathers;
+    if (look.collision == null) look.collision = dead_landing;
+    const kind = try kinds.takeLook(look, now, std.math.inf(f64)) orelse return null;
+    kinds.records.items[kind].weather = weather;
+    kinds.records.items[kind].reach = emitter.start_radius.max;
+    return kind;
+}
+
+/// Has weather `kind` end by `course`, its last particle being dead at `ends`.
+pub fn endWeather(kinds: *ParticleKinds, kind: u32, course: Weather.Course, ends: f64) void {
+    const record = &kinds.records.items[kind];
+    record.weather.?.course = course;
+    record.ends = ends;
+}
+
+/// Moves all weather, also what is ending.
+pub fn moveWeather(kinds: *ParticleKinds, center: Vec3, wind: Vec3, baked_light: ?[3]f32) void {
+    for (kinds.records.items) |*record| {
+        const weather = &(record.weather orelse continue);
+        weather.* = .{ .course = weather.course, .center = center, .wind = wind, .baked_light = baked_light };
+    }
+}
+
+fn takeLook(kinds: *ParticleKinds, look: Look, now: f64, ends: f64) std.mem.Allocator.Error!?u32 {
     var free: ?usize = null;
     for (kinds.records.items, 0..) |*record, i| {
         if (std.meta.eql(record.look, look)) {
@@ -115,6 +181,7 @@ pub fn write(kinds: *ParticleKinds, out: []GpuKind, textures: *const Textures) v
     for (kinds.records.items, out) |record, *gpu| {
         const look = record.look;
         const collision: ParticleEmitter.Collision = look.collision orelse .{};
+        const baked_light = if (record.weather) |weather| weather.baked_light else null;
         gpu.* = .{
             .color_start = look.color_start,
             .color_end = look.color_end,
@@ -128,6 +195,12 @@ pub fn write(kinds: *ParticleKinds, out: []GpuKind, textures: *const Textures) v
             .collides = @intFromBool(look.collision != null),
             .bounce = collision.bounce,
             .friction = collision.friction,
+            .weather = if (record.weather) |weather| @backingInt(weather.course) else 0,
+            .center = if (record.weather) |weather| weather.center else .zero,
+            .reach = record.reach,
+            .wind = if (record.weather) |weather| weather.wind else .zero,
+            .light = baked_light orelse @splat(0),
+            .has_light = @intFromBool(baked_light != null),
         };
     }
 }
@@ -139,7 +212,8 @@ fn warnStaleTexture(kinds: *ParticleKinds) void {
 }
 
 comptime {
-    std.debug.assert(@offsetOf(GpuKind, "gravity") == 32 and @sizeOf(GpuKind) == 64);
+    std.debug.assert(@offsetOf(GpuKind, "gravity") == 32 and @sizeOf(GpuKind) == 112);
+    std.debug.assert(@offsetOf(GpuKind, "center") == 64 and @offsetOf(GpuKind, "wind") == 80 and @offsetOf(GpuKind, "light") == 96);
 }
 
 const testing = std.testing;
@@ -191,4 +265,23 @@ test "with every kind alive the next is refused, until one ends" {
     }
     try testing.expectEqual(null, try kinds.take(testEmitter(-1), 0.5, 10));
     try testing.expectEqual(7, (try kinds.take(testEmitter(-1), 2, 10)).?);
+}
+
+test "weather shares its kind with no burst or other weather, until it has ended" {
+    var kinds: ParticleKinds = .init(testing.allocator);
+    defer kinds.deinit();
+    const weather: Weather = .{ .course = .on, .center = .zero, .wind = .zero, .baked_light = null };
+    const burst = (try kinds.take(testEmitter(1), 0, 1)).?;
+    const first = (try kinds.takeWeather(testEmitter(1), weather, 0)).?;
+    const second = (try kinds.takeWeather(testEmitter(1), weather, 0)).?;
+    try testing.expect(first != burst and second != burst and first != second);
+    kinds.endWeather(first, .ending, 5);
+    kinds.moveWeather(.{ .x = 1, .y = 2, .z = 3 }, .zero, null);
+    try testing.expectEqual(.ending, kinds.records.items[first].weather.?.course);
+    try testing.expectEqual(1, kinds.records.items[first].weather.?.center.x);
+    const third = (try kinds.take(testEmitter(9), 6, 7)).?;
+    try testing.expect(third == burst or third == first);
+    const fourth = (try kinds.take(testEmitter(8), 6, 7)).?;
+    try testing.expect(fourth != third and fourth != second);
+    try testing.expectEqual(null, kinds.records.items[first].weather);
 }

@@ -25,11 +25,17 @@ pub const Kind = extern struct {
     collides: u32 = 1,
     bounce: f32 = 0.3,
     friction: f32 = 0.5,
+    weather: u32 = 0,
+    center: Vec3 = .zero,
+    reach: f32 = 0,
+    wind: Vec3 = .zero,
     padding: u32 = 0,
+    light: [3]f32 = @splat(0),
+    has_light: u32 = 0,
 };
 
 /// Must match `CollisionGrid` in `shaders/particle_collision.slang`.
-const Grid = extern struct {
+pub const Grid = extern struct {
     cells: [*]const CollisionGrid.Cell,
     references: [*]const u32,
     triangles: [*]const CollisionGrid.Triangle,
@@ -40,13 +46,13 @@ const Grid = extern struct {
     counts: [3]u32,
     padding_3: u32 = 0,
 
-    fn of(grid: *const CollisionGrid) Grid {
+    pub fn of(grid: *const CollisionGrid) Grid {
         return .{ .cells = grid.cells.ptr, .references = grid.references.ptr, .triangles = grid.triangles.ptr, .cell_size = grid.cell_size, .low = grid.low, .counts = grid.counts };
     }
 };
 
 /// Must match `CollisionShape` in `shaders/particle_collision.slang`.
-const Shape = extern struct {
+pub const Shape = extern struct {
     rotation_before: Quat = .identity,
     rotation: Quat = .identity,
     position_before: Vec3 = .zero,
@@ -58,12 +64,12 @@ const Shape = extern struct {
     middle: Vec3 = .zero,
     reach: f32 = 1e3,
 
-    const sphere = 0;
-    const box = 1;
+    pub const sphere = 0;
+    pub const box = 1;
     /// The one after the map's.
-    const second_grid = 2;
+    pub const second_grid = 2;
 
-    fn move(shape: *Shape, before: Pose, now: Pose) void {
+    pub fn move(shape: *Shape, before: Pose, now: Pose) void {
         shape.rotation_before = before.rotation;
         shape.position_before = before.position;
         shape.rotation = now.rotation;
@@ -80,23 +86,23 @@ pub const World = extern struct {
 };
 
 /// A mesh put together from boxes and single triangles.
-const Builder = struct {
+pub const Builder = struct {
     vertices: std.ArrayList(Vec3) = .empty,
     triangles: std.ArrayList([3]u32) = .empty,
 
     const gpa = testing.allocator;
 
-    fn deinit(builder: *Builder) void {
+    pub fn deinit(builder: *Builder) void {
         builder.vertices.deinit(gpa);
         builder.triangles.deinit(gpa);
     }
 
-    fn grid(builder: *const Builder) !CollisionGrid {
+    pub fn grid(builder: *const Builder) !CollisionGrid {
         return .init(gpa, .{ .vertices = builder.vertices.items, .triangles = builder.triangles.items });
     }
 
     /// Solid from `low` to `high`.
-    fn box(builder: *Builder, low: Vec3, high: Vec3) !void {
+    pub fn box(builder: *Builder, low: Vec3, high: Vec3) !void {
         const first: u32 = @intCast(builder.vertices.items.len);
         for (0..8) |i| try builder.vertices.append(gpa, .{
             .x = if (i & 1 == 0) low.x else high.x,
@@ -114,15 +120,15 @@ const Builder = struct {
     }
 };
 
-fn v(x: f32, y: f32, z: f32) Vec3 {
+pub fn v(x: f32, y: f32, z: f32) Vec3 {
     return .{ .x = x, .y = y, .z = z };
 }
 
-fn vec(xyz: [3]f32) Vec3 {
+pub fn vec(xyz: [3]f32) Vec3 {
     return .{ .x = xyz[0], .y = xyz[1], .z = xyz[2] };
 }
 
-fn particle(position: Vec3, velocity: Vec3) State {
+pub fn particle(position: Vec3, velocity: Vec3) State {
     return .{ .position = .{ position.x, position.y, position.z }, .age = 0, .velocity = .{ velocity.x, velocity.y, velocity.z }, .lifetime = 1e6, .rotation = 0, .spin = 0, .sizes = 0, .kind = 0 };
 }
 
@@ -220,7 +226,7 @@ test "a path longer than what is looked into ends before what was not" {
 }
 
 /// A floor of 12 by 12 m, its top at 0, and a roof of 6 by 6 m 3 m over it on two 3 cm walls, open at the other sides.
-fn shed(builder: *Builder) !void {
+pub fn shed(builder: *Builder) !void {
     try builder.box(v(-6, -1, -6), v(6, 0, 6));
     try builder.box(v(-3, 3, -3), v(3, 3.03, 3));
     try builder.box(v(-3, 0, -3), v(-2.97, 3, 3));

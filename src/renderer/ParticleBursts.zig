@@ -6,6 +6,7 @@ const std = @import("std");
 const core = @import("core");
 const ParticleBurst = @import("ParticleBurst.zig");
 const ParticleEmitter = @import("ParticleEmitter.zig");
+const Weather = @import("Weather.zig");
 
 const Aabb = core.math.Aabb;
 const Vec3 = core.math.Vec3;
@@ -31,10 +32,13 @@ pub const Played = struct {
     fallen: f64 = 0,
     /// The fastest shape its particles may have met, m/s, if they collide.
     pushed: f32 = 0,
+    /// For weather, whose particles are born again, `clock` when it was
+    /// stopped, or infinity; null for a burst.
+    stopped_at: ?f64 = null,
 
     /// `clock` when its last particle is dead.
     fn end(played: Played) f64 {
-        return played.played_at + @as(f64, played.burst.emitter.lifetime_seconds.max) * life_slack;
+        return (played.stopped_at orelse played.played_at) + @as(f64, played.burst.emitter.lifetime_seconds.max) * life_slack;
     }
 };
 
@@ -47,6 +51,8 @@ living: std.ArrayList(Played) = .empty,
 clock: f64 = 0,
 /// `clock` when a frame was last recorded.
 recorded_clock: f64 = 0,
+/// What weather is all round.
+weather_center: Vec3 = .zero,
 
 pub fn init(gpa: std.mem.Allocator) ParticleBursts {
     return .{ .gpa = gpa };
@@ -68,13 +74,45 @@ pub fn play(bursts: *ParticleBursts, burst: ParticleBurst, kind: u32) std.mem.Al
     try bursts.pending.append(bursts.gpa, .{ .burst = burst, .kind = kind, .played_at = bursts.clock });
 }
 
+/// Adds `burst` of kind `kind` as weather, there until `stopWeather`.
+pub fn playWeather(bursts: *ParticleBursts, burst: ParticleBurst, kind: u32) std.mem.Allocator.Error!void {
+    try bursts.play(burst, kind);
+    bursts.pending.items[bursts.pending.items.len - 1].stopped_at = std.math.inf(f64);
+}
+
+/// Has the weather of `kind` live on to its end, or be gone with the next frame recorded.
+pub fn stopWeather(bursts: *ParticleBursts, kind: u32, at_once: bool) void {
+    for (bursts.pending.items, 0..) |played, i| {
+        if (played.kind != kind or played.stopped_at == null) continue;
+        _ = bursts.pending.orderedRemove(i);
+        break;
+    }
+    for (bursts.living.items) |*played| {
+        if (played.kind == kind and played.stopped_at != null) played.stopped_at = if (at_once) -std.math.inf(f64) else bursts.clock;
+    }
+}
+
+/// Has weather still going on born again, its particles having been lost.
+pub fn restartWeather(bursts: *ParticleBursts) std.mem.Allocator.Error!void {
+    var i: usize = 0;
+    while (i < bursts.living.items.len) {
+        const played = bursts.living.items[i];
+        if (played.stopped_at != std.math.inf(f64)) {
+            i += 1;
+            continue;
+        }
+        try bursts.pending.append(bursts.gpa, played);
+        _ = bursts.living.orderedRemove(i);
+    }
+}
+
 /// Moves time on, forgetting bursts whose particles would all be dead before
 /// they are born, so none pile up while no frame is recorded.
 pub fn step(bursts: *ParticleBursts, seconds: f32) void {
     bursts.clock += seconds;
     var kept: usize = 0;
     for (bursts.pending.items) |played| {
-        if (bursts.secondsSincePlayed(played) >= played.burst.emitter.lifetime_seconds.max) continue;
+        if (played.stopped_at == null and bursts.secondsSincePlayed(played) >= played.burst.emitter.lifetime_seconds.max) continue;
         bursts.pending.items[kept] = played;
         kept += 1;
     }
@@ -105,10 +143,14 @@ pub fn countMax(bursts: *const ParticleBursts) u32 {
     return count;
 }
 
-/// Whether any particle that may be alive collides.
+fn collides(played: Played) bool {
+    return played.burst.emitter.collision != null or played.stopped_at != null;
+}
+
+/// Whether any particle that may be alive collides, as all weather does.
 pub fn collide(bursts: *const ParticleBursts) bool {
     for ([_][]const Played{ bursts.living.items, bursts.pending.items }) |list| {
-        for (list) |played| if (played.burst.emitter.collision != null) return true;
+        for (list) |played| if (collides(played)) return true;
     }
     return false;
 }
@@ -120,7 +162,7 @@ pub fn meet(bursts: *ParticleBursts, position: Vec3, reach: f32, speed: f32) boo
     var met = false;
     for ([_][]Played{ bursts.living.items, bursts.pending.items }) |list| {
         for (list) |*played| {
-            if (played.burst.emitter.collision == null or !isNear(bursts.cloud(played.*), position, reach)) continue;
+            if (!collides(played.*) or !isNear(bursts.cloud(played.*), position, reach)) continue;
             played.pushed = @max(played.pushed, speed);
             met = true;
         }
@@ -164,13 +206,27 @@ fn fallenNow(bursts: *const ParticleBursts, played: Played) f64 {
     return played.fallen + step_seconds * (bursts.clock - played.played_at);
 }
 
-/// Writes boxes holding every particle that may be alive in the next frame
-/// recorded, drawn any way round, into `out`, and returns those used: one
+/// A box holding all weather that may be there in the next frame recorded; null without any.
+pub fn weatherCloud(bursts: *const ParticleBursts) ?Aabb {
+    var all: ?Aabb = null;
+    for ([_][]const Played{ bursts.living.items, bursts.pending.items }) |list| {
+        for (list) |played| {
+            if (played.stopped_at == null) continue;
+            const box = bursts.cloud(played);
+            all = if (all) |other| other.merged(box) else box;
+        }
+    }
+    return all;
+}
+
+/// Writes boxes holding every other particle that may be alive in the next
+/// frame recorded, drawn any way round, into `out`, and returns those used: one
 /// for each burst, or for bursts close together when there are too many.
 pub fn clouds(bursts: *const ParticleBursts, out: []Aabb) []Aabb {
     var count: usize = 0;
     for ([_][]const Played{ bursts.living.items, bursts.pending.items }) |list| {
         for (list) |played| {
+            if (played.stopped_at != null) continue;
             const box = bursts.cloud(played);
             if (count < out.len) {
                 out[count] = box;
@@ -188,8 +244,14 @@ fn cloud(bursts: *const ParticleBursts, played: Played) Aabb {
     const emitter = played.burst.emitter;
     const seconds = @min(bursts.secondsSincePlayed(played), emitter.lifetime_seconds.max);
     const half_diagonal = 0.71; // of a square 1 m wide, rounded up
-    var radius = largest(emitter.start_radius) + largest(emitter.speed) * seconds +
-        @max(largest(emitter.size_start), largest(emitter.size_end)) * half_diagonal + cloud_slack;
+    const margin = @max(largest(emitter.size_start), largest(emitter.size_end)) * half_diagonal + cloud_slack;
+    if (played.stopped_at != null) {
+        // One at rest stands on its lower side.
+        const every_side: Vec3 = .{ .x = 2 * margin, .y = 2 * margin, .z = 2 * margin };
+        const box = Weather.box(emitter, bursts.weather_center);
+        return .{ .min = box.min.sub(every_side), .max = box.max.add(every_side) };
+    }
+    var radius = largest(emitter.start_radius) + largest(emitter.speed) * seconds + margin;
     const fall: f32 = @floatCast(emitter.gravity * bursts.fallenNow(played));
     if (emitter.collision) |collision| {
         // Any surface may turn it any way, and a moving one send it on faster.
@@ -363,4 +425,55 @@ test "bursts past the most boxes join the nearest" {
     try testing.expectEqual(2, found.len);
     try testing.expect(found[0].max.x < 1);
     try testing.expect(found[1].min.x < 98 and found[1].max.x > 100);
+}
+
+test "weather goes on until it is stopped, and is born again when its particles are lost" {
+    var bursts: ParticleBursts = .init(testing.allocator);
+    defer bursts.deinit();
+    var snow = testBurst(.exactly(2));
+    snow.emitter.start_radius = .exactly(10);
+    try bursts.playWeather(snow, 3);
+    bursts.step(100);
+    try testing.expectEqual(1, bursts.pending.items.len);
+    bursts.recorded();
+    bursts.step(100);
+    bursts.recorded();
+    try testing.expectEqual(1, bursts.living.items.len);
+    try testing.expect(bursts.collide());
+
+    try bursts.restartWeather();
+    try testing.expectEqual(0, bursts.living.items.len);
+    bursts.recorded();
+    bursts.stopWeather(3, false);
+    bursts.step(1.9);
+    bursts.recorded();
+    try testing.expectEqual(1, bursts.living.items.len);
+    try bursts.restartWeather();
+    try testing.expectEqual(0, bursts.pending.items.len);
+    bursts.step(0.2);
+    bursts.recorded();
+    try testing.expect(bursts.isIdle());
+
+    // Gone at once is still a frame in which the GPU buries it.
+    try bursts.playWeather(snow, 3);
+    bursts.recorded();
+    bursts.stopWeather(3, true);
+    try testing.expect(!bursts.isIdle());
+    bursts.recorded();
+    try testing.expect(bursts.isIdle());
+}
+
+test "weather's cloud goes with its middle, and is not among those of bursts" {
+    var bursts: ParticleBursts = .init(testing.allocator);
+    defer bursts.deinit();
+    try testing.expectEqual(null, bursts.weatherCloud());
+    var snow = testBurst(.exactly(2));
+    snow.emitter.start_radius = .{ .min = 0, .max = 10 };
+    try bursts.playWeather(snow, 0);
+    try bursts.play(testBurst(.exactly(2)), 1);
+    var out: [4]Aabb = undefined;
+    try testing.expectEqual(1, bursts.clouds(&out).len);
+    bursts.weather_center = .{ .x = 100, .y = 0, .z = 0 };
+    const cloud_box = bursts.weatherCloud().?;
+    try testing.expect(cloud_box.min.x < 90 and cloud_box.min.x > 87 and cloud_box.max.x > 110 and cloud_box.min.y < -4 and cloud_box.max.y > 6);
 }

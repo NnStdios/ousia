@@ -64,10 +64,10 @@ void view(uint3 thread : SV_DispatchThreadID)
     uint slot = view_pass.alive[thread.x];
     ParticleState particle = view_pass.particles[slot];
     // One may be born and die within a long frame.
-    if (isParticleDead(particle))
+    if (isParticleDead(particle) || (particle.kind & particle_hidden) != 0)
         return;
     float radius = particleRadius(particleSize(particle));
-    float4 position = float4(particle.position, 1.0);
+    float4 position = float4(particleMiddle(particle), 1.0);
     for (uint i = 0; i < 5; i++)
     {
         if (dot(view_pass.viewpoint.planes[i], position) < -radius)
