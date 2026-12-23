@@ -19,6 +19,9 @@ pub const Sky = @This();
 /// The most layers a sky holds.
 pub const layers_max = 8;
 
+/// The most suns that cast shadows at once; see `drawable`.
+pub const shadowed_suns_max = 4;
+
 /// `layers[0..layer_count]` are drawn, farthest first; see `active`.
 layers: [layers_max]Layer = defaultLayers(),
 layer_count: u8 = 2,
@@ -98,6 +101,22 @@ pub const Sun = struct {
     illuminance: [3]f32 = @splat(3),
     /// The disc as seen from the ground, degrees (the real sun is about 0.53).
     angular_diameter_degrees: f32 = 0.53,
+    /// How it lights the scene. Its disc, and the light an atmosphere
+    /// scatters from it, are the same for all.
+    use: Use = .unbaked_only,
+
+    pub const Use = enum {
+        /// Lights directly, without shadows, only what has no baked light:
+        /// for a sun already in the scene's bake, or a scene without one. Free.
+        unbaked_only,
+        /// Lights everything as a broad glow in the sky, through what the
+        /// bake found each spot sees of it: no shadows, but dark indoors, and
+        /// about a quarter dimmer than direct light. Free.
+        soft,
+        /// Lights everything directly, with shadows. The costly one: each
+        /// such sun has shadow maps of its own and is sampled by every lit pixel.
+        shadowed,
+    };
 };
 
 fn defaultLayers() [layers_max]Layer {
@@ -119,6 +138,32 @@ pub fn atmosphere(sky: Sky) ?Atmosphere {
         else => {},
     };
     return null;
+}
+
+/// `sky` as it can be drawn: the shadowed suns past `shadowed_suns_max`, or
+/// all of them without `shadows`, are soft instead.
+pub fn drawable(sky: Sky, shadows: bool) Sky {
+    var result = sky;
+    var shadowed: u32 = 0;
+    for (result.layers[0..result.layer_count]) |*layer| {
+        if (layer.* != .sun or layer.sun.use != .shadowed) continue;
+        if (!shadows or shadowed == shadowed_suns_max) layer.sun.use = .soft else shadowed += 1;
+    }
+    return result;
+}
+
+/// Which of the shadowed suns layer `index` is, counted from the farthest;
+/// null when it is not one. `sky` must be `drawable`.
+pub fn shadowSlot(sky: *const Sky, index: usize) ?u32 {
+    if (!castsShadows(sky.layers[index])) return null;
+    var slot: u32 = 0;
+    for (sky.layers[0..index]) |layer| slot += @intFromBool(castsShadows(layer));
+    std.debug.assert(slot < shadowed_suns_max);
+    return slot;
+}
+
+fn castsShadows(layer: Layer) bool {
+    return layer == .sun and layer.sun.use == .shadowed;
 }
 
 /// Whether drawing `next` after `previous` remakes the atmosphere's
@@ -191,4 +236,26 @@ test "an image's yaw, pitch, and roll turn its directions, roll first" {
     try testing.expectApproxEqAbs(1, right.y, 1e-6);
     const turned_up = rotate(rotationOf(90, 90, 0), .{ .x = 0, .y = 1, .z = 0 });
     try testing.expectApproxEqAbs(1, turned_up.x, 1e-6);
+}
+
+fn testSuns(uses: []const Sun.Use) Sky {
+    var sky: Sky = .{ .layers = @splat(.none), .layer_count = @intCast(uses.len) };
+    for (sky.layers[0..uses.len], uses) |*layer, use| layer.* = .{ .sun = .{ .use = use } };
+    return sky;
+}
+
+test "suns past the cap, or all without shadows, turn soft and nothing else changes" {
+    const sky = testSuns(&.{ .shadowed, .unbaked_only, .shadowed, .shadowed, .soft, .shadowed, .shadowed });
+    const capped = testSuns(&.{ .shadowed, .unbaked_only, .shadowed, .shadowed, .soft, .shadowed, .soft });
+    try testing.expectEqualDeep(capped, sky.drawable(true));
+    const off = testSuns(&.{ .soft, .unbaked_only, .soft, .soft, .soft, .soft, .soft });
+    try testing.expectEqualDeep(off, sky.drawable(false));
+}
+
+test "shadow slots count shadowed suns in layer order" {
+    const sky = testSuns(&.{ .soft, .shadowed, .unbaked_only, .shadowed });
+    try testing.expectEqual(null, sky.shadowSlot(0));
+    try testing.expectEqual(0, sky.shadowSlot(1));
+    try testing.expectEqual(null, sky.shadowSlot(2));
+    try testing.expectEqual(1, sky.shadowSlot(3));
 }

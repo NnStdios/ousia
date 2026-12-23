@@ -240,7 +240,8 @@ fn readySky(recorder: *FrameRecorder) SkyPass.Error!void {
     }
     recorder.scenes.sky = null;
     const sky = if (recorder.sky) |*sky| sky else return;
-    sky.wanted = recorder.wanted_sky;
+    // Nothing draws shadow maps yet, so shadowed suns light softly.
+    sky.wanted = if (recorder.wanted_sky) |wanted| wanted.drawable(false) else null;
     if (recorder.wanted_sky != null) recorder.scenes.sky = sky;
 }
 

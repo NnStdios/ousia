@@ -38,6 +38,8 @@ pub const dynamic_lights_max = @import("DynamicLights.zig").lights_max;
 pub const GlassDetail = @import("GlassDetail.zig");
 /// A sky drawn behind 3D scenes and lighting them; see `Renderer.setSky`.
 pub const Sky = @import("Sky.zig");
+/// The most suns of a sky that cast shadows at once; the others light softly.
+pub const shadowed_suns_max = Sky.shadowed_suns_max;
 /// Equirectangular sky images on the CPU: reading `.hdr` files, their mip chain, and their sun.
 pub const sky_image = @import("sky_image.zig");
 /// How many transparent layers are peeled unless `Renderer.setTransparentLayersMax` changes it.

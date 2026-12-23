@@ -40,6 +40,10 @@ static const uint layer_atmosphere = 1;
 static const uint layer_image = 2;
 static const uint layer_sun = 3;
 
+// Must match `Layer.Use` in src/renderer/vulkan/SkyPass.zig.
+static const uint use_soft = 1;
+static const uint use_first_shadowed = 2;
+
 // Must match `Layer` in src/renderer/vulkan/SkyPass.zig: one of `Sky`'s
 // layers. Fields not of its kind are 0.
 struct SkyLayer
@@ -56,7 +60,8 @@ struct SkyLayer
     float sun_cos_radius;
     // Sun: toward it, unit length.
     float3 direction;
-    float padding;
+    // Sun: `use_soft`, its shadow slot from `use_first_shadowed` on, or 0.
+    uint use;
     // Image: rows of the matrix turning a world direction into the image's (xyz).
     float4 world_to_image[3];
 };
@@ -517,8 +522,8 @@ static const float light_texel_spacings = 2.83;
 groupshared float3 light_sums[light_threads][4];
 
 // The sky's light without the suns' discs as L1 spherical harmonics, for
-// `SkyLight`, and each sun's light reaching the ground: one group, each
-// thread taking a few directions.
+// `SkyLight`, with the soft suns' added, and each other sun's light reaching
+// the ground: one group, each thread taking a few directions.
 [shader("compute")]
 [numthreads(light_threads, 1, 1)]
 void computeLight(uint3 thread : SV_GroupThreadID)
@@ -565,7 +570,16 @@ void computeLight(uint3 thread : SV_GroupThreadID)
         SkyLayer layer = data.sky.layers[i];
         if (layer.kind != layer_sun)
             continue;
-        data.light.suns[suns].light = float4(layer.color * transmittanceFrom(data, i + 1, layer.direction), 0.0);
+        float3 light = layer.color * transmittanceFrom(data, i + 1, layer.direction);
+        if (layer.use == use_soft)
+        {
+            data.light.ambient.rgb += light * 0.282095 * 0.282095;
+            for (uint axis = 0; axis < 3; axis++)
+                data.light.directional[axis].rgb += light * (layer.direction[axis] * 0.488603 * 0.488603);
+            continue;
+        }
+        float shadow_slot = layer.use >= use_first_shadowed ? float(layer.use - use_first_shadowed + 1) : 0.0;
+        data.light.suns[suns].light = float4(light, shadow_slot);
         data.light.suns[suns].direction = float4(layer.direction, layer.sun_cos_radius);
         suns++;
     }

@@ -90,6 +90,7 @@ public struct SkyLight
 {
     public float4 ambient;
     public float4 directional[3];
+    // Soft suns are in `ambient` and `directional` instead.
     public uint sun_count;
     public uint padding0;
     public uint padding1;
@@ -103,7 +104,8 @@ public static const uint sky_suns_max = 8;
 // Must match `SkyPass.Sun` in src/renderer/vulkan/SkyPass.zig.
 public struct SkySun
 {
-    // The sun's light reaching the ground, rgb, after the sky's layers in front of it.
+    // The sun's light reaching the ground, rgb, after the sky's layers in
+    // front of it; w is its shadow slot plus one, 0 when it casts none.
     public float4 light;
     // Toward the sun in xyz; w is the cosine of its disc's angular radius.
     public float4 direction;

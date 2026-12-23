@@ -70,11 +70,25 @@ const Layer = extern struct {
     color: [3]f32 = @splat(0),
     sun_cos_radius: f32 = 0,
     direction: [3]f32 = @splat(0),
-    padding: f32 = 0,
+    use: Use = .unbaked_only,
     world_to_image: [3][4]f32 = @splat(@splat(0)),
 
     /// Must match the `layer_` constants in `shaders/sky.slang`.
     const Kind = enum(u32) { none, atmosphere, image, sun };
+
+    /// `Sky.Sun.use`: from `first_shadowed` on, the sun's shadow slot. Must
+    /// match the `use_` constants in `shaders/sky.slang`.
+    const Use = enum(u32) {
+        unbaked_only,
+        soft,
+        first_shadowed,
+        _,
+
+        fn of(sky: *const Sky, index: usize) Use {
+            if (sky.shadowSlot(index)) |slot| return @fromBackingInt(@backingInt(Use.first_shadowed) + slot);
+            return if (sky.layers[index].sun.use == .soft) .soft else .unbaked_only;
+        }
+    };
 };
 
 /// Must match `SkyLayers` in `shaders/sky.slang`.
@@ -130,7 +144,7 @@ pool: vk.DescriptorPool,
 set: vk.DescriptorSet,
 computes: std.EnumArray(Compute, ComputePipeline),
 draw_pipelines: PipelineVariants = .{},
-/// What `update` draws next; null draws no sky.
+/// What `update` draws next, `Sky.drawable`; null draws no sky.
 wanted: ?Sky = null,
 /// What the tables and light hold now; null before the first update.
 made: ?Sky = null,
@@ -322,7 +336,7 @@ fn layersOf(sky: Sky, textures: *const Textures) Layers {
         .layers = @splat(.{}),
     };
     var has_atmosphere = false;
-    for (sky.active()) |layer| {
+    for (sky.active(), 0..) |layer, i| {
         const written: Layer = switch (layer) {
             .none => continue,
             .atmosphere => written: {
@@ -347,6 +361,7 @@ fn layersOf(sky: Sky, textures: *const Textures) Layers {
                 .color = sun.illuminance,
                 .sun_cos_radius = @cos(std.math.degreesToRadians(sun.angular_diameter_degrees) / 2),
                 .direction = .{ sun.direction.x, sun.direction.y, sun.direction.z },
+                .use = .of(&sky, i),
             },
         };
         out.layers[out.count] = written;
