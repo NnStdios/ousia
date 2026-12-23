@@ -1,5 +1,6 @@
 //! The compute passes of one shader: a pipeline per entry point, all taking
-//! the same push constants and reaching memory only through addresses in them.
+//! the same push constants, reaching memory through addresses in them, and
+//! images, if any, through descriptor sets.
 
 const std = @import("std");
 const vk = @import("vulkan");
@@ -18,6 +19,8 @@ pub fn ComputePrograms(comptime Entry: type, comptime Constants: type) type {
         spirv: []align(4) const u8,
         /// For the log.
         name: []const u8,
+        /// Of the sets `dispatchOver` is given. Must stay where they are and as they are from the first `warmUp` or `ready`.
+        set_layouts: []const vk.DescriptorSetLayout = &.{},
         /// Null until `ready`.
         pipelines: ?std.EnumArray(Entry, ComputePipeline) = null,
 
@@ -61,7 +64,7 @@ pub fn ComputePrograms(comptime Entry: type, comptime Constants: type) type {
                 .spirv = programs.spirv,
                 .entry = @tagName(entry),
                 .push_constant_size = @sizeOf(Constants),
-                .set_layouts = &.{},
+                .set_layouts = programs.set_layouts,
                 .name = programs.name,
             };
         }
@@ -70,6 +73,14 @@ pub fn ComputePrograms(comptime Entry: type, comptime Constants: type) type {
         pub fn dispatch(programs: *const Programs, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, entry: Entry, constants: *const Constants, groups: u32) void {
             programs.bind(vkd, command_buffer, entry, constants);
             vkd.cmdDispatch(command_buffer, groups, 1, 1);
+        }
+
+        /// Runs `entry` in `groups` groups along x and y, reading `sets`; `ready` first.
+        pub fn dispatchOver(programs: *const Programs, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, entry: Entry, sets: []const vk.DescriptorSet, constants: *const Constants, groups: [2]u32) void {
+            std.debug.assert(sets.len == programs.set_layouts.len);
+            programs.bind(vkd, command_buffer, entry, constants);
+            vkd.cmdBindDescriptorSets(command_buffer, .compute, programs.pipelines.?.get(entry).layout, 0, sets, null);
+            vkd.cmdDispatch(command_buffer, groups[0], groups[1], 1);
         }
 
         /// Runs `entry` in as many groups as the `vk.DispatchIndirectCommand` at `offset` of `groups` says.

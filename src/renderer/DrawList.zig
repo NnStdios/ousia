@@ -366,6 +366,9 @@ sprites: std.ArrayList(Sprite) = .empty,
 /// Whether the 3D scene shows the particles played with
 /// `Renderer.playParticles`, wherever they are.
 particles: bool = false,
+/// Whether the 3D scene shows the fogs of `Renderer.setGroundFogs`, where it
+/// is drawn with its world and all its light.
+ground_fog: bool = false,
 /// Reflected by the world and meshes inside their boxes; see
 /// `ReflectionProbe`. Must stay alive until the list is drawn; `reset` leaves it.
 reflection_probes: []const ReflectionProbe = &.{},
@@ -405,6 +408,7 @@ pub fn reset(list: *DrawList, clear_color: Color) void {
     list.world = null;
     list.clip = null;
     list.particles = false;
+    list.ground_fog = false;
     list.quads.clearRetainingCapacity();
     list.backdrops.clearRetainingCapacity();
     list.meshes.clearRetainingCapacity();

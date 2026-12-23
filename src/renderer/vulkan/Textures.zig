@@ -78,8 +78,13 @@ const sky_descriptor_first = glass_descriptor_first + glass_images_max;
 pub const subsurface_images_max = 24;
 /// Where their descriptors start, after the sky's tables.
 const subsurface_descriptor_first = sky_descriptor_first + sky_tables;
-/// Textures, targets, the noise, glass images, the sky's tables, and subsurface images.
-const descriptor_count = subsurface_descriptor_first + subsurface_images_max;
+/// How many images of ground fog can have a descriptor: a few fogs' worth
+/// more than are drawn, as new ones leave old ones behind for a while.
+pub const ground_fog_images_max = 48;
+/// Where their descriptors start, after the subsurface images.
+const ground_fog_descriptor_first = subsurface_descriptor_first + subsurface_images_max;
+/// Textures, targets, the noise, glass images, the sky's tables, subsurface images, and ground fog's.
+const descriptor_count = ground_fog_descriptor_first + ground_fog_images_max;
 
 /// The texture-array binding in the set; must match `shaders/ousia_quad.slang`.
 const textures_binding = 0;
@@ -462,8 +467,13 @@ pub fn subsurfaceDescriptor(slot: u32) u32 {
     return subsurface_descriptor_first + slot;
 }
 
-/// Points `descriptor`, from `glassDescriptor` or `subsurfaceDescriptor`, at
-/// `view`, sampled in `layout`. No frame in flight may be using it.
+/// The descriptor-array slot of ground fog image slot `slot`, under `ground_fog_images_max`.
+pub fn groundFogDescriptor(slot: u32) u32 {
+    return ground_fog_descriptor_first + slot;
+}
+
+/// Points `descriptor`, from `glassDescriptor`, `subsurfaceDescriptor`, or
+/// `groundFogDescriptor`, at `view`, sampled in `layout`. No frame in flight may be using it.
 pub fn writePassImage(textures: *const Textures, vkd: vk.DeviceProxy, descriptor: u32, view: vk.ImageView, layout: vk.ImageLayout) void {
     textures.writeDescriptorIn(vkd, textures_binding, descriptor, view, layout);
 }
@@ -628,13 +638,14 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_sam
             .binding = shadow_maps_binding,
             .descriptor_type = .sampled_image,
             .descriptor_count = shadow_maps_max,
-            .stage_flags = .{ .fragment = true },
+            // Compute too, for `GroundFogSim`, as the sampler below.
+            .stage_flags = .{ .fragment = true, .compute = true },
         },
         .{
             .binding = shadow_sampler_binding,
             .descriptor_type = .sampler,
             .descriptor_count = 1,
-            .stage_flags = .{ .fragment = true },
+            .stage_flags = .{ .fragment = true, .compute = true },
             .p_immutable_samplers = @ptrCast(shadow_sampler),
         },
     };

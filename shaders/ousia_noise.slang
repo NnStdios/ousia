@@ -58,6 +58,12 @@ float2 rawNoise(float2 p)
     return sampleNoise(cell + eased(p - cell)).xz;
 }
 
+// `noise` however small its cells are, for where there are no pixels, as in compute shaders.
+public float noiseAlways(float2 p)
+{
+    return rawNoise(p).x;
+}
+
 // Smooth random values. One texture read.
 public float noise(float2 p)
 {

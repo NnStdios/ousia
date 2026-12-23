@@ -502,7 +502,8 @@ fn pipelineDesc(shape: Shape, cut: Cut) Pipeline.Desc {
 
 /// How shadow maps wait to be sampled.
 const sampled: struct { stage: vk.PipelineStageFlags2, access: vk.AccessFlags2, layout: vk.ImageLayout } = .{
-    .stage = .{ .fragment_shader = true },
+    // Compute too, for `GroundFogSim` finding what of the fog a sun reaches.
+    .stage = .{ .fragment_shader = true, .compute_shader = true },
     .access = .{ .shader_sampled_read = true },
     .layout = .shader_read_only_optimal,
 };

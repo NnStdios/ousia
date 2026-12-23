@@ -287,6 +287,22 @@ public float3 sceneLight(Scene* scene, float3 n)
     return ambient + sun_color * saturate(dot(n, sun_direction));
 }
 
+// The mean of `sceneLight` over every direction, under `sky` if there is one,
+// without the suns casting shadows if `shadowed_apart`.
+public float3 meanOpenLight(SkyLight* sky, bool has_sky, bool shadowed_apart)
+{
+    // A sphere's mean of a light's cosine is a quarter.
+    if (!has_sky)
+        return 0.5 * (ground_ambient + sky_ambient) + 0.25 * sun_color;
+    float3 light = sky.ambient.rgb;
+    for (uint i = 0; i < sky.sun_count; i++)
+    {
+        if (!shadowed_apart || sky.suns[i].light.w == 0.0)
+            light += sky.suns[i].light.rgb * (0.25 / pi);
+    }
+    return light;
+}
+
 // The sky's light from along `d`, which may be shorter than unit length: a
 // baked response's mean direction to the sky (`skyResponse`).
 public float3 skyRadiance(SkyLight* sky, float3 d)
@@ -626,7 +642,7 @@ float3 lightFrom<let detailed : bool>(Light light, Surface surface, Response res
 }
 
 // Whether `world` is in the range of `light`, the unit `direction` toward it, and how far it is, squared.
-bool reaches(Light light, float3 world, out float3 direction, out float distance_sq)
+public bool reaches(Light light, float3 world, out float3 direction, out float distance_sq)
 {
     float3 to_light = light.position - world;
     distance_sq = dot(to_light, to_light);
@@ -635,7 +651,7 @@ bool reaches(Light light, float3 world, out float3 direction, out float distance
 }
 
 // The light of `light`, over pi, on a surface it `reaches` turned `cosine` from it.
-float3 receivedLight(Light light, float3 direction, float distance_sq, float cosine)
+public float3 receivedLight(Light light, float3 direction, float distance_sq, float cosine)
 {
     float ratio_sq = distance_sq / (light.range * light.range);
     float window = saturate(1.0 - ratio_sq * ratio_sq);

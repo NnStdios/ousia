@@ -26,6 +26,7 @@ const Textures = @import("Textures.zig");
 const Meshes = @import("Meshes.zig");
 const LayerTables = @import("LayerTables.zig");
 const ParticleCollisions = @import("ParticleCollisions.zig");
+const GroundFogSim = @import("GroundFogSim.zig");
 const ParticlePool = @import("ParticlePool.zig");
 const DynamicLights = @import("../DynamicLights.zig");
 const Frame = @import("../Frame.zig");
@@ -39,6 +40,7 @@ const Mesh = @import("../Mesh.zig");
 const ParticleBurst = @import("../ParticleBurst.zig");
 const ParticleCounts = @import("../ParticleCounts.zig");
 const ParticleShape = @import("../ParticleShape.zig");
+const GroundFog = @import("../GroundFog.zig");
 const ParticleWorld = @import("../ParticleWorld.zig");
 const frame_plan = @import("../frame_plan.zig");
 const WarmUpProgress = @import("../WarmUpProgress.zig");
@@ -62,6 +64,10 @@ pub const TextureUpdateError = Textures.UpdateError;
 
 /// Mesh creation failures; the reason is logged before returning.
 pub const MeshError = Meshes.Error;
+
+/// Failures of `setGroundFogs`, logged before returning.
+pub const GroundFogError = GroundFogSim.SetError;
+
 /// Failures of `setParticleWorld`, logged before returning.
 pub const ParticleWorldError = ParticleCollisions.Error;
 
@@ -330,6 +336,16 @@ pub fn setParticleWorld(backend: *Backend, world: *const ParticleWorld) Particle
 /// Sets the moving shapes particles collide with; see `Renderer.setParticleShapes`.
 pub fn setParticleShapes(backend: *Backend, shapes: []const ParticleShape) void {
     backend.recorder.particles.collisions.shapes.set(shapes);
+}
+
+/// Replaces the ground fogs; see `Renderer.setGroundFogs`.
+pub fn setGroundFogs(backend: *Backend, fogs: []const GroundFog.Desc) GroundFogError!void {
+    return backend.recorder.ground_fog.set(backend.context, &backend.gpu_allocator, &backend.meshes.uploads, fogs, backend.frames.submitted);
+}
+
+/// Moves the ground fogs on; see `Renderer.stepGroundFog`.
+pub fn stepGroundFog(backend: *Backend, seconds: f32, stirrers: []const GroundFog.Stirrer) void {
+    backend.recorder.ground_fog.step(seconds, stirrers);
 }
 
 /// How many particles there are; see `Renderer.particleCounts`.

@@ -23,6 +23,7 @@ const Mesh = @import("Mesh.zig");
 const ParticleBurst = @import("ParticleBurst.zig");
 const ParticleCounts = @import("ParticleCounts.zig");
 const ParticleShape = @import("ParticleShape.zig");
+const GroundFog = @import("GroundFog.zig");
 const ParticleWorld = @import("ParticleWorld.zig");
 const Shader = @import("Shader.zig");
 const Sky = @import("Sky.zig");
@@ -63,6 +64,10 @@ pub const ShaderError = Backend.ShaderError;
 
 /// Failures of `setParticleWorld` (out of memory); the reason is logged before returning.
 pub const ParticleWorldError = Backend.ParticleWorldError;
+
+/// Failures of `setGroundFogs` (a fog that cannot be made, out of memory);
+/// the reason is logged before returning.
+pub const GroundFogError = Backend.GroundFogError;
 
 /// Where the renderer keeps files between launches (the pipeline cache).
 pub const Storage = Backend.Storage;
@@ -344,6 +349,23 @@ pub fn setParticleWorld(renderer: *Renderer, world: *const ParticleWorld) Partic
 /// there are, at most 128, where they are drawn, before `stepParticles` or after.
 pub fn setParticleShapes(renderer: *Renderer, shapes: []const ParticleShape) void {
     renderer.backend.setParticleShapes(shapes);
+}
+
+/// Puts `fogs` in place of every ground fog, copied during the call, which
+/// lie at rest from the next frame drawn; scenes show them with
+/// `DrawList.ground_fog`. At most `GroundFog.fogs_max`; more are left out,
+/// logged once. Each takes images of up to 15 MB once shown. On failure the
+/// old ones stay.
+pub fn setGroundFogs(renderer: *Renderer, fogs: []const GroundFog.Desc) GroundFogError!void {
+    return renderer.backend.setGroundFogs(fogs);
+}
+
+/// Lets ground fogs move on by `seconds`, `stirrers` being everything that
+/// moves in them now, copied during the call. Call once a frame; without
+/// seconds the fogs hold still. Stirrers past 64 are left out, the farthest
+/// from any fog first.
+pub fn stepGroundFog(renderer: *Renderer, seconds: f32, stirrers: []const GroundFog.Stirrer) void {
+    renderer.backend.stepGroundFog(seconds, stirrers);
 }
 
 /// How many particles there were a few frames ago.

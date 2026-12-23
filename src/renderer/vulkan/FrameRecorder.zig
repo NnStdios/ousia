@@ -12,6 +12,7 @@ const FrameArena = @import("FrameArena.zig");
 const FullscreenPass = @import("FullscreenPass.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const GpuTimers = @import("GpuTimers.zig");
+const GroundFogSim = @import("GroundFogSim.zig");
 const Meshes = @import("Meshes.zig");
 const ParticlePool = @import("ParticlePool.zig");
 const ParticleView = @import("ParticleView.zig");
@@ -49,7 +50,7 @@ const Target = Frame.Target;
 pub const FrameRecorder = @This();
 
 /// Failures that end rendering; the reason is logged before returning.
-pub const Error = FrameArena.Error || Targets.Error || PipelineVariants.Error || ScenePasses.Error || SkyPass.Error || SunShadowPass.Error || ParticlePool.Error;
+pub const Error = FrameArena.Error || Targets.Error || PipelineVariants.Error || ScenePasses.Error || SkyPass.Error || SunShadowPass.Error || ParticlePool.Error || GroundFogSim.Error;
 
 /// What the recorder uses and the backend owns; all must outlive it.
 pub const Gpu = struct {
@@ -119,6 +120,7 @@ sky: ?SkyPass = null,
 sun_shadows: SunShadowPass,
 particles: ParticlePool,
 particle_view: ParticleView,
+ground_fog: GroundFogSim,
 /// Made with the first frame drawn while `traced_reflections` are on.
 rays: ?ReflectionRays = null,
 /// See `Renderer.setTracedReflections`.
@@ -169,6 +171,7 @@ pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
         .sun_shadows = .init(gpu.gpa, gpu.context),
         .particles = .init(gpu.gpa),
         .particle_view = .init(gpu.gpa),
+        .ground_fog = .init(gpu.gpa),
         .shaders = try .init(gpu.gpa),
     };
 }
@@ -185,6 +188,7 @@ pub fn deinit(recorder: *FrameRecorder) void {
     recorder.shadowed_keys.deinit(gpu.gpa);
     recorder.particles.deinit(gpu.context, gpu.allocator);
     recorder.particle_view.deinit(gpu.context, gpu.allocator);
+    recorder.ground_fog.deinit(gpu.context, gpu.allocator);
     if (recorder.rays) |*rays| rays.deinit(gpu.context, gpu.allocator);
     recorder.glass.deinit(gpu.context, gpu.allocator);
     recorder.quad_pass.deinit(builder);
@@ -285,6 +289,7 @@ pub fn begin(recorder: *FrameRecorder, slot: usize, submitted: u64, screen_forma
     recorder.submitted = submitted;
     recorder.slot = slot;
     recorder.particles.collect(recorder.gpu.context, recorder.gpu.allocator, slot, submitted);
+    recorder.ground_fog.collect(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.shaders.collect(recorder.gpu.builder(), submitted);
     try recorder.arena.reset(slot);
 }
@@ -318,6 +323,7 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
     const sky = if (recorder.sky) |*sky| sky.wanted else null;
     try recorder.sun_shadows.prepare(gpu.context, gpu.allocator, gpu.textures, gpu.meshes, &recorder.arena, sky, recorder.shadowSource(frame), submitted);
     recorder.scenes.sun_shadows = &recorder.sun_shadows;
+    try recorder.ground_fog.prepare(gpu.context, gpu.allocator, gpu.builder(), gpu.textures, &recorder.arena, recorder.fogAround(frame));
     try recorder.readyRays(submitted);
     for (frame.passes.items, recorder.prepared.items, 0..) |*pass, *prepared, i| {
         if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
@@ -432,6 +438,27 @@ fn shadowSource(recorder: *const FrameRecorder, frame: *const Frame) ?SunShadowP
     return first;
 }
 
+/// What the ground fogs of `frame` move by and are lit by: the first scene
+/// showing them. Null when none does.
+fn fogAround(recorder: *const FrameRecorder, frame: *const Frame) ?GroundFogSim.Around {
+    for (frame.passes.items, 0..) |*pass, i| {
+        if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
+        const work = pass.work.scene;
+        if (!showsGroundFog(work.list, work.light, work.parts)) continue;
+        return .{
+            .list = work.list,
+            .sky = if (recorder.scenes.sky) |sky| sky.lightAddress() else 0,
+            .suns = recorder.sun_shadows.forScene(work.list, work.light),
+            .dynamic_lights_max = recorder.scenes.dynamic_lights_max,
+        };
+    }
+    return null;
+}
+
+fn showsGroundFog(list: *const DrawList, light: Frame.SceneLight, parts: Frame.Parts) bool {
+    return list.ground_fog and light == .all and parts.world;
+}
+
 /// Records the prepared frame, leaving `window` ready to present.
 pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame: *const Frame, view: frame_plan.View, window: Window, timers: *GpuTimers) Error!void {
     const vkd = recorder.gpu.context.device.api();
@@ -446,6 +473,7 @@ pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame:
             try recorder.sun_shadows.record(vkd, command_buffer, recorder.gpu.builder(), recorder.gpu.textures, recorder.gpu.meshes, scene.draws, scene.skinned, timers);
         }
     }
+    recorder.ground_fog.record(vkd, command_buffer, recorder.gpu.textures, timers);
     if (recorder.scenes.rays) |rays| try rays.record(vkd, command_buffer, timers);
     recorder.particles.record(vkd, command_buffer, timers);
     recorder.particle_view.record(vkd, command_buffer, timers);
