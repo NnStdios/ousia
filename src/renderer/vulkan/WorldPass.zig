@@ -147,8 +147,8 @@ pub const Pipelines = MaterialPipelines(Variant);
 
 /// The pipelines for targets like `key`, built if they are the first; those
 /// tracing too if it is `traced`, for materials under `roughness_max`, and
-/// those shading relief if it says so, each compiled in the background once a
-/// material needs it. Those for subsurfaces are there as soon as `subsurface`
+/// those shading relief or seen through fog if it says so, each compiled in
+/// the background once a material needs it. Those for subsurfaces are there as soon as `subsurface`
 /// says.
 pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Error!Pipelines {
     return .{
@@ -157,6 +157,7 @@ pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: Pi
         .traces = key.traced,
         .roughness_max = roughness_max,
         .shades_relief = key.relief_shadows,
+        .in_fog = key.ground_fog,
     };
 }
 

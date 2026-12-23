@@ -86,6 +86,8 @@ pub const Desc = struct {
     sun_shadows: bool = false,
     /// Whether the material's relief shades the surface. Built in for the same reason.
     relief_shadows: bool = false,
+    /// Whether ground fog in front of what blends hides it. Built in for the same reason.
+    ground_fog: bool = false,
     /// For the log.
     name: []const u8,
 };
@@ -94,6 +96,8 @@ pub const Desc = struct {
 const sun_shadows_constant = 0;
 /// Must match `relief_shadows_on` in `shaders/scene.slang`.
 const relief_shadows_constant = 1;
+/// Must match `ground_fog_on` in `shaders/ground_fogs.slang`.
+const ground_fog_constant = 2;
 
 handle: vk.Pipeline,
 layout: vk.PipelineLayout,
@@ -229,7 +233,9 @@ fn createModule(gpa: std.mem.Allocator, vkd: vk.DeviceProxy, spirv: []align(4) c
     // specialization constants again for each pipeline, half a second for a scene's.
     const with_suns = try spirv_code.frozen(gpa, own, sun_shadows_constant, desc.sun_shadows);
     defer gpa.free(with_suns);
-    const words = try spirv_code.frozen(gpa, with_suns, relief_shadows_constant, desc.relief_shadows);
+    const with_relief = try spirv_code.frozen(gpa, with_suns, relief_shadows_constant, desc.relief_shadows);
+    defer gpa.free(with_relief);
+    const words = try spirv_code.frozen(gpa, with_relief, ground_fog_constant, desc.ground_fog);
     defer gpa.free(words);
     return vkd.createShaderModule(&.{
         .code_size = words.len * @sizeOf(u32),

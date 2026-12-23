@@ -303,7 +303,7 @@ pub fn warmUpSurfaces(shaders: *Shaders, builder: PipelineVariants.Builder, key:
 }
 
 /// The pipeline drawing surfaces with `shader` into targets like `key`, built
-/// if it is the first; one that traces or shades relief only once it is
+/// if it is the first; one that traces, shades relief, or shows fog only once it is
 /// compiled in the background. Null (logged once) for one destroyed or of
 /// another kind, and for one not compiled in the background yet when `need`
 /// is `.soon`.
@@ -313,7 +313,7 @@ pub fn surfacePipeline(shaders: *Shaders, builder: PipelineVariants.Builder, sha
     const which = wanted.withDetails(desc);
     const variants = shaders.slots.getColumnPtrAssumeLive(shader.handle, .surface_pipelines).getPtr(which);
     const own = key.tracing(key.traced and desc.traced_spirv != null);
-    if (own.traced or own.relief_shadows) {
+    if (own.traced or own.relief_shadows or own.ground_fog) {
         if (try variants.getCompiled(builder, which.keyFor(own), surfaceDesc(desc, which, own))) |compiled| return compiled;
     }
     const plain = Extra.none.only(key);

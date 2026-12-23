@@ -124,13 +124,22 @@ GroundFogSeen groundFogTo(Scene* scene, float3 world, uint steps)
 // src/renderer/vulkan/depth.zig.
 static const float held_depth_min = 0.5;
 
+// Whether what blends is seen through ground fog. Compute nothing from it but
+// branches, as from `sun_shadows_on`. Must match `ground_fog_constant` in
+// src/renderer/vulkan/Pipeline.zig.
+[[vk::constant_id(2)]]
+const bool ground_fog_on = false;
+
 // The fog between the camera and a fragment at `position` on `world`: none
 // before what is held, which is drawn in front of everything.
 public GroundFogSeen groundFogBefore(Scene* scene, float3 world, float4 position)
 {
-    if (scene.ground_fogs == 0 || position.z >= held_depth_min)
-        return noGroundFog();
-    return groundFogTo(scene, world, groundFogsOf(scene).steps);
+    if (ground_fog_on)
+    {
+        if (scene.ground_fogs != 0 && position.z < held_depth_min)
+            return groundFogTo(scene, world, groundFogsOf(scene).steps);
+    }
+    return noGroundFog();
 }
 
 // The fog between the camera and a fragment of a sprite or particle on `world`.

@@ -7,35 +7,48 @@ const PipelineVariants = @import("PipelineVariants.zig");
 const Material = @import("../Material.zig");
 
 /// The code a pipeline has beside the usual.
-pub const Extra = enum {
-    none,
+pub const Extra = enum(u3) {
+    none = 0,
     /// Traces rays for reflections.
-    traced,
+    traced = traces_bit,
     /// Lets the material's relief shade it.
-    relief,
-    traced_relief,
+    relief = relief_bit,
+    traced_relief = traces_bit | relief_bit,
+    /// Is seen through the ground fog in front of it.
+    fog = fog_bit,
+    traced_fog = traces_bit | fog_bit,
+    relief_fog = relief_bit | fog_bit,
+    traced_relief_fog = traces_bit | relief_bit | fog_bit,
 
-    pub fn of(with_traces: bool, with_relief: bool) Extra {
-        if (with_traces) return if (with_relief) .traced_relief else .traced;
-        return if (with_relief) .relief else .none;
+    const traces_bit = 1;
+    const relief_bit = 2;
+    const fog_bit = 4;
+
+    pub fn of(with_traces: bool, with_relief: bool, with_fog: bool) Extra {
+        const bits: u3 = @bitCast([3]bool{ with_traces, with_relief, with_fog });
+        return @fromBackingInt(bits);
     }
 
     /// Whether a scene drawn with `key` may need it.
     pub fn isIn(extra: Extra, key: PipelineVariants.Key) bool {
-        return (key.traced or !extra.traces()) and (key.relief_shadows or !extra.shadesRelief());
+        return (key.traced or !extra.traces()) and (key.relief_shadows or !extra.shadesRelief()) and (key.ground_fog or !extra.showsFog());
     }
 
     /// The scene's `key` with this and nothing else it may need.
     pub fn only(extra: Extra, key: PipelineVariants.Key) PipelineVariants.Key {
-        return key.tracing(extra.traces()).shadingRelief(extra.shadesRelief());
+        return key.tracing(extra.traces()).shadingRelief(extra.shadesRelief()).inGroundFog(extra.showsFog());
     }
 
     fn traces(extra: Extra) bool {
-        return extra == .traced or extra == .traced_relief;
+        return @backingInt(extra) & traces_bit != 0;
     }
 
     fn shadesRelief(extra: Extra) bool {
-        return extra == .relief or extra == .traced_relief;
+        return @backingInt(extra) & relief_bit != 0;
+    }
+
+    fn showsFog(extra: Extra) bool {
+        return @backingInt(extra) & fog_bit != 0;
     }
 };
 
@@ -62,11 +75,13 @@ pub fn MaterialPipelines(comptime Variant: type) type {
         roughness_max: f32 = 0,
         /// See `Renderer.setReliefShadows`.
         shades_relief: bool = false,
+        /// Whether the scene has ground fog, which solids are drawn before.
+        in_fog: bool = false,
 
         /// Extras cost a surface even where they show nothing, so only one
         /// that can show them has them.
         pub fn extraOf(pipelines: *const Pipelines, material: *const Material) Extra {
-            return .of(pipelines.traces and material.canMirror(pipelines.roughness_max), pipelines.shades_relief and material.hasRelief());
+            return .of(pipelines.traces and material.canMirror(pipelines.roughness_max), pipelines.shades_relief and material.hasRelief(), pipelines.in_fog and material.isTransparent());
         }
 
         /// The one without its extra also while that is not compiled yet, and
@@ -134,13 +149,27 @@ test "only surfaces with relief are shaded by it, and only while it is on" {
     try testing.expectEqual(.traced_relief, pipelines.extraOf(&tiles));
 }
 
+test "only what blends is seen through fog, and only while the scene has some" {
+    var window = smooth;
+    window.blend = true;
+    var wanted: TestPipelines.Wanted = .initFill(.empty);
+    var pipelines: TestPipelines = .{ .sets = testSets(), .wanted = &wanted, .roughness_max = 0.3 };
+    try testing.expectEqual(.none, pipelines.extraOf(&window));
+    pipelines.in_fog = true;
+    try testing.expectEqual(.fog, pipelines.extraOf(&window));
+    try testing.expectEqual(.none, pipelines.extraOf(&smooth));
+    pipelines.traces = true;
+    try testing.expectEqual(.traced_fog, pipelines.extraOf(&window));
+}
+
 test "an extra's key asks for nothing the scene does not" {
-    const scene: PipelineVariants.Key = .{ .color_format = .r8g8b8a8_unorm, .sun_shadows = true, .traced = true, .relief_shadows = true };
+    const scene: PipelineVariants.Key = .{ .color_format = .r8g8b8a8_unorm, .sun_shadows = true, .traced = true, .relief_shadows = true, .ground_fog = true };
     const plain = Extra.none.only(scene);
-    try testing.expect(!plain.traced and !plain.relief_shadows and plain.sun_shadows);
+    try testing.expect(!plain.traced and !plain.relief_shadows and !plain.ground_fog and plain.sun_shadows);
     try testing.expect(Extra.relief.only(scene).relief_shadows and !Extra.relief.only(scene).traced);
     try testing.expect(Extra.none.isIn(plain) and !Extra.relief.isIn(plain) and !Extra.traced_relief.isIn(Extra.traced.only(scene)));
-    try testing.expectEqual(scene, Extra.traced_relief.only(scene));
+    try testing.expect(Extra.fog.isIn(scene) and !Extra.fog.isIn(Extra.traced_relief.only(scene)));
+    try testing.expectEqual(scene, Extra.traced_relief_fog.only(scene));
 }
 
 test "a surface asks for the pipeline with its extra and is drawn plainly until it is compiled" {

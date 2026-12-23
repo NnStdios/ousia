@@ -62,9 +62,10 @@ pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, pass: Shader
     return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (side == .front_tinted) usual.tinted() else usual, drawing.keyOf(material), .now);
 }
 
-/// Of its pipeline, which shades relief only for a material that has some.
+/// Of its pipeline, which shades relief only for a material that has some,
+/// and shows fog only before one that blends.
 fn keyOf(drawing: SurfaceDrawing, material: *const Material) PipelineVariants.Key {
-    return drawing.key.shadingRelief(drawing.key.relief_shadows and material.hasRelief());
+    return drawing.key.shadingRelief(drawing.key.relief_shadows and material.hasRelief()).inGroundFog(drawing.key.ground_fog and material.isTransparent());
 }
 
 /// Whether `piece`, drawn with `material`, is left out of the solids, noted

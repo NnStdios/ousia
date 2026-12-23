@@ -132,7 +132,7 @@ pub const Variants = struct {
 
     /// `desc`'s fragment entry is filled in here. Those tracing too if `key`
     /// is `traced`, for materials under `roughness_max`, and those shading
-    /// relief if it says so, each compiled in the background once a material
+    /// relief or seen through fog if it says so, each compiled in the background once a material
     /// needs it. Those for subsurfaces are there as soon as `subsurface` says.
     pub fn get(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, roughness_max: f32, subsurface: PipelineVariants.SubsurfaceNeed) PipelineVariants.Error!Pipelines {
         return .{
@@ -141,6 +141,7 @@ pub const Variants = struct {
             .traces = key.traced,
             .roughness_max = roughness_max,
             .shades_relief = key.relief_shadows,
+            .in_fog = key.ground_fog,
         };
     }
 

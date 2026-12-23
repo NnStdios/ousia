@@ -61,6 +61,8 @@ pub const Scene = struct {
     has_sun_shadows: bool,
     /// Whether it has moving things for surfaces to mirror.
     has_traced: bool,
+    /// Whether what blends is seen through its ground fog.
+    fogs_blended: bool,
     /// Which passes have something scattering light inside.
     scattering: Scattering,
     /// The scene constants.
@@ -231,6 +233,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .light = light,
         .has_sun_shadows = sun_shadows.address != 0,
         .has_traced = traced != 0,
+        .fogs_blended = fogs.len != 0,
         .scattering = passes.scatteringOf(list),
         .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, traced, fogs, brightness, @floatCast(list.time_seconds)),
         .draws = draws,
@@ -307,7 +310,7 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
     const scene = &passes.scenes.items[index];
     // Relief shades only live lights, which captures of baked light have none of.
     const shades_relief = passes.relief_shadows and scene.light == .all;
-    const lit_key = key.litBySuns(scene.has_sun_shadows).tracing(scene.has_traced).shadingRelief(shades_relief);
+    const lit_key = key.litBySuns(scene.has_sun_shadows).tracing(scene.has_traced).shadingRelief(shades_relief).inGroundFog(scene.fogs_blended);
     const apart = try passes.subsurfacesApart(builder, key, scene, r);
     const subsurface = subsurfaceNeed(key, scene, if (apart) |a| a.blur != null else false);
     const pipelines = try passes.pipelinesFor(builder, key, lit_key, .{
