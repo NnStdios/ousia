@@ -221,11 +221,17 @@ pub fn prepare(pass: *SunShadowPass, context: *const Context, allocator: *GpuAll
     }
 }
 
+/// Whether any sun of this frame's sky is up and casts shadows.
+pub fn hasShadows(pass: *const SunShadowPass) bool {
+    return pass.source != null and pass.count > 0;
+}
+
 /// What a scene drawing `list` lit by `light` reads of this frame's shadows:
 /// nothing when its world is not the one they were drawn from.
 pub fn forScene(pass: *const SunShadowPass, list: *const DrawList, light: Frame.SceneLight) ForScene {
-    const source = pass.source orelse return .{};
-    if (pass.count == 0 or !(list == source.list or sameWorld(list.world, source.list.world))) return .{};
+    if (!pass.hasShadows()) return .{};
+    const source = pass.source.?;
+    if (!(list == source.list or sameWorld(list.world, source.list.world))) return .{};
     return .{
         .address = pass.address,
         .filter = pass.settings.filter,

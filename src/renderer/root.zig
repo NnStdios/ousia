@@ -101,6 +101,10 @@ test {
     _ = @import("sky_image.zig");
     _ = @import("vulkan/scene_constants.zig");
     _ = @import("vulkan/traced_things.zig");
+    _ = @import("vulkan/BottomLevels.zig");
+    _ = @import("vulkan/TraceablePipelines.zig");
+    _ = @import("vulkan/PipelineVariants.zig");
+    _ = @import("Material.zig");
     _ = @import("vulkan/ReflectionProbeList.zig");
     _ = &Frame;
     _ = &passes;

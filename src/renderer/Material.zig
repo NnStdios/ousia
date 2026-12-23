@@ -4,6 +4,7 @@
 const core = @import("core");
 const GlassDetail = @import("GlassDetail.zig");
 const SurfaceShader = @import("SurfaceShader.zig");
+const std = @import("std");
 const Texture = @import("Texture.zig");
 
 /// Plain data; copy it freely, as long as what `shader` points at lives. Textures are read by the mesh's UVs.
@@ -173,5 +174,27 @@ pub fn hasLayers(material: *const Material) bool {
     return false;
 }
 
+/// Whether its base or coat may be smoother somewhere than `roughness`. An
+/// image counts as smooth, as its values are not known here.
+pub fn canMirror(material: *const Material, roughness: f32) bool {
+    if (isSmoother(material.specular_roughness, roughness)) return true;
+    const coat = material.coat orelse return false;
+    return coat.weight.value > 0 and isSmoother(coat.roughness, roughness);
+}
+
+fn isSmoother(value: Value, roughness: f32) bool {
+    return roughness > 0 and (value.value < roughness or value.image != null);
+}
+
 /// White and rough, with a grid that shows no material was given.
 pub const default: Material = .{ .base_color = .gray(1), .specular_roughness = .of(1), .grid = true };
+
+test "a surface can mirror by a smooth base, a smooth coat that shows, or an image of either" {
+    const image: Image = .{ .texture = undefined };
+    try std.testing.expect(canMirror(&.{ .specular_roughness = .of(0.29) }, 0.3));
+    try std.testing.expect(!canMirror(&.{ .specular_roughness = .of(0.3) }, 0.3));
+    try std.testing.expect(canMirror(&.{ .specular_roughness = .{ .value = 1, .image = image } }, 0.3));
+    try std.testing.expect(canMirror(&.{ .specular_roughness = .of(1), .coat = .{ .roughness = .of(0) } }, 0.3));
+    try std.testing.expect(!canMirror(&.{ .specular_roughness = .of(1), .coat = .{ .weight = .of(0), .roughness = .of(0) } }, 0.3));
+    try std.testing.expect(!canMirror(&.{ .specular_roughness = .{ .value = 0, .image = image } }, 0));
+}

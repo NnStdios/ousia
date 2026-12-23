@@ -133,6 +133,7 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
     });
     try registerGlassDetail(cvars);
     try registerSunShadows(cvars);
+    try registerTracedReflections(cvars);
     _ = try cvars.register(.{
         .name = "render_transparent_layers_max",
         .description = "Layers of crossing or hollow transparent things sorted per pixel, so they overlap right; 0 sorts only whole things and is the cheapest",
@@ -164,7 +165,47 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
         .size = @intCast(cvars.integer("render_sun_shadow_size")),
         .filter = @intCast(cvars.integer("render_sun_shadow_filter")),
     });
+    gfx.setTracedReflections(.{
+        .on = cvars.boolean("render_ray_traced_reflections"),
+        .roughness_max = @floatCast(cvars.get("render_ray_traced_reflections_roughness_max").?.value.floating),
+        .bounces = @intCast(cvars.integer("render_ray_traced_reflections_bounces")),
+        .distance_max = @floatCast(cvars.get("render_ray_traced_reflections_distance_max").?.value.floating),
+    });
     applyLook(cvars, gfx);
+}
+
+fn registerTracedReflections(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
+    const defaults: renderer.TracedReflections = .{};
+    _ = try cvars.register(.{
+        .name = "render_ray_traced_reflections",
+        .description = "Let shiny surfaces mirror what moves, such as players and doors, on graphics cards with ray tracing; off mirrors only the room, as reflection probes captured it",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = defaults.on },
+    });
+    _ = try cvars.register(.{
+        .name = "render_ray_traced_reflections_roughness_max",
+        .description = "Surfaces as rough as this or rougher mirror only the room; what moves fades out from half of it",
+        .flags = .initOne(.client),
+        .default = .{ .floating = defaults.roughness_max },
+        .min = 0,
+        .max = 1,
+    });
+    _ = try cvars.register(.{
+        .name = "render_ray_traced_reflections_bounces",
+        .description = "How many moving things a reflection may show one in another; more is slower where shiny things mirror each other",
+        .flags = .initOne(.client),
+        .default = .{ .integer = defaults.bounces },
+        .min = 1,
+        .max = renderer.TracedReflections.bounces_limit,
+    });
+    _ = try cvars.register(.{
+        .name = "render_ray_traced_reflections_distance_max",
+        .description = "How far away mirrored things are still shown, m; they fade out over the last fifth",
+        .flags = .initOne(.client),
+        .default = .{ .floating = defaults.distance_max },
+        .min = 1,
+        .max = 200,
+    });
 }
 
 fn registerSunShadows(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {

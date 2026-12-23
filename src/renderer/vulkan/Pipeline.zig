@@ -40,6 +40,9 @@ pub const Desc = struct {
     spirv: []align(4) const u8,
     /// The module holding the fragment entry point, when it is not `spirv`.
     fragment_spirv: ?[]align(4) const u8 = null,
+    /// The module of the same fragment entry points tracing rays, which
+    /// `PipelineVariants` puts in `fragment_spirv` for keys that are `traced`.
+    traced_spirv: ?[]align(4) const u8 = null,
     vertex_entry: [:0]const u8,
     /// Null runs no fragment stage, for pipelines that only write depth.
     fragment_entry: ?[:0]const u8,

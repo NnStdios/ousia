@@ -13,6 +13,7 @@ const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
+const TraceablePipelines = @import("TraceablePipelines.zig").TraceablePipelines;
 const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
 const Texture = @import("../Texture.zig");
@@ -118,18 +119,27 @@ pub fn deinit(pass: *WorldPass, builder: PipelineVariants.Builder) void {
 }
 
 /// One pipeline per kind of surface.
-pub const Pipelines = std.EnumArray(Variant, Pipeline);
+pub const Pipelines = TraceablePipelines(Variant);
 
-/// The pipelines for targets like `key`, built if they are the first.
-pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipelines {
-    var pipelines: Pipelines = undefined;
+/// The pipelines for targets like `key`, built if they are the first; those
+/// tracing too if it is `traced`, for materials under `roughness_max`.
+pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32) PipelineVariants.Error!Pipelines {
+    return .{
+        .plain = try pass.pipelineSet(builder, key.tracing(false)),
+        .traced = if (key.traced) try pass.pipelineSet(builder, key) else null,
+        .roughness_max = roughness_max,
+    };
+}
+
+fn pipelineSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipelines.Set {
+    var pipelines: Pipelines.Set = undefined;
     for (std.enums.values(Variant)) |variant| {
         pipelines.set(variant, try pass.variants.getPtr(variant).get(builder, variant.key(key), variantDesc(variant, key)));
     }
     return pipelines;
 }
 
-/// Adds the pipelines for targets like `key` to `warm_up`.
+/// Adds the pipelines for targets like `key`, only those tracing if it is `traced`, to `warm_up`.
 pub fn warmUp(pass: *const WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     for (std.enums.values(Variant)) |variant| {
         try pass.variants.getPtrConst(variant).warmUp(builder, variant.key(key), variantDesc(variant, key), warm_up);
@@ -156,6 +166,7 @@ fn variantDesc(variant: Variant, key: PipelineVariants.Key) Pipeline.Desc {
 pub fn pipelineDesc() Pipeline.Desc {
     return .{
         .spirv = &shaders.world,
+        .traced_spirv = &shaders.world_traced,
         .vertex_entry = "vertexMain",
         .fragment_entry = undefined, // by `variantDesc` and `Shaders`
         .depth_test = true,
@@ -207,16 +218,19 @@ pub fn record(
     var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world, scene, frustum) orelse return;
     for (std.enums.values(Variant)) |variant| {
         if (variant.isTransparent()) continue;
-        for (world.surfaces) |*surface| {
-            if (surface.material.shader == null and Variant.of(surface.material) == variant) {
-                try pass.recordSurface(&recording, pipelines.get(variant), surface);
+        for (std.enums.values(Pipelines.Choice)) |choice| {
+            if (choice == .traced and pipelines.traced == null) continue;
+            for (world.surfaces) |*surface| {
+                const material = surface.material;
+                if (material.shader != null or Variant.of(material) != variant or pipelines.choose(material) != choice) continue;
+                try pass.recordSurface(&recording, pipelines.get(variant, material), surface);
             }
         }
     }
     for (world.surfaces) |*surface| {
         if (surface.material.shader == null or surface.material.isTransparent()) continue;
         const own = try surfaces.pipeline(surface.material, .world, false);
-        try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material)), surface);
+        try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material), surface.material), surface);
     }
 }
 
@@ -240,10 +254,10 @@ pub fn recordOne(
     const surface = &world.surfaces[index];
     recording.cull = side.cullMode(surface.material);
     const pipeline = switch (side) {
-        .front => try surfaces.pipeline(surface.material, .world, false) orelse pipelines.get(.of(surface.material)),
-        .front_tinted => try surfaces.pipeline(surface.material, .world, true) orelse pipelines.get(if (surface.material.letsLightThrough()) .glass_tinted else .of(surface.material)),
-        .glass_back => pipelines.get(.glass_back),
-        .peel => pipelines.get(.peel),
+        .front => try surfaces.pipeline(surface.material, .world, false) orelse pipelines.get(.of(surface.material), surface.material),
+        .front_tinted => try surfaces.pipeline(surface.material, .world, true) orelse pipelines.get(if (surface.material.letsLightThrough()) .glass_tinted else .of(surface.material), surface.material),
+        .glass_back => pipelines.get(.glass_back, surface.material),
+        .peel => pipelines.get(.peel, surface.material),
     };
     try pass.recordSurface(&recording, pipeline, surface);
 }

@@ -274,7 +274,7 @@ public SeenThing thingAlong(Scene* scene, float3 origin, float3 direction)
         throughput *= shaded.specular_albedo;
         origin = shaded.world + shaded.geometric_normal * ray_offset;
         direction = reflect(direction, shaded.surface.normal);
-        goes_on = shaded.surface.roughness < t.roughness_max;
+        goes_on = shaded.surface.roughness < t.roughness_max && dot(direction, shaded.geometric_normal) > 0.0;
         float3 fallback = bakedModelLight(t.things[hit.thing].data, scene, direction);
         mirrored = probeLight(scene, shaded.world, direction, shaded.surface.roughness, shaded.surface.normal, shaded.own, fallback);
     }
@@ -306,9 +306,12 @@ public float3 mirroredLight(Scene* scene, float3 world, float3 direction, float 
         return light;
     TracedScene* t = scene.traced;
     float sharp = 1.0 - smoothstep(0.5 * t.roughness_max, t.roughness_max, roughness);
-    if (sharp <= 0.0 || dot(direction, normal) <= 0.0 || !nearThings(scene, world))
+    // A normal map may mirror toward what is under the real surface, which
+    // would show the thing's own back sides as lines on it.
+    float3 face = drawnFace(world, normal);
+    if (sharp <= 0.0 || dot(direction, face) <= 0.0 || !nearThings(scene, world))
         return light;
-    float3 origin = world + normal * ray_offset;
+    float3 origin = world + face * ray_offset;
     SeenThing seen = thingAlong(scene, origin, direction);
     // The probe holds the map's own glass already.
     if ((t.glass_masks & mask_moving_glass) != 0)

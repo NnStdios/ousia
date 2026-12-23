@@ -11,6 +11,7 @@ const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const Shaders = @import("Shaders.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
+const TraceablePipelines = @import("TraceablePipelines.zig").TraceablePipelines;
 const GlassTargets = @import("GlassTargets.zig");
 const DrawList = @import("../DrawList.zig");
 const Material = @import("../Material.zig");
@@ -93,7 +94,7 @@ pub const Variant = enum {
 };
 
 /// One pipeline per `Variant`.
-pub const Pipelines = std.EnumArray(Variant, Pipeline);
+pub const Pipelines = TraceablePipelines(Variant);
 
 /// What a pass builds its `Pipelines` from, per kind of target.
 pub const Variants = struct {
@@ -103,9 +104,18 @@ pub const Variants = struct {
         for (&all.variants.values) |*variants| variants.free(builder);
     }
 
-    /// `desc`'s fragment entry is filled in here.
-    pub fn get(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc) PipelineVariants.Error!Pipelines {
-        var pipelines: Pipelines = undefined;
+    /// `desc`'s fragment entry is filled in here. Those tracing too if `key`
+    /// is `traced`, for materials under `roughness_max`.
+    pub fn get(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, roughness_max: f32) PipelineVariants.Error!Pipelines {
+        return .{
+            .plain = try all.set(builder, key.tracing(false), desc),
+            .traced = if (key.traced) try all.set(builder, key, desc) else null,
+            .roughness_max = roughness_max,
+        };
+    }
+
+    fn set(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc) PipelineVariants.Error!Pipelines.Set {
+        var pipelines: Pipelines.Set = undefined;
         for (std.enums.values(Variant)) |variant| {
             const variant_desc, const variant_key = variant.filled(desc, key);
             pipelines.set(variant, try all.variants.getPtr(variant).get(builder, variant_key, variant_desc));
@@ -113,7 +123,7 @@ pub const Variants = struct {
         return pipelines;
     }
 
-    /// Adds what `get` would build to `warm_up`.
+    /// Adds what `get` builds for `key`, only those tracing if it is `traced`, to `warm_up`.
     pub fn warmUp(all: *const Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
         for (std.enums.values(Variant)) |variant| {
             const variant_desc, const variant_key = variant.filled(desc, key);
@@ -133,7 +143,7 @@ warned_bad_part: bool = false,
 /// Begins a recording: binds the set, which every pipeline of `pipelines` shares.
 pub fn begin(state: *MeshParts, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pipelines: Pipelines, textures: *const Textures) void {
     state.bound = null;
-    vkd.cmdBindDescriptorSets(command_buffer, .graphics, pipelines.get(.plain).layout, 0, &.{textures.set}, null);
+    vkd.cmdBindDescriptorSets(command_buffer, .graphics, pipelines.plain.get(.plain).layout, 0, &.{textures.set}, null);
 }
 
 /// What drawing parts draws with.
@@ -194,8 +204,8 @@ pub fn drawPart(state: *MeshParts, d: Drawing, index_count: u32, part: DrawList.
         state.warned_stale_texture = true;
     }
     const pipeline = switch (side) {
-        .front, .front_tinted => try d.surfaces.pipeline(part.material, d.pass, side == .front_tinted) orelse d.pipelines.get(.onSide(part.material, side)),
-        .glass_back, .peel => d.pipelines.get(.onSide(part.material, side)),
+        .front, .front_tinted => try d.surfaces.pipeline(part.material, d.pass, side == .front_tinted) orelse d.pipelines.get(.onSide(part.material, side), part.material),
+        .glass_back, .peel => d.pipelines.get(.onSide(part.material, side), part.material),
     };
     if (state.bound != pipeline.handle) {
         d.vkd.cmdBindPipeline(d.command_buffer, .graphics, pipeline.handle);

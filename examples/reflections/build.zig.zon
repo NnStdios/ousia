@@ -1,0 +1,9 @@
+.{
+    .name = .reflections_example,
+    .version = "0.0.1",
+    .dependencies = .{
+        .ousia = .{ .path = "../.." },
+    },
+    .fingerprint = 0x6be864e173da2dbc,
+    .paths = .{""},
+}

@@ -21,6 +21,8 @@ pub const Key = struct {
     blend: Pipeline.Blend = .none,
     /// See `Pipeline.Desc.sun_shadows`.
     sun_shadows: bool = false,
+    /// Whether shiny surfaces trace rays for what moves; needs `Pipeline.Desc.traced_spirv`.
+    traced: bool = false,
 
     /// Whether what is drawn is only marked.
     pub fn isMask(key: Key) bool {
@@ -47,6 +49,14 @@ pub const Key = struct {
     pub fn litBySuns(key: Key, has_shadow_maps: bool) Key {
         var result = key;
         result.sun_shadows = has_shadow_maps and !key.isMask();
+        return result;
+    }
+
+    /// As surfaces of a scene are drawn into it, those that can mirror
+    /// tracing rays if `traces`. Masks mirror nothing.
+    pub fn tracing(key: Key, traces: bool) Key {
+        var result = key;
+        result.traced = traces and !key.isMask();
         return result;
     }
 
@@ -90,8 +100,8 @@ pub fn find(all: *const PipelineVariants, key: Key) ?Pipeline {
     return null;
 }
 
-/// The pipeline for `key`, built from `desc` (whose formats, blend, and
-/// `sun_shadows` are filled in here) if it was not yet.
+/// The pipeline for `key`, built from `desc` (whose formats, blend,
+/// `sun_shadows`, and tracing are filled in here) if it was not yet.
 pub fn get(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.Desc) Error!Pipeline {
     if (all.find(key)) |pipeline| return pipeline;
     try all.variants.ensureUnusedCapacity(builder.gpa, 1);
@@ -112,6 +122,16 @@ fn filled(builder: Builder, key: Key, desc: Pipeline.Desc) Pipeline.Desc {
     result.depth_format = key.depth_format;
     result.blend = key.blend;
     result.sun_shadows = key.sun_shadows;
+    if (key.traced) result.fragment_spirv = desc.traced_spirv.?;
     result.set_layout = builder.set_layout;
     return result;
+}
+
+test "masks neither trace nor read shadows, and what is blended keeps both" {
+    const color: Key = .{ .color_format = .r8g8b8a8_unorm };
+    const mask: Key = .{ .color_format = Targets.vulkanFormat(.mask, .undefined) };
+    try std.testing.expect(!mask.tracing(true).traced and !mask.litBySuns(true).sun_shadows);
+    try std.testing.expect(color.tracing(true).blended().traced);
+    try std.testing.expect(color.litBySuns(true).tracing(true).sun_shadows);
+    try std.testing.expect(!color.tracing(true).tracing(false).traced);
 }

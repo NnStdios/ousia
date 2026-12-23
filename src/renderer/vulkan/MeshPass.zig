@@ -63,9 +63,9 @@ pub fn deinit(pass: *MeshPass, builder: PipelineVariants.Builder) void {
     pass.pipelines.free(builder);
 }
 
-/// The pipelines for targets like `key`, built if they are the first.
-pub fn pipelinesFor(pass: *MeshPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!MeshParts.Pipelines {
-    return pass.pipelines.get(builder, key, pipelineDesc());
+/// The pipelines for targets like `key`, built if they are the first; see `MeshParts.Variants.get`.
+pub fn pipelinesFor(pass: *MeshPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32) PipelineVariants.Error!MeshParts.Pipelines {
+    return pass.pipelines.get(builder, key, pipelineDesc(), roughness_max);
 }
 
 /// Adds the pipelines for targets like `key` to `warm_up`.
@@ -77,6 +77,7 @@ pub fn warmUp(pass: *const MeshPass, builder: PipelineVariants.Builder, key: Pip
 pub fn pipelineDesc() Pipeline.Desc {
     return .{
         .spirv = &shaders.mesh,
+        .traced_spirv = &shaders.mesh_traced,
         .vertex_entry = "vertexMain",
         .fragment_entry = undefined, // by `MeshParts.Variants` and `Shaders`
         .depth_test = true,

@@ -129,6 +129,8 @@ particle_pipelines: enum { not_wanted, compiling, ready } = .not_wanted,
 shadowed_keys: std.ArrayList(PipelineVariants.Key) = .empty,
 /// Whether pipelines of `shadowed_keys` are still being compiled.
 compiles_shadows: bool = false,
+/// Whether pipelines of `scenes.traced_keys` are still being compiled.
+compiles_rays: bool = false,
 /// See `Renderer.drawsSunShadows`.
 draws_sun_shadows: bool = false,
 /// See `setSky`.
@@ -204,7 +206,8 @@ pub fn createShader(recorder: *FrameRecorder, desc: Shader.Desc) Shaders.Error!S
 }
 
 /// Adds every pipeline `frame` draws with to `warm_up`, but those for suns'
-/// shadows only once a sun cast any, as they take as long as all others.
+/// shadows only once a sun cast any, and those tracing rays only once some
+/// did and while they do, as each take as long as all others.
 pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.View, screen_format: vk.Format, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     const builder = recorder.gpu.builder();
     try recorder.plan.build(frame, view);
@@ -217,6 +220,10 @@ pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.Vi
                     if (showsParticles(work.list, work.parts)) try recorder.warmUpParticles(key, warm_up);
                     try recorder.scenes.warmUp(builder, &recorder.shaders, key, warm_up);
                     if (recorder.isShadowed(key)) try recorder.warmUpShadowed(key, warm_up);
+                    if (recorder.tracesRays()) for ([_]bool{ false, true }) |shadowed| {
+                        const lit_key = key.litBySuns(shadowed);
+                        if (recorder.scenes.isTraced(lit_key)) try recorder.scenes.warmUpLit(builder, &recorder.shaders, lit_key.tracing(true), warm_up);
+                    };
                 },
                 .quads => try recorder.quad_pass.warmUp(builder, &recorder.shaders, QuadPass.pipelineKey(key.color_format, key.depth_format), warm_up),
                 .fullscreen => |work| try recorder.shaders.warmUp(builder, work.shader, .fullscreen, FullscreenPass.pipelineKey(key.color_format, work.blend), warm_up),
@@ -316,7 +323,7 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
     const sky = if (recorder.sky) |*sky| sky.wanted else null;
     try recorder.sun_shadows.prepare(gpu.context, gpu.allocator, gpu.textures, gpu.meshes, &recorder.arena, sky, recorder.shadowSource(frame), submitted);
     recorder.scenes.sun_shadows = &recorder.sun_shadows;
-    try recorder.readyRays(submitted);
+    try recorder.readyRays(frame, submitted);
     for (frame.passes.items, recorder.prepared.items, 0..) |*pass, *prepared, i| {
         if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
         const work = pass.work.scene;
@@ -371,11 +378,11 @@ fn showsParticles(list: *const DrawList, parts: Frame.Parts) bool {
 }
 
 /// Hands what traces rays to the scenes while `traced_reflections` are on,
-/// made the first time they are.
-fn readyRays(recorder: *FrameRecorder, submitted: u64) ReflectionRays.Error!void {
+/// made the first time they are, once the pipelines that trace are compiled.
+fn readyRays(recorder: *FrameRecorder, frame: *const Frame, submitted: u64) ReflectionRays.Error!void {
     const gpu = recorder.gpu;
     const settings = recorder.traced_reflections;
-    const wanted = settings.on and gpu.context.gpu.ray_queries;
+    const wanted = recorder.tracesRays();
     if (settings.on and !wanted and !recorder.warned_no_rays) {
         log.info(.render, "this GPU cannot trace rays, so shiny surfaces mirror no moving things (logged once)", .{});
         recorder.warned_no_rays = true;
@@ -385,7 +392,35 @@ fn readyRays(recorder: *FrameRecorder, submitted: u64) ReflectionRays.Error!void
     const rays = if (recorder.rays) |*rays| rays else return;
     rays.settings = settings;
     try rays.begin(gpu.context, gpu.allocator, gpu.meshes, submitted);
-    if (wanted) recorder.scenes.rays = rays;
+    if (wanted and try recorder.readyTraced(frame)) recorder.scenes.rays = rays;
+}
+
+/// Whether shiny surfaces are to trace rays, and the GPU can.
+fn tracesRays(recorder: *const FrameRecorder) bool {
+    return recorder.traced_reflections.on and recorder.gpu.context.gpu.ray_queries;
+}
+
+/// Whether `frame` can trace rays without waiting for pipelines. The first
+/// time a scene does into a kind of target, compiles what that needs in the
+/// background, as `readyShadows`.
+fn readyTraced(recorder: *FrameRecorder, frame: *const Frame) std.mem.Allocator.Error!bool {
+    const warm_up = recorder.gpu.warm_up;
+    const scenes = &recorder.scenes;
+    for (recorder.plan.groups.items) |group| {
+        if (group.copy or group.keep) continue;
+        const key = targetKey(frame, group, recorder.screen_format).litBySuns(recorder.sun_shadows.hasShadows());
+        if (key.isMask() or scenes.isTraced(key)) continue;
+        for (frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
+            if (pass.work != .scene or pass.work.scene.light != .all or !recorder.plan.isLive(i)) continue;
+            try scenes.traced_keys.append(recorder.gpu.gpa, key.tracing(true));
+            try scenes.warmUpLit(recorder.gpu.builder(), &recorder.shaders, key.tracing(true), warm_up);
+            warm_up.start();
+            recorder.compiles_rays = true;
+            break;
+        }
+    }
+    if (recorder.compiles_rays and warm_up.progress().isDone()) recorder.compiles_rays = false;
+    return !recorder.compiles_rays;
 }
 
 /// Makes the sky's pass if a sky is wanted for the first time, and hands it to the scenes.

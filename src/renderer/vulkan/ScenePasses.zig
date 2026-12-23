@@ -53,6 +53,8 @@ pub const Scene = struct {
     light: Frame.SceneLight,
     /// Whether it reads suns' shadow maps.
     has_sun_shadows: bool,
+    /// Whether it has moving things for surfaces to mirror.
+    has_traced: bool,
     /// The scene constants.
     constants: vk.DeviceAddress,
     /// The mesh draws' data, from `MeshPass.prepare`.
@@ -96,6 +98,8 @@ sun_shadows: ?*const SunShadowPass = null,
 particle_view: ?*ParticleView = null,
 /// Traces what the frame's shiny surfaces mirror; null traces nothing.
 rays: ?*ReflectionRays = null,
+/// The kinds of targets surfaces that trace rays are drawn into, compiled or being compiled.
+traced_keys: std.ArrayList(PipelineVariants.Key) = .empty,
 
 /// `layer_tables` are read by every scene's layered materials.
 pub fn init(gpa: std.mem.Allocator, layer_tables: LayerTables.Addresses) std.mem.Allocator.Error!ScenePasses {
@@ -112,6 +116,7 @@ pub fn deinit(passes: *ScenePasses, builder: PipelineVariants.Builder) void {
     passes.dynamic_lights.deinit();
     passes.reflection_probes.deinit();
     passes.scenes.deinit(passes.gpa);
+    passes.traced_keys.deinit(passes.gpa);
 }
 
 /// Forgets the last frame's scenes.
@@ -151,6 +156,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .brightness = brightness,
         .light = light,
         .has_sun_shadows = sun_shadows.address != 0,
+        .has_traced = traced.address != 0,
         .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, traced.address, brightness, @floatCast(list.time_seconds)),
         .draws = draws,
         .skinned = try SkinnedPass.prepare(arena, list),
@@ -201,7 +207,7 @@ pub const Recording = struct {
 pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, index: u32, r: Recording) Error!void {
     const scene = &passes.scenes.items[index];
     const lit_key = key.litBySuns(scene.has_sun_shadows);
-    const pipelines = try passes.pipelinesFor(builder, key, lit_key);
+    const pipelines = try passes.pipelinesFor(builder, key, lit_key.tracing(scene.has_traced and passes.isTraced(lit_key)));
     const particles: ?ParticlePass.Drawing = if (scene.particles) |of| try passes.particle_pass.drawingOf(builder, key, passes.particle_view.?.ordered(of)) else null;
     const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = lit_key };
     const scissor = rect2d(r.layout.placement.dst);
@@ -282,10 +288,11 @@ fn recordTransparent(passes: *ScenePasses, pipelines: Pipelines, surfaces: Surfa
 
 /// All of them even for a scene without some, so the first sprite of a match does not wait for its pipeline.
 fn pipelinesFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, lit_key: PipelineVariants.Key) PipelineVariants.Error!Pipelines {
+    const roughness_max = if (passes.rays) |rays| rays.settings.roughness_max else 0;
     return .{
-        .world = try passes.world_pass.pipelinesFor(builder, lit_key),
-        .mesh = try passes.mesh_pass.pipelinesFor(builder, lit_key),
-        .skinned = try passes.skinned_pass.pipelinesFor(builder, lit_key),
+        .world = try passes.world_pass.pipelinesFor(builder, lit_key, roughness_max),
+        .mesh = try passes.mesh_pass.pipelinesFor(builder, lit_key, roughness_max),
+        .skinned = try passes.skinned_pass.pipelinesFor(builder, lit_key, roughness_max),
         .sprites = try passes.sprite_pass.pipelinePair(builder, key),
     };
 }
@@ -298,13 +305,23 @@ pub fn warmUp(passes: *const ScenePasses, builder: PipelineVariants.Builder, sha
 }
 
 /// Adds what is lit, for scenes with or without suns' shadow maps as
-/// `lit_key` says (`PipelineVariants.Key.litBySuns`), to `warm_up`.
+/// `lit_key` says (`PipelineVariants.Key.litBySuns`), to `warm_up`; only
+/// what traces rays if it is `traced`.
 pub fn warmUpLit(passes: *const ScenePasses, builder: PipelineVariants.Builder, shaders: *Shaders, lit_key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     // The slowest first, so the last one is not left to a single thread.
     try passes.skinned_pass.warmUp(builder, lit_key, warm_up);
     try passes.mesh_pass.warmUp(builder, lit_key, warm_up);
     try passes.world_pass.warmUp(builder, lit_key, warm_up);
+    // Games' own shaders have no code that traces.
+    if (lit_key.traced) return;
     try shaders.warmUpSurfaces(builder, lit_key, warm_up);
+}
+
+/// Whether the pipelines that trace rays into targets like `lit_key` were
+/// compiled (`traced_keys`), so that drawing with them does not wait.
+pub fn isTraced(passes: *const ScenePasses, lit_key: PipelineVariants.Key) bool {
+    for (passes.traced_keys.items) |known| if (std.meta.eql(known, lit_key.tracing(true))) return true;
+    return false;
 }
 
 /// The whole content laid out as `layout` lays out the part it shows.
