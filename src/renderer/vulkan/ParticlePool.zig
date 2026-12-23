@@ -19,10 +19,13 @@ const GpuTimers = @import("GpuTimers.zig");
 const ParticleKinds = @import("ParticleKinds.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
+const RetiredBuffers = @import("RetiredBuffers.zig");
 const Textures = @import("Textures.zig");
 const ParticleBurst = @import("../ParticleBurst.zig");
 const ParticleBursts = @import("../ParticleBursts.zig");
 const ParticleCounts = @import("../ParticleCounts.zig");
+
+const log = core.log;
 
 /// Owns its buffers and pipelines; free with `deinit` once the GPU is done
 /// with them. Main thread only.
@@ -70,7 +73,7 @@ const GpuBurst = extern struct {
 };
 
 /// Must match `ParticleCounters` in `shaders/particle_model.slang`.
-const Counters = extern struct {
+pub const Counters = extern struct {
     alive: u32,
     survivors: u32,
     dead: u32,
@@ -140,18 +143,31 @@ const Storage = struct {
     current: u1 = 0,
 };
 
-const Retired = struct {
-    buffer: GpuBuffer,
-    /// Frames submitted when it was last wanted.
-    at: u64,
-};
-
 /// Written by `prepare` for `record`.
 const Prepared = struct {
     kinds: vk.DeviceAddress,
     bursts: vk.DeviceAddress,
     burst_count: u32,
     requested: u32,
+};
+
+/// The particles of the frame `prepare` was called for, once recorded, as
+/// the passes that show them read them.
+pub const Living = struct {
+    /// Of `State`, by slot.
+    particles: vk.DeviceAddress,
+    /// Slots of those alive.
+    alive: vk.DeviceAddress,
+    counters: vk.DeviceAddress,
+    /// Of `ParticleKinds.GpuKind`.
+    kinds: vk.DeviceAddress,
+    /// A `vk.DispatchIndirectCommand` for a group per `particle_group_size` alive.
+    groups: vk.Buffer,
+    groups_offset: u64,
+    /// Slots in the pool.
+    capacity: u32,
+    /// No more are alive than this.
+    count_max: u32,
 };
 
 /// The counters of a frame slot's last frame, for the CPU to read.
@@ -170,19 +186,20 @@ alive_max: u32 = particles_max_default,
 /// Made with the first frame showing particles.
 storage: ?Storage = null,
 readback: ?Readback = null,
-retired: std.ArrayList(Retired) = .empty,
+retired: RetiredBuffers = .{},
 /// This frame's; null records nothing.
 prepared: ?Prepared = null,
 /// As of the last frame read back.
 counts: ParticleCounts = .{},
+/// Set once particles were found out of order, which debug builds look for.
+warned_misordered: bool = false,
 
 pub fn init(gpa: std.mem.Allocator) ParticlePool {
     return .{ .gpa = gpa, .kinds = .init(gpa), .bursts = .init(gpa) };
 }
 
 pub fn deinit(pool: *ParticlePool, context: *const Context, allocator: *GpuAllocator) void {
-    for (pool.retired.items) |*retired| retired.buffer.deinit(context, allocator);
-    pool.retired.deinit(pool.gpa);
+    pool.retired.deinit(pool.gpa, context, allocator);
     if (pool.storage) |*storage| storage.buffer.deinit(context, allocator);
     if (pool.readback) |*readback| readback.buffer.deinit(context, allocator);
     pool.programs.deinit(&context.device);
@@ -210,23 +227,17 @@ pub fn clear(pool: *ParticlePool) void {
 /// Frees what no frame in flight uses any more, and reads the counts of the
 /// last frame of slot `slot`, whose fence was waited for, `submitted` frames in.
 pub fn collect(pool: *ParticlePool, context: *const Context, allocator: *GpuAllocator, slot: usize, submitted: u64) void {
-    var kept: usize = 0;
-    for (pool.retired.items) |*retired| {
-        if (FrameSync.isRetired(retired.at, submitted)) {
-            retired.buffer.deinit(context, allocator);
-        } else {
-            pool.retired.items[kept] = retired.*;
-            kept += 1;
-        }
-    }
-    pool.retired.shrinkRetainingCapacity(kept);
-
+    pool.retired.collect(context, allocator, submitted);
     const readback = &(pool.readback orelse return);
     if (!readback.written[slot]) return;
     readback.written[slot] = false;
     const bytes = readback.buffer.allocation.mapped.?[slot * @sizeOf(Counters) ..][0..@sizeOf(Counters)];
     const counters = std.mem.bytesToValue(Counters, bytes);
-    pool.counts = .{ .alive = counters.alive, .dropped = counters.dropped };
+    pool.counts = .{ .alive = counters.alive, .visible = counters.visible, .dropped = counters.dropped };
+    if (counters.misordered > 0 and !pool.warned_misordered) {
+        log.err(.render, "{d} of {d} particles are drawn in the wrong order (logged once)", .{ counters.misordered, counters.visible });
+        pool.warned_misordered = true;
+    }
 }
 
 /// Adds the pipelines to `warm_up`.
@@ -255,6 +266,23 @@ pub fn prepare(pool: *ParticlePool, context: *const Context, allocator: *GpuAllo
     };
 }
 
+/// What `prepare` readied; null when nothing is alive.
+pub fn living(pool: *const ParticlePool) ?Living {
+    const prepared = pool.prepared orelse return null;
+    const storage = pool.storage.?;
+    const address = storage.buffer.address;
+    return .{
+        .particles = address + storage.offsets.particles,
+        .alive = address + storage.offsets.alive[1 - storage.current],
+        .counters = address + storage.offsets.counters,
+        .kinds = prepared.kinds,
+        .groups = storage.buffer.handle,
+        .groups_offset = storage.offsets.alive_groups,
+        .capacity = storage.capacity,
+        .count_max = @min(pool.bursts.countMax(), storage.capacity),
+    };
+}
+
 /// Forgets what was prepared, for a frame showing no particles; they catch up with the next that does.
 pub fn skip(pool: *ParticlePool) void {
     pool.prepared = null;
@@ -268,10 +296,10 @@ fn readyStorage(pool: *ParticlePool, context: *const Context, allocator: *GpuAll
     if (pool.readback == null) pool.readback = .{
         .buffer = try .init(context, allocator, FrameSync.frames_in_flight * @sizeOf(Counters), .host_visible, "particle counts"),
     };
-    try pool.retired.ensureUnusedCapacity(pool.gpa, 1);
+    try pool.retired.reserve(pool.gpa, 1);
     const offsets: Offsets = .of(capacity);
     const buffer: GpuBuffer = try .init(context, allocator, offsets.size, .device_local, "particle");
-    if (pool.storage) |old| pool.retired.appendAssumeCapacity(.{ .buffer = old.buffer, .at = submitted });
+    if (pool.storage) |old| pool.retired.add(old.buffer, submitted);
     pool.storage = .{ .buffer = buffer, .capacity = capacity, .offsets = offsets };
 }
 

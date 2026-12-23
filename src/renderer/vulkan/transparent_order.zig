@@ -222,7 +222,7 @@ const Counts = struct {
 
 /// Where a thing may be: a box in normalised device x and y, and a range of
 /// view depth in metres.
-const Reach = struct {
+pub const Reach = struct {
     low: [2]f32,
     high: [2]f32,
     near: f32,
@@ -245,7 +245,8 @@ const Reach = struct {
         return a.overlapsOnScreen(b) and a.near <= b.far and b.near <= a.far;
     }
 
-    fn overlapsOnScreen(a: Reach, b: Reach) bool {
+    /// Whether they may share a pixel, at any depth.
+    pub fn overlapsOnScreen(a: Reach, b: Reach) bool {
         for (0..2) |axis| {
             if (a.low[axis] > b.high[axis] + margin or b.low[axis] > a.high[axis] + margin) return false;
         }
@@ -276,7 +277,7 @@ const Reach = struct {
     }
 
     /// Of `box` placed by `transform`, as `view` and `view_projection` see it.
-    fn of(box: Aabb, transform: Mat4, view: Mat4, view_projection: Mat4) Reach {
+    pub fn of(box: Aabb, transform: Mat4, view: Mat4, view_projection: Mat4) Reach {
         const diagonal = transform.transformPoint(box.max).sub(transform.transformPoint(box.min));
         var reach: Reach = .{ .low = @splat(std.math.inf(f32)), .high = @splat(-std.math.inf(f32)), .near = std.math.inf(f32), .far = -std.math.inf(f32), .size = diagonal.length() };
         var behind_camera = false;
@@ -514,7 +515,8 @@ fn frontLayers(list: *const DrawList, item: Item) u32 {
     };
 }
 
-fn reachOf(list: *const DrawList, item: Item, view: Mat4, view_projection: Mat4) Reach {
+/// Where `item` of `list` may be.
+pub fn reachOf(list: *const DrawList, item: Item, view: Mat4, view_projection: Mat4) Reach {
     return switch (item.kind) {
         .world => .of(list.world.?.surfaces[item.index].bounds, .identity, view, view_projection),
         .mesh, .skinned => reach: {

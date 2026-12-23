@@ -105,7 +105,9 @@ test {
     std.testing.refAllDecls(ParticleBurst);
     _ = @import("ParticleBursts.zig");
     _ = @import("vulkan/ParticleKinds.zig");
+    _ = @import("vulkan/particle_order.zig");
     _ = @import("vulkan/ParticlePool.zig");
+    _ = @import("vulkan/ParticleSort.zig");
     _ = &scaling;
     _ = &ktx2;
     _ = &Frustum;

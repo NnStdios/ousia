@@ -3,8 +3,12 @@
 //! is never recorded loses nothing. Knows nothing of the GPU.
 
 const std = @import("std");
+const core = @import("core");
 const ParticleBurst = @import("ParticleBurst.zig");
 const ParticleEmitter = @import("ParticleEmitter.zig");
+
+const Aabb = core.math.Aabb;
+const Vec3 = core.math.Vec3;
 
 /// Owns the list; free with `deinit`. Main thread only.
 pub const ParticleBursts = @This();
@@ -12,24 +16,35 @@ pub const ParticleBursts = @This();
 /// How much longer particles are counted as alive: the GPU adds up their
 /// ages in 32-bit floats, which drift by less for lives under 2 minutes.
 const life_slack = 1.01;
+/// Added to a cloud's every side, m, for positions added up in 32-bit floats.
+const cloud_slack = 0.01;
 
-/// A burst to be born with the next frame recorded.
-pub const Pending = struct {
+/// A burst waiting to be born, or some of whose particles may live.
+pub const Played = struct {
     burst: ParticleBurst,
     /// From `ParticleKinds.take`.
     kind: u32,
     /// `clock` when it was played.
     played_at: f64,
+    /// As of the last frame recorded, how far a gravity of 1 m/s^2 moved its
+    /// particles, m; depends on the steps it was added up in.
+    fallen: f64 = 0,
+
+    /// `clock` when its last particle is dead.
+    fn end(played: Played) f64 {
+        return played.played_at + @as(f64, played.burst.emitter.lifetime_seconds.max) * life_slack;
+    }
 };
 
 gpa: std.mem.Allocator,
-pending: std.ArrayList(Pending) = .empty,
+/// To be born with the next frame recorded.
+pending: std.ArrayList(Played) = .empty,
+/// Handed over already.
+living: std.ArrayList(Played) = .empty,
 /// Seconds stepped in all.
 clock: f64 = 0,
 /// `clock` when a frame was last recorded.
 recorded_clock: f64 = 0,
-/// `clock` when everything handed over is dead.
-busy_until: f64 = 0,
 
 pub fn init(gpa: std.mem.Allocator) ParticleBursts {
     return .{ .gpa = gpa };
@@ -37,6 +52,7 @@ pub fn init(gpa: std.mem.Allocator) ParticleBursts {
 
 pub fn deinit(bursts: *ParticleBursts) void {
     bursts.pending.deinit(bursts.gpa);
+    bursts.living.deinit(bursts.gpa);
 }
 
 /// `clock` when particles of `emitter` played now are all dead.
@@ -46,6 +62,7 @@ pub fn endOf(bursts: *const ParticleBursts, emitter: ParticleEmitter) f64 {
 
 /// Adds `burst`, of kind `kind`, to be born with the next frame recorded.
 pub fn play(bursts: *ParticleBursts, burst: ParticleBurst, kind: u32) std.mem.Allocator.Error!void {
+    try bursts.living.ensureUnusedCapacity(bursts.gpa, bursts.pending.items.len + 1);
     try bursts.pending.append(bursts.gpa, .{ .burst = burst, .kind = kind, .played_at = bursts.clock });
 }
 
@@ -54,17 +71,17 @@ pub fn play(bursts: *ParticleBursts, burst: ParticleBurst, kind: u32) std.mem.Al
 pub fn step(bursts: *ParticleBursts, seconds: f32) void {
     bursts.clock += seconds;
     var kept: usize = 0;
-    for (bursts.pending.items) |pending| {
-        if (bursts.secondsSincePlayed(pending) >= pending.burst.emitter.lifetime_seconds.max) continue;
-        bursts.pending.items[kept] = pending;
+    for (bursts.pending.items) |played| {
+        if (bursts.secondsSincePlayed(played) >= played.burst.emitter.lifetime_seconds.max) continue;
+        bursts.pending.items[kept] = played;
         kept += 1;
     }
     bursts.pending.shrinkRetainingCapacity(kept);
 }
 
-/// How old `pending`'s particles are.
-pub fn secondsSincePlayed(bursts: *const ParticleBursts, pending: Pending) f32 {
-    return @floatCast(bursts.clock - pending.played_at);
+/// How old `played`'s particles are.
+pub fn secondsSincePlayed(bursts: *const ParticleBursts, played: Played) f32 {
+    return @floatCast(bursts.clock - played.played_at);
 }
 
 /// How far particles already handed over are behind.
@@ -74,23 +91,97 @@ pub fn secondsSinceRecorded(bursts: *const ParticleBursts) f32 {
 
 /// Whether nothing waits to be born and everything handed over was seen dead.
 pub fn isIdle(bursts: *const ParticleBursts) bool {
-    return bursts.pending.items.len == 0 and bursts.recorded_clock >= bursts.busy_until;
+    return bursts.pending.items.len == 0 and bursts.living.items.len == 0;
+}
+
+/// The most particles that may be alive in the next frame recorded.
+pub fn countMax(bursts: *const ParticleBursts) u32 {
+    var count: u32 = 0;
+    for ([_][]const Played{ bursts.living.items, bursts.pending.items }) |list| {
+        for (list) |played| count +|= played.burst.emitter.count;
+    }
+    return count;
 }
 
 /// Notes that a frame was recorded with everything pending and all time so far.
 pub fn recorded(bursts: *ParticleBursts) void {
-    for (bursts.pending.items) |pending| {
-        const life = @as(f64, pending.burst.emitter.lifetime_seconds.max) * life_slack;
-        bursts.busy_until = @max(bursts.busy_until, pending.played_at + life);
-    }
+    bursts.living.appendSliceAssumeCapacity(bursts.pending.items);
     bursts.pending.clearRetainingCapacity();
+    var kept: usize = 0;
+    for (bursts.living.items) |played| {
+        if (played.end() <= bursts.clock) continue;
+        bursts.living.items[kept] = played;
+        bursts.living.items[kept].fallen = bursts.fallenNow(played);
+        kept += 1;
+    }
+    bursts.living.shrinkRetainingCapacity(kept);
     bursts.recorded_clock = bursts.clock;
 }
 
 /// Forgets every burst, as if none was ever played.
 pub fn clear(bursts: *ParticleBursts) void {
     bursts.pending.clearRetainingCapacity();
-    bursts.busy_until = bursts.recorded_clock;
+    bursts.living.clearRetainingCapacity();
+}
+
+/// `Played.fallen` of the next frame recorded.
+fn fallenNow(bursts: *const ParticleBursts, played: Played) f64 {
+    const step_seconds = bursts.clock - @max(played.played_at, bursts.recorded_clock);
+    return played.fallen + step_seconds * (bursts.clock - played.played_at);
+}
+
+/// Writes boxes holding every particle that may be alive in the next frame
+/// recorded, drawn any way round, into `out`, and returns those used: one
+/// for each burst, or for bursts close together when there are too many.
+pub fn clouds(bursts: *const ParticleBursts, out: []Aabb) []Aabb {
+    var count: usize = 0;
+    for ([_][]const Played{ bursts.living.items, bursts.pending.items }) |list| {
+        for (list) |played| {
+            const box = bursts.cloud(played);
+            if (count < out.len) {
+                out[count] = box;
+                count += 1;
+            } else {
+                const near = nearest(out, box);
+                near.* = near.merged(box);
+            }
+        }
+    }
+    return out[0..count];
+}
+
+fn cloud(bursts: *const ParticleBursts, played: Played) Aabb {
+    const emitter = played.burst.emitter;
+    const seconds = @min(bursts.secondsSincePlayed(played), emitter.lifetime_seconds.max);
+    const half_diagonal = 0.71; // of a square 1 m wide, rounded up
+    const radius = largest(emitter.start_radius) + largest(emitter.speed) * seconds +
+        @max(largest(emitter.size_start), largest(emitter.size_end)) * half_diagonal + cloud_slack;
+    var box: Aabb = .fromCenterHalf(played.burst.origin, .{ .x = radius, .y = radius, .z = radius });
+    const fall: f32 = @floatCast(emitter.gravity * bursts.fallenNow(played));
+    box.min.y -= @max(fall, 0);
+    box.max.y += @max(-fall, 0);
+    return box;
+}
+
+fn largest(range: ParticleEmitter.Range) f32 {
+    return @max(@abs(range.min), @abs(range.max));
+}
+
+fn nearest(boxes: []Aabb, box: Aabb) *Aabb {
+    var best = &boxes[0];
+    var best_distance = std.math.inf(f32);
+    for (boxes) |*candidate| {
+        const distance = middle(candidate.*).sub(middle(box)).length();
+        if (distance < best_distance) {
+            best = candidate;
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
+fn middle(box: Aabb) Vec3 {
+    return box.min.add(box.max).scale(0.5);
 }
 
 const testing = std.testing;
@@ -138,7 +229,7 @@ test "particles are stepped until a frame was recorded after the last one's end"
     bursts.recorded();
     try testing.expect(!bursts.isIdle());
     bursts.step(5);
-    try testing.expect(!bursts.isIdle());
+    try testing.expectEqual(1, bursts.countMax());
     bursts.recorded();
     try testing.expect(bursts.isIdle());
 }
@@ -162,4 +253,55 @@ test "clearing leaves nothing to do" {
     try bursts.play(testBurst(.exactly(3)), 0);
     bursts.clear();
     try testing.expect(bursts.isIdle());
+}
+
+test "clouds hold the fastest and largest particles, however uneven the steps" {
+    var prng: std.Random.DefaultPrng = .init(4);
+    const random = prng.random();
+    for (0..200) |_| {
+        var bursts: ParticleBursts = .init(testing.allocator);
+        defer bursts.deinit();
+        var burst = testBurst(.exactly(3));
+        const emitter = &burst.emitter;
+        emitter.speed = .{ .min = -4 * random.float(f32), .max = 4 * random.float(f32) };
+        emitter.start_radius = .{ .min = 0, .max = random.float(f32) };
+        emitter.size_end = .exactly(random.float(f32) * 2);
+        emitter.gravity = random.float(f32) * 40 - 20;
+        try bursts.play(burst, 0);
+        const angle = random.float(f32) * std.math.tau;
+        const direction: Vec3 = .{ .x = 0, .y = @cos(angle), .z = @sin(angle) };
+        const speed = if (random.boolean()) emitter.speed.min else emitter.speed.max;
+        var position = direction.scale(emitter.start_radius.max);
+        var velocity = direction.scale(speed);
+        while (bursts.clock < 2.9) {
+            const seconds = 0.001 + random.float(f32) * 0.3;
+            bursts.step(seconds);
+            if (bursts.clock >= 3) break;
+            if (random.boolean()) continue; // a frame not recorded, caught up with in one step
+            const behind: f32 = @floatCast(bursts.clock - bursts.recorded_clock);
+            velocity.y -= emitter.gravity * behind;
+            position = position.add(velocity.scale(behind));
+            var boxes: [1]Aabb = undefined;
+            const reach = @max(1, emitter.size_end.max) * std.math.sqrt1_2;
+            const extent: Vec3 = .{ .x = reach, .y = reach, .z = reach };
+            const box = bursts.clouds(&boxes)[0];
+            try testing.expect(box.contains(position.add(extent)) and box.contains(position.sub(extent)));
+            bursts.recorded();
+        }
+    }
+}
+
+test "bursts past the most boxes join the nearest" {
+    var bursts: ParticleBursts = .init(testing.allocator);
+    defer bursts.deinit();
+    for ([_]f32{ 0, 100, 98 }) |x| {
+        var burst = testBurst(.exactly(1));
+        burst.origin.x = x;
+        try bursts.play(burst, 0);
+    }
+    var boxes: [2]Aabb = undefined;
+    const found = bursts.clouds(&boxes);
+    try testing.expectEqual(2, found.len);
+    try testing.expect(found[0].max.x < 1);
+    try testing.expect(found[1].min.x < 98 and found[1].max.x > 100);
 }

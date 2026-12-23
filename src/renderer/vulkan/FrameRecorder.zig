@@ -14,6 +14,7 @@ const GpuAllocator = @import("GpuAllocator.zig");
 const GpuTimers = @import("GpuTimers.zig");
 const Meshes = @import("Meshes.zig");
 const ParticlePool = @import("ParticlePool.zig");
+const ParticleView = @import("ParticleView.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const QuadPass = @import("QuadPass.zig");
@@ -114,6 +115,7 @@ shaders: Shaders,
 sky: ?SkyPass = null,
 sun_shadows: SunShadowPass,
 particles: ParticlePool,
+particle_view: ParticleView,
 /// How far the pipelines of `particles` have come.
 particle_pipelines: enum { not_wanted, compiling, ready } = .not_wanted,
 /// The kinds of targets scenes with suns' shadow maps are drawn into, their
@@ -158,6 +160,7 @@ pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
         .glass = .init(gpu.gpa),
         .sun_shadows = .init(gpu.gpa, gpu.context),
         .particles = .init(gpu.gpa),
+        .particle_view = .init(gpu.gpa),
         .shaders = try .init(gpu.gpa),
     };
 }
@@ -173,6 +176,7 @@ pub fn deinit(recorder: *FrameRecorder) void {
     recorder.sun_shadows.deinit(gpu.context, gpu.allocator, builder);
     recorder.shadowed_keys.deinit(gpu.gpa);
     recorder.particles.deinit(gpu.context, gpu.allocator);
+    recorder.particle_view.deinit(gpu.context, gpu.allocator);
     recorder.glass.deinit(gpu.context, gpu.allocator);
     recorder.quad_pass.deinit(builder);
     recorder.batcher.deinit();
@@ -202,7 +206,7 @@ pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.Vi
         for (frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
             if (recorder.plan.isLive(i)) switch (pass.work) {
                 .scene => |work| {
-                    if (work.list.particles and work.parts.sprites) try recorder.particles.warmUp(warm_up);
+                    if (showsParticles(work.list, work.parts)) try recorder.warmUpParticles(key, warm_up);
                     try recorder.scenes.warmUp(builder, &recorder.shaders, key, warm_up);
                     if (recorder.isShadowed(key)) try recorder.warmUpShadowed(key, warm_up);
                 },
@@ -212,6 +216,13 @@ pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.Vi
             };
         }
     }
+}
+
+/// Adds what moves, orders, and draws particles into targets like `key` to `warm_up`.
+fn warmUpParticles(recorder: *FrameRecorder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    try recorder.particles.warmUp(warm_up);
+    try recorder.particle_view.warmUp(warm_up);
+    try recorder.scenes.particle_pass.warmUp(recorder.gpu.builder(), key, warm_up);
 }
 
 fn targetKey(frame: *const Frame, group: frame_plan.Group, screen_format: vk.Format) PipelineVariants.Key {
@@ -302,7 +313,9 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
         const work = pass.work.scene;
         const camera = work.camera orelse work.list.camera orelse continue;
         const content = view.layout(frame.targetInfo(pass.output).desc.size).content;
-        prepared.* = .{ .scene = try recorder.scenes.prepare(&recorder.arena, gpu.textures, work.list, camera, content, if (work.dim) work.list.sceneBrightness() else 1, work.light) };
+        const scene = try recorder.scenes.prepare(&recorder.arena, gpu.textures, work.list, camera, content, if (work.dim) work.list.sceneBrightness() else 1, work.light);
+        if (showsParticles(work.list, work.parts)) try recorder.scenes.prepareParticles(gpu.context, gpu.allocator, &recorder.arena, scene, submitted);
+        prepared.* = .{ .scene = scene };
     }
     try recorder.targets.ready(gpu.context, gpu.allocator, gpu.textures, recorder.plan.images.items, recorder.screen_format, submitted);
 }
@@ -313,25 +326,36 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
 fn prepareParticles(recorder: *FrameRecorder, frame: *const Frame) Error!void {
     const gpu = recorder.gpu;
     const particles = &recorder.particles;
-    if (!recorder.showsParticles(frame)) return particles.skip();
-    if (recorder.particle_pipelines == .not_wanted) {
-        try particles.warmUp(gpu.warm_up);
-        gpu.warm_up.start();
-        recorder.particle_pipelines = .compiling;
-    }
-    if (recorder.particle_pipelines == .compiling) {
-        if (!gpu.warm_up.progress().isDone()) return particles.skip();
-        recorder.particle_pipelines = .ready;
-    }
+    recorder.scenes.particle_view = null;
+    if (!try recorder.readyParticles(frame)) return particles.skip();
     try particles.prepare(gpu.context, gpu.allocator, gpu.builder(), gpu.textures, &recorder.arena, recorder.submitted);
+    try recorder.particle_view.begin(gpu.context, gpu.allocator, gpu.builder(), particles.living(), &particles.bursts, recorder.submitted);
+    recorder.scenes.particle_view = &recorder.particle_view;
 }
 
-fn showsParticles(recorder: *const FrameRecorder, frame: *const Frame) bool {
-    for (frame.passes.items, 0..) |*pass, i| {
-        if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
-        if (pass.work.scene.list.particles and pass.work.scene.parts.sprites) return true;
+/// Whether `frame` shows particles, and can without waiting for pipelines.
+fn readyParticles(recorder: *FrameRecorder, frame: *const Frame) std.mem.Allocator.Error!bool {
+    const warm_up = recorder.gpu.warm_up;
+    var shown = false;
+    for (recorder.plan.groups.items) |group| {
+        if (group.copy or group.keep) continue;
+        for (frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
+            if (pass.work != .scene or !recorder.plan.isLive(i) or !showsParticles(pass.work.scene.list, pass.work.scene.parts)) continue;
+            shown = true;
+            if (recorder.particle_pipelines == .not_wanted) try recorder.warmUpParticles(targetKey(frame, group, recorder.screen_format), warm_up);
+        }
     }
-    return false;
+    if (!shown) return false;
+    if (recorder.particle_pipelines == .not_wanted) {
+        warm_up.start();
+        recorder.particle_pipelines = .compiling;
+    }
+    if (recorder.particle_pipelines == .compiling and warm_up.progress().isDone()) recorder.particle_pipelines = .ready;
+    return recorder.particle_pipelines == .ready;
+}
+
+fn showsParticles(list: *const DrawList, parts: Frame.Parts) bool {
+    return list.particles and parts.sprites;
 }
 
 /// Makes the sky's pass if a sky is wanted for the first time, and hands it to the scenes.
@@ -386,6 +410,7 @@ pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame:
         }
     }
     recorder.particles.record(vkd, command_buffer, timers);
+    recorder.particle_view.record(vkd, command_buffer, timers);
     recorder.particles.recordCounts(vkd, command_buffer, recorder.slot);
     var screen_drawn = false;
     for (recorder.plan.groups.items) |group| {

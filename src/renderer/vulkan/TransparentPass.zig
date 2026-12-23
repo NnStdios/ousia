@@ -1,5 +1,6 @@
 //! Draws a scene's transparent things in `transparent_order`'s order, each
-//! by the pass that draws its kind, after everything solid. Glass is drawn
+//! by the pass that draws its kind, after everything solid, with particles
+//! in the gaps `particle_order` leaves between them. Glass is drawn
 //! after `GlassPass` copied what is behind it and drew its back faces.
 //! Groups of things one order cannot get right are drawn layer by layer,
 //! far to near: each layer's depth is peeled first, then the group's sprites
@@ -20,6 +21,7 @@ const Frustum = @import("../Frustum.zig");
 const core = @import("core");
 const material_sections = @import("MaterialSections.zig");
 const Meshes = @import("Meshes.zig");
+const ParticlePass = @import("ParticlePass.zig");
 const MeshParts = @import("MeshParts.zig");
 const MeshPass = @import("MeshPass.zig");
 const SkinnedPass = @import("SkinnedPass.zig");
@@ -100,6 +102,11 @@ pub fn order(pass: *const TransparentPass, prepared: Prepared) []const Item {
     return pass.items.items[prepared.first..][0..prepared.count];
 }
 
+/// The groups `prepared` holds.
+pub fn groupsOf(pass: *const TransparentPass, prepared: Prepared) []const Group {
+    return pass.groups.items[prepared.first_group..][0..prepared.group_count];
+}
+
 /// The passes that draw each kind, and what they draw with.
 pub const Recording = struct {
     world_pass: *WorldPass,
@@ -123,6 +130,8 @@ pub const Recording = struct {
     draws: vk.DeviceAddress,
     skinned: SkinnedPass.Prepared,
     sprites: SpritePass.Prepared,
+    /// Drawn in the scene's layer, with the sprites; null for none.
+    particles: ?ParticlePass.Drawing,
     frustum: Frustum,
     view_projection: Mat4,
     viewport: vk.Viewport,
@@ -144,8 +153,9 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, layer: DrawList.
         .scene => .{ 0, held_first },
         .held => .{ held_first, items.len },
     };
-    if (begin == end) return;
-    const groups = pass.groups.items[prepared.first_group..][0..prepared.group_count];
+    const particles = if (layer == .scene and r.parts.sprites) r.particles else null;
+    if (begin == end and particles == null) return;
+    const groups = pass.groupsOf(prepared);
     r.vkd.cmdSetScissor(r.command_buffer, 0, &.{r.scissor});
     var with_detail = r;
     with_detail.surfaces.detail = pass.detail;
@@ -154,10 +164,13 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, layer: DrawList.
         .items = items,
         .peeled = r.glass.canCopy() and r.parts.transparent,
         .bends = r.glass.canCopy() and pass.refraction,
+        .particles = particles,
+        .particle_rect = if (particles) |p| particleRect(r, p) else .empty,
     };
     var i = begin;
     while (i < end) {
         const item = items[i];
+        d.particlesBefore(i);
         if (d.isGrouped(item)) {
             const the_group = groups[item.group];
             if (the_group.first == i and the_group.batch == item.group) try d.batch(groups, item.group, i);
@@ -175,6 +188,7 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, layer: DrawList.
         i += 1;
         if (isDrawn(item, r.parts)) try d.alone(item);
     }
+    d.particlesLeft();
 }
 
 /// A group in a batch drawn together.
@@ -202,6 +216,34 @@ const Drawing = struct {
     state: State = .{},
     /// Of the next sprite item.
     sprite_instance: u32 = 0,
+    particles: ?ParticlePass.Drawing = null,
+    /// The pixels particles may cover.
+    particle_rect: GlassPass.Rect = .empty,
+    /// The next gap of `particles` to draw.
+    particle_gap: u32 = 0,
+
+    /// Draws the particles farther than the boundaries up to item `item`.
+    fn particlesBefore(d: *Drawing, item: usize) void {
+        const particles = d.particles orelse return;
+        for (particles.ordered.boundaries[d.particle_gap..]) |boundary| {
+            if (boundary.item > item) break;
+            d.particleGap(particles);
+        }
+    }
+
+    /// Draws the particles not drawn yet.
+    fn particlesLeft(d: *Drawing) void {
+        const particles = d.particles orelse return;
+        while (d.particle_gap <= particles.ordered.boundaries.len) d.particleGap(particles);
+    }
+
+    fn particleGap(d: *Drawing, particles: ParticlePass.Drawing) void {
+        const r = d.r;
+        d.state.use(r, .sprite, .scene);
+        particles.record(r.vkd, r.command_buffer, r.textures, r.scene, d.particle_gap);
+        r.glass.drew(d.particle_rect);
+        d.particle_gap += 1;
+    }
 
     fn isGrouped(d: *const Drawing, item: Item) bool {
         return d.peeled and item.group != transparent_order.no_group;
@@ -482,6 +524,13 @@ fn boxOf(r: Recording, item: Item) material_sections.Box {
 /// The pixels `sprite` may cover, turned any way.
 fn spriteRect(r: Recording, sprite: DrawList.Sprite) GlassPass.Rect {
     return GlassPass.pixelRect(transparent_order.spriteBox(sprite), .identity, r.view_projection, r.viewport, r.extent);
+}
+
+/// The pixels `particles` may cover.
+fn particleRect(r: Recording, particles: ParticlePass.Drawing) GlassPass.Rect {
+    var rect: GlassPass.Rect = .empty;
+    for (particles.ordered.clouds) |cloud| rect = rect.merged(GlassPass.pixelRect(cloud, .identity, r.view_projection, depth.layerViewport(r.viewport, .scene), r.extent));
+    return rect;
 }
 
 /// Where held things start in `items`, which has them after the rest.

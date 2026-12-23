@@ -12,10 +12,14 @@ const frame_plan = @import("../frame_plan.zig");
 const scaling = @import("../scaling.zig");
 const depth = @import("depth.zig");
 const FrameArena = @import("FrameArena.zig");
+const Context = @import("Context.zig");
+const GpuAllocator = @import("GpuAllocator.zig");
 const GpuTimers = @import("GpuTimers.zig");
 const MeshPass = @import("MeshPass.zig");
 const Meshes = @import("Meshes.zig");
 const MeshParts = @import("MeshParts.zig");
+const ParticlePass = @import("ParticlePass.zig");
+const ParticleView = @import("ParticleView.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const ReflectionProbeList = @import("ReflectionProbeList.zig");
@@ -37,7 +41,7 @@ const Mat4 = core.math.Mat4;
 /// Owns the passes; free with `deinit` once the GPU is done with them. Main thread only.
 pub const ScenePasses = @This();
 
-pub const Error = TransparentPass.Error;
+pub const Error = TransparentPass.Error || ParticleView.Error;
 
 /// A draw list as one camera sees it, its data in the frame's memory.
 pub const Scene = struct {
@@ -55,6 +59,8 @@ pub const Scene = struct {
     skinned: SkinnedPass.Prepared,
     sprites: SpritePass.Prepared,
     transparent: TransparentPass.Prepared,
+    /// Of `ParticleView.scenes`; null when it shows none.
+    particles: ?u32 = null,
     frustum: Frustum,
     view_projection: Mat4,
 };
@@ -72,6 +78,7 @@ mesh_pass: MeshPass = .{},
 skinned_pass: SkinnedPass = .{},
 sprite_pass: SpritePass = .{},
 world_pass: WorldPass = .{},
+particle_pass: ParticlePass = .{},
 transparent_pass: TransparentPass = .{},
 dynamic_lights: DynamicLights,
 reflection_probes: ReflectionProbeList,
@@ -84,6 +91,8 @@ scenes: std.ArrayList(Scene) = .empty,
 sky: ?*SkyPass = null,
 /// The frame's shadows of the sky's suns; null for none.
 sun_shadows: ?*const SunShadowPass = null,
+/// Orders the frame's particles; null when none are shown.
+particle_view: ?*ParticleView = null,
 
 /// `layer_tables` are read by every scene's layered materials.
 pub fn init(gpa: std.mem.Allocator, layer_tables: LayerTables.Addresses) std.mem.Allocator.Error!ScenePasses {
@@ -95,6 +104,7 @@ pub fn deinit(passes: *ScenePasses, builder: PipelineVariants.Builder) void {
     passes.skinned_pass.deinit(builder);
     passes.sprite_pass.deinit(builder);
     passes.world_pass.deinit(builder);
+    passes.particle_pass.deinit(builder);
     passes.transparent_pass.deinit(passes.gpa);
     passes.dynamic_lights.deinit();
     passes.reflection_probes.deinit();
@@ -147,6 +157,16 @@ pub fn find(passes: *const ScenePasses, list: *const DrawList) ?*const Scene {
     return null;
 }
 
+/// Readies the particles of scene `index`, unless they are already or it can see none.
+pub fn prepareParticles(passes: *ScenePasses, context: *const Context, allocator: *GpuAllocator, arena: *FrameArena, index: u32, submitted: u64) ParticleView.Error!void {
+    const view = passes.particle_view orelse return;
+    const scene = &passes.scenes.items[index];
+    if (scene.particles != null) return;
+    const items = passes.transparent_pass.order(scene.transparent);
+    const groups = passes.transparent_pass.groupsOf(scene.transparent);
+    scene.particles = try view.prepare(context, allocator, arena, scene.list, items, groups, scene.camera.view, scene.view_projection, scene.frustum, submitted);
+}
+
 /// What `record` draws with and into.
 pub const Recording = struct {
     vkd: vk.DeviceProxy,
@@ -170,6 +190,7 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
     const scene = &passes.scenes.items[index];
     const lit_key = key.litBySuns(scene.has_sun_shadows);
     const pipelines = try passes.pipelinesFor(builder, key, lit_key);
+    const particles: ?ParticlePass.Drawing = if (scene.particles) |of| try passes.particle_pass.drawingOf(builder, key, passes.particle_view.?.ordered(of)) else null;
     const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = lit_key };
     const scissor = rect2d(r.layout.placement.dst);
     const viewport = contentViewport(r.layout);
@@ -184,11 +205,11 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
     scene_parts.held = false;
     try passes.recordSolids(pipelines, surfaces, scene, scene_parts, viewport, scissor, r);
     if (r.parts.world) try passes.recordSky(builder, key, scene, scene_viewport, scissor, r);
-    try passes.recordTransparent(pipelines, surfaces, scene, .scene, viewport, scissor, r);
+    try passes.recordTransparent(pipelines, surfaces, scene, particles, .scene, viewport, scissor, r);
     if (r.parts.held) {
         try passes.recordSolids(pipelines, surfaces, scene, .only_held, viewport, scissor, r);
         r.glass.drewSolids();
-        try passes.recordTransparent(pipelines, surfaces, scene, .held, viewport, scissor, r);
+        try passes.recordTransparent(pipelines, surfaces, scene, null, .held, viewport, scissor, r);
     }
 }
 
@@ -213,8 +234,8 @@ fn recordSolids(passes: *ScenePasses, pipelines: Pipelines, surfaces: SurfaceDra
     r.timers.mark(r.vkd, r.command_buffer, r.label, "skinned");
 }
 
-/// Records the transparent things and sprites of `layer`.
-fn recordTransparent(passes: *ScenePasses, pipelines: Pipelines, surfaces: SurfaceDrawing, scene: *const Scene, layer: DrawList.Layer, viewport: vk.Viewport, scissor: vk.Rect2D, r: Recording) Error!void {
+/// Records the transparent things and sprites of `layer`, and `particles` among them.
+fn recordTransparent(passes: *ScenePasses, pipelines: Pipelines, surfaces: SurfaceDrawing, scene: *const Scene, particles: ?ParticlePass.Drawing, layer: DrawList.Layer, viewport: vk.Viewport, scissor: vk.Rect2D, r: Recording) Error!void {
     if (!r.parts.sprites and !r.parts.transparent) return;
     try passes.transparent_pass.record(scene.transparent, layer, .{
         .world_pass = &passes.world_pass,
@@ -236,6 +257,7 @@ fn recordTransparent(passes: *ScenePasses, pipelines: Pipelines, surfaces: Surfa
         .draws = scene.draws,
         .skinned = scene.skinned,
         .sprites = scene.sprites,
+        .particles = particles,
         .frustum = scene.frustum,
         .view_projection = scene.view_projection,
         .viewport = viewport,
