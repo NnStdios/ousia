@@ -54,6 +54,7 @@ Surface ourSurface(Case c)
     s.emission = float3(0.0);
     s.opacity = 1.0;
     noLayers(s);
+    noSubsurface(s);
     s.coat_weight = c.coat_weight;
     s.coat_color = c.coat_color;
     s.coat_roughness = c.coat_roughness;

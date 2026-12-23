@@ -16,7 +16,7 @@ struct DrawConstants
     Scene* scene;
     // What the game's shader reads; see `surfaceInput`.
     uint* shader_data;
-    // The material's sections, written for transparent and layered ones.
+    // The material's sections, written for transparent and layered ones and those with a subsurface.
     Sections* sections;
 };
 
@@ -52,11 +52,30 @@ public MeshVertex meshVertex(uint vertex_index)
     return output;
 }
 
+float gridShade(MeshVertex v, Surface surface)
+{
+    return 1.0 - (hasGrid(draw.material) ? grid_strength * gridLine(v.world, surface.normal) : 0.0);
+}
+
 float4 meshColor<let detailed : bool>(MeshVertex v, Surface surface)
 {
     float3 color = shadeModel<detailed>(draw.data, draw.scene, surface, v.world);
-    float grid = hasGrid(draw.material) ? grid_strength * gridLine(v.world, surface.normal) : 0.0;
-    return float4(color * (1.0 - grid), 1.0);
+    return float4(color * gridShade(v, surface), 1.0);
+}
+
+// For opaque and masked materials with a subsurface, not spreading its light over the screen.
+float4 meshSubsurfaceColor(MeshVertex v, Surface surface)
+{
+    Bend bend = bendOf(normalize(v.normal), v.world, surfaceSpread(surface));
+    SplitLight split = splitModelLight(draw.data, draw.scene, surface, v.world, isThinWalled(draw.sections), bend);
+    return float4(joinedLight(split) * gridShade(v, surface), 1.0);
+}
+
+public float4 meshSubsurface(MeshVertex v, bool front_face)
+{
+    Surface surface = readSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
+    readSubsurface(draw.sections, v.uv, surface);
+    return meshSubsurfaceColor(v, surface);
 }
 
 public float4 meshLit<let detailed : bool>(MeshVertex v, bool front_face)
@@ -139,6 +158,13 @@ public float4 shadedMesh<S : ISurfaceShader, let detailed : bool>(ShadedMeshVert
     Surface surface = S.surface(meshInput(v, front_face));
     cutOut(draw.material, surface.opacity);
     return meshColor<detailed>(v.base, surface);
+}
+
+public float4 shadedMeshSubsurface<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)
+{
+    Surface surface = S.surface(meshInput(v, front_face));
+    cutOut(draw.material, surface.opacity);
+    return meshSubsurfaceColor(v.base, surface);
 }
 
 public float4 shadedMeshBlended<S : ISurfaceShader, let detailed : bool>(ShadedMeshVertex v, bool front_face)

@@ -210,6 +210,7 @@ ShadedHit shadeHit(Scene* scene, TracedScene* t, RayHit hit, float3 direction, f
         n = normalize(n - 2.0 * dot(n, v) * v);
     surface.normal = n;
     noLayers(surface);
+    noSubsurface(surface);
 
     ShadedHit shaded;
     shaded.surface = surface;

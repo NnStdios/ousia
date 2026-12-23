@@ -29,6 +29,13 @@ float4 fragmentDetailed(SkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_
     return skinnedLit<true>(v, front_face);
 }
 
+// For materials scattering light inside; see `Material.scattersInside`.
+[shader("fragment")]
+float4 fragmentSubsurface(SkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return skinnedSubsurface(v, front_face);
+}
+
 // For materials that blend; see `Material.isTransparent`.
 [shader("fragment")]
 float4 fragmentBlended(SkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target

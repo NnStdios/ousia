@@ -40,14 +40,20 @@ glass: material_sections.Glass = .{},
 peel: material_sections.Peel = .{},
 /// What glass gives up with distance, before each material's own override.
 detail: GlassDetail = .{},
+/// When pipelines for subsurfaces have to be there.
+subsurface: PipelineVariants.Need = .not,
 
 /// What `material` is drawn with in `pass`, glass `tinted` when it reads no
 /// copy of what is behind; null when it has no shader, or one that cannot
-/// be drawn (logged once).
+/// be drawn (logged once). Without its subsurface until that is compiled.
 pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, pass: Shaders.ScenePass, tinted: bool) Error!?Pipeline {
     const surface = material.shader orelse return null;
     const which: Shaders.SurfacePipeline = .of(pass, material);
-    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (tinted) which.tinted() else which, drawing.key);
+    if (which.isSubsurface()) {
+        if (try drawing.shaders.surfacePipeline(drawing.builder, surface.shader, which, drawing.key, drawing.subsurface)) |own| return own;
+    }
+    const usual: Shaders.SurfacePipeline = .usual(pass, material);
+    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (tinted) usual.tinted() else usual, drawing.key, .now);
 }
 
 /// What the shader of `material` reads, written for this frame; 0 for one

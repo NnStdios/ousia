@@ -20,6 +20,7 @@ const log = core.log;
 
 /// The pipelines of a mesh pass, alike in all but the fragment shader and
 /// blending: detailed ones for `MaterialConstants.isDetailed` materials,
+/// subsurface ones for opaque and masked ones scattering light inside,
 /// blended ones for transparent materials, glass for those letting light
 /// through (tinting what is behind when there is no copy of it), their
 /// back faces drawn into `GlassTargets.back_format`, and
@@ -27,6 +28,7 @@ const log = core.log;
 pub const Variant = enum {
     plain,
     detailed,
+    subsurface,
     blended,
     detailed_blended,
     glass,
@@ -35,6 +37,11 @@ pub const Variant = enum {
     peel,
 
     pub fn of(material: *const Material) Variant {
+        return if (material.scattersInside() and !material.isTransparent()) .subsurface else .usual(material);
+    }
+
+    /// As `material` is drawn without its subsurface.
+    pub fn usual(material: *const Material) Variant {
         if (material.letsLightThrough()) return .glass;
         const detailed = MaterialConstants.isDetailed(material);
         if (material.isTransparent()) return if (detailed) .detailed_blended else .blended;
@@ -45,6 +52,7 @@ pub const Variant = enum {
         return switch (variant) {
             .plain => "fragmentMain",
             .detailed => "fragmentDetailed",
+            .subsurface => "fragmentSubsurface",
             .blended => "fragmentBlended",
             .detailed_blended => "fragmentDetailedBlended",
             .glass => "fragmentGlass",
@@ -71,7 +79,7 @@ pub const Variant = enum {
         var result = desc;
         result.fragment_entry = key.sceneEntry(variant.fragmentEntry());
         switch (variant) {
-            .plain, .detailed => return .{ result, key },
+            .plain, .detailed, .subsurface => return .{ result, key },
             .blended, .detailed_blended, .glass => {
                 result.depth_write = false;
                 return .{ result, key.blended() };
@@ -108,27 +116,29 @@ pub const Variants = struct {
 
     /// `desc`'s fragment entry is filled in here. Those tracing too if `key`
     /// is `traced`, for materials under `roughness_max`, each compiled in the
-    /// background once one of those needs it.
-    pub fn get(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, roughness_max: f32) PipelineVariants.Error!Pipelines {
+    /// background once one of those needs it. Those for subsurfaces are
+    /// there as soon as `subsurface` says.
+    pub fn get(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, roughness_max: f32, subsurface: PipelineVariants.Need) PipelineVariants.Error!Pipelines {
         return .{
-            .plain = try all.set(builder, key.tracing(false), desc),
+            .plain = try all.set(builder, key.tracing(false), desc, subsurface),
             .traced = if (key.traced) try all.tracedSet(builder, key, desc) else null,
             .wanted = &all.traced_wanted,
             .roughness_max = roughness_max,
         };
     }
 
-    fn set(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc) PipelineVariants.Error!Pipelines.Set {
+    fn set(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, subsurface: PipelineVariants.Need) PipelineVariants.Error!Pipelines.Set {
         var pipelines: Pipelines.Set = undefined;
         for (std.enums.values(Variant)) |variant| {
             const variant_desc, const variant_key = variant.filled(desc, key);
-            pipelines.set(variant, try all.variants.getPtr(variant).get(builder, variant_key, variant_desc));
+            const need = if (variant == .subsurface) subsurface else .now;
+            pipelines.set(variant, try all.variants.getPtr(variant).getNeeded(builder, variant_key, variant_desc, need));
         }
         return pipelines;
     }
 
-    fn tracedSet(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc) std.mem.Allocator.Error!Pipelines.TracedSet {
-        var pipelines: Pipelines.TracedSet = .initFill(null);
+    fn tracedSet(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc) std.mem.Allocator.Error!Pipelines.Set {
+        var pipelines: Pipelines.Set = .initFill(null);
         var wanted = all.traced_wanted.iterator();
         while (wanted.next()) |variant| {
             const variant_desc, const variant_key = variant.filled(desc, key);
@@ -137,9 +147,11 @@ pub const Variants = struct {
         return pipelines;
     }
 
-    /// Adds what `get` builds for `key`, which does not trace, to `warm_up`.
+    /// Adds what `get` builds for `key`, which does not trace, to `warm_up`,
+    /// but what is for subsurfaces, as few scenes have any.
     pub fn warmUp(all: *const Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
         for (std.enums.values(Variant)) |variant| {
+            if (variant == .subsurface) continue;
             const variant_desc, const variant_key = variant.filled(desc, key);
             try all.variants.getPtrConst(variant).warmUp(builder, variant_key, variant_desc, warm_up);
         }
@@ -157,7 +169,7 @@ warned_bad_part: bool = false,
 /// Begins a recording: binds the set, which every pipeline of `pipelines` shares.
 pub fn begin(state: *MeshParts, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pipelines: Pipelines, textures: *const Textures) void {
     state.bound = null;
-    vkd.cmdBindDescriptorSets(command_buffer, .graphics, pipelines.plain.get(.plain).layout, 0, &.{textures.set}, null);
+    vkd.cmdBindDescriptorSets(command_buffer, .graphics, pipelines.plain.get(.plain).?.layout, 0, &.{textures.set}, null);
 }
 
 /// What drawing parts draws with.
@@ -238,6 +250,15 @@ test "transparent materials draw blended, keeping their details" {
     try std.testing.expectEqual(.glass, Variant.of(&.{ .blend = true, .transmission = .{} }));
     try std.testing.expectEqual(.glass_tinted, Variant.onSide(&.{ .transmission = .{} }, .front_tinted));
     try std.testing.expectEqual(.blended, Variant.onSide(&.{ .blend = true }, .front_tinted));
+}
+
+test "opaque and masked materials are drawn with their subsurface, transparent ones without" {
+    try std.testing.expectEqual(.subsurface, Variant.of(&.{ .subsurface = .{} }));
+    try std.testing.expectEqual(.subsurface, Variant.of(&.{ .subsurface = .{}, .alpha_cutoff = 0.5 }));
+    try std.testing.expectEqual(.detailed, Variant.usual(&.{ .subsurface = .{}, .coat = .{} }));
+    try std.testing.expectEqual(.plain, Variant.of(&.{ .subsurface = .{ .weight = .of(0) } }));
+    try std.testing.expectEqual(.blended, Variant.of(&.{ .subsurface = .{}, .blend = true }));
+    try std.testing.expectEqual(.glass, Variant.of(&.{ .subsurface = .{}, .transmission = .{} }));
 }
 
 test "solid glass shows only its front faces, thin glass both sides" {

@@ -11,7 +11,8 @@
 // The engine draws the world, meshes, and skinned meshes with it, lit as any
 // other surface. `Surface` is OpenPBR's inputs, in `openpbr.slang`. The
 // pixels whose opacity is below the material's alpha cutoff are cut out, so
-// a material with no cutoff keeps them all.
+// a material with no cutoff keeps them all. Subsurface is drawn only on
+// materials that have one, whose `subsurface_*` the shader may change.
 
 __exported import openpbr;
 __exported import ousia_noise;
@@ -77,6 +78,7 @@ public Surface defaultSurface(SurfaceInput input)
     surface.emission = float3(0.0);
     surface.opacity = 1.0;
     noLayers(surface);
+    noSubsurface(surface);
     return surface;
 }
 

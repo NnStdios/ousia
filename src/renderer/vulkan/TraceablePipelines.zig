@@ -5,22 +5,23 @@ const std = @import("std");
 const Pipeline = @import("Pipeline.zig");
 const Material = @import("../Material.zig");
 
-/// `Variant` says what a pipeline is for.
+/// `Variant` says what a pipeline is for. Those only some scenes need are
+/// missing until compiled; its `usual` names the one, always there, that a
+/// material is drawn with meanwhile.
 pub fn TraceablePipelines(comptime Variant: type) type {
     return struct {
         const Pipelines = @This();
 
-        pub const Set = std.EnumArray(Variant, Pipeline);
+        /// Those compiled so far.
+        pub const Set = std.EnumArray(Variant, ?Pipeline);
         /// Which set a pipeline is of.
         pub const Choice = enum { plain, traced };
 
-        /// Those compiled so far.
-        pub const TracedSet = std.EnumArray(Variant, ?Pipeline);
         pub const Wanted = std.EnumSet(Variant);
 
         plain: Set,
         /// Null when the scene traces nothing.
-        traced: ?TracedSet = null,
+        traced: ?Set = null,
         /// Gets the variants whose traced pipeline a material needs, so that
         /// only those are compiled.
         wanted: *Wanted,
@@ -33,18 +34,27 @@ pub fn TraceablePipelines(comptime Variant: type) type {
             return if (pipelines.traced != null and material.canMirror(pipelines.roughness_max)) .traced else .plain;
         }
 
-        /// The plain one also while the traced one is not compiled yet.
+        /// The plain one also while the traced one is not compiled yet, and
+        /// `material`'s usual one while neither is.
         pub fn get(pipelines: *const Pipelines, variant: Variant, material: *const Material) Pipeline {
-            const plain = pipelines.plain.get(variant);
-            if (pipelines.choose(material) == .plain) return plain;
-            pipelines.wanted.insert(variant);
-            return pipelines.traced.?.get(variant) orelse plain;
+            if (pipelines.choose(material) == .traced) {
+                pipelines.wanted.insert(variant);
+                if (pipelines.traced.?.get(variant)) |traced| return traced;
+            }
+            return pipelines.plain.get(variant) orelse pipelines.plain.get(.usual(material)).?;
         }
     };
 }
 
 const testing = std.testing;
-const TestVariant = enum { opaque_one, glass_one };
+const TestVariant = enum {
+    opaque_one,
+    glass_one,
+
+    fn usual(_: *const Material) TestVariant {
+        return .opaque_one;
+    }
+};
 const TestPipelines = TraceablePipelines(TestVariant);
 
 fn testPipeline(id: u64) Pipeline {
@@ -72,4 +82,13 @@ test "a surface asks for its traced pipeline and is drawn plainly until it is co
     try testing.expect(wanted.contains(.glass_one) and !wanted.contains(.opaque_one));
     pipelines.traced.?.set(.glass_one, testPipeline(2));
     try testing.expectEqual(testPipeline(2), pipelines.get(.glass_one, &smooth));
+}
+
+test "a surface is drawn as usual while the pipeline of its own is not compiled" {
+    var wanted: TestPipelines.Wanted = .empty;
+    var pipelines: TestPipelines = .{ .plain = .initFill(testPipeline(1)), .wanted = &wanted };
+    pipelines.plain.set(.glass_one, null);
+    try testing.expectEqual(testPipeline(1), pipelines.get(.glass_one, &.{}));
+    pipelines.plain.set(.glass_one, testPipeline(3));
+    try testing.expectEqual(testPipeline(3), pipelines.get(.glass_one, &.{}));
 }

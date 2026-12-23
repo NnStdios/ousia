@@ -17,7 +17,7 @@ struct DrawConstants
     Scene* scene;
     // What the game's shader reads; see `surfaceInput`.
     uint* shader_data;
-    // The material's sections, written for transparent and layered ones.
+    // The material's sections, written for transparent and layered ones and those with a subsurface.
     Sections* sections;
     // Slot in `textures` of the lightmap; 0 means none.
     uint lightmap;
@@ -73,13 +73,43 @@ void worldLight(WorldVertex v, Surface surface, out float3 light, out float3 ref
     reflected = reflectedLight(draw.scene, surface, v.world, light, light);
 }
 
+float gridShade(WorldVertex v, Surface surface)
+{
+    return 1.0 - (hasGrid(draw.material) ? grid_strength * gridLine(v.world, surface.normal) : 0.0);
+}
+
 float4 worldColor<let detailed : bool>(WorldVertex v, Surface surface)
 {
-    float grid = hasGrid(draw.material) ? grid_strength * gridLine(v.world, surface.normal) : 0.0;
+    float grid = gridShade(v, surface);
     float3 light;
     float3 reflected;
     worldLight(v, surface, light, reflected);
-    return float4(shade<detailed>(draw.scene, surface, v.world, light, reflected) * (1.0 - grid), 1.0);
+    return float4(shade<detailed>(draw.scene, surface, v.world, light, reflected) * grid, 1.0);
+}
+
+// For opaque and masked materials with a subsurface, not spreading its light over the screen.
+float4 worldSubsurfaceColor(WorldVertex v, Surface surface)
+{
+    Bend bend = bendOf(normalize(v.normal), v.world, surfaceSpread(surface));
+    return float4(joinedLight(worldSplitLight(v, surface, bend)) * gridShade(v, surface), 1.0);
+}
+
+SplitLight worldSplitLight(WorldVertex v, Surface surface, Bend bend)
+{
+    float3 light;
+    float3 reflected;
+    worldLight(v, surface, light, reflected);
+    bool thin_walled = isThinWalled(draw.sections);
+    // A lightmap does not say what light is behind it.
+    float3 behind = thin_walled && draw.lightmap == 0 ? sceneLight(draw.scene, -surface.normal) : float3(0.0);
+    return splitLight(draw.scene, surface, v.world, light, reflected, behind, thin_walled, bend);
+}
+
+public float4 worldSubsurface(WorldVertex v, bool front_face)
+{
+    Surface surface = readSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
+    readSubsurface(draw.sections, v.uv, surface);
+    return worldSubsurfaceColor(v, surface);
 }
 
 float4 worldGlassColor(WorldVertex v, Surface surface)
@@ -157,6 +187,13 @@ public float4 shadedWorld<S : ISurfaceShader, let detailed : bool, let masked : 
     if (masked)
         cutOut(draw.material, surface.opacity);
     return worldColor<detailed>(v, surface);
+}
+
+public float4 shadedWorldSubsurface<S : ISurfaceShader>(WorldVertex v, bool front_face)
+{
+    Surface surface = S.surface(worldInput(v, front_face));
+    cutOut(draw.material, surface.opacity);
+    return worldSubsurfaceColor(v, surface);
 }
 
 public float4 shadedWorldBlended<S : ISurfaceShader, let detailed : bool>(WorldVertex v, bool front_face)

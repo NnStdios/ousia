@@ -48,6 +48,16 @@ public struct Surface
     // Micrometres.
     public float thin_film_thickness;
     public float thin_film_ior;
+
+    // How much of the base scatters light inside instead of reflecting it
+    // diffusely. Drawn only by subsurface shaders; see `splitLight` and `noSubsurface`.
+    public float subsurface_weight;
+    // As the inside is seen.
+    public float3 subsurface_color;
+    // How far light goes between two scatterings, per colour, m.
+    public float3 subsurface_radius;
+    // -1 (back toward the light) to 1 (on along its way).
+    public float subsurface_anisotropy;
 };
 
 // Sets `surface`'s layers to OpenPBR's defaults, all of weight 0.
@@ -67,6 +77,15 @@ public void noLayers(inout Surface surface)
     surface.thin_film_weight = 0.0;
     surface.thin_film_thickness = 0.5;
     surface.thin_film_ior = 1.4;
+}
+
+// Sets `surface`'s subsurface to OpenPBR's defaults, of weight 0.
+public void noSubsurface(inout Surface surface)
+{
+    surface.subsurface_weight = 0.0;
+    surface.subsurface_color = float3(0.8);
+    surface.subsurface_radius = float3(1.0, 0.5, 0.25);
+    surface.subsurface_anisotropy = 0.0;
 }
 
 // Whether any of `surface`'s layers shows.
@@ -341,7 +360,8 @@ float3 coatDarkening(Surface surface, float f0, float3 metal_average)
     float dielectric = 1.0 - surface.metalness;
     float base_roughness = lerp(1.0, surface.roughness, dielectric * specularity + surface.metalness);
     float k = lerp(smooth_base, rough_base, base_roughness);
-    float3 albedo = surface.metalness * surface.specular_weight * metal_average + dielectric * lerp(surface.base_color, float3(1.0), specularity);
+    float3 inside = lerp(surface.base_color, surface.subsurface_color, surface.subsurface_weight);
+    float3 albedo = surface.metalness * surface.specular_weight * metal_average + dielectric * lerp(inside, float3(1.0), specularity);
     float3 darkening = (1.0 - k) / (1.0 - albedo * k);
     return lerp(float3(1.0), darkening, surface.coat_weight * surface.coat_darkening);
 }

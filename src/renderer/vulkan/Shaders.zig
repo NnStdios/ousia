@@ -38,21 +38,34 @@ pub const SurfacePipeline = enum {
     world_detailed_blended,
     world_glass,
     world_glass_tinted,
+    world_subsurface,
     mesh,
     mesh_detailed,
     mesh_blended,
     mesh_detailed_blended,
     mesh_glass,
     mesh_glass_tinted,
+    mesh_subsurface,
     skinned,
     skinned_detailed,
     skinned_blended,
     skinned_detailed_blended,
     skinned_glass,
     skinned_glass_tinted,
+    skinned_subsurface,
 
     /// As `material` is drawn by itself.
     pub fn of(scene_pass: ScenePass, material: *const Material) SurfacePipeline {
+        if (!material.scattersInside() or material.isTransparent()) return .usual(scene_pass, material);
+        return switch (scene_pass) {
+            .world => .world_subsurface,
+            .mesh => .mesh_subsurface,
+            .skinned => .skinned_subsurface,
+        };
+    }
+
+    /// As `material` is drawn without its subsurface.
+    pub fn usual(scene_pass: ScenePass, material: *const Material) SurfacePipeline {
         if (material.letsLightThrough()) return switch (scene_pass) {
             .world => .world_glass,
             .mesh => .mesh_glass,
@@ -83,11 +96,19 @@ pub const SurfacePipeline = enum {
         };
     }
 
+    /// Whether it is left out until something needs it, as few scenes do.
+    pub fn isSubsurface(which: SurfacePipeline) bool {
+        return switch (which) {
+            .world_subsurface, .mesh_subsurface, .skinned_subsurface => true,
+            else => false,
+        };
+    }
+
     fn pass(which: SurfacePipeline) ScenePass {
         return switch (which) {
-            .world, .world_masked, .world_detailed, .world_detailed_masked, .world_blended, .world_detailed_blended, .world_glass, .world_glass_tinted => .world,
-            .mesh, .mesh_detailed, .mesh_blended, .mesh_detailed_blended, .mesh_glass, .mesh_glass_tinted => .mesh,
-            .skinned, .skinned_detailed, .skinned_blended, .skinned_detailed_blended, .skinned_glass, .skinned_glass_tinted => .skinned,
+            .world, .world_masked, .world_detailed, .world_detailed_masked, .world_blended, .world_detailed_blended, .world_glass, .world_glass_tinted, .world_subsurface => .world,
+            .mesh, .mesh_detailed, .mesh_blended, .mesh_detailed_blended, .mesh_glass, .mesh_glass_tinted, .mesh_subsurface => .mesh,
+            .skinned, .skinned_detailed, .skinned_blended, .skinned_detailed_blended, .skinned_glass, .skinned_glass_tinted, .skinned_subsurface => .skinned,
         };
     }
 
@@ -112,18 +133,21 @@ pub const SurfacePipeline = enum {
             .world_detailed_blended => "worldDetailedBlended",
             .world_glass => "worldGlass",
             .world_glass_tinted => "worldGlassTinted",
+            .world_subsurface => "worldSubsurface",
             .mesh => "meshMain",
             .mesh_detailed => "meshDetailed",
             .mesh_blended => "meshBlended",
             .mesh_detailed_blended => "meshDetailedBlended",
             .mesh_glass => "meshGlass",
             .mesh_glass_tinted => "meshGlassTinted",
+            .mesh_subsurface => "meshSubsurface",
             .skinned => "skinnedMain",
             .skinned_detailed => "skinnedDetailed",
             .skinned_blended => "skinnedBlended",
             .skinned_detailed_blended => "skinnedDetailedBlended",
             .skinned_glass => "skinnedGlass",
             .skinned_glass_tinted => "skinnedGlassTinted",
+            .skinned_subsurface => "skinnedSubsurface",
         };
     }
 
@@ -138,8 +162,9 @@ pub const SurfacePipeline = enum {
             .mesh_blended, .mesh_detailed_blended => .mesh_detailed_blended,
             .skinned, .skinned_detailed => .skinned_detailed,
             .skinned_blended, .skinned_detailed_blended => .skinned_detailed_blended,
-            // Glass reads everything already.
+            // These read everything already.
             .world_glass, .mesh_glass, .skinned_glass, .world_glass_tinted, .mesh_glass_tinted, .skinned_glass_tinted => which,
+            .world_subsurface, .mesh_subsurface, .skinned_subsurface => which,
         };
     }
 
@@ -244,14 +269,15 @@ pub fn pipeline(shaders: *Shaders, builder: PipelineVariants.Builder, shader: Sh
     return try shaders.slots.getColumnPtrAssumeLive(shader.handle, .pipelines).get(builder, key, pipelineDesc(desc));
 }
 
-/// Adds every surface shader's pipelines for targets like `key` to `warm_up`.
+/// Adds every surface shader's pipelines for targets like `key` to
+/// `warm_up`, but those for subsurfaces.
 pub fn warmUpSurfaces(shaders: *Shaders, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     var live = shaders.slots.liveHandles();
     while (live.next()) |handle| {
         if (shaders.liveKind(.{ .handle = handle }) != .surface) continue;
         const desc = shaders.slots.getColumnAssumeLive(handle, .desc);
         for (std.enums.values(SurfacePipeline)) |which| {
-            if (which != which.withDetails(desc)) continue;
+            if (which != which.withDetails(desc) or which.isSubsurface()) continue;
             try shaders.slots.getColumnPtrAssumeLive(handle, .surface_pipelines).getPtr(which).warmUp(builder, which.keyFor(key), surfaceDesc(desc, which, key), warm_up);
         }
     }
@@ -259,8 +285,9 @@ pub fn warmUpSurfaces(shaders: *Shaders, builder: PipelineVariants.Builder, key:
 
 /// The pipeline drawing surfaces with `shader` into targets like `key`, built
 /// if it is the first; one that traces only once it is compiled in the
-/// background. Null (logged once) for one destroyed or of another kind.
-pub fn surfacePipeline(shaders: *Shaders, builder: PipelineVariants.Builder, shader: Shader, wanted: SurfacePipeline, key: PipelineVariants.Key) PipelineVariants.Error!?Pipeline {
+/// background. Null (logged once) for one destroyed or of another kind, and
+/// for one not compiled in the background yet when `need` is `.soon`.
+pub fn surfacePipeline(shaders: *Shaders, builder: PipelineVariants.Builder, shader: Shader, wanted: SurfacePipeline, key: PipelineVariants.Key, need: PipelineVariants.Need) PipelineVariants.Error!?Pipeline {
     if (!shaders.isUsable(shader, .surface)) return null;
     const desc = shaders.slots.getColumnAssumeLive(shader.handle, .desc);
     const which = wanted.withDetails(desc);
@@ -269,7 +296,7 @@ pub fn surfacePipeline(shaders: *Shaders, builder: PipelineVariants.Builder, sha
         if (try variants.getCompiled(builder, which.keyFor(key), surfaceDesc(desc, which, key))) |traced| return traced;
     }
     const plain = key.tracing(false);
-    return try variants.get(builder, which.keyFor(plain), surfaceDesc(desc, which, plain));
+    return variants.getNeeded(builder, which.keyFor(plain), surfaceDesc(desc, which, plain), need);
 }
 
 fn isUsable(shaders: *Shaders, shader: Shader, kind: Shader.Kind) bool {
@@ -370,4 +397,14 @@ test "a surface shader's details are drawn if it or the material wants them" {
     try std.testing.expectEqual(.mesh_glass, SurfacePipeline.of(.mesh, &.{ .transmission = .{} }).withDetails(detailed));
     try std.testing.expectEqual(.world_glass_tinted, SurfacePipeline.of(.world, &.{ .transmission = .{} }).tinted().withDetails(detailed));
     try std.testing.expectEqual(.mesh_blended, SurfacePipeline.of(.mesh, &.{ .blend = true }).tinted());
+}
+
+test "a surface shader draws the subsurface of opaque and masked materials" {
+    const detailed: Shader.Desc = .{ .spirv = &.{}, .kind = .surface, .name = "", .detailed = true };
+    try std.testing.expectEqual(.world_subsurface, SurfacePipeline.of(.world, &.{ .subsurface = .{}, .alpha_cutoff = 0.5 }).withDetails(detailed));
+    try std.testing.expectEqual(.mesh_subsurface, SurfacePipeline.of(.mesh, &.{ .subsurface = .{} }));
+    try std.testing.expectEqual(.world_masked, SurfacePipeline.usual(.world, &.{ .subsurface = .{}, .alpha_cutoff = 0.5 }));
+    try std.testing.expectEqual(.skinned, SurfacePipeline.of(.skinned, &.{ .subsurface = .{ .weight = .of(0) } }));
+    try std.testing.expectEqual(.skinned_blended, SurfacePipeline.of(.skinned, &.{ .subsurface = .{}, .blend = true }));
+    try std.testing.expectEqual(.mesh_glass, SurfacePipeline.of(.mesh, &.{ .subsurface = .{}, .transmission = .{} }));
 }

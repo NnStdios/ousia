@@ -64,8 +64,8 @@ pub fn deinit(pass: *MeshPass, builder: PipelineVariants.Builder) void {
 }
 
 /// The pipelines for targets like `key`, built if they are the first; see `MeshParts.Variants.get`.
-pub fn pipelinesFor(pass: *MeshPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32) PipelineVariants.Error!MeshParts.Pipelines {
-    return pass.pipelines.get(builder, key, pipelineDesc(), roughness_max);
+pub fn pipelinesFor(pass: *MeshPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32, subsurface: PipelineVariants.Need) PipelineVariants.Error!MeshParts.Pipelines {
+    return pass.pipelines.get(builder, key, pipelineDesc(), roughness_max, subsurface);
 }
 
 /// Adds the pipelines for targets like `key` to `warm_up`.

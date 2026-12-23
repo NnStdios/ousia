@@ -63,6 +63,7 @@ public struct Sections
     public Glass glass;
     public Peel peel;
     public Layers layers;
+    public Subsurface subsurface;
 };
 
 // Must match `Bits` in src/renderer/vulkan/MaterialSections.zig.
@@ -127,3 +128,28 @@ public static const uint fuzz_roughness_image = 10;
 public static const uint film_weight_image = 11;
 public static const uint film_thickness_image = 12;
 public static const uint film_ior_image = 13;
+
+// Light scattered inside; see `Surface`. Must match `Subsurface` in src/renderer/vulkan/MaterialSections.zig.
+public struct Subsurface
+{
+    // Colour, weight.
+    public float4 color;
+    // Each colour's share of the radius, and the radius, m.
+    public float4 radius;
+    public float anisotropy;
+    public uint bits;
+    public uint padding[2];
+    public uint images[4];
+};
+
+// Must match `SubsurfaceBits` in src/renderer/vulkan/MaterialSections.zig: each value's channel.
+public static const uint subsurface_weight_channel = 0;
+public static const uint subsurface_radius_channel = 2;
+public static const uint subsurface_anisotropy_channel = 4;
+
+// Indices of `Subsurface.images`; must match `SubsurfaceImages` in src/renderer/vulkan/MaterialSections.zig.
+public static const uint subsurface_weight_image = 0;
+public static const uint subsurface_color_image = 1;
+public static const uint subsurface_radius_image = 2;
+public static const uint subsurface_radius_scale_image = 3;
+public static const uint subsurface_anisotropy_image = 4;

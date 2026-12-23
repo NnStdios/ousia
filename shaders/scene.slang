@@ -8,6 +8,7 @@
 module scene;
 
 __include reflection_rays;
+__include subsurface_light;
 
 __exported import openpbr;
 __exported import material_sections;
@@ -189,6 +190,7 @@ static const uint ior_channel = 14;
 static const uint anisotropy_channel = 16;
 static const uint emission_luminance_channel = 18;
 static const uint bit_layers = 1u << 20;
+static const uint bit_subsurface = 1u << 21;
 
 // Must match `Images` in src/renderer/vulkan/MaterialConstants.zig.
 static const uint base_color_image = 0;
@@ -440,6 +442,8 @@ public Surface readWholeSurface(Material material, Sections* sections, float2 uv
     float4 base = baseColor(material, uv, vertex_color);
     Surface surface = readRest<true>(material, sections, base.rgb, uv, normal, tangent, front_face);
     surface.opacity = base.a;
+    if ((material.bits & bit_subsurface) != 0)
+        readSubsurface(sections, uv, surface);
     if (surface.anisotropy <= 0.0)
         surface.tangent = turnedTangent(material, normalize(normal), tangent, uv);
     return surface;
@@ -497,6 +501,7 @@ Surface readRest<let detailed : bool>(Material material, Sections* sections, flo
         surface.tangent = turnedTangent(material, n, tangent, uv);
     surface.opacity = 1.0;
     noLayers(surface);
+    noSubsurface(surface);
     if (detailed && (material.bits & bit_layers) != 0)
         readLayers(sections.layers, uv, mesh_normal, tangent, front_face, surface);
     return surface;
@@ -579,22 +584,33 @@ float3 dynamicLight<let detailed : bool>(Scene* scene, Surface surface, Response
 // same falloff and cone as baked lights.
 float3 lightFrom<let detailed : bool>(Light light, Surface surface, Response response, float3 world, float3 v)
 {
-    float3 to_light = light.position - world;
-    float distance_sq = dot(to_light, to_light);
-    float range_sq = light.range * light.range;
-    if (distance_sq >= range_sq)
+    float3 direction;
+    float distance_sq;
+    if (!reaches(light, world, direction, distance_sq))
         return float3(0.0);
-    float3 direction = to_light * rsqrt(max(distance_sq, 1e-8));
     float cosine = dot(surface.normal, direction);
     if (cosine <= 0.0)
         return float3(0.0);
-    float ratio_sq = distance_sq / range_sq;
+    return receivedLight(light, direction, distance_sq, cosine) * reflectLight<detailed>(surface, response, v, direction, cosine);
+}
+
+// Whether `world` is in the range of `light`, the unit `direction` toward it, and how far it is, squared.
+bool reaches(Light light, float3 world, out float3 direction, out float distance_sq)
+{
+    float3 to_light = light.position - world;
+    distance_sq = dot(to_light, to_light);
+    direction = to_light * rsqrt(max(distance_sq, 1e-8));
+    return distance_sq < light.range * light.range;
+}
+
+// The light of `light`, over pi, on a surface it `reaches` turned `cosine` from it.
+float3 receivedLight(Light light, float3 direction, float distance_sq, float cosine)
+{
+    float ratio_sq = distance_sq / (light.range * light.range);
     float window = saturate(1.0 - ratio_sq * ratio_sq);
     float spot = saturate(dot(light.direction, -direction) * light.spot_scale + light.spot_offset);
     // The 1 cm floor keeps a surface touching the light finite.
-    float3 received = light.color * (cosine * window * window * spot * spot / max(distance_sq, min_light_distance_sq));
-    // `light.color` is over pi already.
-    return received * reflectLight<detailed>(surface, response, v, direction, cosine);
+    return light.color * (cosine * window * window * spot * spot / max(distance_sq, min_light_distance_sq));
 }
 
 // The real face of the drawn surface at `world`, on the side of `n`, as a
@@ -643,6 +659,16 @@ public float3 shadeScattering<let detailed : bool>(Scene* scene, Surface surface
 {
     float3 v = normalize(scene.camera.xyz - world);
     Response response = respond<detailed>(surface, v, scene.layer_tables);
+    float3 resting = restingLight<detailed>(scene, surface, response, world, v, diffuse_light, reflected_light, diffuse_share, through);
+    float3 live = dynamicLight<detailed>(scene, surface, response, world, v);
+    if (sun_shadows_on)
+        live += sunLight<detailed>(scene, surface, response, world, v, drawnFace(world, surface.normal), scene.sun_shadow_filter);
+    return (resting + live) * scene.brightness;
+}
+
+// The baked light and emission of `shadeScattering`, which also scales the diffuse part of `response`.
+float3 restingLight<let detailed : bool>(Scene* scene, Surface surface, inout Response response, float3 world, float3 v, float3 diffuse_light, float3 reflected_light, float diffuse_share, out float through)
+{
     through = response.under;
     response.diffuse *= diffuse_share;
     response.diffuse_albedo *= diffuse_share;
@@ -656,10 +682,7 @@ public float3 shadeScattering<let detailed : bool>(Scene* scene, Surface surface
         emission *= layers_through;
         through *= luminance(layers_through * coatPassage(surface.coat_color, surface.coat_weight, surface.coat_ior, response.coat_n_dot_v));
     }
-    float3 live = dynamicLight<detailed>(scene, surface, response, world, v);
-    if (sun_shadows_on)
-        live += sunLight<detailed>(scene, surface, response, world, v, drawnFace(world, surface.normal), scene.sun_shadow_filter);
-    return (emission + baked + live) * scene.brightness;
+    return emission + baked;
 }
 
 // The baked light the coat mirrors toward `v`: the reflection probes along

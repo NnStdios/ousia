@@ -50,12 +50,14 @@ const DrawConstants = extern struct {
 /// drawn one at a time, far to near, by `recordOne`, glass with its back
 /// faces drawn first into `GlassTargets.back_format` (or tinting what is
 /// behind when there is no copy of it), and their layers
-/// peeled when they need ordering per pixel (see `MeshParts.Variant`).
+/// peeled when they need ordering per pixel (see `MeshParts.Variant`). Those
+/// with a subsurface are masked or not alike, being few.
 const Variant = enum {
     plain,
     masked,
     detailed,
     detailed_masked,
+    subsurface,
     blended,
     detailed_blended,
     glass,
@@ -64,6 +66,11 @@ const Variant = enum {
     peel,
 
     fn of(material: *const Material) Variant {
+        return if (material.scattersInside() and !material.isTransparent()) .subsurface else .usual(material);
+    }
+
+    /// As `material` is drawn without its subsurface.
+    pub fn usual(material: *const Material) Variant {
         if (material.letsLightThrough()) return .glass;
         const detailed = MaterialConstants.isDetailed(material);
         if (material.isTransparent()) return if (detailed) .detailed_blended else .blended;
@@ -86,6 +93,7 @@ const Variant = enum {
             .masked => "fragmentMasked",
             .detailed => "fragmentDetailed",
             .detailed_masked => "fragmentDetailedMasked",
+            .subsurface => "fragmentSubsurface",
             .blended => "fragmentBlended",
             .detailed_blended => "fragmentDetailedBlended",
             .glass => "fragmentGlass",
@@ -125,26 +133,28 @@ pub const Pipelines = TraceablePipelines(Variant);
 
 /// The pipelines for targets like `key`, built if they are the first; those
 /// tracing too if it is `traced`, for materials under `roughness_max`, each
-/// compiled in the background once one of those needs it.
-pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32) PipelineVariants.Error!Pipelines {
+/// compiled in the background once one of those needs it. Those for
+/// subsurfaces are there as soon as `subsurface` says.
+pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32, subsurface: PipelineVariants.Need) PipelineVariants.Error!Pipelines {
     return .{
-        .plain = try pass.pipelineSet(builder, key.tracing(false)),
+        .plain = try pass.pipelineSet(builder, key.tracing(false), subsurface),
         .traced = if (key.traced) try pass.tracedSet(builder, key) else null,
         .wanted = &pass.traced_wanted,
         .roughness_max = roughness_max,
     };
 }
 
-fn pipelineSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) PipelineVariants.Error!Pipelines.Set {
+fn pipelineSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, subsurface: PipelineVariants.Need) PipelineVariants.Error!Pipelines.Set {
     var pipelines: Pipelines.Set = undefined;
     for (std.enums.values(Variant)) |variant| {
-        pipelines.set(variant, try pass.variants.getPtr(variant).get(builder, variant.key(key), variantDesc(variant, key)));
+        const need = if (variant == .subsurface) subsurface else .now;
+        pipelines.set(variant, try pass.variants.getPtr(variant).getNeeded(builder, variant.key(key), variantDesc(variant, key), need));
     }
     return pipelines;
 }
 
-fn tracedSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) std.mem.Allocator.Error!Pipelines.TracedSet {
-    var pipelines: Pipelines.TracedSet = .initFill(null);
+fn tracedSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) std.mem.Allocator.Error!Pipelines.Set {
+    var pipelines: Pipelines.Set = .initFill(null);
     var wanted = pass.traced_wanted.iterator();
     while (wanted.next()) |variant| {
         pipelines.set(variant, try pass.variants.getPtr(variant).getCompiled(builder, variant.key(key), variantDesc(variant, key)));
@@ -152,9 +162,11 @@ fn tracedSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineV
     return pipelines;
 }
 
-/// Adds the pipelines for targets like `key`, which does not trace, to `warm_up`.
+/// Adds the pipelines for targets like `key`, which does not trace, to
+/// `warm_up`, but those for subsurfaces, as few scenes have any.
 pub fn warmUp(pass: *const WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     for (std.enums.values(Variant)) |variant| {
+        if (variant == .subsurface) continue;
         try pass.variants.getPtrConst(variant).warmUp(builder, variant.key(key), variantDesc(variant, key), warm_up);
     }
 }
@@ -352,4 +364,13 @@ fn warnOnce(warned: *bool, comptime message: []const u8) void {
 comptime {
     std.debug.assert(@offsetOf(DrawConstants, "vertices") == @sizeOf(MaterialConstants) and @offsetOf(DrawConstants, "lightmap") == @sizeOf(MaterialConstants) + 32);
     std.debug.assert(Texture.index_bits <= 16);
+}
+
+test "opaque and masked surfaces are drawn with their subsurface, transparent ones without" {
+    try std.testing.expectEqual(.subsurface, Variant.of(&.{ .subsurface = .{} }));
+    try std.testing.expectEqual(.subsurface, Variant.of(&.{ .subsurface = .{}, .alpha_cutoff = 0.5 }));
+    try std.testing.expectEqual(.detailed_masked, Variant.usual(&.{ .subsurface = .{}, .alpha_cutoff = 0.5, .coat = .{} }));
+    try std.testing.expectEqual(.plain, Variant.of(&.{ .subsurface = .{ .weight = .of(0) } }));
+    try std.testing.expectEqual(.blended, Variant.of(&.{ .subsurface = .{}, .blend = true }));
+    try std.testing.expectEqual(.glass, Variant.of(&.{ .subsurface = .{}, .transmission = .{} }));
 }

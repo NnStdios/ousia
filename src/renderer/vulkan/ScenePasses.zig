@@ -8,6 +8,7 @@ const DrawList = @import("../DrawList.zig");
 const DynamicLights = @import("../DynamicLights.zig");
 const Frame = @import("../Frame.zig");
 const Frustum = @import("../Frustum.zig");
+const Material = @import("../Material.zig");
 const frame_plan = @import("../frame_plan.zig");
 const scaling = @import("../scaling.zig");
 const depth = @import("depth.zig");
@@ -55,6 +56,8 @@ pub const Scene = struct {
     has_sun_shadows: bool,
     /// Whether it has moving things for surfaces to mirror.
     has_traced: bool,
+    /// Which passes have something scattering light inside.
+    scattering: Scattering,
     /// The scene constants.
     constants: vk.DeviceAddress,
     /// The mesh draws' data, from `MeshPass.prepare`.
@@ -66,6 +69,36 @@ pub const Scene = struct {
     particles: ?u32 = null,
     frustum: Frustum,
     view_projection: Mat4,
+};
+
+/// Which of a draw list's things have materials that scatter light inside
+/// and are drawn so (`Material.scattersInside`).
+const Scattering = struct {
+    world: bool = false,
+    meshes: bool = false,
+    skinned: bool = false,
+
+    /// Sets `transparent_too` if a transparent material asks for it in vain.
+    fn of(list: *const DrawList, transparent_too: *bool) Scattering {
+        var found: Scattering = .{};
+        if (list.world) |world| {
+            for (world.surfaces) |surface| found.world = scatters(surface.material, transparent_too) or found.world;
+        }
+        for (list.meshes.items) |draw| for (draw.parts orelse &.{}) |part| {
+            found.meshes = scatters(part.material, transparent_too) or found.meshes;
+        };
+        for (list.skinned.items) |skinned| for (skinned.draw.parts orelse &.{}) |part| {
+            found.skinned = scatters(part.material, transparent_too) or found.skinned;
+        };
+        return found;
+    }
+
+    fn scatters(material: *const Material, transparent_too: *bool) bool {
+        if (!material.scattersInside()) return false;
+        if (!material.isTransparent()) return true;
+        transparent_too.* = true;
+        return false;
+    }
 };
 
 /// Every pass's pipelines for one kind of target.
@@ -98,6 +131,7 @@ sun_shadows: ?*const SunShadowPass = null,
 particle_view: ?*ParticleView = null,
 /// Traces what the frame's shiny surfaces mirror; null traces nothing.
 rays: ?*ReflectionRays = null,
+warned_transparent_scattering: bool = false,
 
 /// `layer_tables` are read by every scene's layered materials.
 pub fn init(gpa: std.mem.Allocator, layer_tables: LayerTables.Addresses) std.mem.Allocator.Error!ScenePasses {
@@ -157,6 +191,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .light = light,
         .has_sun_shadows = sun_shadows.address != 0,
         .has_traced = traced != 0,
+        .scattering = passes.scatteringOf(list),
         .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, traced, brightness, @floatCast(list.time_seconds)),
         .draws = draws,
         .skinned = skinned,
@@ -166,6 +201,16 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .frustum = frustum,
     });
     return @intCast(passes.scenes.items.len - 1);
+}
+
+fn scatteringOf(passes: *ScenePasses, list: *const DrawList) Scattering {
+    var transparent_too = false;
+    const found: Scattering = .of(list, &transparent_too);
+    if (transparent_too and !passes.warned_transparent_scattering) {
+        core.log.warn(.render, "a transparent material has a subsurface, which only opaque ones are drawn with; drawing without it (logged once)", .{});
+        passes.warned_transparent_scattering = true;
+    }
+    return found;
 }
 
 /// A prepared scene drawing `list`, whichever camera sees it; null for none.
@@ -207,9 +252,15 @@ pub const Recording = struct {
 pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, index: u32, r: Recording) Error!void {
     const scene = &passes.scenes.items[index];
     const lit_key = key.litBySuns(scene.has_sun_shadows).tracing(scene.has_traced);
-    const pipelines = try passes.pipelinesFor(builder, key, lit_key);
+    // Reflection captures are drawn once, so theirs cannot come later.
+    const subsurface: PipelineVariants.Need = if (key.isMask()) .not else if (scene.light == .all) .soon else .now;
+    const pipelines = try passes.pipelinesFor(builder, key, lit_key, .{
+        .world = if (scene.scattering.world and r.parts.world) subsurface else .not,
+        .meshes = if (scene.scattering.meshes and (r.parts.meshes or r.parts.held)) subsurface else .not,
+        .skinned = if (scene.scattering.skinned and (r.parts.meshes or r.parts.held)) subsurface else .not,
+    });
     const particles: ?ParticlePass.Drawing = if (scene.particles) |of| try passes.particle_pass.drawingOf(builder, key, passes.particle_view.?.ordered(of)) else null;
-    const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = lit_key };
+    const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = lit_key, .subsurface = subsurface };
     const scissor = rect2d(r.layout.placement.dst);
     const viewport = contentViewport(r.layout);
     const scene_viewport = depth.layerViewport(viewport, .scene);
@@ -286,13 +337,17 @@ fn recordTransparent(passes: *ScenePasses, pipelines: Pipelines, surfaces: Surfa
     r.timers.mark(r.vkd, r.command_buffer, r.label, "transparent");
 }
 
-/// All of them even for a scene without some, so the first sprite of a match does not wait for its pipeline.
-fn pipelinesFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, lit_key: PipelineVariants.Key) PipelineVariants.Error!Pipelines {
+/// When each pass needs its pipelines for subsurfaces.
+const SubsurfaceNeeds = struct { world: PipelineVariants.Need, meshes: PipelineVariants.Need, skinned: PipelineVariants.Need };
+
+/// All of them even for a scene without some, so the first sprite of a match
+/// does not wait for its pipeline, but those for subsurfaces.
+fn pipelinesFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, lit_key: PipelineVariants.Key, subsurface: SubsurfaceNeeds) PipelineVariants.Error!Pipelines {
     const roughness_max = if (passes.rays) |rays| rays.settings.roughness_max else 0;
     return .{
-        .world = try passes.world_pass.pipelinesFor(builder, lit_key, roughness_max),
-        .mesh = try passes.mesh_pass.pipelinesFor(builder, lit_key, roughness_max),
-        .skinned = try passes.skinned_pass.pipelinesFor(builder, lit_key, roughness_max),
+        .world = try passes.world_pass.pipelinesFor(builder, lit_key, roughness_max, subsurface.world),
+        .mesh = try passes.mesh_pass.pipelinesFor(builder, lit_key, roughness_max, subsurface.meshes),
+        .skinned = try passes.skinned_pass.pipelinesFor(builder, lit_key, roughness_max, subsurface.skinned),
         .sprites = try passes.sprite_pass.pipelinePair(builder, key),
     };
 }

@@ -17,7 +17,7 @@ struct DrawConstants
     Scene* scene;
     // What the game's shader reads; see `surfaceInput`.
     uint* shader_data;
-    // The material's sections, written for transparent and layered ones.
+    // The material's sections, written for transparent and layered ones and those with a subsurface.
     Sections* sections;
 };
 
@@ -55,6 +55,20 @@ float4 skinnedColor<let detailed : bool>(SkinnedVertex v, Surface surface)
 {
     float3 color = shadeModel<detailed>(draw.data, draw.scene, surface, v.world);
     return float4(color, 1.0);
+}
+
+// For opaque and masked materials with a subsurface, not spreading its light over the screen.
+float4 skinnedSubsurfaceColor(SkinnedVertex v, Surface surface)
+{
+    Bend bend = bendOf(normalize(v.normal), v.world, surfaceSpread(surface));
+    return float4(joinedLight(splitModelLight(draw.data, draw.scene, surface, v.world, isThinWalled(draw.sections), bend)), 1.0);
+}
+
+public float4 skinnedSubsurface(SkinnedVertex v, bool front_face)
+{
+    Surface surface = readSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
+    readSubsurface(draw.sections, v.uv, surface);
+    return skinnedSubsurfaceColor(v, surface);
 }
 
 public float4 skinnedLit<let detailed : bool>(SkinnedVertex v, bool front_face)
@@ -137,6 +151,13 @@ public float4 shadedSkinned<S : ISurfaceShader, let detailed : bool>(ShadedSkinn
     Surface surface = S.surface(skinnedInput(v, front_face));
     cutOut(draw.material, surface.opacity);
     return skinnedColor<detailed>(v.base, surface);
+}
+
+public float4 shadedSkinnedSubsurface<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)
+{
+    Surface surface = S.surface(skinnedInput(v, front_face));
+    cutOut(draw.material, surface.opacity);
+    return skinnedSubsurfaceColor(v.base, surface);
 }
 
 public float4 shadedSkinnedBlended<S : ISurfaceShader, let detailed : bool>(ShadedSkinnedVertex v, bool front_face)

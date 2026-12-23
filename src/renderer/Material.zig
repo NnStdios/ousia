@@ -109,6 +109,22 @@ pub const ThinFilm = struct {
     ior: Value = .of(1.4),
 };
 
+/// Light entering the surface, scattered inside, and leaving again beside
+/// where it came in, as in skin, wax, or, `thin_walled`, leaves. Not drawn on
+/// transparent materials.
+pub const Subsurface = struct {
+    /// How much of the base does so instead of reflecting it diffusely; 0 to 1.
+    weight: Value = .of(1),
+    /// As the inside is seen, light having come out of it.
+    color: Color = .gray(0.8),
+    /// How far light goes between two scatterings, metres.
+    radius: Value = .of(1),
+    /// Each colour's share of `radius`; red goes farthest in skin.
+    radius_scale: Color = .{ .value = .{ 1, 0.5, 0.25 } },
+    /// -1 (back toward the light) to 1 (on along its way).
+    scatter_anisotropy: Value = .of(0),
+};
+
 base_weight: Value = .of(1),
 /// Multiplied by the vertex colours.
 base_color: Color = .gray(0.8),
@@ -137,6 +153,8 @@ blend: bool = false,
 /// Null lets no light through; see `Transmission`. Drawn with the
 /// transparent things, as `blend` is.
 transmission: ?Transmission = null,
+/// Null scatters no light inside.
+subsurface: ?Subsurface = null,
 /// How this glass gives up its costliest parts with distance, over what
 /// `Renderer.setGlassDetail` asks of all glass.
 glass_detail: GlassDetail.Override = .{},
@@ -166,6 +184,32 @@ pub fn letsLightThrough(material: *const Material) bool {
     return transmission.weight.value > 0;
 }
 
+/// Whether light is scattered inside it; see `Subsurface`.
+pub fn scattersInside(material: *const Material) bool {
+    const subsurface = material.subsurface orelse return false;
+    return subsurface.weight.value > 0;
+}
+
+/// Without its subsurface, the base made about as bright and coloured as both
+/// were, for where only a glimpse of it is drawn. Of their images it keeps those
+/// of whichever has more weight.
+pub fn withoutSubsurface(material: *const Material) Material {
+    var result = material.*;
+    result.subsurface = null;
+    if (!material.scattersInside()) return result;
+    const inside = material.subsurface.?;
+    const share = std.math.clamp(inside.weight.value, 0, 1);
+    for (&result.base_color.value, inside.color.value) |*color, inner| {
+        color.* = std.math.lerp(color.* * material.base_weight.value, inner, share);
+    }
+    result.base_weight.value = 1;
+    if (share >= 0.5) {
+        result.base_color.image = inside.color.image;
+        result.base_weight = .of(1);
+    }
+    return result;
+}
+
 /// Whether a coat, fuzz, or thin film shows.
 pub fn hasLayers(material: *const Material) bool {
     if (material.coat) |coat| if (coat.weight.value > 0) return true;
@@ -188,6 +232,22 @@ fn isSmoother(value: Value, roughness: f32) bool {
 
 /// White and rough, with a grid that shows no material was given.
 pub const default: Material = .{ .base_color = .gray(1), .specular_roughness = .of(1), .grid = true };
+
+test "without its subsurface a material keeps the colour both had together" {
+    const image: Image = .{ .texture = undefined };
+    const skin: Material = .{
+        .base_weight = .of(0.5),
+        .base_color = .gray(0.4),
+        .subsurface = .{ .weight = .of(0.75), .color = .{ .value = .{ 0.8, 0.6, 0.4 }, .image = image } },
+    };
+    const flat = skin.withoutSubsurface();
+    try std.testing.expect(skin.scattersInside() and !flat.scattersInside());
+    for ([_]f32{ 0.65, 0.5, 0.35 }, flat.base_color.value) |expected, color| try std.testing.expectApproxEqAbs(expected, color, 1e-6);
+    try std.testing.expect(flat.base_color.image != null and flat.base_weight.value == 1);
+    const none: Material = .{ .base_weight = .of(0.5), .subsurface = .{ .weight = .of(0) } };
+    try std.testing.expect(!none.scattersInside());
+    try std.testing.expectEqual(0.5, none.withoutSubsurface().base_weight.value);
+}
 
 test "a surface can mirror by a smooth base, a smooth coat that shows, or an image of either" {
     const image: Image = .{ .texture = undefined };

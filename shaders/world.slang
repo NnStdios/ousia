@@ -34,6 +34,13 @@ float4 fragmentDetailedMasked(WorldVertex v, bool front_face : SV_IsFrontFace) :
     return worldMasked<true>(v, front_face);
 }
 
+// For materials scattering light inside; see `Material.scattersInside`.
+[shader("fragment")]
+float4 fragmentSubsurface(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return worldSubsurface(v, front_face);
+}
+
 // For materials that blend; see `Material.isTransparent`.
 [shader("fragment")]
 float4 fragmentBlended(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target

@@ -1,7 +1,7 @@
 //! The parts of a material only some have, as the scene shaders read them
 //! from the frame's memory: push constants have no room for them. Written
 //! per draw, and only for materials that have one: transparent ones and
-//! those with layers.
+//! those with layers or a subsurface.
 
 const std = @import("std");
 const ImageSlot = @import("MaterialConstants.zig").ImageSlot;
@@ -28,6 +28,7 @@ pub const MaterialSections = extern struct {
     glass: Glass,
     peel: Peel,
     layers: Layers,
+    subsurface: Subsurface,
 
     /// `material`'s sections, seen through `glass` and kept to `peel`, giving
     /// up parts with distance as `detail` and the material's own override say.
@@ -65,13 +66,15 @@ pub const MaterialSections = extern struct {
             .glass = seen,
             .peel = peel,
             .layers = .init(material, textures, stale),
+            .subsurface = .init(material, textures, stale),
         };
     }
 
     /// Whether draws of `material` need sections written: transparent
-    /// ones all do, so their shaders never check for none, and layered ones.
+    /// ones all do, so their shaders never check for none, and those with
+    /// layers or a subsurface.
     pub fn has(material: *const Material) bool {
-        return material.isTransparent() or material.hasLayers();
+        return material.isTransparent() or material.hasLayers() or material.scattersInside();
     }
 };
 
@@ -163,6 +166,60 @@ const LayerImages = enum {
     film_weight,
     film_thickness,
     film_ior,
+};
+
+/// How light scatters inside, read by the subsurface shaders and by games'.
+/// Must match `Subsurface` in `shaders/material_sections.slang`.
+pub const Subsurface = extern struct {
+    /// Colour and weight.
+    color: [4]f32,
+    /// Each colour's share of the radius, and the radius, m.
+    radius: [4]f32,
+    anisotropy: f32,
+    bits: SubsurfaceBits,
+    padding: [2]u32 = @splat(0),
+    /// Indexed by `SubsurfaceImages`' fields.
+    images: [8]ImageSlot,
+
+    /// `material`'s, of weight 0 when it has none. A destroyed image reads as absent and sets `stale`.
+    pub fn init(material: *const Material, textures: *const Textures, stale: *bool) Subsurface {
+        const from = material.subsurface orelse Material.Subsurface{ .weight = .of(0) };
+        var images: [8]ImageSlot = @splat(.{});
+        const inputs: [@typeInfo(SubsurfaceImages).@"enum".field_names.len]?Material.Image = .{
+            from.weight.image, from.color.image, from.radius.image, from.radius_scale.image, from.scatter_anisotropy.image,
+        };
+        for (images[0..inputs.len], inputs) |*slot, image| slot.* = .of(image, textures, stale);
+        const color = from.color.value;
+        const scale = from.radius_scale.value;
+        return .{
+            .color = .{ color[0], color[1], color[2], from.weight.value },
+            .radius = .{ scale[0], scale[1], scale[2], from.radius.value },
+            .anisotropy = from.scatter_anisotropy.value,
+            .bits = .{
+                .weight_channel = channelBits(from.weight),
+                .radius_channel = channelBits(from.radius),
+                .anisotropy_channel = channelBits(from.scatter_anisotropy),
+            },
+            .images = images,
+        };
+    }
+};
+
+/// Each subsurface value's channel. Must match the constants in `shaders/material_sections.slang`.
+const SubsurfaceBits = packed struct(u32) {
+    weight_channel: u2,
+    radius_channel: u2,
+    anisotropy_channel: u2,
+    padding: u26 = 0,
+};
+
+/// The order of `Subsurface.images`; must match `shaders/material_sections.slang`.
+const SubsurfaceImages = enum {
+    weight,
+    color,
+    radius,
+    radius_scale,
+    scatter_anisotropy,
 };
 
 /// Which of a transparent draw's fragments are drawn, by depth images of
@@ -289,6 +346,7 @@ comptime {
     std.debug.assert(@offsetOf(MaterialSections, "images") == 48 and @offsetOf(MaterialSections, "glass") == 64);
     std.debug.assert(@offsetOf(MaterialSections, "peel") == 240 and @offsetOf(MaterialSections, "layers") == 256);
     std.debug.assert(@offsetOf(Layers, "coat_turn") == 64 and @offsetOf(Layers, "images") == 80 and @sizeOf(Layers) == 112);
+    std.debug.assert(@offsetOf(MaterialSections, "subsurface") == 368 and @offsetOf(Subsurface, "images") == 48 and @sizeOf(Subsurface) == 64);
 }
 
 test "a placed box's axes reach its faces, turned and scaled with it" {
@@ -302,11 +360,13 @@ test "a placed box's axes reach its faces, turned and scaled with it" {
     try std.testing.expectEqualSlices(f32, &.{ 4, 0, 0, 0 }, &placed.axes[2]);
 }
 
-test "only transparent and layered materials have sections" {
+test "only transparent and layered materials, and those with a subsurface, have sections" {
     try std.testing.expect(!MaterialSections.has(&.{}));
     try std.testing.expect(!MaterialSections.has(&.{ .transmission = .{ .weight = .of(0) } }));
     try std.testing.expect(!MaterialSections.has(&.{ .coat = .{ .weight = .of(0) }, .thin_film = .{ .weight = .of(0) } }));
     try std.testing.expect(MaterialSections.has(&.{ .blend = true }));
     try std.testing.expect(MaterialSections.has(&.{ .transmission = .{} }));
     try std.testing.expect(MaterialSections.has(&.{ .thin_film = .{} }));
+    try std.testing.expect(MaterialSections.has(&.{ .subsurface = .{} }));
+    try std.testing.expect(!MaterialSections.has(&.{ .subsurface = .{ .weight = .of(0) } }));
 }

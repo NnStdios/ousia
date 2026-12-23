@@ -265,7 +265,7 @@ fn addPart(rays: *ReflectionRays, textures: *const Textures, range: TriangleBuil
     // The pass drawing it logs a destroyed texture.
     var stale = false;
     try rays.ranges.append(rays.gpa, range);
-    try rays.parts.append(rays.gpa, .{ .material = .init(material, textures, &stale), .first_index = range.first_index, .glass = .of(material) });
+    try rays.parts.append(rays.gpa, .{ .material = .init(&material.withoutSubsurface(), textures, &stale), .first_index = range.first_index, .glass = .of(material) });
 }
 
 fn addBlocker(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocator, meshes: *const Meshes, world: DrawList.World) Error!void {

@@ -77,6 +77,15 @@ pub const Builder = struct {
     set_layout: vk.DescriptorSetLayout,
 };
 
+/// When a pipeline that only some scenes draw with is needed.
+pub const Need = enum {
+    not,
+    /// Compiled in the background, something else being drawn meanwhile.
+    soon,
+    /// For what is drawn only once.
+    now,
+};
+
 /// Building failures; the reason is logged before returning.
 pub const Error = Pipeline.Error || std.mem.Allocator.Error;
 
@@ -120,6 +129,15 @@ pub fn getCompiled(all: *PipelineVariants, builder: Builder, key: Key, desc: Pip
     const built = try builder.warm_up.takeOrStart(wanted) orelse return null;
     all.variants.appendAssumeCapacity(.{ .key = key, .pipeline = built.graphics });
     return built.graphics;
+}
+
+/// The pipeline for `key` as soon as `need` says, null until then.
+pub fn getNeeded(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.Desc, need: Need) Error!?Pipeline {
+    return switch (need) {
+        .not => null,
+        .soon => all.getCompiled(builder, key, desc),
+        .now => try all.get(builder, key, desc),
+    };
 }
 
 /// Adds what `get` would build to `warm_up`.

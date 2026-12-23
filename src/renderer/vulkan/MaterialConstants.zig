@@ -71,6 +71,7 @@ pub const MaterialConstants = extern struct {
                 .anisotropy_channel = channelBits(material.specular_roughness_anisotropy),
                 .emission_luminance_channel = channelBits(material.emission_luminance),
                 .layers = material.hasLayers(),
+                .subsurface = material.scattersInside(),
             },
             .images = slots.images,
         };
@@ -111,7 +112,9 @@ const Bits = packed struct(u32) {
     emission_luminance_channel: u2,
     /// A coat, fuzz, or thin film, read from `MaterialSections.layers`.
     layers: bool,
-    padding: u11 = 0,
+    /// Read from `MaterialSections.subsurface`.
+    subsurface: bool,
+    padding: u10 = 0,
 };
 
 /// Must match the order in `shaders/scene.slang`.

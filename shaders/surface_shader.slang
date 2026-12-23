@@ -152,3 +152,21 @@ TintedGlass skinnedGlassTinted(ShadedSkinnedVertex v, bool front_face : SV_IsFro
 {
     return shadedSkinnedGlassTinted<GameSurface>(v, front_face);
 }
+
+[shader("fragment")]
+float4 worldSubsurface(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedWorldSubsurface<GameSurface>(v, front_face);
+}
+
+[shader("fragment")]
+float4 meshSubsurface(ShadedMeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedMeshSubsurface<GameSurface>(v, front_face);
+}
+
+[shader("fragment")]
+float4 skinnedSubsurface(ShadedSkinnedVertex v, bool front_face : SV_IsFrontFace) : SV_Target
+{
+    return shadedSkinnedSubsurface<GameSurface>(v, front_face);
+}
