@@ -70,6 +70,10 @@ pub const ParticleCounts = @import("ParticleCounts.zig");
 pub const particles_max_default = @import("vulkan/ParticlePool.zig").particles_max_default;
 /// The most particles alive at once, whatever `Renderer.setParticlesMax` asks for.
 pub const particles_limit = @import("vulkan/ParticlePool.zig").particles_limit;
+/// Fog lying over the ground, which what moves through it stirs; see `Renderer.setGroundFogs`.
+pub const GroundFog = @import("GroundFog.zig");
+/// How finely ground fog is drawn; see `Renderer.setGroundFogQuality`.
+pub const GroundFogQuality = @import("GroundFogQuality.zig");
 /// Content size and scale modes: how the game's content maps onto the window.
 pub const scaling = @import("scaling.zig");
 
@@ -117,6 +121,9 @@ test {
     std.testing.refAllDecls(ParticleEmitter);
     std.testing.refAllDecls(ParticleBurst);
     _ = @import("CollisionGrid.zig");
+    _ = &GroundFog;
+    _ = &GroundFogQuality;
+    _ = @import("GroundFogSteps.zig");
     _ = @import("ParticleBursts.zig");
     _ = @import("ParticleShapes.zig");
     std.testing.refAllDecls(ParticleWorld);

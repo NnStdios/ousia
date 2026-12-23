@@ -155,6 +155,7 @@ fn addTests(wiring: Wiring) Error!void {
         test_step.dependOn(&b.addRunArtifact(try addParticleCheck(b)).step);
         test_step.dependOn(&b.addRunArtifact(try addSubsurfaceCheck(b)).step);
         test_step.dependOn(&b.addRunArtifact(try addReliefCheck(b)).step);
+        test_step.dependOn(&b.addRunArtifact(try addGroundFogCheck(b)).step);
     }
     if (wiring.modules[layerIndex("audio").?]) |audio| {
         const test_flac = embedFile(b, test_flac_source);
@@ -734,6 +735,12 @@ fn addSubsurfaceCheck(b: *Build) Error!*Build.Step.Compile {
 /// for the build machine.
 fn addReliefCheck(b: *Build) Error!*Build.Step.Compile {
     return b.addTest(.{ .root_module = try shaderCheckModule(b, "relief_check", b.path("shaders")) });
+}
+
+/// The tests of `tools/ground_fog_check`: what ground fog hides along a ray,
+/// compiled to C++, for the build machine.
+fn addGroundFogCheck(b: *Build) Error!*Build.Step.Compile {
+    return b.addTest(.{ .root_module = try shaderCheckModule(b, "ground_fog_check", b.path("shaders")) });
 }
 
 /// `tools/<name>/<name>.zig` with `<name>.slang` beside it, compiled to C++
