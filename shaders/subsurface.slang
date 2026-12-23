@@ -40,59 +40,90 @@ static const float3 outside_rates = float3(0.4263, 1.6882, 14.4392);
 public static const float blur_reach = 9.0;
 
 // Of `bins` to either side, bin `i` begins at `blur_reach` (i / bins)^2:
-// narrow near the middle, where most light lands. This is the middle of it,
-// as a share of the reach.
-public float binMiddle(uint i, uint bins)
+// narrow near the middle, where most light lands. This is where `within` of
+// it is passed, 0 to 1, as a share of the reach.
+public float binPlace(uint i, float within, uint bins)
 {
-    return (float(i * (i + 1)) + 0.5) / float(bins * bins);
+    float place = (float(i) + within) / float(bins);
+    return place * place;
 }
 
-// The shares of light landing in one bin after another, both sides together,
-// out from the middle. Rather than by `spreadOutside` of each, which is slow: as
-// the bins start at squares, each exponential is the last one times a factor
-// that itself shrinks by a fixed one.
-public struct BinShares
+// Which of the blur's bins past the nearest are gone through.
+public enum Bins
 {
-    // The terms of `spreadOutside` where the next bin starts, without their weights.
-    float3 wide;
-    float3 middle;
-    float3 narrow;
-    // What they are multiplied by across the next bin, and what that then is.
-    float3 wide_step;
-    float3 middle_step;
-    float3 narrow_step;
-    float3 wide_shrink;
-    float3 middle_shrink;
-    float3 narrow_shrink;
+    all,
+    // The second, fourth, and so on.
+    odd,
+    // The third, fifth, and so on.
+    even,
+};
 
-    public [mutating] float3 next()
+// One exponential of `spreadOutside` where one bin after another starts. As
+// bins start at squares, each value is the last one times a factor that
+// itself shrinks by a fixed one, which is much faster than `exp`.
+struct FallingTerm
+{
+    float3 value;
+    // What it is multiplied by across the bin, and from there to the next one gone through.
+    float3 across;
+    float3 onward;
+    float3 across_shrink;
+    float3 onward_shrink;
+
+    // The share of the term that falls in the bin.
+    [mutating] float3 next()
     {
-        float3 share = outside_weights.x * wide * (1.0 - wide_step) + outside_weights.y * middle * (1.0 - middle_step) + outside_weights.z * narrow * (1.0 - narrow_step);
-        wide *= wide_step;
-        middle *= middle_step;
-        narrow *= narrow_step;
-        wide_step *= wide_shrink;
-        middle_step *= middle_shrink;
-        narrow_step *= narrow_shrink;
+        float3 share = value - value * across;
+        value *= onward;
+        across *= across_shrink;
+        onward *= onward_shrink;
         return share;
     }
 };
 
-// For colours whose own d is `ratios` of the widest.
-public BinShares binShares(uint bins, float3 ratios)
+// `nearest` is what the exponential is after the nearest bin.
+FallingTerm fallingTerm(float3 nearest, Bins which)
 {
-    // The first bin's width, in each colour's own d.
-    float3 first = blur_reach / (float(bins) * float(bins) * ratios);
+    float3 squared = nearest * nearest;
+    float3 fourth = squared * squared;
+    float3 cubed = squared * nearest;
+    switch (which)
+    {
+    case Bins.all: return { nearest, cubed, cubed, squared, squared };
+    case Bins.odd: return { nearest, cubed, fourth * fourth, fourth, fourth * fourth };
+    default: return { fourth, fourth * nearest, fourth * fourth * fourth, fourth, fourth * fourth };
+    }
+}
+
+// The shares of light landing in one bin after another, both sides together, out from the middle.
+public struct BinShares
+{
+    // Of the nearest bin, which `next` does not give.
+    public float3 nearest;
+    FallingTerm wide;
+    FallingTerm middle;
+    FallingTerm narrow;
+
+    public [mutating] float3 next()
+    {
+        return outside_weights.x * wide.next() + outside_weights.y * middle.next() + outside_weights.z * narrow.next();
+    }
+};
+
+// For colours whose own d is `ratios` of the widest.
+public BinShares binShares(uint bins, float3 ratios, Bins which)
+{
+    // The nearest bin's width, in each colour's own d.
+    float3 width = blur_reach / (float(bins) * float(bins) * ratios);
+    float3 wide = exp(-outside_rates.x * width);
+    float3 middle = exp(-outside_rates.y * width);
+    float3 narrow = exp(-outside_rates.z * width);
+    float3 past = outside_weights.x * wide + outside_weights.y * middle + outside_weights.z * narrow;
     BinShares shares;
-    shares.wide = float3(1.0);
-    shares.middle = float3(1.0);
-    shares.narrow = float3(1.0);
-    shares.wide_step = exp(-outside_rates.x * first);
-    shares.middle_step = exp(-outside_rates.y * first);
-    shares.narrow_step = exp(-outside_rates.z * first);
-    shares.wide_shrink = shares.wide_step * shares.wide_step;
-    shares.middle_shrink = shares.middle_step * shares.middle_step;
-    shares.narrow_shrink = shares.narrow_step * shares.narrow_step;
+    shares.nearest = 1.0 - past;
+    shares.wide = fallingTerm(wide, which);
+    shares.middle = fallingTerm(middle, which);
+    shares.narrow = fallingTerm(narrow, which);
     return shares;
 }
 

@@ -9,7 +9,7 @@ struct Case
     float3 color;
     float3 mean_free_path;
     float anisotropy;
-    // The slab's thickness, m; how far to the side, in d; how many bins; or a cosine.
+    // The slab's thickness, m; how far to the side, in d; how many bins past the nearest; or a cosine.
     float at;
     uint bins;
     float3 result;
@@ -40,14 +40,16 @@ void checkOutside(uint3 group : SV_GroupID)
     cases[group.x].result = spreadOutside(float3(cases[group.x].at));
 }
 
-// What the first `at` of the blur's bins hold for colours of `color` times the widest d.
+// What the nearest of the blur's bins and the next `at` hold for colours of
+// `color` times the widest d. An `anisotropy` of 1 goes through every other
+// bin from the first past the nearest, and 2 from the second.
 [shader("compute")]
 [numthreads(1, 1, 1)]
 void checkShares(uint3 group : SV_GroupID)
 {
     Case c = cases[group.x];
-    float3 sum = float3(0.0);
-    BinShares shares = binShares(c.bins, c.color);
+    BinShares shares = binShares(c.bins, c.color, c.anisotropy == 0.0 ? Bins.all : c.anisotropy == 1.0 ? Bins.odd : Bins.even);
+    float3 sum = shares.nearest;
     for (uint i = 0; i < uint(c.at); i++)
         sum += shares.next();
     cases[group.x].result = sum;

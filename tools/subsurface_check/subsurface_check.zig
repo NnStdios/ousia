@@ -76,13 +76,13 @@ test "all light lands beside the line or on it, less farther away" {
 test "the blur's bins hold all light but what lands beyond them, for every colour" {
     for ([_]u32{ 5, 12, 24 }) |bins| {
         const ratios: [3]f32 = .{ 1, 0.25, 1.0 / 255.0 };
-        const sums = run(.shares, .{ .color = ratios, .bins = bins, .at = @floatFromInt(bins) });
+        const sums = run(.shares, .{ .color = ratios, .bins = bins, .at = @floatFromInt(bins - 1) });
         try testing.expectApproxEqAbs(0.985, sums[0], 0.005);
         for (sums[1..]) |sum| try testing.expectApproxEqAbs(1, sum, 1e-4);
 
         for (1..bins) |i| {
             const start = 9 * std.math.pow(f32, @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(bins)), 2);
-            for (ratios, run(.shares, .{ .color = ratios, .bins = bins, .at = @floatFromInt(i) })) |ratio, sum| {
+            for (ratios, run(.shares, .{ .color = ratios, .bins = bins, .at = @floatFromInt(i - 1) })) |ratio, sum| {
                 try testing.expectApproxEqAbs(1 - run(.outside, .{ .at = start / ratio })[0], sum, 1e-4);
             }
         }
@@ -100,6 +100,17 @@ test "light around a bend adds none over all directions, and none is plain diffu
         for (&sums, wrapped) |*sum, value| sum.* += value * 2.0 / steps;
     }
     for (sums) |sum| try testing.expectApproxEqAbs(0.5, sum, 1e-3);
+}
+
+test "the blur's odd and even bins hold together what all of them do" {
+    const ratios: [3]f32 = .{ 1, 0.5, 0.1 };
+    for (0..6) |pairs| {
+        const all = run(.shares, .{ .color = ratios, .bins = 12, .at = @floatFromInt(2 * pairs) });
+        const nearest = run(.shares, .{ .color = ratios, .bins = 12 });
+        const odd = run(.shares, .{ .color = ratios, .bins = 12, .anisotropy = 1, .at = @floatFromInt(pairs) });
+        const even = run(.shares, .{ .color = ratios, .bins = 12, .anisotropy = 2, .at = @floatFromInt(pairs) });
+        for (all, nearest, odd, even) |whole, own, a, b| try testing.expectApproxEqAbs(whole, a + b - own, 1e-5);
+    }
 }
 
 test "each colour's share of the widest spread survives packing, never as none" {
