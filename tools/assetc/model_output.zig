@@ -51,6 +51,10 @@ pub fn writeTextures(
         _ = scratch_state.reset(.retain_capacity);
     }
     const plan = try texture_packing.plan(arena, set, images, stats, name);
+    for (set.materials, plan.set.materials) |asked, material| {
+        if (asked.horizons_even.texture == format.none or material.horizons_even.texture != format.none) continue;
+        try diagnostics.print("material '{s}': it has no relief to shadow itself, as its normal map is flat\n", .{set.string(asked.name)});
+    }
     const colors = try arena.alloc([3]f32, plan.recipes.len);
     for (plan.recipes, plan.set.textures, colors) |recipe, texture, *average| {
         const decoded = try scratch.alloc(?texture_import.Pixels, images.images.len);

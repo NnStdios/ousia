@@ -159,3 +159,12 @@ Glass gives up its costliest parts with distance as the `render_glass_*_drop` cv
 | `glass_<step>_drop_fade_distance` | Float | How far past it the fade takes, m |
 
 The steps are `dispersion`, `trace`, `layers`, and `refraction`. A step with any of its properties set replaces the game's: it fades unless `_drop` says otherwise, from 0 m unless its distances say otherwise. Steps left alone follow the game's settings.
+
+### Relief that shadows itself
+
+A normal map turns light but casts nothing: grooves between bricks look equally deep from every side. Tick a Boolean custom property named `relief_shadows` on the material (Material tab, Custom Properties), and `assetc` works out how high its relief stands around each point, so it shades itself as lights move. It needs no height map: heights are rebuilt from the normal map, its Strength included, so check first that the normal map is OpenGL style (+Y up); one with green upside down gives wrong heights everywhere.
+
+- **Use it on tiling materials.** On a **Unique** bake, or any atlas, neighbouring islands have nothing to do with each other, and heights rebuilt across their seams make cliffs that are not there. An image that repeats but does not really tile gets a step at its edge.
+- It is ignored, with a warning, on materials without a normal map or with a flat one, on transparent ones, and on those with a subsurface.
+- It adds two images a quarter of the normal map's size per side (no smaller than 128, unless the normal map is), about 4% on top of a material with colour, normal, and roughness images, and build time: some 5 seconds for a 2048 normal map, 20 for a 4096 one.
+- Very steep steps in a normal map come out lower than they were, and so do their shadows.

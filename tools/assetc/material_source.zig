@@ -6,6 +6,7 @@ const core = @import("core");
 const gltf = @import("gltf.zig");
 const gltf_material = @import("gltf_material.zig");
 const glass_detail = @import("glass_detail.zig");
+const material_properties = @import("material_properties.zig");
 const material_textures = @import("material_textures.zig");
 const materialx = @import("materialx.zig");
 const MaterialList = @import("MaterialList.zig");
@@ -14,6 +15,9 @@ const Error = gltf.Error;
 
 /// File extension of the document beside a glTF, which shares its name.
 pub const document_extension = ".mtlx";
+
+/// The custom property asking for a material's relief to shadow itself.
+const relief_shadows_property = "relief_shadows";
 
 /// A material's extension holding the MaterialX it was made as.
 pub const extension_name = "OUSIA_materials_materialx";
@@ -64,8 +68,27 @@ pub const MaterialSource = struct {
             break :beside try materialx.read(&source.beside.?, element, name, source.collector);
         } else try gltf_material.convert(source.collector, material);
         description.material.double_sided = gltf_material.sides(material);
-        description.transmission.glass_detail = try glass_detail.read(source.arena.allocator(), name, std.mem.span(gltf.extrasJson(material.extras) orelse ""), diagnostics);
+        const properties = try material_properties.parse(source.arena.allocator(), name, std.mem.span(gltf.extrasJson(material.extras) orelse ""), diagnostics);
+        description.transmission.glass_detail = try glass_detail.read(name, properties, diagnostics);
+        if (try material_properties.flag(properties, name, relief_shadows_property, diagnostics)) try addHorizons(&description, name, diagnostics);
         return description;
+    }
+
+    /// Has the horizons of `description`'s normal map made, or warns why there are none.
+    fn addHorizons(description: *MaterialList.Description, name: []const u8, diagnostics: *std.Io.Writer) Error!void {
+        const material = &description.material;
+        const problem = if (material.geometry_normal.texture == core.material_format.none)
+            "it has no normal map"
+        else if (description.transmission.weight.used() or material.alpha_mode == .blend)
+            "it is transparent"
+        else if (description.subsurface.weight.used())
+            "it has a subsurface"
+        else {
+            material.horizons_even.texture = material.geometry_normal.texture;
+            material.horizons_odd.texture = material.geometry_normal.texture;
+            return;
+        };
+        try diagnostics.print("material '{s}': '" ++ relief_shadows_property ++ "' is ignored, as {s}\n", .{ name, problem });
     }
 
     /// Gives `list` a texture, without a path, for each image collected, and
@@ -170,6 +193,38 @@ test "a material described twice is refused" {
     try t.init(carried_material, beside_text);
     defer t.deinit();
     try testing.expectError(error.InvalidGltf, t.describe());
+}
+
+test "a material whose relief shadows itself asks for horizons of its normal map" {
+    const normal = ",\"normalTexture\":{\"index\":0}";
+    const cases = [_]struct { rest: []const u8, property: []const u8, wanted: bool, warns: bool = false }{
+        .{ .rest = normal, .property = "\"relief_shadows\":true", .wanted = true },
+        .{ .rest = normal, .property = "\"relief_shadows\":1.0", .wanted = true },
+        .{ .rest = normal, .property = "\"relief_shadows\":false", .wanted = false },
+        .{ .rest = normal, .property = "", .wanted = false },
+        .{ .rest = "", .property = "\"relief_shadows\":true", .wanted = false, .warns = true },
+        .{ .rest = normal ++ ",\"alphaMode\":\"BLEND\"", .property = "\"relief_shadows\":true", .wanted = false, .warns = true },
+    };
+    for (cases) |case| {
+        const material = try std.mem.concat(testing.allocator, u8, &.{ "{\"name\":\"wall\",\"pbrMetallicRoughness\":{}", case.rest, ",\"extras\":{", case.property, "}}],\"textures\":[{\"source\":0}" });
+        defer testing.allocator.free(material);
+        var t: TestSource = undefined;
+        try t.init(material, null);
+        defer t.deinit();
+        const m = (try t.describe()).material;
+        const texture = if (case.wanted) m.geometry_normal.texture else core.material_format.none;
+        try testing.expectEqual(texture, m.horizons_even.texture);
+        try testing.expectEqual(texture, m.horizons_odd.texture);
+        try testing.expectEqual(case.warns, std.mem.indexOf(u8, t.diagnostics.written(), "is ignored") != null);
+    }
+}
+
+test "a relief shadows property that is not a checkbox is refused" {
+    var t: TestSource = undefined;
+    try t.init("{\"name\":\"wall\",\"pbrMetallicRoughness\":{},\"extras\":{\"relief_shadows\":\"yes\"}}", null);
+    defer t.deinit();
+    try testing.expectError(error.InvalidGltf, t.describe());
+    try testing.expect(std.mem.indexOf(u8, t.diagnostics.written(), "'relief_shadows' must be a checkbox") != null);
 }
 
 test "a document that matches nothing is warned about" {

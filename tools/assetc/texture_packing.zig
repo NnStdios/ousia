@@ -5,6 +5,7 @@
 const std = @import("std");
 const core = @import("core");
 const mipmaps = @import("mipmaps.zig");
+const relief = @import("relief.zig");
 const texture_import = @import("texture_import.zig");
 const material_textures = @import("material_textures.zig");
 const MaterialList = @import("MaterialList.zig");
@@ -48,6 +49,14 @@ pub const Recipe = struct {
     wrap_v: format.Wrap,
     /// Per channel, what fills it; null is all 255, which changes nothing it multiplies.
     channels: [4]?Ref,
+    /// Makes it the horizons of the normal map in `channels` instead.
+    horizons: ?Horizons = null,
+
+    pub const Horizons = struct {
+        directions: relief.Directions,
+        /// The normal's.
+        scale: f32,
+    };
 
     /// The images it is made of, each once, in `buffer`.
     pub fn images(recipe: Recipe, buffer: *[4]u32) []u32 {
@@ -61,10 +70,15 @@ pub const Recipe = struct {
         return buffer[0..count];
     }
 
-    /// Its pixels, as large as its largest image, from every image's `decoded`
-    /// pixels, of which it only reads its own. The result is allocated with `allocator`.
+    /// Its pixels, as large as its largest image unless they are horizons, from
+    /// every image's `decoded` pixels, of which it only reads its own. The
+    /// result is allocated with `allocator`.
     pub fn make(recipe: Recipe, allocator: std.mem.Allocator, decoded: []const ?Pixels) error{OutOfMemory}!Pixels {
         var buffer: [4]u32 = undefined;
+        if (recipe.horizons) |wanted| {
+            const normals = decoded[recipe.images(&buffer)[0]].?;
+            return relief.horizons(allocator, normals, wanted.scale, recipe.wrap_u, recipe.wrap_v, wanted.directions);
+        }
         var width: u32 = 1;
         var height: u32 = 1;
         for (recipe.images(&buffer)) |image| {
@@ -177,6 +191,8 @@ const Planner = struct {
         if (!d.material.emission_luminance.used()) d.material.emission_color.texture = format.none;
         if (!d.material.specular_roughness_anisotropy.used()) d.material.geometry_tangent.texture = format.none;
         if (!d.coat.roughness_anisotropy.used()) d.coat.tangent.texture = format.none;
+
+        try planner.addHorizons(&d.material);
 
         var values: std.ArrayList(*format.Value) = .empty;
         if (try planner.addBaseColor(&d.material)) try values.append(planner.arena, &d.material.geometry_opacity);
@@ -315,10 +331,28 @@ const Planner = struct {
     }
 
     fn addNormal(planner: *Planner, texture: u32) error{OutOfMemory}!u32 {
+        return planner.addRecipe(planner.normalRecipe(texture));
+    }
+
+    /// Adds the horizons `m` asks for, of its normal map, which is not added
+    /// yet; none when that has no bumps.
+    fn addHorizons(planner: *Planner, m: *format.Material) error{OutOfMemory}!void {
+        if (m.horizons_even.texture == format.none) return;
+        const normal = m.geometry_normal;
+        for ([_]*format.Horizons{ &m.horizons_even, &m.horizons_odd }, [_]relief.Directions{ .even, .odd }) |part, directions| {
+            part.* = .{};
+            if (normal.texture == format.none) continue;
+            var recipe = planner.normalRecipe(normal.texture);
+            recipe.horizons = .{ .directions = directions, .scale = normal.scale };
+            part.texture = try planner.addRecipe(recipe);
+        }
+    }
+
+    fn normalRecipe(planner: *const Planner, texture: u32) Recipe {
         const use = planner.images.uses[texture];
         var recipe: Recipe = .{ .color_space = .linear, .wrap_u = use.wrap_u, .wrap_v = use.wrap_v, .channels = @splat(null) };
         for (recipe.channels[0..3], [_]format.Channel{ .r, .g, .b }) |*channel, from| channel.* = .{ .image = use.image, .channel = from };
-        return planner.addRecipe(recipe);
+        return recipe;
     }
 
     /// A direction image's red and green, the only channels it is read by.
@@ -427,6 +461,7 @@ const Planner = struct {
             const name = planner.images.images[image].stem;
             if (name.len > 0) try stem.appendSlice(arena, name) else try stem.print(arena, "image{d}", .{image});
         }
+        if (recipe.horizons) |horizons| try stem.print(arena, "_horizons_{t}", .{horizons.directions});
         for (stem.items) |*c| {
             if (!std.ascii.isAlphanumeric(c.*) and c.* != '-' and c.* != '_' and c.* != '.') c.* = '_';
         }
@@ -588,6 +623,31 @@ test "a normal map of no bumps is dropped, one leaning is kept" {
     const description: MaterialList.Description = .{ .material = .{ .geometry_normal = .{ .texture = 1 } } };
     try testing.expectEqual(0, (try planOne(arena.allocator(), description, &.{ varied, level, varied })).recipes.len);
     try testing.expectEqual(1, (try planOne(arena.allocator(), description, &.{ varied, leaning, varied })).recipes.len);
+}
+
+test "materials sharing a normal map share its horizons, unless its scale differs" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const shadowed: format.Material = .{ .geometry_normal = .{ .texture = 1 }, .horizons_even = .{ .texture = 1 }, .horizons_odd = .{ .texture = 1 } };
+    var steeper = shadowed;
+    steeper.geometry_normal.scale = 2;
+    const textures: [4]format.Texture = @splat(.{});
+    const set: format.Set = .{ .materials = &.{ shadowed, shadowed, steeper, .{ .geometry_normal = .{ .texture = 1 } } }, .textures = &textures };
+    const planned = try plan(arena.allocator(), set, test_images, &.{ varied, varied, varied }, "m");
+    try testing.expectEqual(5, planned.recipes.len);
+    const m = planned.set.materials;
+    try testing.expectEqual(m[0], m[1]);
+    try testing.expect(m[0].horizons_even.texture != m[2].horizons_even.texture and m[0].horizons_even.texture != m[0].horizons_odd.texture);
+    try testing.expectEqual(m[0].geometry_normal.texture, m[2].geometry_normal.texture);
+    try testing.expectEqual(format.none, m[3].horizons_even.texture);
+    try testing.expectEqual(null, planned.recipes[m[0].geometry_normal.texture].horizons);
+    try testing.expectEqual(Recipe.Horizons{ .directions = .odd, .scale = 2 }, planned.recipes[m[2].horizons_odd.texture].horizons.?);
+    try testing.expectEqualStrings("m/rough_horizons_even.ktx2", planned.set.string(planned.set.textures[m[0].horizons_even.texture].path));
+
+    const level: Stats = .{ .width = 2, .height = 2, .flat = .{ 128, 128, 255, 255 } };
+    const flat = try plan(arena.allocator(), set, test_images, &.{ varied, level, varied }, "m");
+    try testing.expectEqual(0, flat.recipes.len);
+    try testing.expectEqual(format.none, flat.set.materials[0].horizons_even.texture);
 }
 
 test "a direction image is kept only with anisotropy, and one pointing one way becomes a turn" {

@@ -5,6 +5,7 @@
 const std = @import("std");
 const core = @import("core");
 const gltf = @import("gltf.zig");
+const material_properties = @import("material_properties.zig");
 const Error = gltf.Error;
 
 const format = core.material_format;
@@ -19,29 +20,18 @@ const drop_names = [_]struct { name: []const u8, drop: format.Drop }{
     .{ .name = "fading", .drop = .fading },
 };
 
-/// The detail the custom properties `extras` (JSON, possibly empty) of
-/// material `name` set; the renderer's own for each step they leave alone.
+/// The detail the custom `properties` of material `name` set; the renderer's own for each step they leave alone.
 /// A step with any property set replaces the renderer's: it fades unless its
 /// `_drop` says otherwise, from 0 m unless its distances say otherwise.
-pub fn read(allocator: std.mem.Allocator, name: []const u8, extras: []const u8, diagnostics: *std.Io.Writer) Error!format.GlassDetail {
+pub fn read(name: []const u8, properties: std.json.ObjectMap, diagnostics: *std.Io.Writer) Error!format.GlassDetail {
     var detail: format.GlassDetail = .{};
-    if (extras.len == 0) return detail;
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, extras, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return gltf.fail(diagnostics, "material '{s}': its custom properties are not valid JSON", .{name}),
-    };
-    defer parsed.deinit();
-    const object = switch (parsed.value) {
-        .object => |object| object,
-        else => return gltf.fail(diagnostics, "material '{s}': its custom properties are not a JSON object", .{name}),
-    };
-    if (object.get(multiplier_property)) |value| detail.distance_multiplier = try distance(name, multiplier_property, value, diagnostics);
+    if (properties.get(multiplier_property)) |value| detail.distance_multiplier = try distance(name, multiplier_property, value, diagnostics);
     inline for (format.GlassDetail.steps) |step_name| {
         const prefix = "glass_" ++ step_name ++ "_drop";
         const step = &@field(detail, step_name);
-        const drop = object.get(prefix);
-        const at = object.get(prefix ++ "_distance");
-        const fade = object.get(prefix ++ "_fade_distance");
+        const drop = properties.get(prefix);
+        const at = properties.get(prefix ++ "_distance");
+        const fade = properties.get(prefix ++ "_fade_distance");
         if (drop != null or at != null or fade != null) {
             step.drop = if (drop) |value| try dropOf(name, prefix, value, diagnostics) else .fading;
             if (at) |value| step.distance = try distance(name, prefix ++ "_distance", value, diagnostics);
@@ -77,7 +67,10 @@ const testing = std.testing;
 
 fn readTest(extras: []const u8) Error!format.GlassDetail {
     var discarded: std.Io.Writer.Discarding = .init(&.{});
-    return read(testing.allocator, "pane", extras, &discarded.writer);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const properties = try material_properties.parse(arena.allocator(), "pane", extras, &discarded.writer);
+    return read("pane", properties, &discarded.writer);
 }
 
 test "a material's glass detail replaces only the steps it sets" {

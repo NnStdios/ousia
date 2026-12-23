@@ -58,6 +58,15 @@ pub const Normal = extern struct {
     scale: f32 = 1,
 };
 
+/// How high a material's own relief stands around each point, for its shadows:
+/// the sine of the angle, over the mesh's surface, of the highest thing seen
+/// in a direction, 0 to 1, linear. The directions are 45 deg apart from +U
+/// toward up the image, every other one in an image of its own, in the red,
+/// green, blue, and alpha. No shadows without both images.
+pub const Horizons = extern struct {
+    texture: u32 = none,
+};
+
 /// The direction anisotropy stretches highlights along: the mesh's tangent,
 /// toward +U, turned by a texture and then by `rotation`.
 pub const Tangent = extern struct {
@@ -204,6 +213,10 @@ pub const Material = extern struct {
     geometry_opacity: Value = .of(1),
     geometry_normal: Normal = .{},
     geometry_tangent: Tangent = .{},
+    /// At 0, 90, 180, and 270 deg.
+    horizons_even: Horizons = .{},
+    /// At 45, 135, 225, and 315 deg.
+    horizons_odd: Horizons = .{},
     /// 1 for a sheet with no inside, such as a leaf.
     geometry_thin_walled: u32 = 0,
     /// Indices into the sections of the same names, `none` when unused.
@@ -279,6 +292,7 @@ pub const Set = struct {
                 Color => std.math.isFinite(field.value[0] + field.value[1] + field.value[2]) and packed_sections.optionalInRange(field.texture, set.textures.len),
                 Normal => std.math.isFinite(field.scale) and packed_sections.optionalInRange(field.texture, set.textures.len),
                 Tangent => std.math.isFinite(field.rotation) and packed_sections.optionalInRange(field.texture, set.textures.len),
+                Horizons => packed_sections.optionalInRange(field.texture, set.textures.len),
                 f32 => std.math.isFinite(field),
                 GlassDetail => field.isSound(),
                 else => true,
@@ -308,6 +322,7 @@ test "indices and numbers out of range are refused" {
     try testing.expect(!(Set{ .materials = &.{bad}, .textures = &textures, .coats = &coats }).valid());
     try testing.expect(!(Set{ .coats = &.{.{ .normal = .{ .texture = 3 } }} }).valid());
     try testing.expect(!(Set{ .materials = &.{.{ .geometry_tangent = .{ .texture = 0 } }} }).valid());
+    try testing.expect(!(Set{ .materials = &.{.{ .horizons_odd = .{ .texture = 1 } }}, .textures = &textures }).valid());
     try testing.expect(!(Set{ .transmissions = &.{.{ .glass_detail = .{ .trace = .{ .drop = @fromBackingInt(@intCast(9)) } } }} }).valid());
     try testing.expect(!(Set{ .transmissions = &.{.{ .glass_detail = .{ .layers = .{ .distance = -1 } } }} }).valid());
     try testing.expect(!(Set{ .transmissions = &.{.{ .glass_detail = .{ .distance_multiplier = std.math.inf(f32) } }} }).valid());

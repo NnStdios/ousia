@@ -19,7 +19,7 @@ const Pose = math.Pose;
 pub const magic = "OUMP".*;
 
 /// Bumped whenever the layout changes; `decode` refuses any other version.
-pub const version: u16 = 14;
+pub const version: u16 = 15;
 
 /// File extension of packed maps.
 pub const extension = ".oumap";
