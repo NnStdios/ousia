@@ -300,9 +300,6 @@ pub fn findSun(image: Image) ?Sun {
     };
 }
 
-/// Clips `sun` (from `findSun` on `image`) to its edge's colour, taking
-/// out the light `Sun.illuminance` counts, so it is not counted twice when
-/// a `Sky.Sun` follows it.
 /// The mean colour of `image` between `inner` and `outer` degrees from
 /// `direction`, or null when no pixel lies there.
 fn meanBetween(image: Image, direction: Vec3, inner: f32, outer: f32) ?[3]f32 {
@@ -324,6 +321,9 @@ fn angularDiameter(solid_angle: f32) f32 {
     return 2 * std.math.radiansToDegrees(std.math.acos(std.math.clamp(1 - solid_angle / (2 * std.math.pi), -1, 1)));
 }
 
+/// Clips `sun` (from `findSun` on `image`) to its edge's colour, taking
+/// out the light `Sun.illuminance` counts, so it is not counted twice when
+/// a `Sky.Sun` follows it.
 pub fn removeSun(image: Image, sun: Sun) void {
     var it = Around.init(image, sun.direction, sun.reach_cos);
     while (it.next()) |p| {
