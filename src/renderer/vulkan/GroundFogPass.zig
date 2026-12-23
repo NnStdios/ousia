@@ -53,8 +53,9 @@ const GpuFog = extern struct {
     padding2: u32 = 0,
 };
 
-/// Must match `GroundFogs` in `shaders/ground_fogs.slang`.
-const GpuFogs = extern struct {
+/// The fogs as any shader reads them; plain data. Must match `GroundFogs` in
+/// `shaders/ground_fogs.slang`.
+pub const GpuFogs = extern struct {
     count: u32,
     steps: u32,
     share: f32,
@@ -84,7 +85,8 @@ const Constants = extern struct {
 
 /// The fogs one camera sees, written for the frame.
 pub const Prepared = struct {
-    /// A `GpuFogs`.
+    constants: GpuFogs,
+    /// Of `constants`, on the GPU.
     fogs: vk.DeviceAddress,
     boxes: [GroundFog.fogs_max]Aabb,
     count: usize,
@@ -118,6 +120,9 @@ whole: PipelineVariants = .{},
 half: PipelineVariants = .{},
 /// Spreads that over all pixels.
 halved: PipelineVariants = .{},
+/// Whether the last scene drawn has its fog, so that what blends is not
+/// alone in it while the pipelines are compiled.
+draws: bool = false,
 
 /// Frees the images and pipelines. The GPU must be done with them.
 pub fn deinit(pass: *GroundFogPass, context: *const Context, allocator: *GpuAllocator, builder: PipelineVariants.Builder) void {
@@ -131,15 +136,19 @@ pub fn deinit(pass: *GroundFogPass, context: *const Context, allocator: *GpuAllo
 /// see; null when that is none. `brightness` scales their light.
 pub fn prepare(pass: *const GroundFogPass, arena: *FrameArena, sim: *const GroundFogSim, frustum: Frustum, brightness: f32) FrameArena.Error!?Prepared {
     if (sim.prepared == null) return null;
-    var prepared: Prepared = .{ .fogs = 0, .boxes = undefined, .count = 0 };
-    var written: GpuFogs = .{ .count = 0, .steps = pass.quality.steps, .share = sim.steps.share(), .brightness = brightness, .fogs = undefined };
+    var prepared: Prepared = .{
+        .constants = .{ .count = 0, .steps = pass.quality.steps, .share = sim.steps.share(), .brightness = brightness, .fogs = undefined },
+        .fogs = 0,
+        .boxes = undefined,
+        .count = 0,
+    };
     for (sim.fogs.items) |*fog| {
         const box = fog.fog.bounds();
         if (!frustum.intersects(box)) continue;
         const cells = fog.grid;
         const images = &fog.images.?;
         prepared.boxes[prepared.count] = box;
-        written.fogs[prepared.count] = .{
+        prepared.constants.fogs[prepared.count] = .{
             .low = .{ box.min.x, box.min.y, box.min.z },
             .density = fog.fog.density,
             .high = .{ box.max.x, box.max.y, box.max.z },
@@ -153,8 +162,8 @@ pub fn prepare(pass: *const GroundFogPass, arena: *FrameArena, sim: *const Groun
         prepared.count += 1;
     }
     if (prepared.count == 0) return null;
-    written.count = @intCast(prepared.count);
-    prepared.fogs = (try arena.write(std.mem.asBytes(&written))).address;
+    prepared.constants.count = @intCast(prepared.count);
+    prepared.fogs = (try arena.write(std.mem.asBytes(&prepared.constants))).address;
     return prepared;
 }
 
@@ -164,10 +173,12 @@ pub fn prepare(pass: *const GroundFogPass, arena: *FrameArena, sim: *const Groun
 pub fn record(pass: *GroundFogPass, builder: PipelineVariants.Builder, prepared: *const Prepared, r: Recording) Error!PixelRect {
     const area = areaOf(prepared, r);
     if (area.isEmpty()) return .empty;
+    pass.draws = false;
     const pipelines = try pass.pipelinesFor(builder, r.rendering.color.format) orelse return .empty;
     const set = if (pipelines.half != null) try pass.targets.get(r.context, r.allocator, r.textures, r.rendering.extent, r.submitted) else null;
     const pipeline = if (pipelines.half != null and set == null) pass.whole.find(wholeKey(r.rendering.color.format)) orelse return .empty else pipelines.last;
     var constants = constantsFor(prepared, r);
+    pass.draws = true;
 
     const scene = r.rendering;
     scene.pause(r.vkd, r.command_buffer);

@@ -104,3 +104,39 @@ public GroundFogSeen groundFogsAlong(GroundFogs* fogs, float3 origin, float3 dir
     }
     return seen;
 }
+
+// Few, as sprites and particles are drawn many over each other.
+static const uint sprite_steps = 3;
+
+GroundFogs* groundFogsOf(Scene* scene)
+{
+    return (GroundFogs*)((uint*)scene + scene.ground_fogs);
+}
+
+GroundFogSeen groundFogTo(Scene* scene, float3 world, uint steps)
+{
+    float3 ray = world - scene.camera.xyz;
+    float metres = max(length(ray), 1e-6);
+    return groundFogsAlong(groundFogsOf(scene), scene.camera.xyz, ray / metres, metres, steps);
+}
+
+// What is held is stored nearer than this. Must match `held_depth_min` in
+// src/renderer/vulkan/depth.zig.
+static const float held_depth_min = 0.5;
+
+// The fog between the camera and a fragment at `position` on `world`: none
+// before what is held, which is drawn in front of everything.
+public GroundFogSeen groundFogBefore(Scene* scene, float3 world, float4 position)
+{
+    if (scene.ground_fogs == 0 || position.z >= held_depth_min)
+        return noGroundFog();
+    return groundFogTo(scene, world, groundFogsOf(scene).steps);
+}
+
+// The fog between the camera and a fragment of a sprite or particle on `world`.
+public GroundFogSeen groundFogBeforeSprite(Scene* scene, float3 world)
+{
+    if (scene.ground_fogs == 0)
+        return noGroundFog();
+    return groundFogTo(scene, world, sprite_steps);
+}

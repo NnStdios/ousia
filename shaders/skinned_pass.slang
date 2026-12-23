@@ -4,6 +4,8 @@
 
 import scene;
 import glass;
+import ground_fog;
+import ground_fogs;
 __exported import ousia_surface;
 
 // Must match `DrawConstants` in src/renderer/vulkan/SkinnedPass.zig.
@@ -89,11 +91,17 @@ public float4 skinnedLit<let detailed : bool>(SkinnedVertex v, bool front_face)
     return skinnedColor<detailed>(v, readSurface<detailed>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
+// Premultiplied by its opacity, behind the ground fog in front of it.
+float4 skinnedBlendedColor<let detailed : bool>(SkinnedVertex v, Surface surface)
+{
+    return groundFogOver(groundFogBefore(draw.scene, v.world, v.position), blended(skinnedColor<detailed>(v, surface).rgb, surface.opacity));
+}
+
 public float4 skinnedBlended<let detailed : bool>(SkinnedVertex v, bool front_face)
 {
     peelOut(draw.sections, v.position);
     Surface surface = readBlendedSurface<detailed>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
-    return blended(skinnedColor<detailed>(v, surface).rgb, surface.opacity);
+    return skinnedBlendedColor<detailed>(v, surface);
 }
 
 float4 skinnedGlassColor(SkinnedVertex v, Surface surface)
@@ -184,7 +192,7 @@ public float4 shadedSkinnedBlended<S : ISurfaceShader, let detailed : bool>(Shad
 {
     peelOut(draw.sections, v.base.position);
     Surface surface = S.surface(skinnedInput(v, front_face));
-    return blended(skinnedColor<detailed>(v.base, surface).rgb, surface.opacity);
+    return skinnedBlendedColor<detailed>(v.base, surface);
 }
 
 public float4 shadedSkinnedGlass<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)

@@ -1,6 +1,7 @@
 //! Checks how `shaders/ground_fog.slang` adds fog up along rays, compiled
-//! from Slang to C++: against closed forms, against many small steps, and
-//! that rays through no fog find none.
+//! from Slang to C++: against closed forms, against many small steps, that
+//! rays through no fog find none, and that what blends sits between the fog
+//! before it and that behind it.
 
 const std = @import("std");
 const testing = std.testing;
@@ -48,7 +49,26 @@ const Case = extern struct {
     }
 };
 
+/// Must match `GroundFogSeen` in `shaders/ground_fog.slang`.
+const Seen = extern struct { light: [3]f32, passed: f32 };
+
+/// Must match `Blend` in `ground_fog_check.slang`.
+const Blend = extern struct {
+    front: Seen,
+    behind: Seen,
+    color: [4]f32,
+    tint: [3]f32,
+    padding0: f32 = 0,
+    scene: [3]f32 = .{ 0.9, 0.4, 0.1 },
+    padding1: f32 = 0,
+    over: [3]f32 = undefined,
+    padding2: f32 = 0,
+    tinted: [3]f32 = undefined,
+    padding3: f32 = 0,
+};
+
 extern fn ground_fog_check_run(cases: [*]Case, count: u32) void;
+extern fn ground_fog_check_blend(blends: [*]Blend, count: u32) void;
 
 /// The share of light getting through even fog from height `from` to height
 /// `to` of its box, 0 to 1, over `length` metres.
@@ -136,4 +156,32 @@ test "two parts of a ray make the whole" {
         try testing.expectApproxEqAbs(seen.passed, near.passed * far.passed, 1e-3);
         try testing.expectApproxEqAbs(seen.light, near.light + near.passed * far.light, 1e-3);
     }
+}
+
+test "what blends is seen through the fog before it, and the scene through all of it" {
+    const clear: Seen = .{ .light = @splat(0), .passed = 1 };
+    const thin: Seen = .{ .light = .{ 0.05, 0.06, 0.08 }, .passed = 0.8 };
+    const thick: Seen = .{ .light = .{ 0.5, 0.6, 0.7 }, .passed = 0.03 };
+    const Thing = struct { color: [4]f32, tint: [3]f32 };
+    const things = [_]Thing{
+        // Smoke, a flash hiding nothing, a wall, red glass with a glint, and nothing at all.
+        .{ .color = .{ 0.1, 0.1, 0.12, 0.4 }, .tint = @splat(0.6) },
+        .{ .color = .{ 3, 2, 1, 0 }, .tint = @splat(1) },
+        .{ .color = .{ 0.3, 0.2, 0.1, 1 }, .tint = @splat(0) },
+        .{ .color = .{ 0.2, 0.1, 0.1, 0.5 }, .tint = .{ 0.9, 0.1, 0.05 } },
+        .{ .color = @splat(0), .tint = @splat(1) },
+    };
+    const fogs = [_]Seen{ clear, thin, thick };
+    for (fogs) |front| for (fogs) |behind| for (things) |thing| {
+        var ran = [_]Blend{.{ .front = front, .behind = behind, .color = thing.color, .tint = thing.tint }};
+        ground_fog_check_blend(&ran, 1);
+        for (0..3) |c| {
+            // Worked out in order: the scene, the fog behind, the thing, the fog before.
+            const through_behind = behind.light[c] + behind.passed * ran[0].scene[c];
+            const over = thing.color[c] + (1 - thing.color[3]) * through_behind;
+            const tinted = thing.color[c] + thing.tint[c] * through_behind;
+            try testing.expectApproxEqAbs(front.light[c] + front.passed * over, ran[0].over[c], 1e-5);
+            try testing.expectApproxEqAbs(front.light[c] + front.passed * tinted, ran[0].tinted[c], 1e-5);
+        }
+    };
 }

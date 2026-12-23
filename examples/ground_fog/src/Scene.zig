@@ -22,7 +22,28 @@ pub const View = struct {
     /// m.
     eye_height: f32,
     fog: bool,
+    among: Among,
+
+    /// Where the row of things that blend is, if there is one.
+    pub const Among = union(enum) {
+        none,
+        /// Through the fog and back.
+        sliding,
+        /// This far behind the middle of the yard, m.
+        held: f32,
+
+        fn place(among: Among, seconds: f32) ?f32 {
+            return switch (among) {
+                .none => null,
+                .sliding => 8 * @cos(seconds * (2 * std.math.pi / slide_seconds)),
+                .held => |away| away,
+            };
+        }
+    };
 };
+
+/// How long the things that blend take there and back.
+const slide_seconds = 16.0;
 
 /// An evening sun that casts shadows.
 pub const sky: renderer.Sky = made: {
@@ -51,9 +72,13 @@ gfx: *renderer.Renderer,
 yard: Thing,
 things: Thing,
 ball: Thing,
+pane: Thing,
+glass: Thing,
 ground: DrawList.Material = .{ .base_color = .gray(0.03), .specular_roughness = .of(0.9) },
 painted: DrawList.Material = .{ .base_color = .{ .value = .{ 0.2, 0.12, 0.07 } }, .specular_roughness = .of(0.7) },
 red: DrawList.Material = .{ .base_color = .{ .value = .{ 0.6, 0.05, 0.03 } }, .specular_roughness = .of(0.4) },
+red_glass: DrawList.Material = .{ .base_color = .gray(0.8), .specular_roughness = .of(0.05), .transmission = .{ .weight = .of(1), .color = .{ .value = .{ 0.9, 0.25, 0.2 } } }, .thin_walled = true },
+half_there: DrawList.Material = .{ .base_color = .{ .value = .{ 0.1, 0.3, 0.6 } }, .geometry_opacity = .of(0.5), .blend = true },
 
 /// Fog `width` metres wide each way.
 pub fn init(gpa: std.mem.Allocator, gfx: *renderer.Renderer, width: f32) !Scene {
@@ -72,6 +97,9 @@ pub fn init(gpa: std.mem.Allocator, gfx: *renderer.Renderer, width: f32) !Scene 
     try shape.addBall(ball_radius);
     const ball = try shape.finish(gfx, "ball");
     errdefer gfx.destroyMesh(ball.mesh);
+    try shape.addBox(.{ .x = 0, .y = 0.6, .z = 0 }, .{ .x = 0.5, .y = 0.6, .z = 0.02 });
+    const pane = try shape.finish(gfx, "pane");
+    errdefer gfx.destroyMesh(pane.mesh);
 
     const fog: GroundFog = .{ .position = .zero, .size = .{ .x = width, .y = 0.6, .z = width } };
     const grid = fog.grid();
@@ -79,7 +107,7 @@ pub fn init(gpa: std.mem.Allocator, gfx: *renderer.Renderer, width: f32) !Scene 
     defer gpa.free(blocked);
     for (blocked, 0..) |*cell, i| cell.* = isBlocked(grid.cellMiddle(i % grid.width, i / grid.width));
     try gfx.setGroundFogs(&.{.{ .fog = fog, .blocked = blocked }});
-    return .{ .gpa = gpa, .gfx = gfx, .yard = yard, .things = things, .ball = ball };
+    return .{ .gpa = gpa, .gfx = gfx, .yard = yard, .things = things, .ball = ball, .pane = pane, .glass = pane };
 }
 
 fn isBlocked(place: [2]f32) bool {
@@ -90,7 +118,7 @@ fn isBlocked(place: [2]f32) bool {
 }
 
 pub fn deinit(scene: *Scene) void {
-    for ([_]Thing{ scene.yard, scene.things, scene.ball }) |thing| scene.gfx.destroyMesh(thing.mesh);
+    for ([_]Thing{ scene.yard, scene.things, scene.ball, scene.pane }) |thing| scene.gfx.destroyMesh(thing.mesh);
 }
 
 /// What the ball does to the fog after `seconds`.
@@ -116,7 +144,34 @@ pub fn draw(scene: *Scene, list: *DrawList, seconds: f32, view: View) !void {
     try scene.things.draw(list, &scene.painted, .zero);
     const ball = ballAt(seconds).position;
     try scene.ball.draw(list, &scene.red, ball.add(.{ .x = 0, .y = ball_radius, .z = 0 }));
+    if (view.among.place(seconds)) |place| try scene.drawAmong(list, place);
     try list.addLight(.{ .position = .{ .x = 3, .y = 1, .z = -1.2 }, .color = .{ 1, 0.55, 0.2 }, .intensity = 6, .range = 6 });
+}
+
+/// Draws what blends in a row across the yard, `place` metres behind its middle.
+fn drawAmong(scene: *Scene, list: *DrawList, place: f32) !void {
+    try scene.glass.draw(list, &scene.red_glass, .{ .x = -2.4, .y = 0, .z = place });
+    try scene.pane.draw(list, &scene.half_there, .{ .x = -1.2, .y = 0, .z = place });
+    try list.drawSprite(.{ .position = .{ .x = 0, .y = 0.5, .z = place }, .size = .{ 0.9, 0.9 }, .color = .{ 0.15, 0.15, 0.15, 0.6 } });
+    try list.drawSprite(.{ .position = .{ .x = 1.2, .y = 0.5, .z = place }, .size = .{ 0.9, 0.9 }, .color = .{ 0.8, 0.4, 0.1, 0.5 }, .blend = .additive });
+    // The same puff anew each frame, as particles once played cannot be moved.
+    scene.gfx.clearParticles();
+    try scene.gfx.playParticles(.{
+        .emitter = .{
+            .count = 40,
+            .texture = null,
+            .blend = .alpha,
+            .lifetime_seconds = .exactly(1),
+            .start_radius = .{ .min = 0, .max = 0.5 },
+            .size_start = .exactly(0.12),
+            .size_end = .exactly(0.12),
+            .color_start = .{ 0.1, 0.5, 0.1, 0.8 },
+            .color_end = .{ 0.1, 0.5, 0.1, 0.8 },
+        },
+        .origin = .{ .x = 2.4, .y = 0.5, .z = place },
+        .seed = 7,
+    });
+    list.particles = true;
 }
 
 /// A mesh of one material.

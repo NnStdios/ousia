@@ -58,3 +58,37 @@ void checkFog(uint3 group : SV_GroupID)
     cases[group.x].passed = seen.passed;
     cases[group.x].light = seen.light.x;
 }
+
+// Must match `Blend` in ground_fog_check.zig.
+struct Blend
+{
+    // The fog before what blends, and that between it and the scene.
+    GroundFogSeen front;
+    GroundFogSeen behind;
+    // Of what blends: premultiplied, and what it multiplies the scene by.
+    float4 color;
+    float3 tint;
+    float padding0;
+    float3 scene;
+    float padding1;
+    // The colour on screen, blended by alpha and by the tint.
+    float3 over;
+    float padding2;
+    float3 tinted;
+    float padding3;
+};
+
+RWStructuredBuffer<Blend> blends;
+
+// As the GPU blends: what is there has all its fog already.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkBlend(uint3 group : SV_GroupID)
+{
+    Blend b = blends[group.x];
+    GroundFogSeen all = groundFogBehind(b.front, b.behind);
+    float3 there = all.light + all.passed * b.scene;
+    float4 over = groundFogOver(b.front, b.color);
+    blends[group.x].over = over.rgb + (1.0 - over.a) * there;
+    blends[group.x].tinted = groundFogOverTinted(b.front, b.color.rgb, b.tint) + b.tint * there;
+}

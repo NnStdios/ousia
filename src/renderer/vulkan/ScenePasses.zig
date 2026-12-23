@@ -222,6 +222,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .lights = if (passes.dynamic_lights_max == 0) &.{} else list.lights.items,
     }, submitted) else 0) else 0;
     const ground_fog = if (passes.ground_fog) |sim| (if (list.ground_fog and light == .all) try passes.ground_fog_pass.prepare(arena, sim, frustum, brightness) else null) else null;
+    const fogs: []const u8 = if (ground_fog) |*fog| (if (passes.ground_fog_pass.draws) std.mem.asBytes(&fog.constants) else &.{}) else &.{};
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,
@@ -231,7 +232,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .has_sun_shadows = sun_shadows.address != 0,
         .has_traced = traced != 0,
         .scattering = passes.scatteringOf(list),
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, traced, brightness, @floatCast(list.time_seconds)),
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, traced, fogs, brightness, @floatCast(list.time_seconds)),
         .draws = draws,
         .skinned = skinned,
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),

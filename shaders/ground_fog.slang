@@ -42,6 +42,20 @@ public GroundFogSeen groundFogBehind(GroundFogSeen front, GroundFogSeen behind)
     return { front.light + front.passed * behind.light, front.passed * behind.passed };
 }
 
+// What blends over a scene already seen through all its fog shows of itself
+// with `front`, the fog before it, where `color` is what it is without and
+// premultiplied: what it hides of the scene, it hides of that fog too.
+public float4 groundFogOver(GroundFogSeen front, float4 color)
+{
+    return float4(front.passed * color.rgb + color.a * front.light, color.a);
+}
+
+// The same for what adds `color` to the scene and multiplies that by `tint`.
+public float3 groundFogOverTinted(GroundFogSeen front, float3 color, float3 tint)
+{
+    return front.passed * color + (1.0 - tint) * front.light;
+}
+
 // From where to where a ray from `origin` along `direction` is inside the
 // box, in multiples of `direction`; nothing when the second is not larger.
 public float2 groundFogSpan(GroundFogBox box, float3 origin, float3 direction)

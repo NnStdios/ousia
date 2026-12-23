@@ -5,6 +5,8 @@
 
 import scene;
 import glass;
+import ground_fog;
+import ground_fogs;
 __exported import ousia_surface;
 
 // Must match `DrawConstants` in src/renderer/vulkan/MeshPass.zig.
@@ -96,11 +98,17 @@ public float4 meshLit<let detailed : bool>(MeshVertex v, bool front_face)
     return meshColor<detailed>(v, readSurface<detailed>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
+// Premultiplied by its opacity, behind the ground fog in front of it.
+float4 meshBlendedColor<let detailed : bool>(MeshVertex v, Surface surface)
+{
+    return groundFogOver(groundFogBefore(draw.scene, v.world, v.position), blended(meshColor<detailed>(v, surface).rgb, surface.opacity));
+}
+
 public float4 meshBlended<let detailed : bool>(MeshVertex v, bool front_face)
 {
     peelOut(draw.sections, v.position);
     Surface surface = readBlendedSurface<detailed>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
-    return blended(meshColor<detailed>(v, surface).rgb, surface.opacity);
+    return meshBlendedColor<detailed>(v, surface);
 }
 
 float4 meshGlassColor(MeshVertex v, Surface surface)
@@ -191,7 +199,7 @@ public float4 shadedMeshBlended<S : ISurfaceShader, let detailed : bool>(ShadedM
 {
     peelOut(draw.sections, v.base.position);
     Surface surface = S.surface(meshInput(v, front_face));
-    return blended(meshColor<detailed>(v.base, surface).rgb, surface.opacity);
+    return meshBlendedColor<detailed>(v.base, surface);
 }
 
 public float4 shadedMeshGlass<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)

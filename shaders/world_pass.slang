@@ -7,6 +7,8 @@
 
 import scene;
 import glass;
+import ground_fog;
+import ground_fogs;
 __exported import ousia_surface;
 
 // Must match `DrawConstants` in src/renderer/vulkan/WorldPass.zig.
@@ -178,11 +180,17 @@ public float4 worldMasked<let detailed : bool>(WorldVertex v, bool front_face)
     return worldColor<detailed>(v, readSurface<detailed>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
+// Premultiplied by its opacity, behind the ground fog in front of it.
+float4 worldBlendedColor<let detailed : bool>(WorldVertex v, Surface surface)
+{
+    return groundFogOver(groundFogBefore(draw.scene, v.world, v.position), blended(worldColor<detailed>(v, surface).rgb, surface.opacity));
+}
+
 public float4 worldBlended<let detailed : bool>(WorldVertex v, bool front_face)
 {
     peelOut(draw.sections, v.position);
     Surface surface = readBlendedSurface<detailed>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face);
-    return blended(worldColor<detailed>(v, surface).rgb, surface.opacity);
+    return worldBlendedColor<detailed>(v, surface);
 }
 
 // For `Frame.Format.mask` targets.
@@ -223,7 +231,7 @@ public float4 shadedWorldBlended<S : ISurfaceShader, let detailed : bool>(WorldV
 {
     peelOut(draw.sections, v.position);
     Surface surface = S.surface(worldInput(v, front_face));
-    return blended(worldColor<detailed>(v, surface).rgb, surface.opacity);
+    return worldBlendedColor<detailed>(v, surface);
 }
 
 public float4 shadedWorldGlass<S : ISurfaceShader>(WorldVertex v, bool front_face)

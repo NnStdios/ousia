@@ -30,7 +30,7 @@ pub fn shadowStep(shadow_format: vk.Format) f32 {
 /// Where the depth range is split between the layers: `DrawList.Layer.scene`
 /// below it, `held` above. Half each costs the scene one bit of a float's
 /// precision and leaves a held mesh far more than it needs. Must match
-/// `held_depth_min` in `shaders/ousia_fullscreen.slang`.
+/// `held_depth_min` in `shaders/ousia_fullscreen.slang` and `shaders/ground_fogs.slang`.
 const held_depth_min: f32 = 0.5;
 
 /// `viewport` with its depth range narrowed to `layer`'s share, so every

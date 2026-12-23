@@ -162,7 +162,9 @@ public struct Scene
     // What rays may meet; null without `has_traced`.
     public TracedScene* traced;
     public uint has_traced;
-    public uint padding;
+    // How many 4-byte words after this the ground fogs are; 0 without. Only
+    // what blends reads it, by `groundFogBefore`.
+    public uint ground_fogs;
 };
 
 // Must match `MaterialConstants` in src/renderer/vulkan/MaterialConstants.zig,

@@ -18,6 +18,8 @@
 
 import scene;
 import material_sections;
+import ground_fog;
+import ground_fogs;
 
 // How hard the marches inside the glass and over the scene behind it try.
 struct Effort
@@ -364,13 +366,15 @@ Traced trace(Scene* scene, Glass glass, Peel peel, Ray ray, float view_inside, f
 // The light the copy shows at `behind`, blurred over `width` metres there.
 // Near the screen's edges it is read nearer `straight`, unbent, which is
 // always on screen: off it, nothing the copy holds is right, and the probes
-// match the scene too poorly to stand in.
-float3 behindRead(Scene* scene, Glass glass, float2 straight, Behind behind, float width)
+// match the scene too poorly to stand in. Less the light of `fog`, which is
+// before the glass, so that the glass does not tint it; bent to where less
+// of it is, nothing is left.
+float3 behindRead(Scene* scene, Glass glass, GroundFogSeen fog, float2 straight, Behind behind, float width)
 {
     float2 pixel = lerp(straight, behind.pixel, awayFromEdges(glass, behind.pixel));
     float pixels = width * scene.projection_scale.y * 0.5 * abs(glass.viewport.w) / max(behind.distance, 1e-4);
     float level = clamp(log2(max(pixels, 1.0)), 0.0, glass.behind_last_level);
-    return textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, pixel * glass.inverse_size, level).rgb;
+    return max(textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, pixel * glass.inverse_size, level).rgb - fog.light, 0.0);
 }
 
 // Beer-Lambert: `color` after `depth` metres, through `distance` of the glass.
@@ -437,7 +441,8 @@ float scatterSpread(float g)
 // `ior`, with what scatters inside turned forward from behind or back from
 // `front_light`. Includes leaving by the back face, not entering by the front.
 // `rough` is how much of the full traces inside and behind are given up for rough ones.
-float3 seenThrough(Scene* scene, Glass glass, Peel peel, float3 world, float3 view, float3 normal, float view_inside, float glass_depth, float ior, bool thin, float3 color, float depth, Medium medium, float roughness, float3 front_light, float rough)
+// What `fog` before the glass lets through of it, without that fog's own light.
+float3 seenThrough(Scene* scene, Glass glass, Peel peel, GroundFogSeen fog, float3 world, float3 view, float3 normal, float view_inside, float glass_depth, float ior, bool thin, float3 color, float depth, Medium medium, float roughness, float3 front_light, float rough)
 {
     Ray ray = { world, view, 0.0, 1.0 };
     float3 bent = refract(view, normal, 1.0 / ior);
@@ -461,7 +466,7 @@ float3 seenThrough(Scene* scene, Glass glass, Peel peel, float3 world, float3 vi
     }
     ray = traced.ray;
     Behind behind = traced.behind;
-    float3 sharp = behindRead(scene, glass, straight.pixel, behind, spread * (behind.travelled + ray.inside));
+    float3 sharp = behindRead(scene, glass, fog, straight.pixel, behind, spread * (behind.travelled + ray.inside));
     if (thin)
         return ray.exit_transmittance * color * sharp;
     if (depth <= 0.0)
@@ -472,9 +477,9 @@ float3 seenThrough(Scene* scene, Glass glass, Peel peel, float3 world, float3 vi
     {
         float g = medium.anisotropy;
         float wide = max(spread, scatterSpread(g));
-        float3 diffused = behindRead(scene, glass, straight.pixel, behind, wide * (behind.travelled + ray.inside));
+        float3 diffused = behindRead(scene, glass, fog, straight.pixel, behind, wide * (behind.travelled + ray.inside));
         float back = backScattered(g);
-        light += crossing.scattered * ((1.0 - back) * diffused + back * front_light);
+        light += crossing.scattered * ((1.0 - back) * diffused + back * fog.passed * front_light);
     }
     return ray.exit_transmittance * light;
 }
@@ -550,6 +555,7 @@ public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, 
     // How far the view ray goes inside, from how much farther the back face is.
     float view_inside = back.x > 0.0 ? distance(world, scene.camera.xyz) * (glass_depth / back.x - 1.0) : 0.0;
     float3 front_light = diffuse_light * scene.brightness;
+    GroundFogSeen fog = groundFogBefore(scene, world, position);
 
     float tinted = givenUp(scene, glass, world, detail_refraction);
     float rough = givenUp(scene, glass, world, detail_trace);
@@ -558,7 +564,7 @@ public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, 
     float3 seen = float3(0.0);
     if (tinted < 1.0 && !disperses)
     {
-        seen = seenThrough(scene, glass, sections.peel, world, view, surface.normal, view_inside, glass_depth, ior, thin, color, depth, medium, surface.roughness, front_light, rough);
+        seen = seenThrough(scene, glass, sections.peel, fog, world, view, surface.normal, view_inside, glass_depth, ior, thin, color, depth, medium, surface.roughness, front_light, rough);
     }
     else if (tinted < 1.0)
     {
@@ -570,7 +576,7 @@ public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, 
             float wavelength = sampledWavelength(i, glass.spectrum_samples);
             float3 rgb = wavelengthRgb(wavelength);
             float bent_ior = max(iorAt(ior, effective_abbe, wavelength), 1.0);
-            sum += rgb * seenThrough(scene, glass, sections.peel, world, view, surface.normal, view_inside, glass_depth, bent_ior, thin, color, depth, medium, surface.roughness, front_light, rough);
+            sum += rgb * seenThrough(scene, glass, sections.peel, fog, world, view, surface.normal, view_inside, glass_depth, bent_ior, thin, color, depth, medium, surface.roughness, front_light, rough);
             weights += rgb;
         }
         // Each colour divided by its weights' sum, so white light stays white.
@@ -580,10 +586,10 @@ public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, 
     {
         // What `glassTinted` would make of the copy here, so giving bending up shows no seam.
         Tint tint = tintOf(scene, sections, surface, color, depth, acrossBox(glass, world, view, depth), thin, diffuse_light, uv);
-        float3 straight_behind = textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, position.xy * glass.inverse_size, 0.0).rgb;
-        seen = lerp(seen, tint.turned_back + tint.passed * straight_behind, tinted);
+        float3 straight_behind = textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, position.xy * glass.inverse_size, 0.0).rgb - fog.light;
+        seen = lerp(seen, fog.passed * tint.turned_back + tint.passed * straight_behind, tinted);
     }
-    float3 total = lit + share * seen;
+    float3 total = fog.passed * lit + share * seen + fog.light;
     return blended(total, surface.opacity);
 }
 
@@ -657,8 +663,9 @@ public TintedGlass glassTinted<let detailed : bool>(Scene* scene, Sections* sect
 
     float opacity = saturate(surface.opacity);
     TintedGlass result;
-    result.color = float4(opacity * (lit + share * tint.turned_back), opacity * (1.0 - share * luminance(tint.passed)));
     result.tint = float4((1.0 - opacity) + opacity * share * tint.passed, 1.0);
+    float3 added = groundFogOverTinted(groundFogBefore(scene, world, position), opacity * (lit + share * tint.turned_back), result.tint.rgb);
+    result.color = float4(added, opacity * (1.0 - share * luminance(tint.passed)));
     return result;
 }
 

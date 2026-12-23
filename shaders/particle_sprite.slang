@@ -4,6 +4,8 @@
 
 import scene;
 import glass;
+import ground_fog;
+import ground_fogs;
 import particle_model;
 
 // Must match `Constants` in src/renderer/vulkan/ParticlePass.zig.
@@ -32,6 +34,7 @@ struct VertexOutput
     float2 uv : TEXCOORD0;
     nointerpolation uint texture : TEXCOORD1;
     nointerpolation uint additive : TEXCOORD2;
+    float3 world : POSITION0;
 };
 
 // Two triangles counter-clockwise on screen, +Y up.
@@ -59,6 +62,7 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
     VertexOutput output;
     output.position = mul(float4(world, 1.0), draw.scene.view_projection);
     output.color = float4(color.rgb * draw.scene.brightness, color.a);
+    output.world = world;
     output.uv = float2(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
     output.texture = kind.texture;
     output.additive = kind.additive;
@@ -80,7 +84,8 @@ float4 fragmentMain(VertexOutput input) : SV_Target
     // Blending clamps to such a target only after alpha is multiplied in here.
     if (draw.saturates != 0)
         color = saturate(color);
-    return float4(color.rgb * color.a, input.additive != 0 ? 0.0 : color.a);
+    float4 blended = float4(color.rgb * color.a, input.additive != 0 ? 0.0 : color.a);
+    return groundFogOver(groundFogBeforeSprite(draw.scene, input.world), blended);
 }
 
 // For `Frame.Format.mask` targets: as much of 1 as the particle covers.

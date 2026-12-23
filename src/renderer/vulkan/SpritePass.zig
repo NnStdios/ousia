@@ -40,6 +40,8 @@ const DrawConstants = extern struct {
     scene: vk.DeviceAddress,
     peel_farther: u32,
     peel_nearer: u32,
+    additive: u32,
+    padding: u32 = 0,
 };
 
 /// The fragment stage reads which fragments are drawn.
@@ -163,7 +165,7 @@ pub fn recordRun(
         .alpha => pipelines.alpha,
         .additive => pipelines.additive,
     };
-    const constants: DrawConstants = .{ .sprites = prepared.sprites, .scene = scene, .peel_farther = between.farther, .peel_nearer = between.nearer };
+    const constants: DrawConstants = .{ .sprites = prepared.sprites, .scene = scene, .peel_farther = between.farther, .peel_nearer = between.nearer, .additive = @intFromBool(blend == .additive) };
     vkd.cmdBindPipeline(command_buffer, .graphics, pipeline_.handle);
     vkd.cmdBindDescriptorSets(command_buffer, .graphics, pipeline_.layout, 0, &.{textures.set}, null);
     vkd.cmdPushConstants(command_buffer, pipeline_.layout, push_constant_stages, 0, @sizeOf(DrawConstants), &constants);

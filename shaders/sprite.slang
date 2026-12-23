@@ -4,6 +4,8 @@
 
 import scene;
 import glass;
+import ground_fog;
+import ground_fogs;
 
 // Must match `SpritePass.GpuSprite` in src/renderer/vulkan/SpritePass.zig.
 struct Sprite
@@ -29,6 +31,8 @@ struct DrawConstants
     // the transparent things they cross; see `Peel`.
     uint peel_farther;
     uint peel_nearer;
+    // 1 when they add light and hide nothing.
+    uint additive;
 };
 
 [[vk::push_constant]]
@@ -40,6 +44,7 @@ struct VertexOutput
     float4 color : COLOR0;
     float2 uv : TEXCOORD0;
     nointerpolation uint texture : TEXCOORD1;
+    float3 world : POSITION0;
 };
 
 // Two triangles counter-clockwise on screen, +Y up.
@@ -65,6 +70,7 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID, uint instance_ind
     VertexOutput output;
     output.position = mul(float4(world, 1.0), draw.scene.view_projection);
     output.color = float4(sprite.color.rgb * draw.scene.brightness, sprite.color.a);
+    output.world = world;
     output.uv = sprite.uv.xy + float2(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5) * sprite.uv.zw;
     output.texture = sprite.texture;
     return output;
@@ -81,7 +87,9 @@ float4 fragmentMain(VertexOutput input) : SV_Target
     Peel peel = { draw.peel_farther, draw.peel_nearer, 0, 0 };
     if (!peelKeeps(peel, input.position))
         discard;
-    return spriteColor(input);
+    float4 color = spriteColor(input);
+    GroundFogSeen fog = groundFogBeforeSprite(draw.scene, input.world);
+    return float4(fog.passed * color.rgb + (draw.additive != 0 ? float3(0.0) : fog.light), color.a);
 }
 
 // For `Frame.Format.mask` targets: as much of 1 as the sprite covers.

@@ -1,5 +1,8 @@
 //! Fog over the floor of a yard, which a ball rolling in a circle stirs, with
-//! a wall, crates, a post, and a fence standing in it. `--at SECONDS` stops
+//! a wall, crates, a post, and a fence standing in it. `--among` has what
+//! blends slide through it, there and back: a pane of red glass, a blended
+//! pane, a smoke sprite, a glow, and a puff of particles; `--among-at METRES`
+//! holds them that far behind its middle. `--at SECONDS` stops
 //! there after running up to it, for comparing pictures. `--turn DEGREES` and
 //! `--down DEGREES` turn the camera, `--turning` keeps it turning, and `--eye
 //! HEIGHT` puts it that high. `--no-fog` hides the fog, `--even` has nothing
@@ -29,6 +32,7 @@ pub fn main(init: std.process.Init) !void {
         .down_degrees = try option(args, "--down") orelse 7,
         .eye_height = try option(args, "--eye") orelse 1.65,
         .fog = !flag(args, "--no-fog"),
+        .among = if (flag(args, "--among")) .sliding else if (try option(args, "--among-at")) |place| .{ .held = place } else .none,
     };
     const turning = flag(args, "--turning");
     const stirs = !flag(args, "--even");
