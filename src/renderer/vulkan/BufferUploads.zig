@@ -75,8 +75,8 @@ pub fn cancel(uploads: *BufferUploads, buffer: vk.Buffer) void {
 }
 
 /// Stages every queued copy into frame `frame_index`'s buffer and records
-/// it into `command_buffer`, made visible to index fetches and shader
-/// reads. Call after that frame's fence wait, before it draws. Empties the queue.
+/// it into `command_buffer`, made visible to index fetches, shader reads,
+/// and builds of ray tracing structures. Call after that frame's fence wait, before it draws. Empties the queue.
 pub fn record(uploads: *BufferUploads, context: *const Context, allocator: *GpuAllocator, command_buffer: vk.CommandBuffer, frame_index: usize) Error!void {
     defer uploads.clear();
     if (uploads.copies.items.len == 0) return;
@@ -96,8 +96,14 @@ pub fn record(uploads: *BufferUploads, context: *const Context, allocator: *GpuA
     barrier.memory(vkd, command_buffer, .{
         .src_stage_mask = .{ .copy = true },
         .src_access_mask = .{ .transfer_write = true },
-        .dst_stage_mask = .{ .index_input = true, .vertex_shader = true, .compute_shader = true },
-        .dst_access_mask = .{ .index_read = true, .shader_storage_read = true },
+        .dst_stage_mask = .{
+            .index_input = true,
+            .vertex_shader = true,
+            .compute_shader = true,
+            .fragment_shader = context.gpu.ray_queries,
+            .acceleration_structure_build_khr = context.gpu.ray_queries,
+        },
+        .dst_access_mask = .{ .index_read = true, .shader_storage_read = true, .shader_read = context.gpu.ray_queries },
     });
 }
 

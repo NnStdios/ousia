@@ -18,6 +18,7 @@ const ParticleView = @import("ParticleView.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const QuadPass = @import("QuadPass.zig");
+const ReflectionRays = @import("ReflectionRays.zig");
 const ScenePasses = @import("ScenePasses.zig");
 const LayerTables = @import("LayerTables.zig");
 const Shaders = @import("Shaders.zig");
@@ -29,6 +30,7 @@ const DrawList = @import("../DrawList.zig");
 const Frame = @import("../Frame.zig");
 const Shader = @import("../Shader.zig");
 const Texture = @import("../Texture.zig");
+const TracedReflections = @import("../TracedReflections.zig");
 const frame_plan = @import("../frame_plan.zig");
 const scaling = @import("../scaling.zig");
 
@@ -116,6 +118,10 @@ sky: ?SkyPass = null,
 sun_shadows: SunShadowPass,
 particles: ParticlePool,
 particle_view: ParticleView,
+/// Made with the first frame drawn while `traced_reflections` are on.
+rays: ?ReflectionRays = null,
+/// See `Renderer.setTracedReflections`.
+traced_reflections: TracedReflections = .{},
 /// How far the pipelines of `particles` have come.
 particle_pipelines: enum { not_wanted, compiling, ready } = .not_wanted,
 /// The kinds of targets scenes with suns' shadow maps are drawn into, their
@@ -145,6 +151,7 @@ warned_stale_texture: bool = false,
 warned_no_blit: bool = false,
 warned_bad_keep: bool = false,
 warned_many_suns: bool = false,
+warned_no_rays: bool = false,
 
 /// A recorder with nothing built yet.
 pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
@@ -177,6 +184,7 @@ pub fn deinit(recorder: *FrameRecorder) void {
     recorder.shadowed_keys.deinit(gpu.gpa);
     recorder.particles.deinit(gpu.context, gpu.allocator);
     recorder.particle_view.deinit(gpu.context, gpu.allocator);
+    if (recorder.rays) |*rays| rays.deinit(gpu.context, gpu.allocator);
     recorder.glass.deinit(gpu.context, gpu.allocator);
     recorder.quad_pass.deinit(builder);
     recorder.batcher.deinit();
@@ -308,17 +316,19 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
     const sky = if (recorder.sky) |*sky| sky.wanted else null;
     try recorder.sun_shadows.prepare(gpu.context, gpu.allocator, gpu.textures, gpu.meshes, &recorder.arena, sky, recorder.shadowSource(frame), submitted);
     recorder.scenes.sun_shadows = &recorder.sun_shadows;
+    try recorder.readyRays(submitted);
     for (frame.passes.items, recorder.prepared.items, 0..) |*pass, *prepared, i| {
         if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
         const work = pass.work.scene;
         const camera = work.camera orelse work.list.camera orelse continue;
         const content = view.layout(frame.targetInfo(pass.output).desc.size).content;
-        const scene = try recorder.scenes.prepare(&recorder.arena, gpu.textures, work.list, camera, content, if (work.dim) work.list.sceneBrightness() else 1, work.light);
+        const scene = try recorder.scenes.prepare(gpu.context, gpu.allocator, &recorder.arena, gpu.meshes, gpu.textures, work.list, camera, content, if (work.dim) work.list.sceneBrightness() else 1, work.light, submitted);
         // The window's own image cannot be copied, so glass drawn into it is not peeled.
         const peeled = recorder.plan.imageOf(pass.output) != null;
         if (showsParticles(work.list, work.parts)) try recorder.scenes.prepareParticles(gpu.context, gpu.allocator, &recorder.arena, scene, peeled, submitted);
         prepared.* = .{ .scene = scene };
     }
+    if (recorder.scenes.rays) |rays| try rays.readyScratch(gpu.context, gpu.allocator, submitted);
     try recorder.targets.ready(gpu.context, gpu.allocator, gpu.textures, recorder.plan.images.items, recorder.screen_format, submitted);
 }
 
@@ -358,6 +368,24 @@ fn readyParticles(recorder: *FrameRecorder, frame: *const Frame) std.mem.Allocat
 
 fn showsParticles(list: *const DrawList, parts: Frame.Parts) bool {
     return list.particles and parts.sprites;
+}
+
+/// Hands what traces rays to the scenes while `traced_reflections` are on,
+/// made the first time they are.
+fn readyRays(recorder: *FrameRecorder, submitted: u64) ReflectionRays.Error!void {
+    const gpu = recorder.gpu;
+    const settings = recorder.traced_reflections;
+    const wanted = settings.on and gpu.context.gpu.ray_queries;
+    if (settings.on and !wanted and !recorder.warned_no_rays) {
+        log.info(.render, "this GPU cannot trace rays, so shiny surfaces mirror no moving things (logged once)", .{});
+        recorder.warned_no_rays = true;
+    }
+    if (wanted and recorder.rays == null) recorder.rays = .init(gpu.gpa, gpu.context);
+    recorder.scenes.rays = null;
+    const rays = if (recorder.rays) |*rays| rays else return;
+    rays.settings = settings;
+    try rays.begin(gpu.context, gpu.allocator, gpu.meshes, submitted);
+    if (wanted) recorder.scenes.rays = rays;
 }
 
 /// Makes the sky's pass if a sky is wanted for the first time, and hands it to the scenes.
@@ -411,6 +439,7 @@ pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame:
             try recorder.sun_shadows.record(vkd, command_buffer, recorder.gpu.builder(), recorder.gpu.textures, recorder.gpu.meshes, scene.draws, scene.skinned, timers);
         }
     }
+    if (recorder.scenes.rays) |rays| try rays.record(vkd, command_buffer, timers);
     recorder.particles.record(vkd, command_buffer, timers);
     recorder.particle_view.record(vkd, command_buffer, timers);
     recorder.particles.recordCounts(vkd, command_buffer, recorder.slot);

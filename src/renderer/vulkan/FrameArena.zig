@@ -100,7 +100,12 @@ fn room(chunk: Chunk) usize {
 fn addChunk(arena: *FrameArena, size: usize) Error!void {
     const chunks = &arena.slots[arena.current];
     try chunks.ensureUnusedCapacity(arena.gpa, 1);
-    var buffer: DynamicBuffer = .init(.{ .storage_buffer = true, .vertex_buffer = true, .shader_device_address = true });
+    var buffer: DynamicBuffer = .init(.{
+        .storage_buffer = true,
+        .vertex_buffer = true,
+        .shader_device_address = true,
+        .acceleration_structure_build_input_read_only_khr = arena.context.gpu.ray_queries,
+    });
     const mapped = try buffer.reserve(arena.context, arena.allocator, size);
     chunks.appendAssumeCapacity(.{
         .buffer = buffer,

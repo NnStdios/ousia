@@ -34,6 +34,7 @@ pub const Drawable = struct {
     /// Byte offset of the first index in `buffer`.
     index_offset: u64,
     index_count: u32,
+    vertex_count: u32,
 };
 
 /// Shaders read skin weights as whole vectors, so they start on a boundary of that size.
@@ -82,7 +83,13 @@ pub fn create(meshes: *Meshes, context: *const Context, allocator: *GpuAllocator
     const vkd = context.device.api();
     const buffer = vkd.createBuffer(&.{
         .size = skin_offset + skin_bytes.len,
-        .usage = .{ .storage_buffer = true, .index_buffer = true, .transfer_dst = true, .shader_device_address = true },
+        .usage = .{
+            .storage_buffer = true,
+            .index_buffer = true,
+            .transfer_dst = true,
+            .shader_device_address = true,
+            .acceleration_structure_build_input_read_only_khr = context.gpu.ray_queries,
+        },
         .sharing_mode = .exclusive,
     }, null) catch |err| return failed("creating a mesh buffer", err);
     errdefer vkd.destroyBuffer(buffer, null);
@@ -104,6 +111,7 @@ pub fn create(meshes: *Meshes, context: *const Context, allocator: *GpuAllocator
             .skin = if (skin_bytes.len != 0) address + skin_offset else 0,
             .index_offset = vertex_bytes.len,
             .index_count = @intCast(desc.indices.len),
+            .vertex_count = @intCast(desc.vertices.len),
         },
         .bounds = bounds,
         .allocation = allocation,
@@ -198,7 +206,7 @@ fn failed(what: []const u8, err: anyerror) Error {
 const testing = std.testing;
 
 const test_slot: Slot = .{
-    .drawable = .{ .buffer = .null, .vertices = 0, .index_offset = 0, .index_count = 3 },
+    .drawable = .{ .buffer = .null, .vertices = 0, .index_offset = 0, .index_count = 3, .vertex_count = 3 },
     .bounds = .{ .box = .{ .min = .zero, .max = .zero } },
     .allocation = .{ .memory = .null, .offset = 0, .size = 0, .mapped = null, .block = null },
 };

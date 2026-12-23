@@ -14,7 +14,7 @@ const GpuAllocator = @import("GpuAllocator.zig");
 const GpuBuffer = @import("GpuBuffer.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
-const RetiredBuffers = @import("RetiredBuffers.zig");
+const RetiredBuffers = @import("Retired.zig").Retired(GpuBuffer);
 
 /// Owns its buffer and pipelines; free with `deinit` once the GPU is done
 /// with them. Main thread only.

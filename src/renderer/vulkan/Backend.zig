@@ -33,6 +33,7 @@ const Shader = @import("../Shader.zig");
 const Texture = @import("../Texture.zig");
 const Sky = @import("../Sky.zig");
 const SunShadows = @import("../SunShadows.zig");
+const TracedReflections = @import("../TracedReflections.zig");
 const Mesh = @import("../Mesh.zig");
 const ParticleBurst = @import("../ParticleBurst.zig");
 const ParticleCounts = @import("../ParticleCounts.zig");
@@ -288,6 +289,11 @@ pub fn setSunShadows(backend: *Backend, shadows: SunShadows) void {
 /// Whether suns cast shadows in the last frame drawn; see `Renderer.drawsSunShadows`.
 pub fn drawsSunShadows(backend: *const Backend) bool {
     return backend.recorder.draws_sun_shadows;
+}
+
+/// Sets how shiny surfaces mirror moving things; see `Renderer.setTracedReflections`.
+pub fn setTracedReflections(backend: *Backend, reflections: TracedReflections) void {
+    backend.recorder.traced_reflections = reflections.clamped();
 }
 
 /// Plays particles; see `Renderer.playParticles`.

@@ -23,6 +23,7 @@ const ParticleView = @import("ParticleView.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const ReflectionProbeList = @import("ReflectionProbeList.zig");
+const ReflectionRays = @import("ReflectionRays.zig");
 const scene_constants = @import("scene_constants.zig");
 const LayerTables = @import("LayerTables.zig");
 const Shaders = @import("Shaders.zig");
@@ -41,7 +42,7 @@ const Mat4 = core.math.Mat4;
 /// Owns the passes; free with `deinit` once the GPU is done with them. Main thread only.
 pub const ScenePasses = @This();
 
-pub const Error = TransparentPass.Error || ParticleView.Error;
+pub const Error = TransparentPass.Error || ParticleView.Error || ReflectionRays.Error;
 
 /// A draw list as one camera sees it, its data in the frame's memory.
 pub const Scene = struct {
@@ -93,6 +94,8 @@ sky: ?*SkyPass = null,
 sun_shadows: ?*const SunShadowPass = null,
 /// Orders the frame's particles; null when none are shown.
 particle_view: ?*ParticleView = null,
+/// Traces what the frame's shiny surfaces mirror; null traces nothing.
+rays: ?*ReflectionRays = null,
 
 /// `layer_tables` are read by every scene's layered materials.
 pub fn init(gpa: std.mem.Allocator, layer_tables: LayerTables.Addresses) std.mem.Allocator.Error!ScenePasses {
@@ -119,7 +122,7 @@ pub fn reset(passes: *ScenePasses) void {
 
 /// The index in `scenes` of `list` seen from `camera`, scaled by
 /// `brightness`, and lit by `light`, written for this frame if it was not yet.
-pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textures, list: *const DrawList, camera: DrawList.Camera, content: scaling.Size, brightness: f32, light: Frame.SceneLight) FrameArena.Error!u32 {
+pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAllocator, arena: *FrameArena, meshes: *const Meshes, textures: *const Textures, list: *const DrawList, camera: DrawList.Camera, content: scaling.Size, brightness: f32, light: Frame.SceneLight, submitted: u64) (FrameArena.Error || ReflectionRays.Error)!u32 {
     const aspect = @as(f32, @floatFromInt(content.width)) / @as(f32, @floatFromInt(content.height));
     for (passes.scenes.items, 0..) |*scene, i| {
         if (scene.list == list and scene.aspect == aspect and scene.brightness == brightness and scene.light == light and std.meta.eql(scene.camera, camera)) return @intCast(i);
@@ -134,6 +137,13 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
     const clouds: []const core.math.Aabb = if (passes.particle_view) |view| (if (list.particles) view.cloudsNow() else &.{}) else &.{};
     const transparent = try passes.transparent_pass.prepare(passes.gpa, list, clouds, camera.view, view_projection, frustum, DynamicLights.Projection.fromPerspective(projection).scale_y);
     const sun_shadows: SunShadowPass.ForScene = if (passes.sun_shadows) |shadows| shadows.forScene(list, light) else .{};
+    const draws = try MeshPass.prepare(arena, list);
+    const traced: ReflectionRays.ForScene = if (passes.rays) |rays|
+        (if (light == .all) try rays.prepareScene(context, allocator, arena, meshes, textures, list, draws, submitted) else .{})
+    else
+        .{};
+    // Every probe, until things are matched to the probes whose surfaces could mirror them.
+    for (passes.reflection_probes.probes.items) |*probe| probe.moving_count = traced.count;
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,
@@ -141,8 +151,8 @@ pub fn prepare(passes: *ScenePasses, arena: *FrameArena, textures: *const Textur
         .brightness = brightness,
         .light = light,
         .has_sun_shadows = sun_shadows.address != 0,
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, 0, brightness, @floatCast(list.time_seconds)),
-        .draws = try MeshPass.prepare(arena, list),
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, traced.address, brightness, @floatCast(list.time_seconds)),
+        .draws = draws,
         .skinned = try SkinnedPass.prepare(arena, list),
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),
         .transparent = transparent,

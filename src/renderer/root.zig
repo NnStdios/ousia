@@ -40,6 +40,8 @@ pub const GlassDetail = @import("GlassDetail.zig");
 pub const Sky = @import("Sky.zig");
 /// How the shadows of a sky's suns are drawn; see `Renderer.setSunShadows`.
 pub const SunShadows = @import("SunShadows.zig");
+/// How shiny surfaces mirror moving things; see `Renderer.setTracedReflections`.
+pub const TracedReflections = @import("TracedReflections.zig");
 /// The most suns of a sky that cast shadows at once; the others light softly.
 pub const shadowed_suns_max = Sky.shadowed_suns_max;
 /// Equirectangular sky images on the CPU: reading `.hdr` files, their mip chain, and their sun.

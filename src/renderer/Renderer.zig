@@ -27,6 +27,7 @@ const ParticleWorld = @import("ParticleWorld.zig");
 const Shader = @import("Shader.zig");
 const Sky = @import("Sky.zig");
 const SunShadows = @import("SunShadows.zig");
+const TracedReflections = @import("TracedReflections.zig");
 const Texture = @import("Texture.zig");
 const WarmUpProgress = @import("WarmUpProgress.zig");
 const passes = @import("passes.zig");
@@ -269,6 +270,14 @@ pub fn setSunShadows(renderer: *Renderer, shadows: SunShadows) void {
 /// captured again to match.
 pub fn drawsSunShadows(renderer: *const Renderer) bool {
     return renderer.backend.drawsSunShadows();
+}
+
+/// Sets how surfaces shiny enough mirror moving things, which reflection
+/// probes do not hold, by tracing rays: off unless asked for, and nothing on a
+/// GPU without ray tracing. Meshes in `DrawList.Layer.scene` are mirrored
+/// as solid, and `DrawList.World.blocker` hides them. Applies from the next frame.
+pub fn setTracedReflections(renderer: *Renderer, reflections: TracedReflections) void {
+    renderer.backend.setTracedReflections(reflections);
 }
 
 /// Plays `burst`, its particles born with the next frame drawn and shown by
