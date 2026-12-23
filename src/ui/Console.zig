@@ -81,6 +81,8 @@ output: std.Io.Writer.Allocating,
 /// Also receives command output when set (e.g. stdout), so it shows in a terminal too.
 mirror: ?*std.Io.Writer = null,
 is_open: bool = false,
+/// The toggle key was just pressed, so the character it types is not wanted.
+skips_text: bool = false,
 /// From the last layout: the content's height, and how far it can scroll.
 content_height: f32 = 0,
 view_height: f32 = 0,
