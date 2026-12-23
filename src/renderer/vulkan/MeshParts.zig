@@ -99,17 +99,21 @@ pub const Pipelines = TraceablePipelines(Variant);
 /// What a pass builds its `Pipelines` from, per kind of target.
 pub const Variants = struct {
     variants: std.EnumArray(Variant, PipelineVariants) = .initFill(.{}),
+    /// Those that something drawn needed to trace with.
+    traced_wanted: Pipelines.Wanted = .empty,
 
     pub fn free(all: *Variants, builder: PipelineVariants.Builder) void {
         for (&all.variants.values) |*variants| variants.free(builder);
     }
 
     /// `desc`'s fragment entry is filled in here. Those tracing too if `key`
-    /// is `traced`, for materials under `roughness_max`.
+    /// is `traced`, for materials under `roughness_max`, each compiled in the
+    /// background once one of those needs it.
     pub fn get(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, roughness_max: f32) PipelineVariants.Error!Pipelines {
         return .{
             .plain = try all.set(builder, key.tracing(false), desc),
-            .traced = if (key.traced) try all.set(builder, key, desc) else null,
+            .traced = if (key.traced) try all.tracedSet(builder, key, desc) else null,
+            .wanted = &all.traced_wanted,
             .roughness_max = roughness_max,
         };
     }
@@ -123,7 +127,17 @@ pub const Variants = struct {
         return pipelines;
     }
 
-    /// Adds what `get` builds for `key`, only those tracing if it is `traced`, to `warm_up`.
+    fn tracedSet(all: *Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc) std.mem.Allocator.Error!Pipelines.TracedSet {
+        var pipelines: Pipelines.TracedSet = .initFill(null);
+        var wanted = all.traced_wanted.iterator();
+        while (wanted.next()) |variant| {
+            const variant_desc, const variant_key = variant.filled(desc, key);
+            pipelines.set(variant, try all.variants.getPtr(variant).getCompiled(builder, variant_key, variant_desc));
+        }
+        return pipelines;
+    }
+
+    /// Adds what `get` builds for `key`, which does not trace, to `warm_up`.
     pub fn warmUp(all: *const Variants, builder: PipelineVariants.Builder, key: PipelineVariants.Key, desc: Pipeline.Desc, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
         for (std.enums.values(Variant)) |variant| {
             const variant_desc, const variant_key = variant.filled(desc, key);

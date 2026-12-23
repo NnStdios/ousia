@@ -116,6 +116,14 @@ pub fn takeBuilt(warm_up: *PipelineWarmUp, desc: PipelineQueue.Desc) ?PipelineQu
     return warm_up.queue.takeBuilt(desc);
 }
 
+/// As `takeBuilt`, and builds it in the background if it was not asked for before.
+pub fn takeOrStart(warm_up: *PipelineWarmUp, desc: PipelineQueue.Desc) std.mem.Allocator.Error!?PipelineQueue.Built {
+    if (warm_up.takeBuilt(desc)) |built| return built;
+    try warm_up.add(desc);
+    warm_up.start();
+    return null;
+}
+
 pub fn progress(warm_up: *PipelineWarmUp) WarmUpProgress {
     warm_up.mutex.lockUncancelable(warm_up.io);
     defer warm_up.mutex.unlock(warm_up.io);

@@ -16,7 +16,6 @@ const GpuTimers = @import("GpuTimers.zig");
 const Meshes = @import("Meshes.zig");
 const MeshPass = @import("MeshPass.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
-const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const GpuProbe = @import("ReflectionProbeList.zig").GpuProbe;
 const Retired = @import("Retired.zig").Retired;
 const SkinnedPass = @import("SkinnedPass.zig");
@@ -109,14 +108,10 @@ pub fn deinit(rays: *ReflectionRays, context: *const Context, allocator: *GpuAll
     rays.ranges.deinit(gpa);
 }
 
-/// Adds what it computes with to `warm_up`.
-pub fn warmUp(rays: *const ReflectionRays, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
-    try rays.deformed.warmUp(warm_up);
-}
-
-/// Readies what it computes with, before the first `prepareScene`.
-pub fn ready(rays: *ReflectionRays, builder: PipelineVariants.Builder) Error!void {
-    try rays.deformed.ready(builder);
+/// Whether scenes may be prepared: not while what it computes with compiles
+/// in the background, which the first call starts.
+pub fn ready(rays: *ReflectionRays, builder: PipelineVariants.Builder) Error!bool {
+    return rays.deformed.ready(builder);
 }
 
 /// Forgets the last frame's scenes and frees what no frame in flight uses

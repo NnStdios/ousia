@@ -46,6 +46,16 @@ pub fn ComputePrograms(comptime Entry: type, comptime Constants: type) type {
             programs.pipelines = pipelines;
         }
 
+        /// Whether the pipelines are ready; compiles them in the background if they are not.
+        pub fn readyLater(programs: *Programs, builder: PipelineVariants.Builder) ComputePipeline.Error!bool {
+            if (programs.pipelines != null) return true;
+            try programs.warmUp(builder.warm_up);
+            builder.warm_up.start();
+            if (!builder.warm_up.progress().isDone()) return false;
+            try programs.ready(builder);
+            return true;
+        }
+
         fn desc(programs: *const Programs, entry: Entry) ComputePipeline.Desc {
             return .{
                 .spirv = programs.spirv,

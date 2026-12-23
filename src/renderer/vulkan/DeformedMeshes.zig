@@ -14,7 +14,6 @@ const GpuAllocator = @import("GpuAllocator.zig");
 const GpuBuffer = @import("GpuBuffer.zig");
 const Meshes = @import("Meshes.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
-const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const Retired = @import("Retired.zig").Retired;
 const TriangleBuilds = @import("TriangleBuilds.zig");
 const Mesh = @import("../Mesh.zig");
@@ -105,14 +104,10 @@ pub fn deinit(deformed: *DeformedMeshes, context: *const Context, allocator: *Gp
     deformed.programs.deinit(&context.device);
 }
 
-/// Adds the pipeline to `warm_up`.
-pub fn warmUp(deformed: *const DeformedMeshes, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
-    try deformed.programs.warmUp(warm_up);
-}
-
-/// Readies the pipeline, before the first `get`.
-pub fn ready(deformed: *DeformedMeshes, builder: PipelineVariants.Builder) ComputePipeline.Error!void {
-    try deformed.programs.ready(builder);
+/// Whether `get` may be called: not while the pipeline compiles in the
+/// background, which the first call starts.
+pub fn ready(deformed: *DeformedMeshes, builder: PipelineVariants.Builder) ComputePipeline.Error!bool {
+    return deformed.programs.readyLater(builder);
 }
 
 /// Begins a frame wanting no copy yet, gives up those of destroyed meshes

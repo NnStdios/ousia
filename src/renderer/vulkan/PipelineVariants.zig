@@ -7,6 +7,7 @@ const vk = @import("vulkan");
 const Device = @import("Device.zig");
 const Frame = @import("../Frame.zig");
 const Pipeline = @import("Pipeline.zig");
+const PipelineQueue = @import("PipelineQueue.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const Targets = @import("Targets.zig");
 
@@ -109,6 +110,16 @@ pub fn get(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.De
     const pipeline = if (builder.warm_up.takeBuilt(.{ .graphics = wanted })) |built| built.graphics else try Pipeline.init(builder.gpa, builder.device, builder.cache, wanted);
     all.variants.appendAssumeCapacity(.{ .key = key, .pipeline = pipeline });
     return pipeline;
+}
+
+/// As `get`, but null until it is compiled in the background, which the first call starts.
+pub fn getCompiled(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.Desc) std.mem.Allocator.Error!?Pipeline {
+    if (all.find(key)) |pipeline| return pipeline;
+    try all.variants.ensureUnusedCapacity(builder.gpa, 1);
+    const wanted: PipelineQueue.Desc = .{ .graphics = filled(builder, key, desc) };
+    const built = try builder.warm_up.takeOrStart(wanted) orelse return null;
+    all.variants.appendAssumeCapacity(.{ .key = key, .pipeline = built.graphics });
+    return built.graphics;
 }
 
 /// Adds what `get` would build to `warm_up`.

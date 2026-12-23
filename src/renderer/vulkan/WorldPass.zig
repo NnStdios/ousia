@@ -107,6 +107,8 @@ const Variant = enum {
 };
 
 variants: std.EnumArray(Variant, PipelineVariants) = .initFill(.{}),
+/// Those that a surface needed to trace with.
+traced_wanted: Pipelines.Wanted = .empty,
 /// Each set once its problem was logged, so a bad list does not flood the log.
 warned_stale_mesh: bool = false,
 warned_stale_texture: bool = false,
@@ -122,11 +124,13 @@ pub fn deinit(pass: *WorldPass, builder: PipelineVariants.Builder) void {
 pub const Pipelines = TraceablePipelines(Variant);
 
 /// The pipelines for targets like `key`, built if they are the first; those
-/// tracing too if it is `traced`, for materials under `roughness_max`.
+/// tracing too if it is `traced`, for materials under `roughness_max`, each
+/// compiled in the background once one of those needs it.
 pub fn pipelinesFor(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, roughness_max: f32) PipelineVariants.Error!Pipelines {
     return .{
         .plain = try pass.pipelineSet(builder, key.tracing(false)),
-        .traced = if (key.traced) try pass.pipelineSet(builder, key) else null,
+        .traced = if (key.traced) try pass.tracedSet(builder, key) else null,
+        .wanted = &pass.traced_wanted,
         .roughness_max = roughness_max,
     };
 }
@@ -139,7 +143,16 @@ fn pipelineSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: Pipelin
     return pipelines;
 }
 
-/// Adds the pipelines for targets like `key`, only those tracing if it is `traced`, to `warm_up`.
+fn tracedSet(pass: *WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key) std.mem.Allocator.Error!Pipelines.TracedSet {
+    var pipelines: Pipelines.TracedSet = .initFill(null);
+    var wanted = pass.traced_wanted.iterator();
+    while (wanted.next()) |variant| {
+        pipelines.set(variant, try pass.variants.getPtr(variant).getCompiled(builder, variant.key(key), variantDesc(variant, key)));
+    }
+    return pipelines;
+}
+
+/// Adds the pipelines for targets like `key`, which does not trace, to `warm_up`.
 pub fn warmUp(pass: *const WorldPass, builder: PipelineVariants.Builder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     for (std.enums.values(Variant)) |variant| {
         try pass.variants.getPtrConst(variant).warmUp(builder, variant.key(key), variantDesc(variant, key), warm_up);
