@@ -32,13 +32,18 @@ public struct CollisionCell
 public struct CollisionTriangle
 {
     public float3 corner;
+    public float normal_x;
     public float3 edge_b;
+    public float normal_y;
     public float3 edge_c;
+    public float normal_z;
+
     // Out of the solid: only paths against it hit.
-    public float3 normal;
+    public float3 normal() { return float3(normal_x, normal_y, normal_z); }
 };
 
-// A grid of triangles. Must match `GpuGrid` in src/renderer/ParticleWorld.zig.
+// A grid of triangles. Must match `GpuGrid` in
+// src/renderer/vulkan/ParticleCollisions.zig.
 public struct CollisionGrid
 {
     public CollisionCell* cells;
@@ -76,7 +81,7 @@ public struct CollisionShape
     public float reach;
 };
 
-// Must match `GpuWorld` in src/renderer/ParticleShapes.zig.
+// Must match `GpuWorld` in src/renderer/vulkan/ParticleCollisions.zig.
 public struct ParticleWorld
 {
     // The first holds what never moves, in world space.
@@ -108,8 +113,9 @@ PathEnd freePath()
 // front, sooner than `share`, which it then sets, `end` with it.
 bool crossTriangle(CollisionTriangle triangle, float3 from, float3 path, inout float share, inout PathEnd end)
 {
-    float height = dot(triangle.normal, from - triangle.corner);
-    float approach = -dot(triangle.normal, path);
+    float3 normal = triangle.normal();
+    float height = dot(normal, from - triangle.corner);
+    float approach = -dot(normal, path);
     if (approach <= 0.0 || height >= approach || height < -skin)
         return false;
     float crossing = max(height, 0.0) / approach;
@@ -117,13 +123,13 @@ bool crossTriangle(CollisionTriangle triangle, float3 from, float3 path, inout f
         return false;
     float3 at = from + path * crossing - triangle.corner;
     // Twice the areas facing each corner: over an edge's length, how far inside that edge.
-    float facing_b = dot(triangle.normal, cross(at, triangle.edge_c));
-    float facing_c = dot(triangle.normal, cross(triangle.edge_b, at));
-    float facing_a = dot(triangle.normal, cross(triangle.edge_b, triangle.edge_c)) - facing_b - facing_c;
+    float facing_b = dot(normal, cross(at, triangle.edge_c));
+    float facing_c = dot(normal, cross(triangle.edge_b, at));
+    float facing_a = dot(normal, cross(triangle.edge_b, triangle.edge_c)) - facing_b - facing_c;
     if (facing_b < -seam * length(triangle.edge_c) || facing_c < -seam * length(triangle.edge_b) || facing_a < -seam * length(triangle.edge_c - triangle.edge_b))
         return false;
     share = crossing;
-    end = { max(height - skin, 0.0) / approach, true, triangle.normal, max(skin - height, 0.0) };
+    end = { max(height - skin, 0.0) / approach, true, normal, max(skin - height, 0.0) };
     return true;
 }
 

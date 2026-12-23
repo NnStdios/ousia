@@ -182,3 +182,4 @@ When unsure about any std function, grep the std source for its definition befor
 - **Slang struct names are shared by every module a shader imports:** two `Layers` in `sky.slang` and `material_sections.slang` are ambiguous where both are imported, so give shader structs specific names (`SkyLayers`).
 - **Plain `zig build` in Ousia does not compile the shaders; `zig build test` does,** so a Slang error shows only there.
 - **A floating Clay element takes the pointer from what it floats over**, even when it is a caret in its own field; give it `.pointer_capture_mode = .passthrough`.
+- **A `float3` behind a Slang pointer may not cross a multiple of 16 bytes:** Slang packs structs tightly and compiles it without a word, but reading it needs the `scalarBlockLayout` feature, which the device does not enable. Put a `float` after each `float3`, and check a new struct with `spirv-val --target-env vulkan1.3`.

@@ -96,7 +96,7 @@ pub fn record(uploads: *BufferUploads, context: *const Context, allocator: *GpuA
     barrier.memory(vkd, command_buffer, .{
         .src_stage_mask = .{ .copy = true },
         .src_access_mask = .{ .transfer_write = true },
-        .dst_stage_mask = .{ .index_input = true, .vertex_shader = true },
+        .dst_stage_mask = .{ .index_input = true, .vertex_shader = true, .compute_shader = true },
         .dst_access_mask = .{ .index_read = true, .shader_storage_read = true },
     });
 }

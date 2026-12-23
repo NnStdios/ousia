@@ -25,6 +25,7 @@ const Shaders = @import("Shaders.zig");
 const Textures = @import("Textures.zig");
 const Meshes = @import("Meshes.zig");
 const LayerTables = @import("LayerTables.zig");
+const ParticleCollisions = @import("ParticleCollisions.zig");
 const ParticlePool = @import("ParticlePool.zig");
 const DynamicLights = @import("../DynamicLights.zig");
 const Frame = @import("../Frame.zig");
@@ -35,6 +36,8 @@ const SunShadows = @import("../SunShadows.zig");
 const Mesh = @import("../Mesh.zig");
 const ParticleBurst = @import("../ParticleBurst.zig");
 const ParticleCounts = @import("../ParticleCounts.zig");
+const ParticleShape = @import("../ParticleShape.zig");
+const ParticleWorld = @import("../ParticleWorld.zig");
 const frame_plan = @import("../frame_plan.zig");
 const WarmUpProgress = @import("../WarmUpProgress.zig");
 const scaling = @import("../scaling.zig");
@@ -57,6 +60,8 @@ pub const TextureUpdateError = Textures.UpdateError;
 
 /// Mesh creation failures; the reason is logged before returning.
 pub const MeshError = Meshes.Error;
+/// Failures of `setParticleWorld`, logged before returning.
+pub const ParticleWorldError = ParticleCollisions.Error;
 
 /// Shader creation failures; the reason is logged before returning.
 pub const ShaderError = Shaders.Error || Textures.Error;
@@ -303,6 +308,16 @@ pub fn clearParticles(backend: *Backend) void {
 /// Caps the particles alive; see `Renderer.setParticlesMax`.
 pub fn setParticlesMax(backend: *Backend, max: u32) void {
     backend.recorder.particles.alive_max = @min(max, ParticlePool.particles_limit);
+}
+
+/// Sets the meshes particles collide with; see `Renderer.setParticleWorld`.
+pub fn setParticleWorld(backend: *Backend, world: *const ParticleWorld) ParticleWorldError!void {
+    return backend.recorder.particles.collisions.setWorld(backend.context, &backend.gpu_allocator, &backend.meshes.uploads, world, backend.frames.submitted);
+}
+
+/// Sets the moving shapes particles collide with; see `Renderer.setParticleShapes`.
+pub fn setParticleShapes(backend: *Backend, shapes: []const ParticleShape) void {
+    backend.recorder.particles.collisions.shapes.set(shapes);
 }
 
 /// How many particles there are; see `Renderer.particleCounts`.

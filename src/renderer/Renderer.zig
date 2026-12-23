@@ -22,6 +22,8 @@ const GlassDetail = @import("GlassDetail.zig");
 const Mesh = @import("Mesh.zig");
 const ParticleBurst = @import("ParticleBurst.zig");
 const ParticleCounts = @import("ParticleCounts.zig");
+const ParticleShape = @import("ParticleShape.zig");
+const ParticleWorld = @import("ParticleWorld.zig");
 const Shader = @import("Shader.zig");
 const Sky = @import("Sky.zig");
 const SunShadows = @import("SunShadows.zig");
@@ -56,6 +58,9 @@ pub const MeshError = Backend.MeshError;
 /// Shader creation failures (a bad shader, out of slots); the reason is
 /// logged before returning.
 pub const ShaderError = Backend.ShaderError;
+
+/// Failures of `setParticleWorld` (out of memory); the reason is logged before returning.
+pub const ParticleWorldError = Backend.ParticleWorldError;
 
 /// Where the renderer keeps files between launches (the pipeline cache).
 pub const Storage = Backend.Storage;
@@ -291,6 +296,21 @@ pub fn clearParticles(renderer: *Renderer) void {
 /// those alive. Applies from the next frame.
 pub fn setParticlesMax(renderer: *Renderer, max: u32) void {
     renderer.backend.setParticlesMax(max);
+}
+
+/// Has particles that collide (`ParticleEmitter.collision`) do so with
+/// `world`, until another is set. Copied during the call, 10 MB for a map of
+/// 100000 triangles, and freed from the GPU only with the renderer: hand over
+/// an empty one to be rid of it. From the next frame drawn.
+pub fn setParticleWorld(renderer: *Renderer, world: *const ParticleWorld) ParticleWorldError!void {
+    return renderer.backend.setParticleWorld(world);
+}
+
+/// Has particles that collide do so with `shapes` too, copied during the
+/// call, which push and carry them as they move. Call once a frame with all
+/// there are, at most 128, where they are drawn, before `stepParticles` or after.
+pub fn setParticleShapes(renderer: *Renderer, shapes: []const ParticleShape) void {
+    renderer.backend.setParticleShapes(shapes);
 }
 
 /// How many particles there were a few frames ago.

@@ -56,6 +56,10 @@ pub const glass_spectrum_samples_max = @import("vulkan/GlassPass.zig").spectrum_
 pub const ParticleEmitter = @import("ParticleEmitter.zig");
 /// Particles of one emitter, all born at once.
 pub const ParticleBurst = @import("ParticleBurst.zig");
+/// What particles collide with that does not change; see `Renderer.setParticleWorld`.
+pub const ParticleWorld = @import("ParticleWorld.zig");
+/// Something moving that particles collide with; see `Renderer.setParticleShapes`.
+pub const ParticleShape = @import("ParticleShape.zig");
 /// How many particles there are; see `Renderer.particleCounts`.
 pub const ParticleCounts = @import("ParticleCounts.zig");
 /// How many particles may live at once unless `Renderer.setParticlesMax` changes it.
@@ -105,6 +109,8 @@ test {
     std.testing.refAllDecls(ParticleBurst);
     _ = @import("CollisionGrid.zig");
     _ = @import("ParticleBursts.zig");
+    _ = @import("ParticleShapes.zig");
+    std.testing.refAllDecls(ParticleWorld);
     _ = @import("vulkan/ParticleKinds.zig");
     _ = @import("vulkan/particle_order.zig");
     _ = @import("vulkan/ParticlePool.zig");

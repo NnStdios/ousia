@@ -4,6 +4,7 @@
 // they are here, with a barrier between each.
 
 import particle_model;
+import particle_collision;
 
 // Must match `Constants` in src/renderer/vulkan/ParticlePool.zig.
 struct PoolConstants
@@ -19,6 +20,8 @@ struct PoolConstants
     uint* alive_groups;
     ParticleKind* kinds;
     ParticleBurst* bursts;
+    // Only of the colliding passes.
+    ParticleWorld* world;
     uint burst_count;
     // Particles all bursts ask for.
     uint requested;
@@ -53,17 +56,23 @@ void reset(uint3 thread : SV_DispatchThreadID)
     setAliveGroups(0);
 }
 
-// Moves the living, and sorts out who still lives.
-[shader("compute")]
-[numthreads(particle_group_size, 1, 1)]
-void simulate(uint3 thread : SV_DispatchThreadID)
+// Moves a particle; without `Colliding` the whole search for what is around
+// it is left out of the pass, so those that fly through it all pay nothing.
+void move<let Colliding : bool>(inout ParticleState particle, ParticleKind kind, float seconds)
 {
-    if (thread.x >= pool.counters.alive)
+    if (Colliding && kind.collides != 0)
+        stepCollidingParticle(particle, kind, *pool.world, seconds);
+    else
+        stepParticle(particle, kind.gravity, kind.drag, seconds);
+}
+
+void simulateOne<let Colliding : bool>(uint index)
+{
+    if (index >= pool.counters.alive)
         return;
-    uint slot = pool.alive_before[thread.x];
+    uint slot = pool.alive_before[index];
     ParticleState particle = pool.particles[slot];
-    ParticleKind kind = pool.kinds[particle.kind];
-    stepParticle(particle, kind.gravity, kind.drag, pool.seconds);
+    move<Colliding>(particle, pool.kinds[particle.kind], pool.seconds);
     uint at;
     if (isParticleDead(particle))
     {
@@ -74,6 +83,21 @@ void simulate(uint3 thread : SV_DispatchThreadID)
     pool.particles[slot] = particle;
     InterlockedAdd(pool.counters.survivors, 1, at);
     pool.alive[at] = slot;
+}
+
+// Moves the living, and sorts out who still lives.
+[shader("compute")]
+[numthreads(particle_group_size, 1, 1)]
+void simulate(uint3 thread : SV_DispatchThreadID)
+{
+    simulateOne<false>(thread.x);
+}
+
+[shader("compute")]
+[numthreads(particle_group_size, 1, 1)]
+void simulateColliding(uint3 thread : SV_DispatchThreadID)
+{
+    simulateOne<true>(thread.x);
 }
 
 // Works out how many are born, and how many then live.
@@ -87,19 +111,29 @@ void plan()
     setAliveGroups(counters.alive);
 }
 
+void spawnOne<let Colliding : bool>(uint index)
+{
+    if (index >= pool.counters.accepted)
+        return;
+    ParticleBurst burst = pool.bursts[findParticleBurst(pool.bursts, pool.burst_count, index)];
+    ParticleState particle = bornParticle(burst, index - burst.first);
+    move<Colliding>(particle, pool.kinds[burst.kind], burst.seconds);
+    uint slot = pool.dead[pool.counters.dead_base - 1 - index];
+    pool.particles[slot] = particle;
+    pool.alive[pool.counters.alive_base + index] = slot;
+}
+
 // Bears particles as old as their burst is.
 [shader("compute")]
 [numthreads(particle_group_size, 1, 1)]
 void spawn(uint3 thread : SV_DispatchThreadID)
 {
-    uint index = thread.x;
-    if (index >= pool.counters.accepted)
-        return;
-    ParticleBurst burst = pool.bursts[findParticleBurst(pool.bursts, pool.burst_count, index)];
-    ParticleKind kind = pool.kinds[burst.kind];
-    ParticleState particle = bornParticle(burst, index - burst.first);
-    stepParticle(particle, kind.gravity, kind.drag, burst.seconds);
-    uint slot = pool.dead[pool.counters.dead_base - 1 - index];
-    pool.particles[slot] = particle;
-    pool.alive[pool.counters.alive_base + index] = slot;
+    spawnOne<false>(thread.x);
+}
+
+[shader("compute")]
+[numthreads(particle_group_size, 1, 1)]
+void spawnColliding(uint3 thread : SV_DispatchThreadID)
+{
+    spawnOne<true>(thread.x);
 }

@@ -16,6 +16,7 @@ const FrameSync = @import("FrameSync.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const GpuBuffer = @import("GpuBuffer.zig");
 const GpuTimers = @import("GpuTimers.zig");
+const ParticleCollisions = @import("ParticleCollisions.zig");
 const ParticleKinds = @import("ParticleKinds.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
@@ -96,6 +97,7 @@ const Constants = extern struct {
     alive_groups: vk.DeviceAddress,
     kinds: vk.DeviceAddress,
     bursts: vk.DeviceAddress,
+    world: vk.DeviceAddress,
     burst_count: u32,
     requested: u32,
     alive_max: u32,
@@ -104,7 +106,8 @@ const Constants = extern struct {
     padding: u32 = 0,
 };
 
-const Entry = enum { reset, simulate, plan, spawn };
+/// The colliding ones also move particles that do not, a little slower.
+const Entry = enum { reset, simulate, simulateColliding, plan, spawn, spawnColliding };
 
 /// Where each part of the pool's buffer starts, for a pool of some capacity.
 const Offsets = struct {
@@ -147,6 +150,8 @@ const Storage = struct {
 const Prepared = struct {
     kinds: vk.DeviceAddress,
     bursts: vk.DeviceAddress,
+    /// What particles collide with; null when none do.
+    world: ?vk.DeviceAddress,
     burst_count: u32,
     requested: u32,
 };
@@ -181,6 +186,7 @@ gpa: std.mem.Allocator,
 programs: ComputePrograms(Entry, Constants) = .{ .spirv = &shaders.particle_simulate, .name = "particles" },
 kinds: ParticleKinds,
 bursts: ParticleBursts,
+collisions: ParticleCollisions,
 /// See `Renderer.setParticlesMax`.
 alive_max: u32 = particles_max_default,
 /// Made with the first frame showing particles.
@@ -195,13 +201,14 @@ counts: ParticleCounts = .{},
 warned_misordered: bool = false,
 
 pub fn init(gpa: std.mem.Allocator) ParticlePool {
-    return .{ .gpa = gpa, .kinds = .init(gpa), .bursts = .init(gpa) };
+    return .{ .gpa = gpa, .kinds = .init(gpa), .bursts = .init(gpa), .collisions = .init(gpa) };
 }
 
 pub fn deinit(pool: *ParticlePool, context: *const Context, allocator: *GpuAllocator) void {
     pool.retired.deinit(pool.gpa, context, allocator);
     if (pool.storage) |*storage| storage.buffer.deinit(context, allocator);
     if (pool.readback) |*readback| readback.buffer.deinit(context, allocator);
+    pool.collisions.deinit(context, allocator);
     pool.programs.deinit(&context.device);
     pool.bursts.deinit();
     pool.kinds.deinit();
@@ -210,6 +217,7 @@ pub fn deinit(pool: *ParticlePool, context: *const Context, allocator: *GpuAlloc
 /// Has `burst` born with the next frame showing particles; see `Renderer.playParticles`.
 pub fn play(pool: *ParticlePool, burst: ParticleBurst) std.mem.Allocator.Error!void {
     std.debug.assert(burst.emitter.lifetime_seconds.min > 0);
+    if (burst.emitter.collision) |collision| std.debug.assert(collision.bounce >= 0 and collision.bounce <= 1 and collision.friction >= 0);
     if (pool.alive_max == 0 or burst.emitter.count == 0) return;
     const kind = try pool.kinds.take(burst.emitter, pool.bursts.clock, pool.bursts.endOf(burst.emitter)) orelse return;
     try pool.bursts.play(burst, kind);
@@ -228,6 +236,7 @@ pub fn clear(pool: *ParticlePool) void {
 /// last frame of slot `slot`, whose fence was waited for, `submitted` frames in.
 pub fn collect(pool: *ParticlePool, context: *const Context, allocator: *GpuAllocator, slot: usize, submitted: u64) void {
     pool.retired.collect(context, allocator, submitted);
+    pool.collisions.retired.collect(context, allocator, submitted);
     const readback = &(pool.readback orelse return);
     if (!readback.written[slot]) return;
     readback.written[slot] = false;
@@ -261,6 +270,7 @@ pub fn prepare(pool: *ParticlePool, context: *const Context, allocator: *GpuAllo
     pool.prepared = .{
         .kinds = kinds.address,
         .bursts = bursts.address,
+        .world = if (pool.bursts.collide()) try pool.collisions.write(arena, &pool.bursts) else null,
         .burst_count = @intCast(pending.len),
         .requested = requested,
     };
@@ -335,7 +345,11 @@ fn writeBursts(bursts: *const ParticleBursts, out: []GpuBurst) u32 {
 
 /// Records what `prepare` readied, before anything of the frame reads the particles.
 pub fn record(pool: *ParticlePool, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, timers: *GpuTimers) void {
-    const prepared = pool.prepared orelse return;
+    const prepared = pool.prepared orelse {
+        // Those waiting to be shown move from where the shapes were when they last were.
+        if (pool.bursts.isIdle()) pool.collisions.shapes.recorded(pool.bursts.clock);
+        return;
+    };
     const storage = &pool.storage.?;
     const buffer = storage.buffer;
     const offsets = storage.offsets;
@@ -350,6 +364,7 @@ pub fn record(pool: *ParticlePool, vkd: vk.DeviceProxy, command_buffer: vk.Comma
         .alive_groups = buffer.address + offsets.alive_groups,
         .kinds = prepared.kinds,
         .bursts = prepared.bursts,
+        .world = prepared.world orelse 0,
         .burst_count = prepared.burst_count,
         .requested = prepared.requested,
         .alive_max = pool.alive_max,
@@ -368,16 +383,18 @@ pub fn record(pool: *ParticlePool, vkd: vk.DeviceProxy, command_buffer: vk.Comma
         barrier.betweenComputes(vkd, command_buffer);
         storage.needs_reset = false;
     }
-    pool.programs.dispatchIndirect(vkd, command_buffer, .simulate, &constants, buffer.handle, offsets.alive_groups);
+    pool.programs.dispatchIndirect(vkd, command_buffer, if (prepared.world == null) .simulate else .simulateColliding, &constants, buffer.handle, offsets.alive_groups);
     barrier.betweenComputes(vkd, command_buffer);
     pool.programs.dispatch(vkd, command_buffer, .plan, &constants, 1);
     barrier.betweenComputes(vkd, command_buffer);
     if (prepared.requested > 0) {
         const born_most = @min(prepared.requested, storage.capacity);
-        pool.programs.dispatch(vkd, command_buffer, .spawn, &constants, std.math.divCeil(u32, born_most, group_size) catch unreachable);
+        const groups = std.math.divCeil(u32, born_most, group_size) catch unreachable; // not by zero
+        pool.programs.dispatch(vkd, command_buffer, if (prepared.world == null) .spawn else .spawnColliding, &constants, groups);
         barrier.betweenComputes(vkd, command_buffer);
     }
     pool.bursts.recorded();
+    pool.collisions.shapes.recorded(pool.bursts.clock);
     timers.mark(vkd, command_buffer, "particles", "simulate");
 }
 
@@ -408,7 +425,7 @@ pub fn recordCounts(pool: *ParticlePool, vkd: vk.DeviceProxy, command_buffer: vk
 
 comptime {
     std.debug.assert(@sizeOf(State) == 48 and @sizeOf(GpuBurst) == 96 and @sizeOf(Counters) == 48);
-    std.debug.assert(@offsetOf(GpuBurst, "lifetime") == 32 and @offsetOf(Constants, "burst_count") == 64);
+    std.debug.assert(@offsetOf(GpuBurst, "lifetime") == 32 and @offsetOf(Constants, "burst_count") == 72);
 }
 
 const testing = std.testing;

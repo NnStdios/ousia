@@ -36,11 +36,19 @@ pub const Cell = extern struct {
 /// Must match `CollisionTriangle` in `shaders/particle_collision.slang`.
 pub const Triangle = extern struct {
     corner: Vec3,
+    /// The normal, out of the solid, fills the gaps: a shader may not read
+    /// three floats that cross a multiple of 16 bytes.
+    normal_x: f32,
     /// From `corner` to the second and third.
     edge_b: Vec3,
+    normal_y: f32,
     edge_c: Vec3,
-    /// Unit length, out of the solid.
-    normal: Vec3,
+    normal_z: f32,
+
+    /// Unit length.
+    pub fn normal(triangle: Triangle) Vec3 {
+        return .{ .x = triangle.normal_x, .y = triangle.normal_y, .z = triangle.normal_z };
+    }
 };
 
 /// A triangle in a cell.
@@ -106,7 +114,8 @@ fn facing(gpa: std.mem.Allocator, mesh: Mesh) std.mem.Allocator.Error![]Triangle
         const out = edge_b.cross(edge_c);
         const area = out.length();
         if (!(area > 0) or !std.math.isFinite(area)) continue;
-        triangles.appendAssumeCapacity(.{ .corner = a, .edge_b = edge_b, .edge_c = edge_c, .normal = out.scale(1 / area) });
+        const normal = out.scale(1 / area);
+        triangles.appendAssumeCapacity(.{ .corner = a, .normal_x = normal.x, .edge_b = edge_b, .normal_y = normal.y, .edge_c = edge_c, .normal_z = normal.z });
     }
     return triangles.toOwnedSlice(gpa);
 }
@@ -166,7 +175,7 @@ fn middleOf(grid: *const CollisionGrid, cell: usize) f32 {
 /// around the origin with sides of twice `half`: no axis tells them apart
 /// (Akenine-Moller). The cube's own axes are left to the caller.
 fn touches(triangle: Triangle, corner: Vec3, half: f32) bool {
-    const normal = triangle.normal;
+    const normal = triangle.normal();
     if (@abs(normal.dot(corner)) > half * (@abs(normal.x) + @abs(normal.y) + @abs(normal.z))) return false;
     for ([_]Vec3{ triangle.edge_b, triangle.edge_c, triangle.edge_c.sub(triangle.edge_b) }) |edge| {
         const axes = [3]Vec3{
@@ -248,7 +257,7 @@ fn array(v: Vec3) [3]f32 {
 }
 
 comptime {
-    std.debug.assert(@sizeOf(Cell) == 8 and @sizeOf(Triangle) == 48 and @offsetOf(Triangle, "normal") == 36);
+    std.debug.assert(@sizeOf(Cell) == 8 and @sizeOf(Triangle) == 48 and @offsetOf(Triangle, "edge_c") == 32);
 }
 
 const testing = std.testing;

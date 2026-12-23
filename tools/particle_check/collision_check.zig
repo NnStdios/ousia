@@ -148,15 +148,15 @@ fn trace(world: World, from: Vec3, path: Vec3) Trace {
 fn bruteForce(triangles: []const CollisionGrid.Triangle, from: Vec3, path: Vec3, grown: f32) ?f32 {
     var best: ?f32 = null;
     for (triangles) |t| {
-        const height = t.normal.dot(from.sub(t.corner));
-        const approach = -t.normal.dot(path);
+        const height = t.normal().dot(from.sub(t.corner));
+        const approach = -t.normal().dot(path);
         if (approach <= 0 or height < -0.001 or height > approach) continue;
         const share = @max(height, 0) / approach;
         const at = from.add(path.scale(share));
         const corners = [_]Vec3{ t.corner, t.corner.add(t.edge_b), t.corner.add(t.edge_c) };
         const is_inside = for (corners, 0..) |corner, i| {
             const edge = corners[(i + 1) % 3].sub(corner);
-            if (t.normal.dot(edge.cross(at.sub(corner))) < -grown * edge.length()) break false;
+            if (t.normal().dot(edge.cross(at.sub(corner))) < -grown * edge.length()) break false;
         } else true;
         if (is_inside) best = @min(best orelse share, share);
     }

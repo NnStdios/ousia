@@ -29,6 +29,8 @@ pub const Played = struct {
     /// As of the last frame recorded, how far a gravity of 1 m/s^2 moved its
     /// particles, m; depends on the steps it was added up in.
     fallen: f64 = 0,
+    /// The fastest shape its particles may have met, m/s, if they collide.
+    pushed: f32 = 0,
 
     /// `clock` when its last particle is dead.
     fn end(played: Played) f64 {
@@ -103,6 +105,38 @@ pub fn countMax(bursts: *const ParticleBursts) u32 {
     return count;
 }
 
+/// Whether any particle that may be alive collides.
+pub fn collide(bursts: *const ParticleBursts) bool {
+    for ([_][]const Played{ bursts.living.items, bursts.pending.items }) |list| {
+        for (list) |played| if (played.burst.emitter.collision != null) return true;
+    }
+    return false;
+}
+
+/// Notes that everything within `reach` m of `position` may be met by
+/// something moving at `speed` m/s, which carries particles that collide
+/// farther. Returns whether any may be there.
+pub fn meet(bursts: *ParticleBursts, position: Vec3, reach: f32, speed: f32) bool {
+    var met = false;
+    for ([_][]Played{ bursts.living.items, bursts.pending.items }) |list| {
+        for (list) |*played| {
+            if (played.burst.emitter.collision == null or !isNear(bursts.cloud(played.*), position, reach)) continue;
+            played.pushed = @max(played.pushed, speed);
+            met = true;
+        }
+    }
+    return met;
+}
+
+fn isNear(box: Aabb, position: Vec3, reach: f32) bool {
+    const nearest_point: Vec3 = .{
+        .x = std.math.clamp(position.x, box.min.x, box.max.x),
+        .y = std.math.clamp(position.y, box.min.y, box.max.y),
+        .z = std.math.clamp(position.z, box.min.z, box.max.z),
+    };
+    return position.sub(nearest_point).length() <= reach;
+}
+
 /// Notes that a frame was recorded with everything pending and all time so far.
 pub fn recorded(bursts: *ParticleBursts) void {
     bursts.living.appendSliceAssumeCapacity(bursts.pending.items);
@@ -154,10 +188,15 @@ fn cloud(bursts: *const ParticleBursts, played: Played) Aabb {
     const emitter = played.burst.emitter;
     const seconds = @min(bursts.secondsSincePlayed(played), emitter.lifetime_seconds.max);
     const half_diagonal = 0.71; // of a square 1 m wide, rounded up
-    const radius = largest(emitter.start_radius) + largest(emitter.speed) * seconds +
+    var radius = largest(emitter.start_radius) + largest(emitter.speed) * seconds +
         @max(largest(emitter.size_start), largest(emitter.size_end)) * half_diagonal + cloud_slack;
-    var box: Aabb = .fromCenterHalf(played.burst.origin, .{ .x = radius, .y = radius, .z = radius });
     const fall: f32 = @floatCast(emitter.gravity * bursts.fallenNow(played));
+    if (emitter.collision) |collision| {
+        // Any surface may turn it any way, and a moving one send it on faster.
+        radius += @abs(fall) + (1 + collision.bounce) * played.pushed * seconds;
+        return .fromCenterHalf(played.burst.origin, .{ .x = radius, .y = radius, .z = radius });
+    }
+    var box: Aabb = .fromCenterHalf(played.burst.origin, .{ .x = radius, .y = radius, .z = radius });
     box.min.y -= @max(fall, 0);
     box.max.y += @max(-fall, 0);
     return box;
@@ -289,6 +328,26 @@ test "clouds hold the fastest and largest particles, however uneven the steps" {
             bursts.recorded();
         }
     }
+}
+
+test "clouds of particles that collide reach as far up and sideways as they could fall, and are carried" {
+    var bursts: ParticleBursts = .init(testing.allocator);
+    defer bursts.deinit();
+    var burst = testBurst(.exactly(3));
+    burst.emitter.gravity = 10;
+    try bursts.play(burst, 0);
+    try testing.expect(!bursts.collide() and !bursts.meet(.zero, 1, 5));
+    burst.emitter.collision = .{ .bounce = 1 };
+    try bursts.play(burst, 0);
+    try testing.expect(bursts.collide());
+    bursts.step(1);
+    var boxes: [2]Aabb = undefined;
+    // A single step falls 10 m, and the particle's half diagonal is 0.71 m.
+    try testing.expectApproxEqAbs(10.72, bursts.clouds(&boxes)[1].max.x, 1e-3);
+    try testing.expect(boxes[0].max.x < 1);
+    try testing.expect(!bursts.meet(.{ .x = 15, .y = 0, .z = 0 }, 4, 5));
+    try testing.expect(bursts.meet(.{ .x = 15, .y = 0, .z = 0 }, 5, 5));
+    try testing.expectApproxEqAbs(20.72, bursts.clouds(&boxes)[1].max.y, 1e-3);
 }
 
 test "bursts past the most boxes join the nearest" {
