@@ -55,9 +55,10 @@ pub const Gpu = struct {
     meshes: *Meshes,
     layer_tables: LayerTables.Addresses,
     pipeline_cache: vk.PipelineCache,
+    warm_up: *PipelineWarmUp,
 
     fn builder(gpu: Gpu) PipelineVariants.Builder {
-        return .{ .gpa = gpu.gpa, .device = &gpu.context.device, .cache = gpu.pipeline_cache, .set_layout = gpu.textures.set_layout };
+        return .{ .gpa = gpu.gpa, .device = &gpu.context.device, .cache = gpu.pipeline_cache, .warm_up = gpu.warm_up, .set_layout = gpu.textures.set_layout };
     }
 };
 
@@ -111,6 +112,13 @@ shaders: Shaders,
 /// Made with the first frame drawn under a sky.
 sky: ?SkyPass = null,
 sun_shadows: SunShadowPass,
+/// The kinds of targets scenes with suns' shadow maps are drawn into, their
+/// pipelines compiled or being compiled.
+shadowed_keys: std.ArrayList(PipelineVariants.Key) = .empty,
+/// Whether pipelines of `shadowed_keys` are still being compiled.
+compiles_shadows: bool = false,
+/// See `Renderer.drawsSunShadows`.
+draws_sun_shadows: bool = false,
 /// See `setSky`.
 wanted_sky: ?Sky = null,
 /// Frames submitted, as `begin` was told.
@@ -156,6 +164,7 @@ pub fn deinit(recorder: *FrameRecorder) void {
     recorder.scenes.deinit(builder);
     if (recorder.sky) |*sky| sky.deinit(gpu.context, gpu.allocator, builder);
     recorder.sun_shadows.deinit(gpu.context, gpu.allocator, builder);
+    recorder.shadowed_keys.deinit(gpu.gpa);
     recorder.glass.deinit(gpu.context, gpu.allocator);
     recorder.quad_pass.deinit(builder);
     recorder.batcher.deinit();
@@ -174,21 +183,19 @@ pub fn createShader(recorder: *FrameRecorder, desc: Shader.Desc) Shaders.Error!S
     return recorder.shaders.create(desc);
 }
 
-/// Adds every pipeline `frame` draws with to `warm_up`.
+/// Adds every pipeline `frame` draws with to `warm_up`, but those for suns'
+/// shadows only once a sun cast any, as they take as long as all others.
 pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.View, screen_format: vk.Format, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     const builder = recorder.gpu.builder();
     try recorder.plan.build(frame, view);
     for (recorder.plan.groups.items) |group| {
         if (group.copy or group.keep) continue;
-        const key: PipelineVariants.Key = .{
-            .color_format = Targets.vulkanFormat(frame.targetInfo(group.color).desc.format, screen_format),
-            .depth_format = if (group.depth) |depth| Targets.vulkanFormat(frame.targetInfo(depth).desc.format, screen_format) else .undefined,
-        };
+        const key = targetKey(frame, group, screen_format);
         for (frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
             if (recorder.plan.isLive(i)) switch (pass.work) {
                 .scene => {
                     try recorder.scenes.warmUp(builder, &recorder.shaders, key, warm_up);
-                    try recorder.sun_shadows.warmUp(builder, warm_up);
+                    if (recorder.isShadowed(key)) try recorder.warmUpShadowed(key, warm_up);
                 },
                 .quads => try recorder.quad_pass.warmUp(builder, &recorder.shaders, QuadPass.pipelineKey(key.color_format, key.depth_format), warm_up),
                 .fullscreen => |work| try recorder.shaders.warmUp(builder, work.shader, .fullscreen, FullscreenPass.pipelineKey(key.color_format, work.blend), warm_up),
@@ -196,6 +203,49 @@ pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.Vi
             };
         }
     }
+}
+
+fn targetKey(frame: *const Frame, group: frame_plan.Group, screen_format: vk.Format) PipelineVariants.Key {
+    return .{
+        .color_format = Targets.vulkanFormat(frame.targetInfo(group.color).desc.format, screen_format),
+        .depth_format = if (group.depth) |depth| Targets.vulkanFormat(frame.targetInfo(depth).desc.format, screen_format) else .undefined,
+    };
+}
+
+fn isShadowed(recorder: *const FrameRecorder, key: PipelineVariants.Key) bool {
+    for (recorder.shadowed_keys.items) |known| if (std.meta.eql(known, key)) return true;
+    return false;
+}
+
+/// Adds what draws suns' shadow maps, and scenes reading them into targets like `key`, to `warm_up`.
+fn warmUpShadowed(recorder: *FrameRecorder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    const builder = recorder.gpu.builder();
+    try recorder.scenes.warmUpLit(builder, &recorder.shaders, key.litBySuns(true), warm_up);
+    try recorder.sun_shadows.warmUp(builder, warm_up);
+}
+
+/// Whether `frame` can draw suns' shadows without waiting for pipelines. The
+/// first time a sun casts any into a kind of target, compiles what that
+/// needs in the background, taking seconds without the pipeline cache.
+fn readyShadows(recorder: *FrameRecorder, frame: *const Frame) std.mem.Allocator.Error!bool {
+    const warm_up = recorder.gpu.warm_up;
+    const sky = recorder.wanted_sky orelse return false;
+    if (!recorder.sun_shadows.settings.enabled or !sky.hasShadowedSun()) return false;
+    for (recorder.plan.groups.items) |group| {
+        if (group.copy or group.keep) continue;
+        const key = targetKey(frame, group, recorder.screen_format);
+        if (key.isMask() or recorder.isShadowed(key)) continue;
+        for (frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
+            if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
+            try recorder.shadowed_keys.append(recorder.gpu.gpa, key);
+            try recorder.warmUpShadowed(key, warm_up);
+            warm_up.start();
+            recorder.compiles_shadows = true;
+            break;
+        }
+    }
+    if (recorder.compiles_shadows and warm_up.progress().isDone()) recorder.compiles_shadows = false;
+    return !recorder.compiles_shadows;
 }
 
 /// Frees what no frame in flight uses any more and takes over frame slot
@@ -230,6 +280,7 @@ pub fn prepareQuads(recorder: *FrameRecorder, frame: *const Frame, view: frame_p
 pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.View, submitted: u64) Error!void {
     const gpu = recorder.gpu;
     recorder.scenes.reset();
+    recorder.draws_sun_shadows = try recorder.readyShadows(frame);
     try recorder.readySky();
     const sky = if (recorder.sky) |*sky| sky.wanted else null;
     try recorder.sun_shadows.prepare(gpu.context, gpu.allocator, gpu.textures, gpu.meshes, &recorder.arena, sky, recorder.shadowSource(frame), submitted);
@@ -256,7 +307,7 @@ fn readySky(recorder: *FrameRecorder) SkyPass.Error!void {
         sky.wanted = null;
         return;
     };
-    const shadows = recorder.sun_shadows.settings.enabled;
+    const shadows = recorder.draws_sun_shadows;
     sky.wanted = wanted.drawable(shadows);
     recorder.scenes.sky = sky;
     if (shadows and !recorder.warned_many_suns and !std.meta.eql(wanted, sky.wanted.?)) {

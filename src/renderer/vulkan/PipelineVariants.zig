@@ -61,6 +61,8 @@ pub const Builder = struct {
     gpa: std.mem.Allocator,
     device: *const Device,
     cache: vk.PipelineCache,
+    /// Where pipelines built ahead are taken from.
+    warm_up: *PipelineWarmUp,
     set_layout: vk.DescriptorSetLayout,
 };
 
@@ -93,7 +95,8 @@ pub fn find(all: *const PipelineVariants, key: Key) ?Pipeline {
 pub fn get(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.Desc) Error!Pipeline {
     if (all.find(key)) |pipeline| return pipeline;
     try all.variants.ensureUnusedCapacity(builder.gpa, 1);
-    const pipeline = try Pipeline.init(builder.gpa, builder.device, builder.cache, filled(builder, key, desc));
+    const wanted = filled(builder, key, desc);
+    const pipeline = builder.warm_up.takeBuilt(wanted) orelse try Pipeline.init(builder.gpa, builder.device, builder.cache, wanted);
     all.variants.appendAssumeCapacity(.{ .key = key, .pipeline = pipeline });
     return pipeline;
 }

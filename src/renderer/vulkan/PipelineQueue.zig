@@ -11,6 +11,8 @@ pub const PipelineQueue = @This();
 const Job = struct {
     desc: Pipeline.Desc,
     state: enum { waiting, running, done, forgotten } = .waiting,
+    /// Once done, until `takeBuilt`; null when it could not be built.
+    built: ?Pipeline = null,
 };
 
 /// Every pipeline asked for, so none is built twice.
@@ -44,9 +46,30 @@ pub fn take(queue: *PipelineQueue) ?usize {
     return null;
 }
 
-/// Marks what `take` gave as built.
-pub fn finish(queue: *PipelineQueue, index: usize) void {
+/// Marks what `take` gave as built, into `built`; null when that failed.
+pub fn finish(queue: *PipelineQueue, index: usize, built: ?Pipeline) void {
     queue.jobs.items[index].state = .done;
+    queue.jobs.items[index].built = built;
+}
+
+/// Hands over what was built from `desc`, once; null when nothing was.
+pub fn takeBuilt(queue: *PipelineQueue, desc: Pipeline.Desc) ?Pipeline {
+    for (queue.jobs.items) |*job| {
+        if (job.built == null or !std.meta.eql(job.desc, desc)) continue;
+        defer job.built = null;
+        return job.built;
+    }
+    return null;
+}
+
+/// Hands over a pipeline of a forgotten job, to be freed; null when none is left.
+pub fn takeForgotten(queue: *PipelineQueue) ?Pipeline {
+    for (queue.jobs.items) |*job| {
+        if (job.state != .forgotten or job.built == null) continue;
+        defer job.built = null;
+        return job.built;
+    }
+    return null;
 }
 
 /// Whether anything is left for `take`, now or later.
@@ -120,6 +143,20 @@ fn testDesc(code: usize, format: @FieldType(Pipeline.Desc, "color_format")) Pipe
     };
 }
 
+const test_pipeline: Pipeline = .{ .handle = .null, .layout = .null };
+
+test "what was built is handed over once, to who asks for the same" {
+    const gpa = std.testing.allocator;
+    var queue: PipelineQueue = .{};
+    defer queue.deinit(gpa);
+    try queue.add(gpa, testDesc(1, .r8_unorm));
+    try std.testing.expectEqual(null, queue.takeBuilt(testDesc(1, .r8_unorm)));
+    queue.finish(queue.take().?, test_pipeline);
+    try std.testing.expectEqual(null, queue.takeBuilt(testDesc(2, .r8_unorm)));
+    try std.testing.expectEqual(test_pipeline, queue.takeBuilt(testDesc(1, .r8_unorm)));
+    try std.testing.expectEqual(null, queue.takeBuilt(testDesc(1, .r8_unorm)));
+}
+
 test "a pipeline is asked for once, even after it was built" {
     const gpa = std.testing.allocator;
     var queue: PipelineQueue = .{};
@@ -127,7 +164,7 @@ test "a pipeline is asked for once, even after it was built" {
     try queue.add(gpa, testDesc(1, .r8_unorm));
     try queue.add(gpa, testDesc(1, .r8_unorm));
     try std.testing.expectEqual(WarmUpProgress{ .done = 0, .total = 1 }, queue.progress());
-    queue.finish(queue.take().?);
+    queue.finish(queue.take().?, null);
     try queue.add(gpa, testDesc(1, .r8_unorm));
     try std.testing.expect(queue.progress().isDone());
     try std.testing.expectEqual(null, queue.take());
@@ -144,7 +181,7 @@ test "code being built is not built for another target at the same time" {
     try std.testing.expectEqual(2, queue.take());
     try std.testing.expectEqual(null, queue.take());
     try std.testing.expect(queue.hasWaiting());
-    queue.finish(first);
+    queue.finish(first, null);
     try std.testing.expectEqual(1, queue.take());
     try std.testing.expect(!queue.hasWaiting());
 }
@@ -159,8 +196,10 @@ test "a destroyed shader is forgotten once nothing builds it, and can be asked f
     const spirv = testDesc(1, .r8_unorm).fragment_spirv.?;
     try std.testing.expect(!queue.forget(spirv));
     try std.testing.expect(!queue.hasWaiting());
-    queue.finish(running);
+    queue.finish(running, test_pipeline);
     try std.testing.expect(queue.forget(spirv));
+    try std.testing.expectEqual(test_pipeline, queue.takeForgotten());
+    try std.testing.expectEqual(null, queue.takeForgotten());
     try std.testing.expect(queue.progress().isDone());
     try queue.add(gpa, testDesc(1, .r8_unorm));
     try std.testing.expectEqual(0, queue.take());
@@ -171,11 +210,11 @@ test "progress starts over with the next warm-up" {
     var queue: PipelineQueue = .{};
     defer queue.deinit(gpa);
     try queue.add(gpa, testDesc(1, .r8_unorm));
-    queue.finish(queue.take().?);
+    queue.finish(queue.take().?, null);
     try queue.add(gpa, testDesc(2, .r8_unorm));
     try std.testing.expectEqual(WarmUpProgress{ .done = 0, .total = 1 }, queue.progress());
     try queue.add(gpa, testDesc(0, .r8_unorm));
-    queue.finish(queue.take().?);
+    queue.finish(queue.take().?, null);
     try std.testing.expectEqual(0.5, queue.progress().fraction());
     queue.dropWaiting();
     try std.testing.expect(queue.progress().isDone());

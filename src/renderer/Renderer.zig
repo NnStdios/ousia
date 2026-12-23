@@ -250,10 +250,18 @@ pub fn setSky(renderer: *Renderer, sky: ?Sky) void {
 
 /// Sets how the shadows of the sky's suns are drawn, for those casting them
 /// (`Sky.Sun.Use.shadowed`). Cheap to call every frame; a new size makes the
-/// shadow maps anew. Turned off or on, what was captured of the scene
-/// (`ReflectionProbes`) must be captured again to match. From the next frame.
+/// shadow maps anew. From the next frame, but see `drawsSunShadows`.
 pub fn setSunShadows(renderer: *Renderer, shadows: SunShadows) void {
     renderer.backend.setSunShadows(shadows);
+}
+
+/// Whether the last frame drawn had the shadows of the sky's suns. The first
+/// time a sun casts any they are compiled in the background, seconds without
+/// the pipeline cache, and such suns light softly meanwhile. When this
+/// changes, what was captured of the scene (`ReflectionProbes`) must be
+/// captured again to match.
+pub fn drawsSunShadows(renderer: *const Renderer) bool {
+    return renderer.backend.drawsSunShadows();
 }
 
 /// The size draw lists are laid out in, in content pixels: the scaling's

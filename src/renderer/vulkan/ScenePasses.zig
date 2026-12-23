@@ -255,19 +255,21 @@ fn pipelinesFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pi
     };
 }
 
-/// Adds what `record` draws with into targets like `key` to `warm_up`.
+/// Adds what `record` draws scenes without suns' shadow maps with into targets like `key` to `warm_up`.
 pub fn warmUp(passes: *const ScenePasses, builder: PipelineVariants.Builder, shaders: *Shaders, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
-    // Both kinds, so turning shadows on or off does not wait; and the slowest
-    // first, so the last one is not left to a single thread.
-    for ([_]bool{ false, true }) |has_shadow_maps| {
-        const lit_key = key.litBySuns(has_shadow_maps);
-        try passes.skinned_pass.warmUp(builder, lit_key, warm_up);
-        try passes.mesh_pass.warmUp(builder, lit_key, warm_up);
-        try passes.world_pass.warmUp(builder, lit_key, warm_up);
-        try shaders.warmUpSurfaces(builder, lit_key, warm_up);
-    }
+    try passes.warmUpLit(builder, shaders, key.litBySuns(false), warm_up);
     try passes.sprite_pass.warmUp(builder, key, warm_up);
     if (passes.sky) |sky| try sky.warmUp(builder, key, warm_up);
+}
+
+/// Adds what is lit, for scenes with or without suns' shadow maps as
+/// `lit_key` says (`PipelineVariants.Key.litBySuns`), to `warm_up`.
+pub fn warmUpLit(passes: *const ScenePasses, builder: PipelineVariants.Builder, shaders: *Shaders, lit_key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
+    // The slowest first, so the last one is not left to a single thread.
+    try passes.skinned_pass.warmUp(builder, lit_key, warm_up);
+    try passes.mesh_pass.warmUp(builder, lit_key, warm_up);
+    try passes.world_pass.warmUp(builder, lit_key, warm_up);
+    try shaders.warmUpSurfaces(builder, lit_key, warm_up);
 }
 
 /// The whole content laid out as `layout` lays out the part it shows.

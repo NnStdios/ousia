@@ -148,6 +148,7 @@ pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform
         .meshes = &backend.meshes,
         .layer_tables = backend.layer_tables.addresses,
         .pipeline_cache = backend.pipeline_cache.handle,
+        .warm_up = &backend.warm_up,
     });
     return backend;
 }
@@ -274,6 +275,11 @@ pub fn setSky(backend: *Backend, sky: ?Sky) void {
 /// Sets how suns' shadows are drawn; see `Renderer.setSunShadows`.
 pub fn setSunShadows(backend: *Backend, shadows: SunShadows) void {
     backend.recorder.sun_shadows.settings = shadows.clamped();
+}
+
+/// Whether suns cast shadows in the last frame drawn; see `Renderer.drawsSunShadows`.
+pub fn drawsSunShadows(backend: *const Backend) bool {
+    return backend.recorder.draws_sun_shadows;
 }
 
 /// Sets the wavelengths dispersive glass is followed at; see `Renderer.setGlassSpectrumSamples`.

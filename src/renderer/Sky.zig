@@ -153,6 +153,12 @@ pub fn drawable(sky: Sky, shadows: bool) Sky {
     return result;
 }
 
+/// Whether any sun is to cast shadows.
+pub fn hasShadowedSun(sky: Sky) bool {
+    for (sky.active()) |layer| if (castsShadows(layer)) return true;
+    return false;
+}
+
 /// Which of the shadowed suns layer `index` is, counted from the farthest;
 /// null when it is not one. `sky` must be `drawable`.
 pub fn shadowSlot(sky: *const Sky, index: usize) ?u32 {
