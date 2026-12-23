@@ -511,6 +511,9 @@ float3 transmittanceFrom(SkyData* data, uint first, float3 direction)
 
 static const uint light_threads = 256;
 static const uint light_samples = 8;
+// How many times farther apart than the light's samples the texels it reads
+// from images are: 1.5 mip levels, where a sun counts within 5% however turned.
+static const float light_texel_spacings = 2.83;
 groupshared float3 light_sums[light_threads][4];
 
 // The sky's light without the suns' discs as L1 spherical harmonics, for
@@ -522,15 +525,16 @@ void computeLight(uint3 thread : SV_GroupThreadID)
 {
     SkyData* data = constants.sky;
     static const uint count = light_threads * light_samples;
-    // Each sample stands for the sky around it, so images are read from the
-    // level whose texels are about as far apart as the samples: a small
-    // bright sun is then neither missed nor overcounted.
-    float spacing = sqrt(4.0 * pi / float(count));
+    // Each sample stands for the sky around it, so images are read from a
+    // level whose texels are wider than the samples are apart: a small
+    // bright sun is then neither missed nor overcounted. Texels as wide as
+    // that distance would let a sun's light swing by half as the image turns.
+    float footprint = light_texel_spacings * sqrt(4.0 * pi / float(count));
     float3 sums[4] = { float3(0.0), float3(0.0), float3(0.0), float3(0.0) };
     for (uint s = 0; s < light_samples; s++)
     {
         float3 direction = sphereDirection(thread.x * light_samples + s, count);
-        float3 light = skyLight(data, direction, false, spacing);
+        float3 light = skyLight(data, direction, false, footprint);
         sums[0] += light;
         sums[1] += light * direction.x;
         sums[2] += light * direction.y;
