@@ -54,6 +54,7 @@ fn logGpu(gpu: *const PhysicalDevice) void {
         api_version.patch,
         driverVersion(&driver_buf, props.vendor_id, props.driver_version),
     });
+    log.info(.render, "ray tracing: {s}", .{if (gpu.ray_queries) "supported" else "not supported"});
     if (gpu.queues.graphics == gpu.queues.present) {
         log.info(.render, "queues: graphics and present on family {d}", .{gpu.queues.graphics});
     } else {

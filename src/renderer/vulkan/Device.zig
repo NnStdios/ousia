@@ -1,6 +1,6 @@
 //! The logical device on the chosen GPU, with dynamic rendering,
-//! synchronization2, bindless textures, buffer device addresses, and
-//! swapchains enabled, and its graphics and present queues.
+//! synchronization2, bindless textures, buffer device addresses,
+//! swapchains, and ray queries where the GPU has them enabled, and its graphics and present queues.
 
 const std = @import("std");
 const core = @import("core");
@@ -34,18 +34,21 @@ pub fn init(instance: *const Instance, gpu: *const PhysicalDevice) Error!Device 
     };
     const queue_count: u32 = if (families.graphics == families.present) 1 else 2;
 
-    var vulkan13: vk.PhysicalDeviceVulkan13Features = .{ .dynamic_rendering = .true, .synchronization_2 = .true };
+    var acceleration_structure: vk.PhysicalDeviceAccelerationStructureFeaturesKHR = .{ .acceleration_structure = .true };
+    var ray_query: vk.PhysicalDeviceRayQueryFeaturesKHR = .{ .p_next = &acceleration_structure, .ray_query = .true };
+    var vulkan13: vk.PhysicalDeviceVulkan13Features = .{ .p_next = if (gpu.ray_queries) &ray_query else null, .dynamic_rendering = .true, .synchronization_2 = .true };
     var buffer_device_address: vk.PhysicalDeviceBufferDeviceAddressFeatures = .{ .p_next = &vulkan13, .buffer_device_address = .true };
     var descriptor_indexing = PhysicalDevice.bindless_features;
     descriptor_indexing.p_next = &buffer_device_address;
     const features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &descriptor_indexing, .features = .{ .texture_compression_bc = .true, .sampler_anisotropy = .true, .dual_src_blend = .true, .shader_sampled_image_array_dynamic_indexing = .true } };
-    const extensions = [_][*:0]const u8{vk.device_extensions.khr_swapchain.name};
+    const extensions = [_][*:0]const u8{vk.device_extensions.khr_swapchain.name} ++ PhysicalDevice.ray_query_extensions;
+    const extension_count: u32 = if (gpu.ray_queries) extensions.len else 1;
 
     const handle = instance.api().createDevice(gpu.handle, &.{
         .p_next = &features,
         .queue_create_info_count = queue_count,
         .p_queue_create_infos = &queue_infos,
-        .enabled_extension_count = extensions.len,
+        .enabled_extension_count = extension_count,
         .pp_enabled_extension_names = &extensions,
     }, null) catch |err| {
         log.err(.render, "vkCreateDevice failed on {s}: {t}", .{ gpu.name(), err });

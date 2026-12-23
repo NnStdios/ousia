@@ -1,7 +1,8 @@
 //! GPU selection: the first discrete GPU (else integrated, else any) that
 //! has Vulkan 1.3, dynamic rendering, synchronization2, bindless textures,
 //! buffer device addresses, BC textures, anisotropic filtering, swapchains,
-//! and queues for graphics and presenting.
+//! and queues for graphics and presenting. Ray tracing is used where it is
+//! there, and never needed.
 
 const std = @import("std");
 const core = @import("core");
@@ -39,6 +40,8 @@ pub const Candidate = struct {
     /// Blending by a second output of the fragment shader, which every desktop GPU has.
     dual_source_blend: bool,
     swapchain: bool,
+    /// See `PhysicalDevice.ray_queries`.
+    ray_queries: bool,
     families: []const Family,
 
     /// What one queue family can do.
@@ -89,6 +92,16 @@ pub const Verdict = union(enum) {
 handle: vk.PhysicalDevice,
 properties: vk.PhysicalDeviceProperties,
 queues: QueueFamilies,
+/// Whether shaders can trace rays (`ray_query_extensions` and their
+/// features), which `Device` then enables; nothing may depend on it.
+ray_queries: bool,
+
+/// What tracing rays in any shader stage takes.
+pub const ray_query_extensions = [_][*:0]const u8{
+    vk.device_extensions.khr_acceleration_structure.name,
+    vk.device_extensions.khr_ray_query.name,
+    vk.device_extensions.khr_deferred_host_operations.name,
+};
 
 /// Picks the GPU to render with and logs why any others were skipped.
 /// `gpa` is used only for temporary queries.
@@ -122,6 +135,7 @@ pub fn select(gpa: std.mem.Allocator, instance: *const Instance, library: *const
         .handle = handles[index],
         .properties = properties[index],
         .queues = evaluate(candidates[index]).usable,
+        .ray_queries = candidates[index].ray_queries,
     };
 }
 
@@ -185,7 +199,12 @@ fn describe(
     properties: vk.PhysicalDeviceProperties,
 ) Error!Candidate {
     const vki = instance.api();
-    var vulkan13: vk.PhysicalDeviceVulkan13Features = .{};
+    const extensions = vki.enumerateDeviceExtensionPropertiesAlloc(handle, null, arena) catch |err| return queryFailed(err);
+    const traces = hasExtensions(extensions, &ray_query_extensions);
+    var acceleration_structure: vk.PhysicalDeviceAccelerationStructureFeaturesKHR = .{};
+    var ray_query: vk.PhysicalDeviceRayQueryFeaturesKHR = .{ .p_next = &acceleration_structure };
+    // Structs of extensions the GPU does not have may not be in the chain.
+    var vulkan13: vk.PhysicalDeviceVulkan13Features = .{ .p_next = if (traces) &ray_query else null };
     var buffer_device_address: vk.PhysicalDeviceBufferDeviceAddressFeatures = .{ .p_next = &vulkan13 };
     var descriptor_indexing: vk.PhysicalDeviceDescriptorIndexingFeatures = .{ .p_next = &buffer_device_address };
     var features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &descriptor_indexing, .features = .{} };
@@ -193,11 +212,6 @@ fn describe(
     if (properties.api_version >= Instance.required_version.toU32()) {
         vki.getPhysicalDeviceFeatures2(handle, &features);
     }
-
-    const extensions = vki.enumerateDeviceExtensionPropertiesAlloc(handle, null, arena) catch |err| return queryFailed(err);
-    const swapchain = for (extensions) |extension| {
-        if (std.mem.eql(u8, Instance.cName(&extension.extension_name), vk.device_extensions.khr_swapchain.name)) break true;
-    } else false;
 
     const queue_families = try vki.getPhysicalDeviceQueueFamilyPropertiesAlloc(handle, arena);
     const families = try arena.alloc(Candidate.Family, queue_families.len);
@@ -216,9 +230,20 @@ fn describe(
         .texture_compression_bc = features.features.texture_compression_bc == .true,
         .sampler_anisotropy = features.features.sampler_anisotropy == .true,
         .dual_source_blend = features.features.dual_src_blend == .true,
-        .swapchain = swapchain,
+        .swapchain = hasExtensions(extensions, &.{vk.device_extensions.khr_swapchain.name}),
+        .ray_queries = traces and acceleration_structure.acceleration_structure == .true and ray_query.ray_query == .true,
         .families = families,
     };
+}
+
+/// Whether all of `names` are among `extensions`.
+fn hasExtensions(extensions: []const vk.ExtensionProperties, names: []const [*:0]const u8) bool {
+    for (names) |wanted| {
+        for (extensions) |*extension| {
+            if (std.mem.eql(u8, Instance.cName(&extension.extension_name), std.mem.span(wanted))) break;
+        } else return false;
+    }
+    return true;
 }
 
 /// The descriptor-indexing features bindless textures use: one descriptor
@@ -260,6 +285,7 @@ fn testCandidate(kind: vk.PhysicalDeviceType, families: []const Candidate.Family
         .sampler_anisotropy = true,
         .dual_source_blend = true,
         .swapchain = true,
+        .ray_queries = true,
         .families = families,
     };
 }
@@ -303,4 +329,28 @@ test "best picks a usable discrete GPU over earlier integrated ones" {
     try std.testing.expectEqual(@as(?usize, 3), best(&candidates));
     try std.testing.expectEqual(@as(?usize, 1), best(candidates[0..3]));
     try std.testing.expectEqual(@as(?usize, null), best(candidates[2..3]));
+}
+
+test "a GPU that cannot trace rays is as good as one that can" {
+    const ok = [_]Candidate.Family{.{ .graphics = true, .present = true }};
+    var no_rays = testCandidate(.discrete_gpu, &ok);
+    no_rays.ray_queries = false;
+    try std.testing.expectEqual(evaluate(testCandidate(.discrete_gpu, &ok)), evaluate(no_rays));
+    try std.testing.expectEqual(@as(?usize, 0), best(&.{ no_rays, testCandidate(.discrete_gpu, &ok) }));
+}
+
+test "tracing rays takes every one of its extensions" {
+    var extensions: [ray_query_extensions.len]vk.ExtensionProperties = undefined;
+    for (&extensions, ray_query_extensions) |*extension, wanted| {
+        extension.* = .{ .extension_name = @splat(0), .spec_version = 1 };
+        const text = std.mem.span(wanted);
+        @memcpy(extension.extension_name[0..text.len], text);
+    }
+    try std.testing.expect(hasExtensions(&extensions, &ray_query_extensions));
+    try std.testing.expect(hasExtensions(&extensions, &.{}));
+    for (0..extensions.len) |missing| {
+        var fewer = extensions;
+        fewer[missing] = extensions[(missing + 1) % extensions.len];
+        try std.testing.expect(!hasExtensions(&fewer, &ray_query_extensions));
+    }
 }
