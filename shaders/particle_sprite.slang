@@ -80,6 +80,9 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
     float3 right = float3(view[0][0], view[1][0], view[2][0]);
     float3 up = float3(view[0][1], view[1][1], view[2][1]);
     float3 world = particleMiddle(particle) + right * turned.x + up * turned.y;
+    // One held by a wall would be half in it, and is raised by half its size only from a floor.
+    if ((particle.kind & particle_resting) != 0)
+        world += normalize(draw.scene.camera.xyz - particle.position) * 0.5 * particleSize(particle);
     float4 color = particleColor(particle, kind);
     if (kind.weather != 0)
     {
