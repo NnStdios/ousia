@@ -137,6 +137,8 @@ pub fn init(app: *App, gpa: std.mem.Allocator, io: std.Io, config: Config) InitE
     try app.fonts.init(gpa, io);
     errdefer app.fonts.deinit(&app.gfx);
     try app.layout.init(gpa, &app.fonts.shaper, app.fonts.bundled);
+    app.layout.clipboard = app.clipboard();
+    app.console.clipboard = app.clipboard();
     const probe = app.profile.probe();
     app.gfx.setProfile(probe);
     app.layout.probe = probe;
@@ -250,6 +252,7 @@ pub fn endFrame(app: *App, idle_ns: u64) EndFrameError!void {
     app.console.declare(&app.layout, app.fonts.bundled);
     probe.stop(.ui_declare, declare_started);
     try app.layout.end(&app.draw_list, &app.gfx, &app.fonts.glyphs);
+    app.console.selectWithPointer(&app.layout);
     app.ui_input.clear();
     const drawn = if (app.passes.isEmpty()) try app.gfx.draw(&app.draw_list) else try app.gfx.drawFrame(&app.passes);
     if (!drawn) platform.Clock.sleep(idle_ns);
@@ -279,6 +282,20 @@ fn warmUpStandard(app: *App) WarmUpError!void {
         error.InvalidPass => unreachable, // its targets are its own
     };
     try app.warmUp(&frame);
+}
+
+/// The system's clipboard, for the UI.
+fn clipboard(app: *App) ui.Clipboard {
+    return .{ .ctx = app, .readFn = readClipboard, .writeFn = writeClipboard };
+}
+
+fn readClipboard(_: ?*anyopaque, buffer: []u8) []const u8 {
+    return platform.clipboard.read(buffer);
+}
+
+fn writeClipboard(ctx: ?*anyopaque, utf8: []const u8) void {
+    const app: *App = @ptrCast(@alignCast(ctx.?));
+    platform.clipboard.write(app.gpa, utf8);
 }
 
 fn openWindow(app: *App) InitError!void {

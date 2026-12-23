@@ -5,6 +5,7 @@ const std = @import("std");
 const core = @import("core");
 const FontSet = @import("FontSet.zig");
 const Shaper = @import("Shaper.zig");
+const text_units = @import("../text_units.zig");
 
 const log = core.log;
 
@@ -42,6 +43,23 @@ pub fn measure(m: TextMeasure, face: FontSet.FaceId, size: u16, utf8: []const u8
 pub fn height(m: TextMeasure, face: FontSet.FaceId, size: u16, utf8: []const u8) f32 {
     const metrics = m.shaper.fonts.get(face).metrics(size) catch return 0;
     return @round(metrics.line_height) * @as(f32, @floatFromInt(std.mem.countScalar(u8, utf8, '\n') + 1));
+}
+
+/// The character boundary of `line` (no `\n`) nearest to `x` pixels from
+/// its start, as a byte offset; for finding what the pointer is on.
+pub fn offsetAt(m: TextMeasure, face: FontSet.FaceId, size: u16, line: []const u8, x: f32) usize {
+    if (x <= 0) return 0;
+    if (x >= m.lineWidth(face, size, line)) return line.len;
+    var low: usize = 0;
+    var high = line.len;
+    while (text_units.nextCharacter(line, low) < high) {
+        const half = low + (high - low) / 2;
+        const middle = @max(text_units.previousCharacter(line, half + 1), text_units.nextCharacter(line, low));
+        if (m.lineWidth(face, size, line[0..middle]) <= x) low = middle else high = middle;
+    }
+    const low_x = m.lineWidth(face, size, line[0..low]);
+    const high_x = m.lineWidth(face, size, line[0..high]);
+    return if (x - low_x < high_x - x) low else high;
 }
 
 fn lineWidth(m: TextMeasure, face: FontSet.FaceId, size: u16, line: []const u8) f32 {
@@ -98,6 +116,27 @@ test "a monospaced font measures each character one cell wide, ligatures include
     try testing.expectEqual(@ceil(cell * 3), fixture.measure("abc").width);
     try testing.expectEqual(fixture.measure("ab").width, fixture.measure("->").width);
     try testing.expectEqual(try fixture.lineHeight(), fixture.measure("abc").height);
+}
+
+test "the nearest character boundary is found from a position, wide and multi-byte characters included" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const m: TextMeasure = .{ .shaper = &fixture.shaper };
+    const line = "ab\u{3b1}\u{4e00}->c\u{20ac}";
+    var start: usize = 0;
+    while (start < line.len) {
+        const next = text_units.nextCharacter(line, start);
+        const left = m.lineWidth(fixture.id, 20, line[0..start]);
+        const right = m.lineWidth(fixture.id, 20, line[0..next]);
+        try testing.expect(right > left);
+        try testing.expectEqual(start, m.offsetAt(fixture.id, 20, line, left + (right - left) * 0.4));
+        try testing.expectEqual(next, m.offsetAt(fixture.id, 20, line, left + (right - left) * 0.6));
+        start = next;
+    }
+    try testing.expectEqual(0, m.offsetAt(fixture.id, 20, line, -50));
+    try testing.expectEqual(line.len, m.offsetAt(fixture.id, 20, line, 1e6));
+    try testing.expectEqual(0, m.offsetAt(fixture.id, 20, "", 5));
 }
 
 test "empty text is one empty line" {

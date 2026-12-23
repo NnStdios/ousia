@@ -5,6 +5,7 @@ const std = @import("std");
 const platform = @import("platform");
 const renderer = @import("renderer");
 const ui = @import("ui");
+const edit_keys = @import("edit_keys.zig");
 
 /// Plain data; the cursor and held button carry across frames, the frame's
 /// press, wheel, text, and keys are cleared by `clear`.
@@ -25,7 +26,7 @@ wheel: [2]f32 = .{ 0, 0 },
 text_len: usize = 0,
 text_buffer: [max_text_bytes]u8 = undefined,
 keys_len: usize = 0,
-keys: [max_keys]ui.Ui.Key = undefined,
+keys: [max_keys]ui.Key = undefined,
 
 /// Records what `event` changes for the pointer: motion, mouse1, and the wheel.
 pub fn handle(input: *UiInput, event: platform.InputEvent) void {
@@ -48,7 +49,7 @@ pub fn handle(input: *UiInput, event: platform.InputEvent) void {
 pub fn handleKeyboard(input: *UiInput, event: platform.InputEvent) void {
     switch (event.kind) {
         .key => |change| if (change.down) {
-            const key = uiKey(change.key) orelse return;
+            const key = edit_keys.fromKey(change) orelse return;
             if (input.keys_len == max_keys) return;
             input.keys[input.keys_len] = key;
             input.keys_len += 1;
@@ -61,21 +62,6 @@ pub fn handleKeyboard(input: *UiInput, event: platform.InputEvent) void {
         },
         .mouse_motion, .wheel => {},
     }
-}
-
-fn uiKey(key: platform.InputEvent.Key) ?ui.Ui.Key {
-    return switch (key) {
-        .enter, .kp_enter => .enter,
-        .escape => .escape,
-        .backspace => .backspace,
-        .del => .delete,
-        .leftarrow => .left,
-        .rightarrow => .right,
-        .home => .home,
-        .end => .end,
-        .tab => .tab,
-        else => null,
-    };
 }
 
 /// This frame's UI input; its text and keys are valid until `clear`.

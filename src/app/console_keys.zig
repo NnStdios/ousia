@@ -6,6 +6,7 @@ const std = @import("std");
 const core = @import("core");
 const platform = @import("platform");
 const ui = @import("ui");
+const edit_keys = @import("edit_keys.zig");
 
 const InputEvent = platform.InputEvent;
 const Console = ui.Console;
@@ -25,7 +26,7 @@ pub fn route(console: *Console, commands: *core.CommandRegistry, event: InputEve
                 return true;
             }
             if (!console.is_open) return false;
-            if (consoleKey(change.key)) |key| try console.handleKey(key, commands);
+            if (consoleKey(change)) |key| try console.handleKey(key, commands);
             return true;
         },
         .wheel => |wheel| {
@@ -42,22 +43,16 @@ pub fn route(console: *Console, commands: *core.CommandRegistry, event: InputEve
     }
 }
 
-fn consoleKey(key: InputEvent.Key) ?Console.Key {
-    return switch (key) {
+fn consoleKey(change: InputEvent.KeyChange) ?Console.Key {
+    return switch (change.key) {
         .escape => .close,
         .enter, .kp_enter => .enter,
-        .backspace => .backspace,
-        .del => .delete,
-        .leftarrow => .left,
-        .rightarrow => .right,
-        .home => .home,
-        .end => .end,
         .uparrow => .history_older,
         .downarrow => .history_newer,
         .tab => .complete,
         .pgup => .page_up,
         .pgdn => .page_down,
-        else => null,
+        else => .{ .edit = edit_keys.fromKey(change) orelse return null },
     };
 }
 

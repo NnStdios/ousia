@@ -21,6 +21,12 @@ pub fn translate(
                 .key = key,
                 .down = event.key.down,
                 .repeat = event.key.repeat,
+                .modifiers = .{
+                    .shift = event.key.mod.hasShift(),
+                    .ctrl = event.key.mod.hasCtrl(),
+                    .alt = event.key.mod.hasAlt(),
+                },
+                .character = characterFromKeycode(event.key.key),
             } } });
         },
         .mouse_button_down, .mouse_button_up => {
@@ -50,6 +56,12 @@ pub fn translate(
         },
         else => {},
     }
+}
+
+/// Keys that type nothing have keycodes past Unicode's end.
+fn characterFromKeycode(keycode: sdl.Keycode) u21 {
+    const code = @backingInt(keycode);
+    return if (code <= 0x10ffff) @intCast(code) else 0;
 }
 
 fn appendText(text: []const u8, time_ns: u64, out: *std.ArrayList(InputEvent), gpa: std.mem.Allocator) std.mem.Allocator.Error!void {

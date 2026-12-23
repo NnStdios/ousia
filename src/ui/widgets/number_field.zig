@@ -111,7 +111,8 @@ test "escape drops the edit, and a press elsewhere keeps a valid one and drops a
     const number: Ui.Id = .{ .name = "number" };
     fixture.frame(.{}, &scene, NumberScene.declare);
     const center = TestUi.centerOf(number.element());
-    const focus: [2]Ui.Input = .{ .{ .pointer = center, .pointer_down = true }, .{ .pointer = center } };
+    // A second apart, so two of them are no double click.
+    const focus: [2]Ui.Input = .{ .{ .pointer = center, .pointer_down = true, .dt = 1 }, .{ .pointer = center } };
 
     for (focus) |input| fixture.frame(input, &scene, NumberScene.declare);
     fixture.frame(.{ .pointer = center, .text = "1", .keys = &.{.escape} }, &scene, NumberScene.declare);

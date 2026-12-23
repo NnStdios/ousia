@@ -31,6 +31,10 @@ pub const Theme = @import("Theme.zig");
 pub const widgets = @import("widgets.zig");
 /// A scroll position eased towards its target.
 pub const SmoothScroll = @import("SmoothScroll.zig");
+/// Where the UI copies text to and pastes it from.
+pub const Clipboard = @import("Clipboard.zig");
+/// What a key press means to text and widgets.
+pub const Key = @import("Key.zig").Key;
 /// The drop-down developer console.
 pub const Console = @import("Console.zig");
 /// The font built into the engine (Maple Mono, SIL Open Font License 1.1),
@@ -55,6 +59,10 @@ test {
     _ = @import("LineEdit.zig");
     _ = @import("LogQueue.zig");
     _ = @import("Scrollback.zig");
+    _ = @import("ScrollbackSelection.zig");
+    _ = @import("TextSelection.zig");
+    _ = @import("laid_out_text.zig");
+    _ = @import("text_units.zig");
     _ = &SmoothScroll;
     _ = @import("font/ShelfPacker.zig");
 }

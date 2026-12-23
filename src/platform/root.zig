@@ -19,6 +19,9 @@ pub const InputEvent = @import("InputEvent.zig");
 /// The Vulkan loader entry point and windowing-system queries for the renderer.
 pub const VulkanLibrary = @import("VulkanLibrary.zig");
 
+/// The system clipboard's text.
+pub const clipboard = @import("clipboard.zig");
+
 /// Per-user folders the engine writes to.
 pub const paths = @import("paths.zig");
 
@@ -28,6 +31,7 @@ test {
     _ = &Clock;
     _ = &InputEvent;
     _ = &VulkanLibrary;
+    std.testing.refAllDecls(clipboard);
     _ = &paths;
     _ = @import("input.zig");
 }

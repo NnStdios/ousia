@@ -18,10 +18,13 @@ const GlyphAtlas = @import("font/GlyphAtlas.zig");
 const Shaper = @import("font/Shaper.zig");
 const TextMeasure = @import("font/TextMeasure.zig");
 const LineEdit = @import("LineEdit.zig");
+const Clipboard = @import("Clipboard.zig");
+const TextSelection = @import("TextSelection.zig");
 const ClippedText = @import("ClippedText.zig");
 const CustomElement = @import("CustomElement.zig").CustomElement;
 const Theme = @import("Theme.zig");
 const clay_render = @import("clay_render.zig");
+const laid_out_text = @import("laid_out_text.zig");
 
 const log = core.log;
 
@@ -30,7 +33,7 @@ const log = core.log;
 pub const Ui = @This();
 
 /// A key press the UI acts on; the client maps its keys to these.
-pub const Key = enum { enter, escape, backspace, delete, left, right, home, end, tab };
+pub const Key = @import("Key.zig").Key;
 
 /// One frame's input, in content pixels (`Renderer.contentSize`).
 pub const Input = struct {
@@ -74,6 +77,8 @@ pub fn childId(parent: zclay.ElementId, name: []const u8, index: u32) zclay.Elem
 const frame_text_size = 16 * 1024;
 /// Clipped texts widgets can show per frame (`clippedText`).
 const clipped_texts_max = 512;
+/// Selected pieces of text shown per frame (`highlight`).
+const highlights_max = 1024;
 
 /// Where the pointer is put when there is none, so nothing is hovered.
 const no_pointer: zclay.Vector2 = .{ .x = -1e9, .y = -1e9 };
@@ -85,6 +90,8 @@ measure: TextMeasure,
 /// Where layout and text time is reported; set after `init` to measure it.
 probe: core.FrameProfile.Probe = .{},
 theme: Theme = .{},
+/// Where text is copied to and pasted from; set after `init` to share it with other programs.
+clipboard: Clipboard = .none,
 /// The face widgets draw their text in.
 face: FontSet.FaceId,
 /// The current frame's input, for widgets to read between `begin` and `end`.
@@ -96,6 +103,11 @@ pressed: bool = false,
 /// The primary button came up this frame.
 released: bool = false,
 was_down: bool = false,
+/// The press this frame, or the last one, is the second of a double click.
+double_pressed: bool = false,
+/// Where and how long ago the primary button last went down.
+press_point: [2]f32 = .{ 0, 0 },
+press_seconds: f32 = std.math.inf(f32),
 /// The element the primary button went down on keeps the pointer until
 /// it comes up, so a slider keeps dragging off its track.
 active: ?u32 = null,
@@ -107,6 +119,10 @@ focus_request: ?u32 = null,
 focus_request_text: LineEdit = .{},
 /// The focused field's text while it is edited.
 edit: LineEdit = .{},
+/// The selection in text that is not a field, such as a label.
+selected: TextSelection = .{},
+/// The last finished layout; valid from `endLayout` until the next `begin`.
+commands: []const zclay.RenderCommand = &.{},
 /// The drop-down whose list is open.
 popup: ?u32 = null,
 /// What `popup` becomes at `end` when the button went down this frame;
@@ -124,6 +140,8 @@ frame_text: [frame_text_size]u8 = undefined,
 frame_text_used: usize = 0,
 clipped_texts: [clipped_texts_max]CustomElement = undefined,
 clipped_texts_used: usize = 0,
+highlights: [highlights_max]laid_out_text.Highlight = undefined,
+highlights_used: usize = 0,
 
 /// A layout instance that measures and draws text through `shaper`, which
 /// must outlive it, with widget text in `face`.
@@ -175,6 +193,7 @@ pub fn begin(ui: *Ui, size: renderer.scaling.Size, input: Input) void {
     ui.size = size;
     ui.pressed = input.pointer_down and !ui.was_down and input.pointer != null;
     ui.released = !input.pointer_down and ui.was_down;
+    ui.notePress();
     ui.focus_request = null;
     ui.popup_request = null;
     if (ui.hover_seen) ui.hover_seconds += input.dt else ui.hover_target = null;
@@ -183,12 +202,26 @@ pub fn begin(ui: *Ui, size: renderer.scaling.Size, input: Input) void {
     ui.text_scroll_seen = false;
     ui.frame_text_used = 0;
     ui.clipped_texts_used = 0;
+    ui.highlights_used = 0;
+    ui.commands = &.{};
     zclay.setLayoutDimensions(.{ .w = @floatFromInt(size.width), .h = @floatFromInt(size.height) });
     const pointer: zclay.Vector2 = if (input.pointer) |p| .{ .x = p[0], .y = p[1] } else no_pointer;
     zclay.setPointerState(pointer, input.pointer_down and input.pointer != null);
     // Scroll areas ease the wheel themselves (`widgets.scrollArea`), so Clay gets none.
     zclay.updateScrollContainers(false, .{ .x = 0, .y = 0 }, input.dt);
     zclay.beginLayout();
+}
+
+/// Tells a double click from two presses, by their time and distance.
+fn notePress(ui: *Ui) void {
+    ui.press_seconds += ui.input.dt;
+    if (!ui.pressed) return;
+    const point = ui.input.pointer.?; // `pressed` needs a pointer
+    const distance = std.math.hypot(point[0] - ui.press_point[0], point[1] - ui.press_point[1]);
+    const near = ui.press_seconds <= ui.theme.double_click_seconds and distance <= ui.theme.double_click_distance;
+    ui.double_pressed = near and !ui.double_pressed;
+    ui.press_point = point;
+    ui.press_seconds = 0;
 }
 
 /// Finishes the frame's layout and adds it to `list`. Strings given to
@@ -200,7 +233,10 @@ pub fn end(ui: *Ui, list: *renderer.DrawList, gfx: *renderer.Renderer, atlas: *G
     ui.probe.stop(.clay_layout, layout_started);
     const render_started = ui.probe.start();
     defer ui.probe.stop(.clay_render, render_started);
-    try clay_render.draw(commands, area, list, gfx, atlas, ui.measure.shaper, ui.theme.corner_power);
+    try clay_render.draw(commands, area, list, gfx, atlas, ui.measure.shaper, ui.theme.corner_power, .{
+        .parts = ui.highlights[0..ui.highlights_used],
+        .color = ui.theme.selection,
+    });
 }
 
 /// Finishes the frame's layout and applies what this frame's presses
@@ -208,6 +244,7 @@ pub fn end(ui: *Ui, list: *renderer.DrawList, gfx: *renderer.Renderer, atlas: *G
 pub fn endLayout(ui: *Ui) []zclay.RenderCommand {
     std.debug.assert(zclay.getCurrentContext() == ui.context);
     const commands = zclay.endLayout();
+    ui.commands = commands;
     if (!ui.input.pointer_down) ui.active = null;
     if (ui.pressed) {
         ui.popup = ui.popup_request;
@@ -216,6 +253,7 @@ pub fn endLayout(ui: *Ui) []zclay.RenderCommand {
             if (ui.focus != null) ui.edit = ui.focus_request_text;
         }
     }
+    ui.selected.update(ui);
     return commands;
 }
 
@@ -297,6 +335,19 @@ pub fn clippedText(ui: *Ui, text: ClippedText) ?*const CustomElement {
     slot.* = .{ .clipped_text = text };
     ui.clipped_texts_used += 1;
     return slot;
+}
+
+/// Draws `text` as selected this frame, wherever the string it is a part of
+/// shows, or only in the element with id `id`. Ignored when the frame's room is used up.
+pub fn highlight(ui: *Ui, id: ?u32, text: []const u8) void {
+    if (text.len == 0 or ui.highlights_used == highlights_max) return;
+    ui.highlights[ui.highlights_used] = .{ .id = id, .text = text };
+    ui.highlights_used += 1;
+}
+
+/// What a press this frame selects before any dragging.
+pub fn pressUnit(ui: *const Ui) LineEdit.Unit {
+    return if (ui.double_pressed) .word else .character;
 }
 
 fn measureText(utf8: []const u8, config: *zclay.TextElementConfig, ui: *Ui) zclay.Dimensions {

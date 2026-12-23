@@ -41,6 +41,19 @@ pub const KeyChange = struct {
     down: bool,
     /// An OS auto-repeat of a held key; binds ignore these.
     repeat: bool = false,
+    /// Held with it; always empty for mouse buttons.
+    modifiers: Modifiers = .{},
+    /// What the key types on the user's keyboard layout with nothing held,
+    /// for shortcuts named after a letter, such as Ctrl+C; 0 when nothing.
+    /// Layouts without Latin letters give the QWERTY one.
+    character: u21 = 0,
+};
+
+/// Keys held together with another, left or right.
+pub const Modifiers = struct {
+    shift: bool = false,
+    ctrl: bool = false,
+    alt: bool = false,
 };
 
 /// Typed UTF-8 text; only arrives while text input is on.

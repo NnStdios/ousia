@@ -41,6 +41,8 @@ knob: Color = .{ 0.95, 0.95, 0.97, 1 },
 /// The outline of a focused field.
 focus: Color = .{ 1.0, 0.6, 0.15, 1 },
 caret: Color = .{ 1.0, 0.85, 0.5, 1 },
+/// Behind selected text.
+selection: Color = .{ 0.04, 0.12, 0.32, 1 },
 tooltip: Color = .{ 0.02, 0.02, 0.03, 0.97 },
 
 /// Corner radius of controls, in pixels.
@@ -84,3 +86,10 @@ scroll_step: f32 = 60,
 text_scroll_speed: f32 = 50,
 /// Seconds overflowing text rests at each end before sliding back.
 text_scroll_pause_seconds: f32 = 1,
+/// Longest time between the presses of a double click.
+double_click_seconds: f32 = 0.4,
+/// Farthest apart the presses of a double click may be, in pixels.
+double_click_distance: f32 = 4,
+/// How fast text scrolls while a selection is dragged past its box's edge,
+/// in pixels per second for each pixel past it.
+drag_scroll_rate: f32 = 10,

@@ -5,6 +5,7 @@ const zclay = @import("zclay");
 const renderer = @import("renderer");
 const Ui = @import("../Ui.zig");
 const Theme = @import("../Theme.zig");
+const FontSet = @import("../font/FontSet.zig");
 const CustomElement = @import("../CustomElement.zig").CustomElement;
 
 const Color = renderer.DrawList.Color;
@@ -134,13 +135,15 @@ pub fn coloredText(ui: *const Ui, utf8: []const u8, size: u16, color: Color) voi
 }
 
 /// Text clipped to the room its parent gives it (the rest of the row).
-/// While `sliding`, text too wide for that room slides to show its end and
+/// While `sliding`, and nothing is selected in it, text too wide for that room slides to show its end and
 /// back, pausing at each end. `element` names the text's box and must be
 /// unique on screen; `utf8` must stay valid until `end`.
 pub fn scrollingText(ui: *Ui, element: zclay.ElementId, utf8: []const u8, size: u16, color: Color, sliding: bool) void {
     const room = zclay.getElementData(element);
     var offset: f32 = 0;
-    if (sliding and room.found) {
+    if (ui.selected.heldScroll(ui, element.id)) |held| {
+        offset = held;
+    } else if (sliding and room.found) {
         const overflow = ui.measure.measure(ui.face, size, utf8).width - room.bounding_box.width;
         if (overflow > 0) {
             if (ui.textScrollSeconds(element)) |seconds| {
@@ -148,22 +151,29 @@ pub fn scrollingText(ui: *Ui, element: zclay.ElementId, utf8: []const u8, size: 
             }
         }
     }
-    clippedText(ui, element, utf8, size, color, offset);
+    clippedText(ui, element, utf8, .{ .face = ui.face, .size = size, .color = color }, offset);
 }
+
+/// How `clippedText` draws.
+pub const TextLook = struct {
+    face: FontSet.FaceId,
+    size: u16,
+    color: Color,
+};
 
 /// Text in a box taking the rest of its row, cut at the box's edges and
 /// slid `offset` pixels left. `element` names the box; `utf8` must stay
 /// valid until `end`.
-pub fn clippedText(ui: *Ui, element: zclay.ElementId, utf8: []const u8, size: u16, color: Color, offset: f32) void {
-    const height = ui.measure.height(ui.face, size, utf8);
-    const data = ui.clippedText(.{ .text = utf8, .face = ui.face, .size = size, .color = color, .offset = offset });
+pub fn clippedText(ui: *Ui, element: zclay.ElementId, utf8: []const u8, look: TextLook, offset: f32) void {
+    const height = ui.measure.height(look.face, look.size, utf8);
+    const data = ui.clippedText(.{ .text = utf8, .face = look.face, .size = look.size, .color = look.color, .offset = offset });
     zclay.UI()(.{
         .id = element,
         .layout = .{ .sizing = .{ .w = .grow, .h = .fixed(height) } },
         .custom = .{ .custom_data = if (data) |text| @constCast(text) else null },
     })({
         // Out of frame room: show the text unclipped rather than not at all.
-        if (data == null) coloredText(ui, utf8, size, color);
+        if (data == null) coloredText(ui, utf8, look.size, look.color);
     });
 }
 

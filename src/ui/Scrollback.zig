@@ -19,6 +19,9 @@ gpa: std.mem.Allocator,
 lines: []Line,
 start: usize = 0,
 count: usize = 0,
+/// Lines dropped or cleared so far, which numbers the oldest kept line.
+/// Unlike its index, a line's number (`dropped` + index) never changes.
+dropped: u64 = 0,
 
 /// An empty scrollback keeping the last `capacity` lines.
 pub fn init(gpa: std.mem.Allocator, capacity: usize) std.mem.Allocator.Error!Scrollback {
@@ -40,6 +43,7 @@ pub fn append(scrollback: *Scrollback, kind: Kind, text: []const u8) std.mem.All
         scrollback.gpa.free(scrollback.lines[scrollback.start].text);
         scrollback.start = (scrollback.start + 1) % capacity;
         scrollback.count -= 1;
+        scrollback.dropped += 1;
     }
     scrollback.lines[(scrollback.start + scrollback.count) % capacity] = .{ .kind = kind, .text = owned };
     scrollback.count += 1;
@@ -49,6 +53,7 @@ pub fn append(scrollback: *Scrollback, kind: Kind, text: []const u8) std.mem.All
 pub fn clear(scrollback: *Scrollback) void {
     for (0..scrollback.count) |i| scrollback.gpa.free(scrollback.get(i).text);
     scrollback.start = 0;
+    scrollback.dropped += scrollback.count;
     scrollback.count = 0;
 }
 
@@ -56,6 +61,18 @@ pub fn clear(scrollback: *Scrollback) void {
 pub fn get(scrollback: *const Scrollback, index: usize) Line {
     std.debug.assert(index < scrollback.count);
     return scrollback.lines[(scrollback.start + index) % scrollback.lines.len];
+}
+
+/// Where `text`, a slice of a kept line, is: the line's number (`dropped`
+/// + index) and the byte offset in it. Null when it is from elsewhere.
+pub fn find(scrollback: *const Scrollback, text: []const u8) ?struct { line: u64, offset: usize } {
+    const address = @intFromPtr(text.ptr);
+    for (0..scrollback.count) |i| {
+        const line = scrollback.get(i).text;
+        const start = @intFromPtr(line.ptr);
+        if (address >= start and address + text.len <= start + line.len) return .{ .line = scrollback.dropped + i, .offset = address - start };
+    }
+    return null;
 }
 
 test "a full scrollback drops its oldest lines" {

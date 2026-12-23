@@ -33,6 +33,7 @@ test {
     _ = TickAccumulator;
     _ = UiInput;
     _ = console_keys;
+    _ = @import("edit_keys.zig");
     _ = user_config;
     _ = video_cvars;
 }

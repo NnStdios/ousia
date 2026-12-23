@@ -1,19 +1,25 @@
 //! The drop-down developer console: a scrollback of log entries and
 //! command output, and an input line with history and tab completion that
-//! runs commands through `CommandRegistry`.
+//! runs commands through `CommandRegistry`. Text in both can be selected
+//! and copied.
 
 const std = @import("std");
 const core = @import("core");
 const renderer = @import("renderer");
 const zclay = @import("zclay");
+const Clipboard = @import("Clipboard.zig");
 const Completion = @import("Completion.zig");
 const ConsoleHistory = @import("ConsoleHistory.zig");
 const FontSet = @import("font/FontSet.zig");
+const EditKey = @import("Key.zig").Key;
 const LineEdit = @import("LineEdit.zig");
 const LogQueue = @import("LogQueue.zig");
 const Scrollback = @import("Scrollback.zig");
+const ScrollbackSelection = @import("ScrollbackSelection.zig");
 const SmoothScroll = @import("SmoothScroll.zig");
 const Ui = @import("Ui.zig");
+const edit_line = @import("widgets/edit_line.zig");
+const laid_out_text = @import("laid_out_text.zig");
 
 const log = core.log;
 const Color = renderer.DrawList.Color;
@@ -24,21 +30,17 @@ const Color = renderer.DrawList.Color;
 pub const Console = @This();
 
 /// What a key press asks of the console; the client maps its keys to these.
-pub const Key = enum {
+pub const Key = union(enum) {
     toggle,
     close,
     enter,
-    backspace,
-    delete,
-    left,
-    right,
-    home,
-    end,
     history_older,
     history_newer,
     complete,
     page_up,
     page_down,
+    /// Edits the input line, or selects and copies.
+    edit: EditKey,
 };
 
 const scrollback_lines = 512;
@@ -57,6 +59,8 @@ const separator_color: Color = .{ 0.25, 0.3, 0.4, 1 };
 const caret_color: Color = .{ 1.0, 0.6, 0.1, 1 };
 
 const lines_id = "console_lines";
+const input_id = "console_input";
+const input_text_id = "console_input_text";
 
 /// The `console_log_level` default: info, so debug noise stays out unless asked for.
 const default_log_level: log.Level = .info;
@@ -67,6 +71,10 @@ scrollback: Scrollback,
 history: ConsoleHistory,
 completion: Completion,
 edit: LineEdit = .{},
+/// In the scrollback; the input line's own is in `edit`. Only one of the two holds text.
+selection: ScrollbackSelection = .{},
+/// Where text is copied to and pasted from; set after `init` to share it with other programs.
+clipboard: Clipboard = .none,
 /// Pixels scrolled up from the newest line.
 scroll: SmoothScroll = .{},
 output: std.Io.Writer.Allocating,
@@ -79,7 +87,6 @@ view_height: f32 = 0,
 line_height: f32 = font_size,
 message_buffer: [LogQueue.max_message_len]u8 = undefined,
 line_buffer: [LogQueue.max_message_len + 32]u8 = undefined,
-prompt_buffer: [prompt.len + LineEdit.max_len]u8 = undefined,
 
 /// A closed console. Installs itself as the logger's sink, so call it
 /// early to keep startup entries.
@@ -151,22 +158,35 @@ pub fn handleKey(console: *Console, key: Key, commands: *core.CommandRegistry) s
         .toggle => console.is_open = !console.is_open,
         .close => console.is_open = false,
         .enter => try console.submit(commands),
-        .backspace => console.edit.backspace(),
-        .delete => console.edit.delete(),
-        .left => console.edit.left(),
-        .right => console.edit.right(),
-        .home => console.edit.home(),
-        .end => console.edit.end(),
         .history_older => if (console.history.older(console.edit.text())) |line| console.edit.set(line),
         .history_newer => if (console.history.newer()) |line| console.edit.set(line),
         .complete => try console.complete(commands),
         .page_up => console.scrollBy(console.view_height / 2),
         .page_down => console.scrollBy(-console.view_height / 2),
+        .edit => |edit_key| try console.handleEditKey(edit_key),
     }
+}
+
+/// While scrollback text is selected, copying and selecting all are about
+/// it; every other key goes back to the input line.
+fn handleEditKey(console: *Console, key: EditKey) std.mem.Allocator.Error!void {
+    if (!console.selection.isEmpty(&console.scrollback)) switch (key) {
+        .copy => return console.copyLines(),
+        .select_all => return console.selection.selectAll(&console.scrollback),
+        else => console.selection.clear(),
+    };
+    _ = console.edit.handleKey(key, console.clipboard);
+}
+
+fn copyLines(console: *Console) std.mem.Allocator.Error!void {
+    const text = try console.selection.dupe(&console.scrollback, console.gpa);
+    defer console.gpa.free(text);
+    if (text.len > 0) console.clipboard.write(text);
 }
 
 /// Types `utf8` at the caret.
 pub fn handleText(console: *Console, utf8: []const u8) void {
+    console.selection.clear();
     console.edit.insert(utf8);
 }
 
@@ -261,7 +281,7 @@ fn addOutput(console: *Console, kind: Scrollback.Kind, text: []const u8) std.mem
 
 /// Declares the console's elements, in `face`, when it is open; call
 /// between `ui.begin` and `ui.end`, after the screen it covers.
-pub fn declare(console: *Console, ui: *const Ui, face: FontSet.FaceId) void {
+pub fn declare(console: *Console, ui: *Ui, face: FontSet.FaceId) void {
     if (!console.is_open) return;
     console.followContent();
     console.line_height = ui.measure.measure(face, font_size, prompt).height;
@@ -278,7 +298,7 @@ pub fn declare(console: *Console, ui: *const Ui, face: FontSet.FaceId) void {
         },
         .background_color = background_color,
     })({
-        console.declareLines(font);
+        console.declareLines(ui, font);
         zclay.UI()(.{ .layout = .{ .sizing = .{ .w = .grow, .h = .fixed(1) } }, .background_color = separator_color })({});
         console.declareInput(ui, face);
     });
@@ -296,7 +316,8 @@ fn followContent(console: *Console) void {
     console.scroll.clamp(console.content_height - console.view_height);
 }
 
-fn declareLines(console: *const Console, font: u16) void {
+fn declareLines(console: *const Console, ui: *Ui, font: u16) void {
+    _ = ui.press(.ID(lines_id));
     // Pinned to the newest line, bottom alignment shows new lines in the
     // frame they arrive; scrolled up, the view is anchored to the top
     // instead, so arriving lines do not move it.
@@ -318,26 +339,72 @@ fn declareLines(console: *const Console, font: u16) void {
     })({
         for (0..console.scrollback.count) |i| {
             const line = console.scrollback.get(i);
+            ui.highlight(null, console.selection.inLine(&console.scrollback, i));
             zclay.text(line.text, .{ .font_id = font, .font_size = font_size, .color = colorOf(line.kind) });
         }
     });
 }
 
-fn declareInput(console: *Console, ui: *const Ui, face: FontSet.FaceId) void {
-    const font = Ui.fontId(face);
-    @memcpy(console.prompt_buffer[0..prompt.len], prompt);
-    const typed = console.edit.text();
-    @memcpy(console.prompt_buffer[prompt.len..][0..typed.len], typed);
-    const shown = console.prompt_buffer[0 .. prompt.len + typed.len];
-    const caret_x = ui.measure.measure(face, font_size, shown[0 .. prompt.len + console.edit.caret]).width;
-    zclay.UI()(.{ .layout = .{ .sizing = .{ .w = .grow, .h = .fit } } })({
-        zclay.text(shown, .{ .font_id = font, .font_size = font_size, .color = colorOf(.input), .wrap_mode = .none });
-        zclay.UI()(.{
-            .floating = .{ .attach_to = .to_parent, .offset = .{ .x = caret_x, .y = 0 }, .z_index = 101 },
-            .layout = .{ .sizing = .{ .w = .fixed(caret_width), .h = .fixed(console.line_height) } },
-            .background_color = caret_color,
-        })({});
+fn declareInput(console: *Console, ui: *Ui, face: FontSet.FaceId) void {
+    const element: zclay.ElementId = .ID(input_id);
+    const text_element: zclay.ElementId = .ID(input_text_id);
+    const look: edit_line.Style = .{
+        .text = .{ .face = face, .size = font_size, .color = colorOf(.input) },
+        .caret = caret_color,
+        .caret_width = caret_width,
+        .z_index = 101,
+    };
+    if (edit_line.view(text_element, look.text)) |view| {
+        if (ui.press(element)) {
+            console.selection.clear();
+            edit_line.press(ui, &console.edit, view);
+        } else if (ui.isActive(element)) edit_line.drag(ui, &console.edit, view);
+    }
+    zclay.UI()(.{ .id = element, .layout = .{ .sizing = .{ .w = .grow, .h = .fit } } })({
+        zclay.text(prompt, .{ .font_id = Ui.fontId(face), .font_size = font_size, .color = colorOf(.input), .wrap_mode = .none });
+        edit_line.draw(ui, text_element, &console.edit, look);
     });
+}
+
+/// Selects scrollback text with the pointer, on the layout `ui` just
+/// finished, scrolling while the pointer is past an edge. Call once per
+/// frame, after `ui.end`; it shows from the next frame on.
+pub fn selectWithPointer(console: *Console, ui: *const Ui) void {
+    const element: zclay.ElementId = .ID(lines_id);
+    if (!console.is_open or !ui.isActive(element)) return;
+    const pointer = ui.input.pointer orelse return;
+    const view = zclay.getElementData(element);
+    if (!view.found) return;
+    const top = view.bounding_box.y;
+    const bottom = top + view.bounding_box.height;
+    const y = std.math.clamp(pointer[1], top, bottom);
+    console.scrollBy((y - pointer[1]) * ui.theme.drag_scroll_rate * ui.input.dt);
+    const position = console.positionAt(ui, .{ pointer[0], y }, view.bounding_box);
+    if (ui.pressed) {
+        console.selection.clear();
+        console.edit.dropSelection();
+        if (position) |p| console.selection.press(&console.scrollback, p, ui.pressUnit());
+    } else if (position) |p| console.selection.drag(&console.scrollback, p);
+}
+
+/// The place in the scrollback nearest to `point`, among the rows showing in
+/// `view`; null when none do. Right of `view` is a row's end, which may be hidden.
+fn positionAt(console: *const Console, ui: *const Ui, point: [2]f32, view: zclay.BoundingBox) ?ScrollbackSelection.Position {
+    var nearest: ?ScrollbackSelection.Position = null;
+    var nearest_distance = std.math.inf(f32);
+    for (ui.commands) |*command| {
+        const row = laid_out_text.row(command) orelse continue;
+        const row_bottom = row.box.y + row.box.height;
+        if (row_bottom <= view.y or row.box.y >= view.y + view.height) continue;
+        const distance = @max(row.box.y - point[1], point[1] - row_bottom, 0);
+        if (distance >= nearest_distance) continue;
+        const start = console.scrollback.find(row.text) orelse continue;
+        const past_edge = point[0] >= view.x + view.width;
+        const offset = if (past_edge) row.text.len else ui.measure.offsetAt(row.face, row.size, row.text, point[0] - row.box.x);
+        nearest_distance = distance;
+        nearest = .{ .line = start.line, .offset = start.offset + offset };
+    }
+    return nearest;
 }
 
 fn colorOf(kind: Scrollback.Kind) Color {
@@ -367,4 +434,136 @@ test "clear empties the scrollback, its own input line included" {
         try console.handleKey(.enter, &commands);
     }
     try std.testing.expectEqual(0, console.scrollback.count);
+}
+
+const testing = std.testing;
+const TestUi = @import("widgets/TestUi.zig");
+
+const repeated_words = blk: {
+    var words: [60][5]u8 = @splat("word ".*);
+    const flat: *const [300]u8 = @ptrCast(&words);
+    break :blk flat.*;
+};
+
+/// A console laid out without drawing, driven by its keys and the pointer.
+const TestConsole = struct {
+    fixture: TestUi = undefined,
+    console: Console = undefined,
+    clipboard: Clipboard.Fake = .{},
+    cvars: core.CvarRegistry = undefined,
+    commands: core.CommandRegistry = undefined,
+
+    fn init(t: *TestConsole) !void {
+        t.* = .{};
+        try t.fixture.init();
+        errdefer t.fixture.deinit();
+        try t.console.init(testing.allocator);
+        t.console.clipboard = t.clipboard.clipboard();
+        t.console.is_open = true;
+        t.cvars = .init(testing.allocator);
+        t.commands = .init(testing.allocator, &t.cvars);
+    }
+
+    fn deinit(t: *TestConsole) void {
+        t.commands.deinit();
+        t.cvars.deinit();
+        t.console.deinit();
+        t.fixture.deinit();
+    }
+
+    fn declareScene(console: *Console, ui: *Ui) void {
+        console.declare(ui, ui.face);
+    }
+
+    fn frame(t: *TestConsole, input: Ui.Input) void {
+        t.fixture.frame(input, &t.console, declareScene);
+        t.console.selectWithPointer(&t.fixture.ui);
+    }
+
+    fn drag(t: *TestConsole, from: [2]f32, to: [2]f32) void {
+        t.frame(.{ .pointer = from, .pointer_down = true });
+        t.frame(.{ .pointer = to, .pointer_down = true });
+        t.frame(.{ .pointer = to, .dt = 1 });
+    }
+
+    fn key(t: *TestConsole, edit_key: EditKey) !void {
+        try t.console.handleKey(.{ .edit = edit_key }, &t.commands);
+    }
+
+    /// The point between the characters of the row showing `text`, `offset` bytes in.
+    fn pointIn(t: *TestConsole, text: []const u8, offset: usize) ![2]f32 {
+        for (t.fixture.ui.commands) |*command| {
+            const row = laid_out_text.row(command) orelse continue;
+            if (!std.mem.startsWith(u8, row.text, text)) continue;
+            const before = t.fixture.ui.measure.measure(row.face, row.size, row.text[0..offset]).width;
+            return .{ row.box.x + before, row.box.y + row.box.height / 2 };
+        }
+        return error.TextNotShown;
+    }
+};
+
+test "log lines are selected with the pointer, past the right edge to their hidden end, and copied" {
+    var t: TestConsole = undefined;
+    try t.init();
+    defer t.deinit();
+    const long = repeated_words ++ "last";
+    for ([_][]const u8{ "first \u{3b1}\u{3b2}", "", "second line", long }) |line| try t.console.scrollback.append(.output, line);
+    t.frame(.{});
+    t.frame(.{});
+
+    t.drag(try t.pointIn("second", 6), try t.pointIn("first", 8));
+    try t.key(.copy);
+    try testing.expectEqualStrings("\u{3b2}\n\nsecond", t.clipboard.text());
+
+    const long_y = (try t.pointIn("word", 0))[1];
+    t.drag(try t.pointIn("second", 7), .{ 700, long_y });
+    try t.key(.copy);
+    try testing.expect(std.mem.startsWith(u8, t.clipboard.text(), "line\nword word"));
+    try testing.expect(t.clipboard.len < 100);
+    t.drag(try t.pointIn("second", 7), .{ 1279, long_y });
+    try t.key(.copy);
+    try testing.expectEqualStrings("line\n" ++ long, t.clipboard.text());
+
+    try t.key(.select_all);
+    try t.key(.copy);
+    try testing.expectEqualStrings("first \u{3b1}\u{3b2}\n\nsecond line\n" ++ long, t.clipboard.text());
+}
+
+test "typing goes back to the input line, whose selection and the log's exclude each other" {
+    var t: TestConsole = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.console.scrollback.append(.output, "from the log");
+    t.console.handleText("typed here");
+    t.frame(.{});
+    t.frame(.{});
+    try t.key(.select_all);
+    t.drag(try t.pointIn("from", 0), try t.pointIn("from", 4));
+    try testing.expectEqualStrings("", t.console.edit.selectedText());
+    try t.key(.copy);
+    try testing.expectEqualStrings("from", t.clipboard.text());
+
+    t.drag(try t.pointIn("typed", 0), try t.pointIn("typed", 5));
+    try testing.expect(t.console.selection.isEmpty(&t.console.scrollback));
+    try t.key(.cut);
+    try testing.expectEqualStrings("typed", t.clipboard.text());
+    try testing.expectEqualStrings(" here", t.console.edit.text());
+
+    t.drag(try t.pointIn("from", 0), try t.pointIn("from", 4));
+    t.console.handleText("x");
+    try testing.expect(t.console.selection.isEmpty(&t.console.scrollback));
+}
+
+test "an input line too long for the screen keeps its caret on it" {
+    var t: TestConsole = undefined;
+    try t.init();
+    defer t.deinit();
+    const filler: [400]u8 = @splat('w');
+    t.console.handleText(&filler);
+    t.frame(.{});
+    t.frame(.{});
+    try testing.expect(t.console.edit.scroll > 0);
+    const caret_x = t.fixture.ui.measure.measure(t.fixture.ui.face, font_size, &filler).width - @round(t.console.edit.scroll);
+    const box = zclay.getElementData(.ID(input_text_id)).bounding_box;
+    try testing.expect(caret_x >= 0 and caret_x + caret_width <= box.width);
 }

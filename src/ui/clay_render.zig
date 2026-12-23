@@ -1,6 +1,7 @@
 //! Turns Clay's render commands into draw-list quads, with rectangles,
 //! borders, and images rounded by their `corner_radius` and the UI's
-//! corner power. Custom elements are `ClippedText`. Culls what its clips or
+//! corner power. Custom elements are `ClippedText`. Selected text gets its
+//! highlight behind it. Culls what its clips or
 //! the screen hide, since Clay's own culling is off (see `Ui.init`).
 
 const std = @import("std");
@@ -12,16 +13,24 @@ const CustomElement = @import("CustomElement.zig").CustomElement;
 const GlyphAtlas = @import("font/GlyphAtlas.zig");
 const Shaper = @import("font/Shaper.zig");
 const TextMeasure = @import("font/TextMeasure.zig");
+const laid_out_text = @import("laid_out_text.zig");
 const text = @import("font/text.zig");
 
 const DrawList = renderer.DrawList;
 const Rect = DrawList.Rect;
 
+/// What to draw as selected.
+pub const Highlights = struct {
+    parts: []const laid_out_text.Highlight = &.{},
+    color: DrawList.Color = .{ 0, 0, 0, 0 },
+};
+
 /// Adds `commands`, already in drawing order, to `list`, every corner
 /// curved by `corner_power` (`DrawList.CornerRadius.power`), leaving out
 /// what lies outside its clip or `area` (the layout's own rectangle). An
 /// image element's `image_data` must point to a `renderer.Texture`.
-pub fn draw(commands: []const zclay.RenderCommand, area: Rect, list: *DrawList, gfx: *renderer.Renderer, atlas: *GlyphAtlas, shaper: *Shaper, corner_power: f32) GlyphAtlas.Error!void {
+/// `highlights` is drawn behind the text it is part of.
+pub fn draw(commands: []const zclay.RenderCommand, area: Rect, list: *DrawList, gfx: *renderer.Renderer, atlas: *GlyphAtlas, shaper: *Shaper, corner_power: f32, highlights: Highlights) GlyphAtlas.Error!void {
     var clips: ClipStack = .{};
     for (commands) |*command| {
         const box = rect(command.bounding_box);
@@ -33,11 +42,14 @@ pub fn draw(commands: []const zclay.RenderCommand, area: Rect, list: *DrawList, 
                 try list.roundedQuad(box, data.background_color, cornerRadius(data.corner_radius, corner_power));
             },
             .border => try drawBorder(list, box, command.render_data.border, corner_power),
-            .text => try drawText(list, gfx, atlas, shaper, box, command.render_data.text),
+            .text => {
+                try drawHighlights(list, shaper, command, highlights);
+                try drawText(list, gfx, atlas, shaper, box, command.render_data.text);
+            },
             .image => try drawImage(list, box, command.render_data.image, corner_power),
             .scissor_start => list.setClip(clips.push(box)),
             .scissor_end => list.setClip(clips.pop()),
-            .custom => try drawCustom(list, gfx, atlas, shaper, &clips, box, command.render_data.custom),
+            .custom => try drawCustom(list, gfx, atlas, shaper, &clips, box, command, highlights),
             .none => {},
         }
     }
@@ -77,10 +89,10 @@ fn drawText(list: *DrawList, gfx: *renderer.Renderer, atlas: *GlyphAtlas, shaper
     try text.draw(list, gfx, atlas, shaper, style, utf8, .{ box.x, box.y });
 }
 
-fn drawCustom(list: *DrawList, gfx: *renderer.Renderer, atlas: *GlyphAtlas, shaper: *Shaper, clips: *ClipStack, box: Rect, data: zclay.CustomRenderData) GlyphAtlas.Error!void {
-    const element: *const CustomElement = @ptrCast(@alignCast(data.custom_data orelse return));
+fn drawCustom(list: *DrawList, gfx: *renderer.Renderer, atlas: *GlyphAtlas, shaper: *Shaper, clips: *ClipStack, box: Rect, command: *const zclay.RenderCommand, highlights: Highlights) GlyphAtlas.Error!void {
+    const element: *const CustomElement = @ptrCast(@alignCast(command.render_data.custom.custom_data orelse return));
     switch (element.*) {
-        .clipped_text => |*clipped| try drawClippedText(list, gfx, atlas, shaper, clips, box, clipped),
+        .clipped_text => |*clipped| try drawClippedText(list, gfx, atlas, shaper, clips, box, clipped, command, highlights),
         .backdrop => |effect| try list.backdrop(effect),
     }
 }
@@ -88,16 +100,37 @@ fn drawCustom(list: *DrawList, gfx: *renderer.Renderer, atlas: *GlyphAtlas, shap
 /// Draws a `ClippedText` cut to `box` within the current clip, then puts
 /// the current clip back. Text that fits its box is drawn without a clip
 /// of its own, since each clip change splits the draw list's batches.
-fn drawClippedText(list: *DrawList, gfx: *renderer.Renderer, atlas: *GlyphAtlas, shaper: *Shaper, clips: *ClipStack, box: Rect, clipped: *const ClippedText) GlyphAtlas.Error!void {
+fn drawClippedText(list: *DrawList, gfx: *renderer.Renderer, atlas: *GlyphAtlas, shaper: *Shaper, clips: *ClipStack, box: Rect, clipped: *const ClippedText, command: *const zclay.RenderCommand, highlights: Highlights) GlyphAtlas.Error!void {
     const style: text.Style = .{ .face = clipped.face, .size = std.math.clamp(clipped.size, 1, text.max_size), .color = clipped.color };
     const origin: [2]f32 = .{ box.x - clipped.offset, box.y };
     const measured = (TextMeasure{ .shaper = shaper }).measure(style.face, style.size, clipped.text);
     if (clipped.offset == 0 and measured.width <= box.width and measured.height <= box.height) {
+        try drawHighlights(list, shaper, command, highlights);
         return text.draw(list, gfx, atlas, shaper, style, clipped.text, origin);
     }
     list.setClip(clips.push(box));
     defer list.setClip(clips.pop());
+    try drawHighlights(list, shaper, command, highlights);
     try text.draw(list, gfx, atlas, shaper, style, clipped.text, origin);
+}
+
+/// Fills behind the parts of `command`'s text that are selected, within the current clip.
+fn drawHighlights(list: *DrawList, shaper: *Shaper, command: *const zclay.RenderCommand, highlights: Highlights) std.mem.Allocator.Error!void {
+    if (highlights.parts.len == 0) return;
+    const row = laid_out_text.row(command) orelse return;
+    const measure: TextMeasure = .{ .shaper = shaper };
+    for (highlights.parts) |part| {
+        if (part.id) |id| if (id != row.id) continue;
+        const selected = laid_out_text.overlap(row.text, part.text) orelse continue;
+        const left = measure.measure(row.face, row.size, row.text[0..selected.start]).width;
+        const right = measure.measure(row.face, row.size, row.text[0..selected.end]);
+        try list.quad(.{
+            .x = row.box.x - row.scroll + left,
+            .y = row.box.y,
+            .width = right.width - left,
+            .height = right.height,
+        }, highlights.color);
+    }
 }
 
 fn drawImage(list: *DrawList, box: Rect, image: zclay.ImageRenderData, corner_power: f32) std.mem.Allocator.Error!void {
