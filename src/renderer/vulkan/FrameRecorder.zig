@@ -376,7 +376,7 @@ fn showsParticles(list: *const DrawList, parts: Frame.Parts) bool {
 fn readyRays(recorder: *FrameRecorder, submitted: u64) ReflectionRays.Error!void {
     const gpu = recorder.gpu;
     const settings = recorder.traced_reflections;
-    const wanted = settings.on and gpu.context.gpu.ray_queries;
+    const wanted = recorder.tracesReflections();
     if (settings.on and !wanted and !recorder.warned_no_rays) {
         log.info(.render, "this GPU cannot trace rays, so shiny surfaces mirror no moving things (logged once)", .{});
         recorder.warned_no_rays = true;
@@ -387,6 +387,11 @@ fn readyRays(recorder: *FrameRecorder, submitted: u64) ReflectionRays.Error!void
     rays.settings = settings;
     try rays.begin(gpu.context, gpu.allocator, gpu.meshes, submitted);
     if (wanted and try rays.ready(gpu.builder())) recorder.scenes.rays = rays;
+}
+
+/// See `Renderer.tracesReflections`.
+pub fn tracesReflections(recorder: *const FrameRecorder) bool {
+    return recorder.traced_reflections.on and recorder.gpu.context.gpu.ray_queries;
 }
 
 /// Makes the sky's pass if a sky is wanted for the first time, and hands it to the scenes.

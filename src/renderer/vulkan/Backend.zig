@@ -296,6 +296,11 @@ pub fn setTracedReflections(backend: *Backend, reflections: TracedReflections) v
     backend.recorder.traced_reflections = reflections.clamped();
 }
 
+/// Whether shiny surfaces mirror moving things; see `Renderer.tracesReflections`.
+pub fn tracesReflections(backend: *const Backend) bool {
+    return backend.recorder.tracesReflections();
+}
+
 /// Plays particles; see `Renderer.playParticles`.
 pub fn playParticles(backend: *Backend, burst: ParticleBurst) std.mem.Allocator.Error!void {
     return backend.recorder.particles.play(burst);

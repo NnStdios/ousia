@@ -274,10 +274,17 @@ pub fn drawsSunShadows(renderer: *const Renderer) bool {
 
 /// Sets how surfaces shiny enough mirror moving things, which reflection
 /// probes do not hold, by tracing rays: off unless asked for, and nothing on a
-/// GPU without ray tracing. Meshes in `DrawList.Layer.scene` are mirrored
-/// as solid, and `DrawList.World.blocker` hides them. Applies from the next frame.
+/// GPU without ray tracing. Meshes in `DrawList.Layer.scene` are mirrored,
+/// tinted by glass in between, and `DrawList.World.blocker` hides them.
+/// Applies from the next frame.
 pub fn setTracedReflections(renderer: *Renderer, reflections: TracedReflections) void {
     renderer.backend.setTracedReflections(reflections);
+}
+
+/// Whether surfaces mirror moving things: `setTracedReflections` has it on
+/// and the GPU can trace rays. Until then `DrawList.World.blocker` is not read.
+pub fn tracesReflections(renderer: *const Renderer) bool {
+    return renderer.backend.tracesReflections();
 }
 
 /// Plays `burst`, its particles born with the next frame drawn and shown by
