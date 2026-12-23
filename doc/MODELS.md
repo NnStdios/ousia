@@ -137,6 +137,14 @@ The base itself differs from the reference most at grazing angles: a near-mirror
 - With the blur off, light is only softened around curves. Reflection captures and traced reflections of such things show no more than that.
 - A game's own shader may change a material's subsurface, but only on materials that have some.
 
+Next to Cycles, with the same lights and no light between objects:
+
+- Balls 0.84 m across with a radius up to 0.02 m, of any colour and weight, are within about 2% of Cycles from the lit side to the dark one, of what a white surface facing the light shows. Wider spreads are too red past where the light ends: by about 5% at a radius of 0.1, and up to 10% with forward scattering (`subsurface_scatter_anisotropy` above 0).
+- Across a hard edge of light on a block, the light is within 1% of full on average at radii of 0.01 and 0.02, and up to 6% off within a few centimetres of the edge; at 0.05, up to 9%.
+- Lit and seen straight on, thick things show their `subsurface_color`, as the spec describes it; Cycles shows a little less (0.76 for 0.8, 0.44 for 0.5).
+- Thin parts let through what Cycles' slabs do, and an ear with a lamp behind it glows alike. A block of wax lit from behind is redder toward its sides, where Cycles adds light from the side faces.
+- A small bright spot in the dark spreads into a faint cross with fine stripes, as the blur goes across and then down and neighbouring rows read different samples. More samples (`render_subsurface_blur_samples`) take the stripes away, not the cross.
+
 **Reflections:** metals mirror the baked light around them (the map's light probes), blurred, plus sharp highlights from dynamic lights. There are no mirror reflections yet.
 
 ### Glass far away
