@@ -25,6 +25,7 @@ const Meshes = @import("Meshes.zig");
 const ParticlePass = @import("ParticlePass.zig");
 const MeshParts = @import("MeshParts.zig");
 const MeshPass = @import("MeshPass.zig");
+const particle_order = @import("particle_order.zig");
 const SkinnedPass = @import("SkinnedPass.zig");
 const SpritePass = @import("SpritePass.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
@@ -161,13 +162,14 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, layer: DrawList.
     r.vkd.cmdSetScissor(r.command_buffer, 0, &.{r.scissor});
     var with_detail = r;
     with_detail.surfaces.detail = pass.detail;
+    var clouds: [particle_order.clouds_max]Cloud = undefined;
     var d: Drawing = .{
         .r = with_detail,
         .items = items,
         .peeled = r.glass.canCopy() and r.parts.transparent,
         .bends = r.glass.canCopy() and pass.refraction,
         .particles = particles,
-        .particle_rect = if (particles) |p| particleRect(r, p) else .empty,
+        .clouds = if (particles) |p| cloudsOf(r, p, &clouds) else &.{},
     };
     var i = begin;
     while (i < end) {
@@ -193,6 +195,13 @@ pub fn record(pass: *const TransparentPass, prepared: Prepared, layer: DrawList.
     }
     d.particlesLeft();
 }
+
+/// A box particles may be anywhere in.
+const Cloud = struct {
+    reach: transparent_order.Reach,
+    /// The pixels they may cover.
+    rect: GlassPass.Rect,
+};
 
 /// A group in a batch drawn together.
 const Member = struct {
@@ -227,8 +236,8 @@ const Drawing = struct {
     /// Of the next sprite item.
     sprite_instance: u32 = 0,
     particles: ?ParticlePass.Drawing = null,
-    /// The pixels particles may cover.
-    particle_rect: GlassPass.Rect = .empty,
+    /// Hold all of `particles`.
+    clouds: []const Cloud = &.{},
     /// The next gap of `particles` to draw.
     particle_gap: u32 = 0,
 
@@ -247,10 +256,17 @@ const Drawing = struct {
         while (d.particle_gap <= particles.ordered.boundaries.len) d.particleGap(particles);
     }
 
+    /// Draws the next gap, unless no cloud is as deep as it is.
     fn particleGap(d: *Drawing, particles: ParticlePass.Drawing) void {
-        d.particlesIn(particles, d.particle_gap, .{});
-        d.r.glass.drew(d.particle_rect);
+        const gap = d.particle_gap;
         d.particle_gap += 1;
+        const boundaries = particles.ordered.boundaries;
+        const far = if (gap == 0) std.math.inf(f32) else boundaries[gap - 1].depth;
+        const near = if (gap == boundaries.len) -std.math.inf(f32) else boundaries[gap].depth;
+        const rect = cloudsRect(d.clouds, near, far);
+        if (rect.isEmpty()) return;
+        d.particlesIn(particles, gap, .{});
+        d.r.glass.drew(rect);
     }
 
     /// Draws all particles crossing group `id` where its layers are not
@@ -258,7 +274,7 @@ const Drawing = struct {
     fn crossingParticles(d: *Drawing, id: u32) void {
         const particles = d.particles orelse return;
         d.particlesIn(particles, particles.ordered.gapIn(id) orelse return, .{});
-        d.r.glass.drew(d.particle_rect);
+        d.r.glass.drew(cloudsRect(d.clouds, -std.math.inf(f32), std.math.inf(f32)));
     }
 
     /// Draws the particles of gap `gap`, only their fragments `between`.
@@ -335,9 +351,8 @@ const Drawing = struct {
         var member: Member = .{ .id = id, .group = the_group, .particle_gap = null, .rect = d.groupRect(id, start) };
         const particles = d.particles orelse return member;
         member.particle_gap = particles.ordered.gapIn(id) orelse return member;
-        for (particles.ordered.clouds) |cloud| {
-            const reach: transparent_order.Reach = .of(cloud, .identity, d.r.view, d.r.view_projection);
-            if (reach.overlaps(the_group.reach)) member.rect = member.rect.merged(cloudRect(d.r, cloud));
+        for (d.clouds) |cloud| {
+            if (cloud.reach.overlaps(the_group.reach)) member.rect = member.rect.merged(cloud.rect);
         }
         return member;
     }
@@ -567,16 +582,25 @@ fn spriteRect(r: Recording, sprite: DrawList.Sprite) GlassPass.Rect {
     return GlassPass.pixelRect(transparent_order.spriteBox(sprite), .identity, r.view_projection, r.viewport, r.extent);
 }
 
-/// The pixels `particles` may cover.
-fn particleRect(r: Recording, particles: ParticlePass.Drawing) GlassPass.Rect {
-    var rect: GlassPass.Rect = .empty;
-    for (particles.ordered.clouds) |cloud| rect = rect.merged(cloudRect(r, cloud));
-    return rect;
+/// The clouds holding all of `particles`, in `buffer`.
+fn cloudsOf(r: Recording, particles: ParticlePass.Drawing, buffer: *[particle_order.clouds_max]Cloud) []const Cloud {
+    const boxes = particles.ordered.clouds;
+    for (boxes, buffer[0..boxes.len]) |box, *cloud| cloud.* = .{
+        .reach = .of(box, .identity, r.view, r.view_projection),
+        .rect = GlassPass.pixelRect(box, .identity, r.view_projection, depth.layerViewport(r.viewport, .scene), r.extent),
+    };
+    return buffer[0..boxes.len];
 }
 
-/// The pixels the particles in `cloud` may cover.
-fn cloudRect(r: Recording, cloud: Aabb) GlassPass.Rect {
-    return GlassPass.pixelRect(cloud, .identity, r.view_projection, depth.layerViewport(r.viewport, .scene), r.extent);
+/// The pixels particles `near` to `far` deep may cover; empty when none can
+/// be that deep. A hair wider in depth, as the GPU rounds depths its own way.
+fn cloudsRect(clouds: []const Cloud, near: f32, far: f32) GlassPass.Rect {
+    var rect: GlassPass.Rect = .empty;
+    for (clouds) |cloud| {
+        const slack = 1e-3 + 1e-5 * @abs(cloud.reach.far);
+        if (cloud.reach.far + slack >= near and cloud.reach.near - slack <= far) rect = rect.merged(cloud.rect);
+    }
+    return rect;
 }
 
 /// Where held things start in `items`, which has them after the rest.
@@ -638,4 +662,19 @@ test "a run of sprites ends at another blend, kind, or a group" {
     try std.testing.expectEqual(1, d.spriteRun(4));
     d.peeled = false;
     try std.testing.expectEqual(2, d.spriteRun(4));
+}
+
+test "a gap is drawn over the clouds that are as deep as it is, and only those" {
+    const near_rect: GlassPass.Rect = .whole(.{ .width = 4, .height = 4 });
+    const far_rect: GlassPass.Rect = .whole(.{ .width = 9, .height = 2 });
+    const reach: transparent_order.Reach = .{ .low = @splat(-1), .high = @splat(1), .near = 1, .far = 2, .size = 1 };
+    var clouds: [2]Cloud = .{ .{ .reach = reach, .rect = near_rect }, .{ .reach = reach, .rect = far_rect } };
+    clouds[1].reach.near = 8;
+    clouds[1].reach.far = 9;
+    const inf = std.math.inf(f32);
+    try std.testing.expectEqual(near_rect, cloudsRect(&clouds, 1.5, 1.6));
+    try std.testing.expectEqual(near_rect, cloudsRect(&clouds, -inf, 5));
+    try std.testing.expectEqual(far_rect, cloudsRect(&clouds, 5, inf));
+    try std.testing.expect(cloudsRect(&clouds, 3, 7).isEmpty());
+    try std.testing.expectEqual(near_rect.merged(far_rect), cloudsRect(&clouds, -inf, inf));
 }
