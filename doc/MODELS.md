@@ -26,7 +26,7 @@ The engine's material is **OpenPBR** (v1.1). A material gets there in one of thr
 
 Without the add-on, Blender's glTF exporter writes nothing of an **OpenPBR BSDF** node, so such a material needs a `.mtlx`; the build stops rather than draw it blank. (A Principled BSDF left white, fully metallic, and fully rough is exported as nothing too. Make one of them slightly less.)
 
-The packed model holds every input. Drawn so far are the base, specular, and metal (with anisotropy and diffuse roughness), emission, the normal map, and opacity as a mask.
+The packed model holds every input. Drawn so far are the base, specular, and metal (with anisotropy and diffuse roughness), emission, the normal map, opacity as a mask or blended, transmission, coat, fuzz, thin film, and subsurface.
 
 ### From an OpenPBR BSDF
 
@@ -127,6 +127,14 @@ Anisotropy, diffuse roughness, tinted specular, a coat, fuzz, or thin film, and 
 Next to Cycles, in the coat, fuzz, and thin film rows of the same file, the rows change the same way: a coat glosses and darkens its base, rough fuzz brightens toward its colour, and films tint near-mirror metal. The game's lights are not Cycles' sun and sky there, so that comparison is by eye. In a 2531 x 1416 window, about 30 layered spheres added 0.21 ms on an RTX 3060.
 
 The base itself differs from the reference most at grazing angles: a near-mirror dielectric reflects up to a fifth less there, and a metal of middling roughness lit and seen at grazing angles up to half less.
+
+**Subsurface** spreads light inside skin, wax, marble, and the like, so shadows on them soften and redden while reflections stay sharp. `subsurface_radius` times its scale is how far light goes between two scatterings, in **metres** (OpenPBR's default of 1 means a centimetre elsewhere, so set it: skin is a few millimetres at most). What differs from the spec and Cycles:
+
+- Light spreads over the screen (`render_subsurface_blur`), so none comes from what is hidden or off screen, and spreading much wider than the thing itself looks wrong. It reaches at most a third of the screen's height, so very close up it is narrower than it should be.
+- Light does not come through thin parts, such as ears, yet. Thin-walled materials (leaves, paper) do let it through, evenly.
+- Transparent and transmissive materials are drawn without their subsurface, which is logged once.
+- With the blur off, light is only softened around curves. Reflection captures and traced reflections of such things show no more than that.
+- A game's own shader may change a material's subsurface, but only on materials that have some.
 
 **Reflections:** metals mirror the baked light around them (the map's light probes), blurred, plus sharp highlights from dynamic lights. There are no mirror reflections yet.
 
