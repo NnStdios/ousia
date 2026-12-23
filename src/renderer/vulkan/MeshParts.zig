@@ -200,14 +200,13 @@ pub const Drawing = struct {
 /// `constants` points at a pass's push constants, whose `material`,
 /// `shader_data`, and `sections` are filled in per part. A null `parts` draws all
 /// `index_count` indices plainly. Transparent parts are left for `drawPart`,
-/// and so are those of draw `index` whose light is to be spread; see
-/// `SurfaceDrawing.leavesForSpreading`.
+/// and so are those of draw `index` for `SubsurfacePass`; see `SurfaceDrawing.leavesApart`.
 pub fn draw(state: *MeshParts, d: Drawing, index_count: u32, index: usize, parts: ?[]const DrawList.Part, constants: anytype) SurfaceDrawing.Error!void {
     const whole = [_]DrawList.Part{.{ .first_index = 0, .index_count = index_count }};
     for (parts orelse &whole, 0..) |part, i| {
         if (part.material.isTransparent()) continue;
         const piece: SubsurfacePass.Piece = .{ .pass = d.pass, .index = @intCast(index), .part = @intCast(i) };
-        if (try d.surfaces.leavesForSpreading(part.material, piece, d.pipelines.plain.get(.subsurface_split) != null)) continue;
+        if (try d.surfaces.leavesApart(part.material, piece, d.pipelines)) continue;
         try state.drawPart(d, index_count, part, .front, constants);
     }
 }
@@ -215,7 +214,8 @@ pub fn draw(state: *MeshParts, d: Drawing, index_count: u32, index: usize, parts
 /// Which side of a part to draw: the front as its material says, or with
 /// the light entering it split off (`PipelineVariants.Key.split`), or with
 /// glass tinting what is behind as there is no copy of it, the back faces of
-/// glass into `GlassTargets.back`, or the front's depth into a peeled layer.
+/// glass, or of what light may come through, into an image of `GlassTargets.back_format`,
+/// or the front's depth into a peeled layer.
 pub const Side = enum {
     front,
     front_split,

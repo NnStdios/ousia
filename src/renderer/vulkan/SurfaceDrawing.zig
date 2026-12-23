@@ -44,8 +44,9 @@ peel: material_sections.Peel = .{},
 detail: GlassDetail = .{},
 /// When pipelines for subsurfaces have to be there.
 subsurface: PipelineVariants.SubsurfaceNeed = .{},
-/// Gets what is left out of the solids for its light to be spread; null leaves nothing out.
-spreading: ?*SubsurfacePass = null,
+/// Gets the surfaces scattering light inside that are left out of the
+/// solids, to be drawn after them; null leaves nothing out.
+apart: ?*SubsurfacePass = null,
 
 /// What a front `side` of `material` is drawn with in `pass`; null when it
 /// has no shader, or one that cannot be drawn (logged once). Without its
@@ -62,17 +63,17 @@ pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, pass: Shader
 }
 
 /// Whether `piece`, drawn with `material`, is left out of the solids, noted
-/// in `spreading`, which draws it after them and spreads its light. Not
-/// while what it is then drawn with is not compiled: `built_in_ready` says
-/// whether the engine's own is, for materials without a shader.
-pub fn leavesForSpreading(drawing: SurfaceDrawing, material: *const Material, piece: SubsurfacePass.Piece, built_in_ready: bool) Error!bool {
-    const spreading = drawing.spreading orelse return false;
-    if (!SubsurfacePass.spreads(material)) return false;
+/// in `apart`, which draws it after them. Not while what it is then drawn
+/// with is not compiled; `pipelines` are the pass's own, for materials without a shader.
+pub fn leavesApart(drawing: SurfaceDrawing, material: *const Material, piece: SubsurfacePass.Piece, pipelines: anytype) Error!bool {
+    const apart = drawing.apart orelse return false;
+    if (!SubsurfacePass.takes(material)) return false;
+    const spread = apart.side == .front_split;
     const ready = if (material.shader) |surface|
-        try drawing.shaders.surfacePipeline(drawing.builder, surface.shader, .split(piece.pass), drawing.key, .soon) != null
+        try drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (spread) .split(piece.pass) else .of(piece.pass, material), drawing.key, .soon) != null
     else
-        built_in_ready;
-    if (ready) try spreading.add(piece);
+        pipelines.plain.get(if (spread) .subsurface_split else .subsurface) != null;
+    if (ready) try apart.add(piece);
     return ready;
 }
 

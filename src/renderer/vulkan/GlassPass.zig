@@ -219,7 +219,7 @@ pub fn frame(pass: *const GlassPass, layer: DrawList.Layer, viewport: vk.Viewpor
     const scene = pass.scene orelse return .{};
     const set = scene.set orelse return .{};
     const extent = scene.rendering.extent;
-    const range = layerRange(layer);
+    const range = depth.layerRange(layer);
     return .{
         .viewport = .{ viewport.x, viewport.y, viewport.width, viewport.height },
         .inverse_size = .{ 1 / @as(f32, @floatFromInt(extent.width)), 1 / @as(f32, @floatFromInt(extent.height)) },
@@ -232,13 +232,6 @@ pub fn frame(pass: *const GlassPass, layer: DrawList.Layer, viewport: vk.Viewpor
         .rect = .{ @floatFromInt(rect.x0), @floatFromInt(rect.y0), @floatFromInt(rect.x1), @floatFromInt(rect.y1) },
         .spectrum_samples = pass.spectrum_samples,
     };
-}
-
-/// The depth range of `layer`, as `depth.layerViewport` narrows it.
-fn layerRange(layer: DrawList.Layer) struct { min: f32, max: f32 } {
-    const full: vk.Viewport = .{ .x = 0, .y = 0, .width = 1, .height = 1, .min_depth = 0, .max_depth = 1 };
-    const narrowed = depth.layerViewport(full, layer);
-    return .{ .min = narrowed.min_depth, .max = narrowed.max_depth };
 }
 
 fn copyDepth(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, rendering: SceneRendering, set: *GlassTargets.Set) void {

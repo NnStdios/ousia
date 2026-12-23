@@ -162,6 +162,7 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
     gfx.setSubsurfaceScattering(.{
         .blur = cvars.boolean("render_subsurface_blur"),
         .blur_samples = @intCast(cvars.integer("render_subsurface_blur_samples")),
+        .transmission = cvars.boolean("render_subsurface_transmission"),
     });
     gfx.setGlassDetail(glassDetailFromCvars(cvars));
     gfx.setTransparentLayersMax(@intCast(cvars.integer("render_transparent_layers_max")));
@@ -194,6 +195,12 @@ fn registerSubsurface(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
         .default = .{ .integer = defaults.blur_samples },
         .min = renderer.SubsurfaceScattering.blur_samples_min,
         .max = renderer.SubsurfaceScattering.blur_samples_max,
+    });
+    _ = try cvars.register(.{
+        .name = "render_subsurface_transmission",
+        .description = "Let light from behind glow through thin skin, wax, and the like, such as ears; off is cheaper",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = defaults.transmission },
     });
 }
 

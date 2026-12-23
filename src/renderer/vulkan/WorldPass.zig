@@ -273,9 +273,9 @@ pub fn record(
     }
 }
 
-/// Whether surface `index` is left for `recordOne`; see `SurfaceDrawing.leavesForSpreading`.
+/// Whether surface `index` is left for `recordOne`; see `SurfaceDrawing.leavesApart`.
 fn leaves(surfaces: SurfaceDrawing, pipelines: Pipelines, material: *const Material, index: usize) SurfaceDrawing.Error!bool {
-    return surfaces.leavesForSpreading(material, .{ .pass = .world, .index = @intCast(index) }, pipelines.plain.get(.subsurface_split) != null);
+    return surfaces.leavesApart(material, .{ .pass = .world, .index = @intCast(index) }, pipelines);
 }
 
 /// Records `side` of surface `index` of `world`, transparent or not, as

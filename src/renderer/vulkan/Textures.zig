@@ -74,8 +74,8 @@ const glass_descriptor_first = noise_descriptor + 1;
 pub const sky_tables = 3;
 /// Where the sky's tables' descriptors start, after the glass images.
 const sky_descriptor_first = glass_descriptor_first + glass_images_max;
-/// How many images light spreading under surfaces goes through can have a descriptor; see `SubsurfaceTargets`.
-pub const subsurface_images_max = 20;
+/// How many images of surfaces scattering light inside can have a descriptor; see `SubsurfaceTargets`.
+pub const subsurface_images_max = 24;
 /// Where their descriptors start, after the sky's tables.
 const subsurface_descriptor_first = sky_descriptor_first + sky_tables;
 /// Textures, targets, the noise, glass images, the sky's tables, and subsurface images.

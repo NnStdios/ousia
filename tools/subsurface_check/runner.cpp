@@ -4,7 +4,7 @@
 using Entry = void (*)(ComputeThreadVaryingInput*, void*, void*);
 
 // In the order of `Check` in subsurface_check.zig.
-static const Entry entries[] = { checkSpread_Thread, checkThrough_Thread, checkOutside_Thread, checkShares_Thread, checkWrapped_Thread, checkRatios_Thread, checkSameSurface_Thread };
+static const Entry entries[] = { checkSpread_Thread, checkThrough_Thread, checkReturned_Thread, checkOutside_Thread, checkShares_Thread, checkWrapped_Thread, checkRatios_Thread, checkSameSurface_Thread };
 
 extern "C" void subsurface_check_run(uint32_t check, Case_0* cases, uint32_t count)
 {

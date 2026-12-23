@@ -263,8 +263,8 @@ pub fn prepareParticles(passes: *ScenePasses, context: *const Context, allocator
 /// which then has to store the depth.
 pub fn mayPause(passes: *const ScenePasses, index: u32) bool {
     const scene = &passes.scenes.items[index];
-    const spreads = passes.subsurface.settings.blur and scene.light == .all and scene.scattering.any();
-    return spreads or passes.transparent_pass.mayPause(scene.transparent);
+    const apart = passes.subsurface.settings.drawsApart() and scene.light == .all and scene.scattering.any();
+    return apart or passes.transparent_pass.mayPause(scene.transparent);
 }
 
 /// What `record` draws with and into.
@@ -281,7 +281,7 @@ pub const Recording = struct {
     label: []const u8,
     /// Ready for this scene when glass can read what is behind it.
     glass: *GlassPass,
-    /// The targets, which light spreading under surfaces pauses the drawing
+    /// The targets, which surfaces scattering light inside pause the drawing
     /// into; null when they are not both a colour and a depth.
     rendering: ?SceneRendering,
     gpu: GlassPass.Gpu,
@@ -293,15 +293,15 @@ pub const Recording = struct {
 pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, index: u32, r: Recording) Error!void {
     const scene = &passes.scenes.items[index];
     const lit_key = key.litBySuns(scene.has_sun_shadows).tracing(scene.has_traced);
-    const spreading = try passes.spreadingFor(builder, key, scene, r);
-    const subsurface = subsurfaceNeed(key, scene, spreading != null);
+    const apart = try passes.subsurfacesApart(builder, key, scene, r);
+    const subsurface = subsurfaceNeed(key, scene, if (apart) |a| a.blur != null else false);
     const pipelines = try passes.pipelinesFor(builder, key, lit_key, .{
         .world = if (scene.scattering.world and r.parts.world) subsurface else .{},
         .meshes = if (scene.scattering.meshes and (r.parts.meshes or r.parts.held)) subsurface else .{},
         .skinned = if (scene.scattering.skinned and (r.parts.meshes or r.parts.held)) subsurface else .{},
     });
     const particles: ?ParticlePass.Drawing = if (scene.particles) |of| try passes.particle_pass.drawingOf(builder, key, passes.particle_view.?.ordered(of)) else null;
-    const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = lit_key, .subsurface = subsurface, .spreading = if (spreading != null) &passes.subsurface else null };
+    const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = lit_key, .subsurface = subsurface, .apart = if (apart != null) &passes.subsurface else null };
     const scissor = rect2d(r.layout.placement.dst);
     const viewport = contentViewport(r.layout);
     const scene_viewport = depth.layerViewport(viewport, .scene);
@@ -314,21 +314,27 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
     var scene_parts = r.parts;
     scene_parts.held = false;
     try passes.recordSolids(pipelines, surfaces, scene, scene_parts, viewport, scissor, r);
-    if (spreading) |s| try passes.recordSubsurface(s, pipelines, surfaces, scene, .scene, viewport, scissor, r);
+    if (apart) |a| try passes.recordSubsurface(a, pipelines, surfaces, scene, .scene, viewport, scissor, r);
     if (r.parts.world) try passes.recordSky(builder, key, scene, scene_viewport, scissor, r);
     try passes.recordTransparent(pipelines, surfaces, scene, particles, .scene, viewport, scissor, r);
     if (r.parts.held) {
         try passes.recordSolids(pipelines, surfaces, scene, .only_held, viewport, scissor, r);
-        if (spreading) |s| try passes.recordSubsurface(s, pipelines, surfaces, scene, .held, viewport, scissor, r);
+        if (apart) |a| try passes.recordSubsurface(a, pipelines, surfaces, scene, .held, viewport, scissor, r);
         r.glass.drewSolids();
         try passes.recordTransparent(pipelines, surfaces, scene, null, .held, viewport, scissor, r);
     }
 }
 
-/// What light in `scene`'s surfaces is spread over the screen with; null when
-/// it is not, or not yet as that is being compiled.
-fn spreadingFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, scene: *const Scene, r: Recording) Error!?SubsurfacePass.Recording {
-    if (!passes.subsurface.settings.blur or !scene.scattering.any() or scene.light != .all) return null;
+/// What `scene`'s surfaces scattering light inside are drawn with, apart from
+/// its other solids; null when they are drawn among them. Without the blur
+/// until that is compiled.
+fn subsurfacesApart(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, scene: *const Scene, r: Recording) Error!?SubsurfacePass.Recording {
+    const settings = passes.subsurface.settings;
+    if (!settings.drawsApart() or !scene.scattering.any() or scene.light != .all) return null;
+    const rendering = r.rendering orelse return null;
+    const blur = if (settings.blur) try passes.subsurface.blur.pipelinesFor(builder, key) else null;
+    if (blur == null and !settings.transmission) return null;
+    passes.subsurface.side = if (blur != null) .front_split else .front;
     return .{
         .vkd = r.vkd,
         .command_buffer = r.command_buffer,
@@ -336,8 +342,8 @@ fn spreadingFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pi
         .allocator = r.gpu.allocator,
         .textures = r.textures,
         .submitted = r.gpu.submitted,
-        .rendering = r.rendering orelse return null,
-        .pipelines = try passes.subsurface.blur.pipelinesFor(builder, key) orelse return null,
+        .rendering = rendering,
+        .blur = blur,
     };
 }
 
@@ -348,8 +354,8 @@ fn subsurfaceNeed(key: PipelineVariants.Key, scene: *const Scene, spread: bool) 
     return .{ .joined = .soon, .split = if (spread) .soon else .not };
 }
 
-/// Draws what the solids of `layer` left for its light to be spread, and spreads it.
-fn recordSubsurface(passes: *ScenePasses, spreading: SubsurfacePass.Recording, pipelines: Pipelines, surfaces: SurfaceDrawing, scene: *const Scene, layer: DrawList.Layer, viewport: vk.Viewport, scissor: vk.Rect2D, r: Recording) Error!void {
+/// Draws what the solids of `layer` left for `SubsurfacePass`.
+fn recordSubsurface(passes: *ScenePasses, apart: SubsurfacePass.Recording, pipelines: Pipelines, surfaces: SurfaceDrawing, scene: *const Scene, layer: DrawList.Layer, viewport: vk.Viewport, scissor: vk.Rect2D, r: Recording) Error!void {
     const pieces = &passes.subsurface.pieces;
     defer pieces.clearRetainingCapacity();
     const layer_viewport = depth.layerViewport(viewport, layer);
@@ -365,28 +371,43 @@ fn recordSubsurface(passes: *ScenePasses, spreading: SubsurfacePass.Recording, p
     }
     if (seen == 0) return;
 
-    const set = try passes.subsurface.begin(spreading, area);
+    const set = try passes.subsurface.pause(apart);
     r.vkd.cmdSetViewport(r.command_buffer, 0, &.{layer_viewport});
     r.vkd.cmdSetScissor(r.command_buffer, 0, &.{scissor});
+    var fronts = surfaces;
+    if (passes.subsurface.settings.transmission) {
+        SubsurfacePass.beginBack(apart, set, area);
+        try passes.recordPieces(pieces.items[0..seen], .glass_back, pipelines, surfaces, scene, r);
+        fronts.glass = SubsurfacePass.endBack(apart, set, area, layer);
+        r.timers.mark(r.vkd, r.command_buffer, r.label, "subsurface back faces");
+    }
+    SubsurfacePass.beginFront(apart, set, area);
+    try passes.recordPieces(pieces.items[0..seen], passes.subsurface.side, pipelines, fronts, scene, r);
+    r.timers.mark(r.vkd, r.command_buffer, r.label, "subsurface");
+    if (apart.blur) |blur| {
+        passes.subsurface.finish(apart, blur, set, area, .{ .projection = scene.projection, .viewport = viewport });
+        r.timers.mark(r.vkd, r.command_buffer, r.label, "subsurface blur");
+    }
+}
+
+/// Records `side` of `pieces`, with the viewport and scissor already set.
+fn recordPieces(passes: *ScenePasses, pieces: []const SubsurfacePass.Piece, side: MeshParts.Side, pipelines: Pipelines, surfaces: SurfaceDrawing, scene: *const Scene, r: Recording) Error!void {
     var last: ?Shaders.ScenePass = null;
-    for (pieces.items[0..seen]) |piece| {
+    for (pieces) |piece| {
         const first = last != piece.pass;
         last = piece.pass;
         switch (piece.pass) {
-            .world => try passes.world_pass.recordOne(pipelines.world, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list.world.?, scene.constants, scene.frustum, piece.index, .front_split),
+            .world => try passes.world_pass.recordOne(pipelines.world, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list.world.?, scene.constants, scene.frustum, piece.index, side),
             .mesh => {
                 if (first) passes.mesh_pass.beginParts(r.vkd, r.command_buffer, pipelines.mesh, r.textures);
-                try passes.mesh_pass.recordPart(pipelines.mesh, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, scene.draws, scene.constants, piece.index, piece.part, .front_split);
+                try passes.mesh_pass.recordPart(pipelines.mesh, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, scene.draws, scene.constants, piece.index, piece.part, side);
             },
             .skinned => {
                 if (first) passes.skinned_pass.beginParts(r.vkd, r.command_buffer, pipelines.skinned, r.textures);
-                try passes.skinned_pass.recordPart(pipelines.skinned, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, scene.skinned, scene.constants, piece.index, piece.part, .front_split);
+                try passes.skinned_pass.recordPart(pipelines.skinned, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, scene.skinned, scene.constants, piece.index, piece.part, side);
             },
         }
     }
-    r.timers.mark(r.vkd, r.command_buffer, r.label, "subsurface");
-    passes.subsurface.finish(spreading, set, area, .{ .projection = scene.projection, .viewport = viewport });
-    r.timers.mark(r.vkd, r.command_buffer, r.label, "subsurface blur");
 }
 
 /// Records the sky behind what the scene drew, after its solids, so it is

@@ -9,6 +9,7 @@ module scene;
 
 __include reflection_rays;
 __include subsurface_light;
+__include back_faces;
 
 __exported import openpbr;
 __exported import material_sections;

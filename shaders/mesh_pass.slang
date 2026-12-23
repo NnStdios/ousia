@@ -67,14 +67,14 @@ float4 meshColor<let detailed : bool>(MeshVertex v, Surface surface)
 float4 meshSubsurfaceColor(MeshVertex v, Surface surface)
 {
     Bend bend = bendOf(normalize(v.normal), v.world, surfaceSpread(surface));
-    SplitLight split = splitModelLight(draw.data, draw.scene, surface, v.world, isThinWalled(draw.sections), bend);
+    SplitLight split = splitModelLight(draw.data, draw.scene, surface, v.world, farSide(draw.scene, draw.sections, surface, v.world, v.position, v.normal), bend);
     return float4(joinedLight(split) * gridShade(v, surface), 1.0);
 }
 
 // The same with its light to be spread over the screen.
 SplitOutput meshSplitOutput(MeshVertex v, Surface surface)
 {
-    return splitOutput(draw.scene, splitModelLight(draw.data, draw.scene, surface, v.world, false, noBend()), surfaceSpread(surface), gridShade(v, surface), v.world);
+    return splitOutput(draw.scene, splitModelLight(draw.data, draw.scene, surface, v.world, farSide(draw.scene, draw.sections, surface, v.world, v.position, v.normal), noBend()), surfaceSpread(surface), gridShade(v, surface), v.world);
 }
 
 public float4 meshSubsurface(MeshVertex v, bool front_face)

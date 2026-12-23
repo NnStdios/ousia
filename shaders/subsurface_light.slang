@@ -79,11 +79,87 @@ public Bend bendOf(float3 normal, float3 world, float3 spread)
     return { widths, max(max(heights.r, heights.g), heights.b) };
 }
 
-// The light of `surface` at `world`, given the baked light reaching it, what
-// it mirrors, and the baked light behind it, which only a thin-walled one
-// shows.
-public SplitLight splitLight(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 reflected_light, float3 light_behind, bool thin_walled, Bend bend)
+// Where light comes through a surface from, and how much of it.
+public struct FarSide
 {
+    // How much of the light entering the seen side still leaves there.
+    public float3 kept;
+    // How much of the light reaching the far side comes through.
+    public float3 through;
+    public float3 world;
+    // Outward.
+    public float3 normal;
+    // The same without a normal map, where that is known, for `sunVisibility`.
+    public float3 face;
+
+    // Whether the light there matters.
+    public bool shows()
+    {
+        return any(through > 0.0);
+    }
+
+    // What enters and leaves on the seen side, of light resting on both.
+    public float3 entering(float3 seen_light, float3 far_light)
+    {
+        return kept * seen_light + through * far_light;
+    }
+};
+
+// How far light behind `surface` has to come at `world`, drawn at
+// `position`: a thin wall lets it through as OpenPBR says, and anything else
+// by how thick it is there, if its back faces were drawn (`Glass.back`).
+// `mesh_normal` is without a normal map; for fragment shaders.
+public FarSide farSide(Scene* scene, Sections* sections, Surface surface, float3 world, float4 position, float3 mesh_normal)
+{
+    if (isThinWalled(sections))
+    {
+        float g = surface.subsurface_anisotropy;
+        return { float3((1.0 - g) * 0.5), float3((1.0 + g) * 0.5), world, -surface.normal, -drawnFace(world, surface.normal) };
+    }
+    FarSide solid = { float3(1.0), float3(0.0), world, -mesh_normal, -mesh_normal };
+    Glass glass = sections.glass;
+    if (glass.back == 0)
+        return solid;
+    float pixel_width = length(fwidth(world));
+    float4 back = backAt(glass, position.xy);
+    if (back.x <= 0.0)
+        return solid;
+    float3 view = world - scene.camera.xyz;
+    float3 inside = view * max(storedToDepth(glass, position.z) / back.x - 1.0, 0.0);
+    // Not by the view, which a normal may point along a little at an outline.
+    float3 front = normalize(dot(mesh_normal, surface.normal) < 0.0 ? -mesh_normal : mesh_normal);
+    float thickness = thicknessBetween(inside, front, back.yzw, pixel_width);
+    SlabShares slab = slabShares(surface.subsurface_color, surface.subsurface_radius, surface.subsurface_anisotropy, thickness);
+    float3 through = max(slab.through - through_min, 0.0) / (1.0 - through_min);
+    // Light leaves times the colour, which `through` holds already.
+    return { slab.returned, through / max(surface.subsurface_color, leaving_color_min), world + inside, back.yzw, back.yzw };
+}
+
+// So little coming through counts as none, as then nobody has to ask how much
+// light is behind: most of a head lets this much red through.
+static const float through_min = 0.02;
+
+// Darker colours let less through than they should, rather than too much be divided by them.
+static const float leaving_color_min = 0.02;
+
+// How thick a thing is around a line crossing it along `inside`, from a face
+// of `front` normal to one of `back`: across, for a slab, and through the
+// middle, for a ball, wherever the line crosses it. So a ball's outline is
+// not thin, nor made of flat faces, whose outline ends sooner than their
+// normals say, by a `pixel_width` where these are alike.
+float thicknessBetween(float3 inside, float3 front, float3 back, float pixel_width)
+{
+    float alike = dot(front, back);
+    float across = abs(dot(inside, front)) + abs(dot(inside, back)) + pixel_width * (1.0 + alike);
+    return across / max(1.0 - alike, 1e-4);
+}
+
+// The light of `surface` at `world`, given the baked light reaching it, what
+// it mirrors, and the baked light entering it and from its `far` side.
+public SplitLight splitLight(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 reflected_light, float3 entering_light, FarSide far, Bend bend)
+{
+    // First, as the GPU then has less to keep meanwhile.
+    float3 live_behind = far.shows() ? liveLightBehind(scene, surface, far) : float3(0.0);
     float3 v = normalize(scene.camera.xyz - world);
     Response response = respond<true>(surface, v, scene.layer_tables);
     SplitLight split;
@@ -95,12 +171,11 @@ public SplitLight splitLight(Scene* scene, Surface surface, float3 world, float3
         // Along the view, as light comes from all around; see `bakedUnderLayers`.
         out_of_coat = coatPassage(surface.coat_color, surface.coat_weight, surface.coat_ior, response.coat_n_dot_v);
     }
-    float2 sides = thin_walled ? thinShares(surface.subsurface_anisotropy) : float2(1.0, 0.0);
-    split.entering = (sides.x * diffuse_light + sides.y * light_behind) * out_of_coat;
+    split.entering = entering_light * out_of_coat + far.through * live_behind;
     float unused;
     split.direct = restingLight<true>(scene, surface, response, world, v, diffuse_light, reflected_light, 1.0 - surface.subsurface_weight, unused);
 
-    Receiver receiver = { surface, response, world, v, sides, bend };
+    Receiver receiver = { surface, response, world, v, far.kept, bend };
     addDynamicLight(scene, receiver, split);
     if (sun_shadows_on)
         addSunLight(scene, receiver, split);
@@ -110,13 +185,13 @@ public SplitLight splitLight(Scene* scene, Surface surface, float3 world, float3
 }
 
 // `splitLight` of a model's `surface`.
-public SplitLight splitModelLight(DrawData* data, Scene* scene, Surface surface, float3 world, bool thin_walled, Bend bend)
+public SplitLight splitModelLight(DrawData* data, Scene* scene, Surface surface, float3 world, FarSide far, Bend bend)
 {
     float3 diffuse;
     float3 reflected;
     modelLight(data, scene, surface, world, diffuse, reflected);
-    float3 behind = thin_walled ? bakedModelLight(data, scene, -surface.normal) : float3(0.0);
-    return splitLight(scene, surface, world, diffuse, reflected, behind, thin_walled, bend);
+    float3 behind = far.shows() ? bakedModelLight(data, scene, far.normal) : float3(0.0);
+    return splitLight(scene, surface, world, diffuse, reflected, far.entering(diffuse, behind), far, bend);
 }
 
 // The final colour of light split and not spread.
@@ -153,10 +228,10 @@ public SplitOutput splitOutput(Scene* scene, SplitLight split, float3 spread, fl
     return output;
 }
 
-// The shares of light a thin wall sends back, and through, by OpenPBR.
-float2 thinShares(float anisotropy)
+// How much of light from `l` crosses the coat of `surface`, if it has one.
+float3 intoCoat(Surface surface, float3 l)
 {
-    return float2(1.0 - anisotropy, 1.0 + anisotropy) * 0.5;
+    return surface.coat_weight > 0.0 ? coatPassage(surface.coat_color, surface.coat_weight, surface.coat_ior, abs(dot(surface.coat_normal, l))) : float3(1.0);
 }
 
 // What the lights are added up for.
@@ -166,17 +241,14 @@ struct Receiver
     Response response;
     float3 world;
     float3 v;
-    // How much of the light on the side being seen, and on the other, comes to the camera.
-    float2 sides;
+    // See `FarSide`.
+    float3 kept;
     Bend bend;
 
     // How much of light from `l`, at `cosine` to the surface, enters and may come to the camera.
     float3 takes(float3 l, float cosine)
     {
-        float3 share = sides.x * wrappedCosine(cosine, bend.widths) + sides.y * saturate(-cosine);
-        if (response.layered)
-            share *= coatPassage(surface.coat_color, surface.coat_weight, surface.coat_ior, abs(dot(surface.coat_normal, l)));
-        return share;
+        return kept * wrappedCosine(cosine, bend.widths) * intoCoat(surface, l);
     }
 
     // Adds light from `l`, per surface facing it, over pi.
@@ -215,11 +287,43 @@ void addSunLight(Scene* scene, Receiver receiver, inout SplitLight split)
         float cosine = dot(receiver.surface.normal, l);
         if (sun.light.w == 0.0 || all(sun.light.rgb <= 0.0) || all(receiver.takes(l, cosine) <= 0.0))
             continue;
-        // Light through a thin wall fell on its other side.
-        float3 lit_face = receiver.sides.y > 0.0 && dot(face, l) < 0.0 ? -face : face;
         SunShadow* shadow = &scene.sun_shadows[uint(sun.light.w) - 1];
-        float visibility = sunVisibility(shadow, receiver.world + face * receiver.bend.height, lit_face, dot(lit_face, l), scene.sun_shadow_filter, scene.moving_shadows != 0);
+        float visibility = sunVisibility(shadow, receiver.world + face * receiver.bend.height, face, dot(face, l), scene.sun_shadow_filter, scene.moving_shadows != 0);
         if (visibility > 0.0)
             receiver.add(split, sun.light.rgb * (visibility / pi), l, cosine);
     }
+}
+
+// The dynamic lights' and shadowed suns' light entering `surface` on its `far` side, over pi.
+// Asked for there, as the seen side of an ear is in the ear's own shadow.
+float3 liveLightBehind(Scene* scene, Surface surface, FarSide far)
+{
+    float3 sum = float3(0.0);
+    ClusterRange range = scene.clusters[clusterOf(scene, mul(float4(far.world, 1.0), scene.view).xyz)];
+    for (uint i = 0; i < range.count; i++)
+    {
+        Light light = scene.lights[scene.light_indices[range.offset + i]];
+        float3 direction;
+        float distance_sq;
+        if (!reaches(light, far.world, direction, distance_sq))
+            continue;
+        float cosine = dot(far.normal, direction);
+        if (cosine > 0.0)
+            sum += receivedLight(light, direction, distance_sq, cosine) * intoCoat(surface, direction);
+    }
+    if (!sun_shadows_on)
+        return sum;
+    SkyLight* sky = scene.sky;
+    for (uint i = 0; i < sky.sun_count; i++)
+    {
+        SkySun sun = sky.suns[i];
+        float3 l = sun.direction.xyz;
+        float cosine = dot(far.normal, l);
+        if (sun.light.w == 0.0 || cosine <= 0.0 || all(sun.light.rgb <= 0.0))
+            continue;
+        SunShadow* shadow = &scene.sun_shadows[uint(sun.light.w) - 1];
+        float visibility = sunVisibility(shadow, far.world, far.face, dot(far.face, l), scene.sun_shadow_filter, scene.moving_shadows != 0);
+        sum += sun.light.rgb * (cosine * visibility / pi) * intoCoat(surface, l);
+    }
+    return sum;
 }

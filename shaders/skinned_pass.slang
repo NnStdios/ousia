@@ -61,13 +61,13 @@ float4 skinnedColor<let detailed : bool>(SkinnedVertex v, Surface surface)
 float4 skinnedSubsurfaceColor(SkinnedVertex v, Surface surface)
 {
     Bend bend = bendOf(normalize(v.normal), v.world, surfaceSpread(surface));
-    return float4(joinedLight(splitModelLight(draw.data, draw.scene, surface, v.world, isThinWalled(draw.sections), bend)), 1.0);
+    return float4(joinedLight(splitModelLight(draw.data, draw.scene, surface, v.world, farSide(draw.scene, draw.sections, surface, v.world, v.position, v.normal), bend)), 1.0);
 }
 
 // The same with its light to be spread over the screen.
 SplitOutput skinnedSplitOutput(SkinnedVertex v, Surface surface)
 {
-    return splitOutput(draw.scene, splitModelLight(draw.data, draw.scene, surface, v.world, false, noBend()), surfaceSpread(surface), 1.0, v.world);
+    return splitOutput(draw.scene, splitModelLight(draw.data, draw.scene, surface, v.world, farSide(draw.scene, draw.sections, surface, v.world, v.position, v.normal), noBend()), surfaceSpread(surface), 1.0, v.world);
 }
 
 public float4 skinnedSubsurface(SkinnedVertex v, bool front_face)

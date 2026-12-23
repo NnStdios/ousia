@@ -30,7 +30,15 @@ void checkSpread(uint3 group : SV_GroupID)
 void checkThrough(uint3 group : SV_GroupID)
 {
     Case c = cases[group.x];
-    cases[group.x].result = throughSlab(c.color, c.mean_free_path, c.anisotropy, c.at);
+    cases[group.x].result = slabShares(c.color, c.mean_free_path, c.anisotropy, c.at).through;
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkReturned(uint3 group : SV_GroupID)
+{
+    Case c = cases[group.x];
+    cases[group.x].result = slabShares(c.color, c.mean_free_path, c.anisotropy, c.at).returned;
 }
 
 [shader("compute")]

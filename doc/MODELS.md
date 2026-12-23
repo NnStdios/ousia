@@ -131,7 +131,8 @@ The base itself differs from the reference most at grazing angles: a near-mirror
 **Subsurface** spreads light inside skin, wax, marble, and the like, so shadows on them soften and redden while reflections stay sharp. `subsurface_radius` times its scale is how far light goes between two scatterings, in **metres** (OpenPBR's default of 1 means a centimetre elsewhere, so set it: skin is a few millimetres at most). What differs from the spec and Cycles:
 
 - Light spreads over the screen (`render_subsurface_blur`), so none comes from what is hidden or off screen, and spreading much wider than the thing itself looks wrong. It reaches at most a third of the screen's height, so very close up it is narrower than it should be.
-- Light does not come through thin parts, such as ears, yet. Thin-walled materials (leaves, paper) do let it through, evenly.
+- Light from behind comes through thin parts, such as ears, by how thick they are straight through (`render_subsurface_transmission`), from the part's front to its own back, so model skin as one closed mesh: a nose or an ear that is a ball pushed into the head ends inside it, and glows as if it were loose. Light entering from the sides of a thick block is not added. Thin-walled materials (leaves, paper) let light through evenly, with no inside.
+- The sun behind a thin part has its shadow; lamps have none, so one behind a wall still lights what is thin in front of it. Through a map's own geometry only live lights come, not baked light, as a lightmap does not say how bright the other side is.
 - Transparent and transmissive materials are drawn without their subsurface, which is logged once.
 - With the blur off, light is only softened around curves. Reflection captures and traced reflections of such things show no more than that.
 - A game's own shader may change a material's subsurface, but only on materials that have some.

@@ -16,7 +16,7 @@ const Case = extern struct {
 };
 
 /// In the order of `entries` in runner.cpp.
-const Check = enum(u32) { spread, through, outside, shares, wrapped, ratios, same_surface };
+const Check = enum(u32) { spread, through, returned, outside, shares, wrapped, ratios, same_surface };
 
 extern fn subsurface_check_run(check: Check, cases: [*]Case, count: u32) void;
 
@@ -48,6 +48,19 @@ test "as much light crosses a slab as in Cycles" {
         // The measurements have two decimals.
         for ([_]f32{ a, b, c }, through) |expected, share| try testing.expectApproxEqAbs(expected, share, 0.015);
     }
+}
+
+test "a thin slab sends back as much less than a thick one as in Cycles" {
+    const thicknesses = [_]f32{ 0.25, 0.5, 1, 2, 4, 8 };
+    const dark = [_]f32{ 0.37, 0.60, 0.83, 0.97, 0.99, 1.00 };
+    const middle = [_]f32{ 0.23, 0.41, 0.64, 0.87, 0.98, 1.00 };
+    const bright = [_]f32{ 0.15, 0.27, 0.45, 0.67, 0.86, 0.97 };
+    for (thicknesses, dark, middle, bright) |thickness, a, b, c| {
+        const color: [3]f32 = .{ 0.2, 0.5, 0.8 };
+        const returned = run(.returned, .{ .color = color, .at = thickness });
+        for ([_]f32{ a, b, c }, returned, color) |expected, share, whole| try testing.expectApproxEqAbs(expected * whole, share * whole, 0.02);
+    }
+    try testing.expectEqual([3]f32{ 0, 0, 0 }, run(.returned, .{ .color = @splat(0.5) }));
 }
 
 test "all light crosses no thickness, and less each longer way" {
@@ -89,6 +102,17 @@ test "the blur's bins hold all light but what lands beyond them, for every colou
     }
 }
 
+test "the blur's odd and even bins hold together what all of them do" {
+    const ratios: [3]f32 = .{ 1, 0.5, 0.1 };
+    for (0..6) |pairs| {
+        const all = run(.shares, .{ .color = ratios, .bins = 12, .at = @floatFromInt(2 * pairs) });
+        const nearest = run(.shares, .{ .color = ratios, .bins = 12 });
+        const odd = run(.shares, .{ .color = ratios, .bins = 12, .anisotropy = 1, .at = @floatFromInt(pairs) });
+        const even = run(.shares, .{ .color = ratios, .bins = 12, .anisotropy = 2, .at = @floatFromInt(pairs) });
+        for (all, nearest, odd, even) |whole, own, a, b| try testing.expectApproxEqAbs(whole, a + b - own, 1e-5);
+    }
+}
+
 test "light around a bend adds none over all directions, and none is plain diffuse" {
     const widths = [3]f32{ 0, 0.3, 1 };
     const steps = 2000;
@@ -100,17 +124,6 @@ test "light around a bend adds none over all directions, and none is plain diffu
         for (&sums, wrapped) |*sum, value| sum.* += value * 2.0 / steps;
     }
     for (sums) |sum| try testing.expectApproxEqAbs(0.5, sum, 1e-3);
-}
-
-test "the blur's odd and even bins hold together what all of them do" {
-    const ratios: [3]f32 = .{ 1, 0.5, 0.1 };
-    for (0..6) |pairs| {
-        const all = run(.shares, .{ .color = ratios, .bins = 12, .at = @floatFromInt(2 * pairs) });
-        const nearest = run(.shares, .{ .color = ratios, .bins = 12 });
-        const odd = run(.shares, .{ .color = ratios, .bins = 12, .anisotropy = 1, .at = @floatFromInt(pairs) });
-        const even = run(.shares, .{ .color = ratios, .bins = 12, .anisotropy = 2, .at = @floatFromInt(pairs) });
-        for (all, nearest, odd, even) |whole, own, a, b| try testing.expectApproxEqAbs(whole, a + b - own, 1e-5);
-    }
 }
 
 test "each colour's share of the widest spread survives packing, never as none" {

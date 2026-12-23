@@ -55,8 +55,6 @@ static const float hit_thickness = 0.25;
 // How far in from the screen's edges, as a share of it, glass bends less,
 // down to none at the edge, so rays leaving the screen show no seam.
 static const float edge_fade = 0.08;
-// The quantisation of `encodeNormal`: 12 bits an axis.
-static const float normal_steps = 4095.0;
 // The projection scale `GlassDetail`'s distances are measured at; see
 // `GlassDetail.reference_projection_scale`.
 static const float detail_reference_projection_scale = 16.0 / 9.0;
@@ -115,36 +113,6 @@ float sectionValue(Sections* sections, float value, uint which, uint channel, fl
     return value * sampleImage(slot, uv)[(sections.bits >> channel) & 3];
 }
 
-float2 octahedral(float3 n)
-{
-    float2 p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
-    if (n.z < 0.0)
-        p = (1.0 - abs(p.yx)) * select(p >= 0.0, float2(1.0), float2(-1.0));
-    return p;
-}
-
-float3 fromOctahedral(float2 p)
-{
-    float3 n = float3(p, 1.0 - abs(p.x) - abs(p.y));
-    float t = saturate(-n.z);
-    n.xy += select(n.xy >= 0.0, float2(-t), float2(t));
-    return normalize(n);
-}
-
-// A unit normal as a whole number below 2^24, which a float holds exactly.
-float encodeNormal(float3 n)
-{
-    uint2 q = uint2(round((octahedral(n) * 0.5 + 0.5) * normal_steps));
-    return float(q.x | (q.y << 12));
-}
-
-float3 decodeNormal(float packed)
-{
-    uint bits = uint(packed);
-    float2 q = float2(bits & 0xfff, bits >> 12) / normal_steps;
-    return fromOctahedral(q * 2.0 - 1.0);
-}
-
 // What a back face writes to `GlassTargets.back_format`: its stored depth
 // and outward normal. A stored depth of 0, the far plane, is no back face.
 public float2 glassBack(Sections* sections, float4 position, float3 outward)
@@ -189,27 +157,6 @@ bool onScreen(Glass glass, float2 pixel)
     float2 low = min(glass.viewport.xy, glass.viewport.xy + glass.viewport.zw);
     float2 high = max(glass.viewport.xy, glass.viewport.xy + glass.viewport.zw);
     return all(pixel >= low) && all(pixel < high);
-}
-
-float storedToDepth(Glass glass, float stored)
-{
-    return (stored - glass.depth_min) / glass.depth_scale;
-}
-
-// The glass's back face at `pixel`: x its normalised depth (0 for none), yzw its outward normal.
-float4 backAt(Glass glass, float2 pixel)
-{
-    if (!inRect(glass, pixel))
-        return float4(0.0);
-    float2 texel = textures[NonUniformResourceIndex(glass.back)].Load(int3(int2(pixel), 0)).rg;
-    if (texel.x <= 0.0)
-        return float4(0.0);
-    return float4(storedToDepth(glass, texel.x), decodeNormal(texel.y));
-}
-
-bool inRect(Glass glass, float2 pixel)
-{
-    return all(pixel >= glass.rect.xy) && all(pixel < glass.rect.zw);
 }
 
 // The nearest of the scene's depth and the layer peeled just before this

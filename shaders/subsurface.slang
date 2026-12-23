@@ -14,15 +14,25 @@ public float3 spreadOf(float3 color, float3 mean_free_path, float anisotropy)
 // Light only scattered straight on would never leave.
 static const float anisotropy_room_min = 0.01;
 
-// The share of light arriving behind a slab of a material seen as `color`
-// that leaves at its front, the colour included: 1 for no thickness.
-public float3 throughSlab(float3 color, float3 mean_free_path, float anisotropy, float thickness)
+// What a slab of a material does with light, by how thick it is.
+public struct SlabShares
+{
+    // Of light arriving behind it, what leaves at its front, the colour included: 1 for no thickness.
+    public float3 through;
+    // Of light arriving in front, what leaves there, over what it is for a
+    // very thick slab: 0 for no thickness, as the light is let through.
+    public float3 returned;
+};
+
+// For a material seen as `color`; the rest is as for `spreadOf`.
+public SlabShares slabShares(float3 color, float3 mean_free_path, float anisotropy, float thickness)
 {
     float3 crossed = thickness * max(1.0 - anisotropy, anisotropy_room_min) / max(mean_free_path, 1e-6);
     float3 k = max(1.116 + color * (-1.485 + color * 0.413), 0.02);
     float3 b = (0.882 + color * (-0.917 + color * 0.612)) / k;
     float3 e = exp(-k * crossed);
-    return 2.0 * e / ((1.0 + b) + (1.0 - b) * e * e);
+    float3 room = (1.0 + b) + (1.0 - b) * e * e;
+    return { 2.0 * e / room, (1.0 + b) * (1.0 - e * e) / room };
 }
 
 // The share of light spread over a surface that lands farther than `u` times

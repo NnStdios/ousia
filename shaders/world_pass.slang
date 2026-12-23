@@ -105,10 +105,13 @@ SplitLight worldSplitLight(WorldVertex v, Surface surface, Bend bend)
     float3 light;
     float3 reflected;
     worldLight(v, surface, light, reflected);
-    bool thin_walled = isThinWalled(draw.sections);
-    // A lightmap does not say what light is behind it.
-    float3 behind = thin_walled && draw.lightmap == 0 ? sceneLight(draw.scene, -surface.normal) : float3(0.0);
-    return splitLight(draw.scene, surface, v.world, light, reflected, behind, thin_walled, bend);
+    FarSide far = farSide(draw.scene, draw.sections, surface, v.world, v.position, v.normal);
+    float3 entering;
+    if (draw.lightmap == 0)
+        entering = far.entering(light, far.shows() ? sceneLight(draw.scene, far.normal) : float3(0.0));
+    else // which does not say what light is behind, so what is not a thin wall counts as solid
+        entering = isThinWalled(draw.sections) ? far.kept * light : light;
+    return splitLight(draw.scene, surface, v.world, light, reflected, entering, far, bend);
 }
 
 public float4 worldSubsurface(WorldVertex v, bool front_face)
