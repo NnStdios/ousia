@@ -185,7 +185,8 @@ pub fn create(shaders: *Shaders, desc: Shader.Desc) Error!Shader {
         .quad, .fullscreen => "fragmentMain",
         .surface => SurfacePipeline.world.fragmentEntry(),
     };
-    if (!hasEntryPoint(desc.spirv, entry)) {
+    const traced_fits = if (desc.traced_spirv) |traced| desc.kind == .surface and hasEntryPoint(traced, entry) else true;
+    if (!hasEntryPoint(desc.spirv, entry) or !traced_fits) {
         log.err(.render, "cannot create shader {s}: it was not compiled as a {t} shader", .{ desc.name, desc.kind });
         return error.InvalidShader;
     }
@@ -205,6 +206,7 @@ pub fn destroy(shaders: *Shaders, shader: Shader, submitted: u64, warm_up: *Pipe
     const desc = shaders.slots.getColumnAssumeLive(shader.handle, .desc);
     log.debug(.render, "destroying shader {s}", .{desc.name});
     warm_up.forget(desc.spirv);
+    if (desc.traced_spirv) |traced| warm_up.forget(traced);
     shaders.slots.getColumnPtrAssumeLive(shader.handle, .destroyed_at).* = submitted;
 }
 
@@ -256,12 +258,18 @@ pub fn warmUpSurfaces(shaders: *Shaders, builder: PipelineVariants.Builder, key:
 }
 
 /// The pipeline drawing surfaces with `shader` into targets like `key`, built
-/// if it is the first. Null (logged once) for one destroyed or of another kind.
+/// if it is the first; one that traces only once it is compiled in the
+/// background. Null (logged once) for one destroyed or of another kind.
 pub fn surfacePipeline(shaders: *Shaders, builder: PipelineVariants.Builder, shader: Shader, wanted: SurfacePipeline, key: PipelineVariants.Key) PipelineVariants.Error!?Pipeline {
     if (!shaders.isUsable(shader, .surface)) return null;
     const desc = shaders.slots.getColumnAssumeLive(shader.handle, .desc);
     const which = wanted.withDetails(desc);
-    return try shaders.slots.getColumnPtrAssumeLive(shader.handle, .surface_pipelines).getPtr(which).get(builder, which.keyFor(key), surfaceDesc(desc, which, key));
+    const variants = shaders.slots.getColumnPtrAssumeLive(shader.handle, .surface_pipelines).getPtr(which);
+    if (key.traced and desc.traced_spirv != null) {
+        if (try variants.getCompiled(builder, which.keyFor(key), surfaceDesc(desc, which, key))) |traced| return traced;
+    }
+    const plain = key.tracing(false);
+    return try variants.get(builder, which.keyFor(plain), surfaceDesc(desc, which, plain));
 }
 
 fn isUsable(shaders: *Shaders, shader: Shader, kind: Shader.Kind) bool {
@@ -300,6 +308,7 @@ fn surfaceDesc(desc: Shader.Desc, which: SurfacePipeline, key: PipelineVariants.
         .mesh, .skinned => "vertexShaded",
     };
     result.fragment_spirv = desc.spirv;
+    result.traced_spirv = desc.traced_spirv;
     result.depth_write = !which.isBlended();
     result.fragment_entry = if (!key.isMask()) which.fragmentEntry() else switch (which.pass()) {
         .world => "worldMask",

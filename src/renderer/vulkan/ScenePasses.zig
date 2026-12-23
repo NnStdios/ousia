@@ -206,8 +206,8 @@ pub const Recording = struct {
 /// Records scene `index` of `scenes` into targets like `key`.
 pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, index: u32, r: Recording) Error!void {
     const scene = &passes.scenes.items[index];
-    const lit_key = key.litBySuns(scene.has_sun_shadows);
-    const pipelines = try passes.pipelinesFor(builder, key, lit_key.tracing(scene.has_traced));
+    const lit_key = key.litBySuns(scene.has_sun_shadows).tracing(scene.has_traced);
+    const pipelines = try passes.pipelinesFor(builder, key, lit_key);
     const particles: ?ParticlePass.Drawing = if (scene.particles) |of| try passes.particle_pass.drawingOf(builder, key, passes.particle_view.?.ordered(of)) else null;
     const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = lit_key };
     const scissor = rect2d(r.layout.placement.dst);

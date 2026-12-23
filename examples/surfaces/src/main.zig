@@ -45,8 +45,9 @@ pub fn main(init: std.process.Init) !void {
     defer app.gfx.destroyShader(lava);
     const burn = try app.gfx.createShader(.{ .kind = .surface, .spirv = &shader_code.burn, .name = "burn" });
     defer app.gfx.destroyShader(burn);
-    // Detailed, as only detailed shaders draw a coat.
-    const wet = try app.gfx.createShader(.{ .kind = .surface, .spirv = &shader_code.wet, .detailed = true, .name = "wet" });
+    // Detailed, as only detailed shaders draw a coat, and traced, as water
+    // mirrors the box and the column with `render_ray_traced_reflections` on.
+    const wet = try app.gfx.createShader(.{ .kind = .surface, .spirv = &shader_code.wet, .traced_spirv = &shader_code.wet_traced, .detailed = true, .name = "wet" });
     defer app.gfx.destroyShader(wet);
     var scene: Scene = try .init(&app.gfx);
     defer scene.deinit();

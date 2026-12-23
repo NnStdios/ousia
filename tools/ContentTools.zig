@@ -98,32 +98,48 @@ pub fn installHrtfs(tools: ContentTools) void {
 /// exposing each one's SPIR-V under its file name without `.slang`, as a
 /// 4-byte-aligned array, as Vulkan requires.
 pub fn addShaders(tools: ContentTools, sources: []const []const u8) *std.Build.Module {
-    return tools.compileShaders(sources, .whole);
+    return tools.compileShaders(sources, &.{.whole});
 }
 
 /// Like `addShaders` for shaders of kind `surface`: each defines `surface`,
-/// as the engine's `ousia_surface.slang` describes.
+/// as the engine's `ousia_surface.slang` describes. Each is there once more
+/// with `_traced` after its name, for `renderer.Shader.Desc.traced_spirv`.
 pub fn addSurfaceShaders(tools: ContentTools, sources: []const []const u8) *std.Build.Module {
-    return tools.compileShaders(sources, .surface);
+    return tools.compileShaders(sources, &.{ .surface, .surface_traced });
 }
 
-/// What a Slang source holds.
-const ShaderSource = enum {
-    /// Its own entry points.
+/// How a Slang source is compiled.
+const ShaderBuild = enum {
+    /// With its own entry points.
     whole,
-    /// A `surface` function for the engine's.
+    /// As a `surface` function for the engine's.
     surface,
+    /// As `surface`, for those that trace rays.
+    surface_traced,
+
+    fn flag(kind: ShaderBuild) ?[]const u8 {
+        return switch (kind) {
+            .whole => null,
+            .surface => "--surface",
+            .surface_traced => "--surface-traced",
+        };
+    }
+
+    fn suffix(kind: ShaderBuild) []const u8 {
+        return if (kind == .surface_traced) "_traced" else "";
+    }
 };
 
-fn compileShaders(tools: ContentTools, sources: []const []const u8, kind: ShaderSource) *std.Build.Module {
+/// Each source once for each of `kinds`.
+fn compileShaders(tools: ContentTools, sources: []const []const u8, kinds: []const ShaderBuild) *std.Build.Module {
     const b = tools.project;
     const files = b.addWriteFiles();
     var root: []const u8 = "//! SPIR-V compiled at build time.\n";
-    for (sources) |source| {
-        const name = std.fs.path.stem(source);
+    for (sources) |source| for (kinds) |kind| {
+        const name = b.fmt("{s}{s}", .{ std.fs.path.stem(source), kind.suffix() });
         const spv_name = b.fmt("{s}.spv", .{name});
         const compile = tools.runTool(engine_build.shaderCompiler(tools.engine), "shaderc", source);
-        if (kind == .surface) compile.addArg("--surface");
+        if (kind.flag()) |flag| compile.addArg(flag);
         compile.addFileArg2(b.path(source), .{});
         const spv = compile.addOutputFileArg2(spv_name, .{});
         _ = compile.addDepFileOutputArg2(b.fmt("{s}.d", .{name}), .{});
@@ -135,7 +151,7 @@ fn compileShaders(tools: ContentTools, sources: []const []const u8, kind: Shader
             \\pub const {s} align(4) = @embedFile("{s}").*;
             \\
         , .{ root, source, name, spv_name });
-    }
+    };
     return b.createModule(.{ .root_source_file = files.add("root.zig", root) });
 }
 

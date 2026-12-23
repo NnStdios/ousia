@@ -35,6 +35,12 @@ pub const Desc = struct {
     /// `addShaders`, with a fragment entry point `fragmentMain`.
     /// Must outlive the shader; an embedded file does.
     spirv: []align(4) const u8,
+    /// For `surface`: the same file's `_traced` module, which also mirrors
+    /// what moves (`Renderer.setTracedReflections`). Give it to shaders whose
+    /// surfaces are smooth somewhere, as it costs more on every pixel,
+    /// whatever the material's roughness; null mirrors only what reflection
+    /// probes hold. Must outlive the shader too.
+    traced_spirv: ?[]align(4) const u8 = null,
     kind: Kind = .quad,
     /// For `surface`: draws the parts of OpenPBR few materials use (anisotropy,
     /// diffuse roughness, the specular colour, and the coat, fuzz, and thin

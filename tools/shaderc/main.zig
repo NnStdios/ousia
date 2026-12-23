@@ -1,12 +1,13 @@
 //! Build-time shader compiler: compiles one Slang file, with every entry
 //! point it defines, into a single SPIR-V module for Vulkan.
 //!
-//! Usage: shaderc [--surface | --cpp <include folder>] <input.slang> <output> <output.d> <import folder>
+//! Usage: shaderc [--surface | --surface-traced | --cpp <include folder>] <input.slang> <output> <output.d> <import folder>
 //! Imports are looked for beside the input, then in the folder. With
 //! `--surface` the input defines `surface`, and the entry points are those of
-//! the folder's `surface_shader.slang`, which draw with it. With `--cpp` the
-//! output is C++ source instead, for running shader code in tests, and
-//! `#include`s are also looked for in the include folder.
+//! the folder's `surface_shader.slang`, which draw with it, or with
+//! `--surface-traced` those of `surface_shader_traced.slang`, which also
+//! trace rays. With `--cpp` the output is C++ source instead, for running
+//! shader code in tests, and `#include`s are also looked for in the include folder.
 //! The `.d` file lists every source the shader read (Make syntax), so the
 //! build reruns this when an imported file changes.
 
@@ -19,11 +20,11 @@ const max_source_bytes = 4 * 1024 * 1024;
 pub fn main(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
-    const surface = args.len > 1 and std.mem.eql(u8, args[1], "--surface");
+    const surface: ?SurfaceEntries = if (args.len < 2) null else SurfaceEntries.ofFlag(args[1]);
     const cpp = args.len > 2 and std.mem.eql(u8, args[1], "--cpp");
-    const paths = args[if (surface) 2 else if (cpp) 3 else 1..];
+    const paths = args[if (surface != null) 2 else if (cpp) 3 else 1..];
     if (paths.len != 4) {
-        std.debug.print("usage: shaderc [--surface | --cpp <include folder>] <input.slang> <output> <output.d> <import folder>\n", .{});
+        std.debug.print("usage: shaderc [--surface | --surface-traced | --cpp <include folder>] <input.slang> <output> <output.d> <import folder>\n", .{});
         return 2;
     }
     const input = paths[0];
@@ -53,14 +54,14 @@ pub fn main(init: std.process.Init) !u8 {
 
     var diagnostics: slang.Diagnostics = .{};
     defer diagnostics.deinit();
-    const entries: Source = if (surface) entries: {
-        const path = try std.Io.Dir.path.joinZ(arena, &.{ import_dir, surface_entries });
-        break :entries .{ .name = "surface_shader", .path = path, .text = try readSource(arena, io, path) };
+    const entries: Source = if (surface) |which| entries: {
+        const path = try std.Io.Dir.path.joinZ(arena, &.{ import_dir, which.file() });
+        break :entries .{ .name = @tagName(which), .path = path, .text = try readSource(arena, io, path) };
     } else .{ .name = module_name, .path = input, .text = source };
-    const game: ?Source = if (surface) .{ .name = "game_surface", .path = input, .text = source } else null;
+    const game: ?Source = if (surface != null) .{ .name = "game_surface", .path = input, .text = source } else null;
     const spirv = compile(arena, session, game, entries, &diagnostics) catch |err| {
         std.debug.print("{s}: {t}\n{s}", .{ input, err, diagnostics.text() });
-        if (surface) std.debug.print("a surface shader needs `import ousia_surface;` and `public Surface surface(SurfaceInput input)`\n", .{});
+        if (surface != null) std.debug.print("a surface shader needs `import ousia_surface;` and `public Surface surface(SurfaceInput input)`\n", .{});
         return 1;
     };
     defer spirv.code.deinit();
@@ -75,8 +76,23 @@ fn readSource(arena: std.mem.Allocator, io: std.Io, path: []const u8) ![:0]const
     return std.Io.Dir.cwd().readFileAllocOptions(io, path, arena, .limited(max_source_bytes), .of(u8), 0);
 }
 
-/// In the import folder.
-const surface_entries = "surface_shader.slang";
+/// The modules in the import folder that draw with a game's `surface`.
+const SurfaceEntries = enum {
+    surface_shader,
+    surface_shader_traced,
+
+    fn ofFlag(flag: []const u8) ?SurfaceEntries {
+        if (std.mem.eql(u8, flag, "--surface")) return .surface_shader;
+        if (std.mem.eql(u8, flag, "--surface-traced")) return .surface_shader_traced;
+        return null;
+    }
+
+    fn file(which: SurfaceEntries) []const u8 {
+        return switch (which) {
+            inline else => |entries| @tagName(entries) ++ ".slang",
+        };
+    }
+};
 
 const Source = struct {
     /// What other modules import it as.
