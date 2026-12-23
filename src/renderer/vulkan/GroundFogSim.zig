@@ -46,6 +46,8 @@ const opening_speed: f32 = 1.5;
 const stirrer_radius_cells: f32 = 2;
 /// The most dynamic lights that light a fog.
 const lights_max = 32;
+/// How many frames without fog keep its images, so that a short pause does not close every wake.
+const unshown_frames_max = 120;
 /// How often the pressure is evened out there and back; must be a whole number of pairs.
 const relax_pairs = 5;
 
@@ -152,6 +154,8 @@ set_layouts: ?*[2]vk.DescriptorSetLayout = null,
 programs: Programs = .{ .spirv = &shaders.ground_fog_sim, .name = "ground fog" },
 /// How many steps the frame about to be recorded takes; null when it shows no fog.
 prepared: ?u32 = null,
+/// Frames in a row that showed none.
+frames_unshown: u32 = 0,
 retired_images: Retired(GroundFogImages) = .{},
 retired_buffers: Retired(GpuBuffer) = .{},
 warned_many: bool = false,
@@ -261,8 +265,15 @@ pub fn step(sim: *GroundFogSim, seconds: f32, stirrers: []const GroundFog.Stirre
     sim.steps.add(seconds, stirrers, fogs[0..sim.fogs.items.len]);
 }
 
-/// Frees what no frame in flight uses any more, `submitted` frames in.
+/// Frees what no frame in flight uses any more, `submitted` frames in, and
+/// the images of fogs not shown for a while, which then start at rest again.
 pub fn collect(sim: *GroundFogSim, context: *const Context, allocator: *GpuAllocator, submitted: u64) void {
+    if (sim.frames_unshown > unshown_frames_max) for (sim.fogs.items) |*fog| {
+        const images = fog.images orelse continue;
+        sim.retired_images.add(images, submitted);
+        fog.images = null;
+        fog.settled = false;
+    };
     sim.retired_images.collect(context, allocator, submitted);
     sim.retired_buffers.collect(context, allocator, submitted);
 }
@@ -272,6 +283,7 @@ pub fn collect(sim: *GroundFogSim, context: *const Context, allocator: *GpuAlloc
 /// does, what that needs is compiled in the background, and the fogs wait for it.
 pub fn prepare(sim: *GroundFogSim, context: *const Context, allocator: *GpuAllocator, builder: PipelineVariants.Builder, textures: *Textures, arena: *FrameArena, around: ?Around) Error!void {
     sim.prepared = null;
+    sim.frames_unshown = if (around == null) sim.frames_unshown +| 1 else 0;
     const shown = around orelse return;
     if (sim.fogs.items.len == 0) return;
     if (!try sim.readyPrograms(context, allocator, builder, textures)) return;
@@ -279,6 +291,7 @@ pub fn prepare(sim: *GroundFogSim, context: *const Context, allocator: *GpuAlloc
         if (fog.images != null) continue;
         // Ones just replaced still hold the slots; a frame or two later they do not.
         const slots = sim.freeSlots() orelse return;
+        try sim.retired_images.reserve(sim.gpa, sim.fogs.items.len);
         fog.images = try .init(context, allocator, textures, sim.layout.?, fog.grid, slots);
     }
     const due = sim.steps.due();
