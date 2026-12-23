@@ -2,6 +2,7 @@
 //! reverse depth (cleared to 0, nearer is greater).
 
 const vk = @import("vulkan");
+const Context = @import("Context.zig");
 const DrawList = @import("../DrawList.zig");
 
 /// Every desktop GPU can render to it; float keeps reverse depth precise far away.
@@ -9,6 +10,22 @@ pub const format: vk.Format = .d32_sfloat;
 
 /// What depth is cleared to: the farthest.
 pub const clear_depth: f32 = 0;
+
+/// The format of shadow maps: 16 bits where the device compares them
+/// filtered, as over a whole map they still step by millimetres, else `format`.
+pub fn shadowFormat(context: *const Context) vk.Format {
+    var features: vk.FormatProperties3 = .{};
+    var properties: vk.FormatProperties2 = .{ .p_next = &features, .format_properties = undefined };
+    context.instance.api().getPhysicalDeviceFormatProperties2(context.gpu.handle, .d16_unorm, &properties);
+    const has = features.optimal_tiling_features;
+    const usable = has.sampled_image and has.sampled_image_filter_linear and has.sampled_image_depth_comparison and has.depth_stencil_attachment;
+    return if (usable) .d16_unorm else format;
+}
+
+/// How far apart the depths `shadowFormat` stores are, of its range 0 to 1.
+pub fn shadowStep(shadow_format: vk.Format) f32 {
+    return if (shadow_format == .d16_unorm) 1.0 / 65535.0 else 1.0 / 8388608.0;
+}
 
 /// Where the depth range is split between the layers: `DrawList.Layer.scene`
 /// below it, `held` above. Half each costs the scene one bit of a float's

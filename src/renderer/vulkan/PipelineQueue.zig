@@ -103,7 +103,8 @@ fn isRunning(queue: *const PipelineQueue, desc: Pipeline.Desc) bool {
 
 fn sameCode(a: Pipeline.Desc, b: Pipeline.Desc) bool {
     return a.spirv.ptr == b.spirv.ptr and std.meta.eql(a.fragment_spirv, b.fragment_spirv) and
-        std.mem.eql(u8, a.fragment_entry, b.fragment_entry);
+        std.mem.eql(u8, a.vertex_entry, b.vertex_entry) and
+        std.mem.eql(u8, a.fragment_entry orelse "", b.fragment_entry orelse "");
 }
 
 const test_codes: [3][4]u8 align(4) = .{ @splat(0), @splat(1), @splat(2) };

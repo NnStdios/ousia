@@ -5,6 +5,7 @@
 //! Cubemaps sit in an array of their own at the same slots, so a slot is
 //! either a 2D texture or a cube, and shaders know which they want.
 //! After the textures come the slots of frame targets (`Targets`).
+//! Suns' shadow maps (`SunShadowPass`) have an array and a comparing sampler of their own.
 //! Beside the array sit samplers: one clamping for 2D, one clamping that
 //! magnifies to sharp squares, for pixel art, and one with anisotropic
 //! filtering for each way materials wrap their images.
@@ -22,6 +23,7 @@ const FrameSync = @import("FrameSync.zig");
 const UploadQueue = @import("UploadQueue.zig");
 const Frame = @import("../Frame.zig");
 const Material = @import("../Material.zig");
+const Sky = @import("../Sky.zig");
 const Texture = @import("../Texture.zig");
 const noise_image = @import("../noise_image.zig");
 
@@ -85,6 +87,13 @@ const material_samplers_binding = 2;
 const nearest_sampler_binding = 3;
 /// The cubemap-array binding in the set; must match `shaders/scene.slang` and `shaders/ousia_fullscreen.slang`.
 const cubes_binding = 4;
+/// The shadow-map-array binding in the set; must match `shaders/sun_shadows.slang`.
+const shadow_maps_binding = 5;
+/// The comparing sampler's binding in the set; must match `shaders/sun_shadows.slang`.
+const shadow_sampler_binding = 6;
+/// How many shadow maps can have a descriptor: each sun's static and moving
+/// ones, several frames' worth, as a new size leaves old ones behind for a while.
+pub const shadow_maps_max = 4 * 2 * Sky.shadowed_suns_max;
 /// The most anisotropic filtering used; GPUs cap it at 16 anyway.
 const anisotropy_max = 16;
 
@@ -101,6 +110,8 @@ sampler: vk.Sampler,
 /// In the order of `materialSampler`.
 material_samplers: [material_sampler_count]vk.Sampler,
 nearest_sampler: vk.Sampler,
+/// Gives how much of the depths around a point are not nearer than it.
+shadow_sampler: vk.Sampler,
 set_layout: vk.DescriptorSetLayout,
 descriptor_pool: vk.DescriptorPool,
 /// Bound once per frame; every texture is in it.
@@ -125,12 +136,14 @@ pub fn init(gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllo
     errdefer for (material_samplers) |material_sampler| vkd.destroySampler(material_sampler, null);
     const nearest_sampler = try createSampler(vkd, .nearest, .clamp_to_edge, .clamp_to_edge, 1);
     errdefer vkd.destroySampler(nearest_sampler, null);
+    const shadow_sampler = try createShadowSampler(vkd);
+    errdefer vkd.destroySampler(shadow_sampler, null);
 
-    const set_layout = try createSetLayout(vkd, &sampler, &material_samplers, &nearest_sampler);
+    const set_layout = try createSetLayout(vkd, &sampler, &material_samplers, &nearest_sampler, &shadow_sampler);
     errdefer vkd.destroyDescriptorSetLayout(set_layout, null);
     const pool_sizes = [_]vk.DescriptorPoolSize{
-        .{ .type = .sampled_image, .descriptor_count = descriptor_count + Texture.max_count },
-        .{ .type = .sampler, .descriptor_count = 2 + material_sampler_count },
+        .{ .type = .sampled_image, .descriptor_count = descriptor_count + Texture.max_count + shadow_maps_max },
+        .{ .type = .sampler, .descriptor_count = 3 + material_sampler_count },
     };
     const descriptor_pool = vkd.createDescriptorPool(&.{
         .flags = .{ .update_after_bind = true },
@@ -152,6 +165,7 @@ pub fn init(gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllo
         .sampler = sampler,
         .material_samplers = material_samplers,
         .nearest_sampler = nearest_sampler,
+        .shadow_sampler = shadow_sampler,
         .set_layout = set_layout,
         .descriptor_pool = descriptor_pool,
         .set = set,
@@ -181,6 +195,7 @@ pub fn deinit(textures: *Textures, context: *const Context, allocator: *GpuAlloc
     vkd.destroySampler(textures.sampler, null);
     for (textures.material_samplers) |material_sampler| vkd.destroySampler(material_sampler, null);
     vkd.destroySampler(textures.nearest_sampler, null);
+    vkd.destroySampler(textures.shadow_sampler, null);
     textures.uploads.deinit(context, allocator);
 }
 
@@ -453,6 +468,13 @@ pub fn writeSky(textures: *const Textures, vkd: vk.DeviceProxy, table: u32, view
     textures.writeDescriptorIn(vkd, textures_binding, skyDescriptor(table), view, .general);
 }
 
+/// Points shadow map slot `slot`, under `shadow_maps_max`, at `view`, a 2D
+/// array of depths. No frame in flight may be using it.
+pub fn writeShadowMap(textures: *const Textures, vkd: vk.DeviceProxy, slot: u32, view: vk.ImageView) void {
+    std.debug.assert(slot < shadow_maps_max);
+    textures.writeDescriptorAt(vkd, shadow_maps_binding, slot, view);
+}
+
 fn liveSlot(textures: *const Textures, texture: Texture) ?Slot {
     const slot = textures.slots.getColumnsIfLive(texture.handle) orelse return null;
     return if (slot.destroyed_at == null) slot else null;
@@ -519,6 +541,28 @@ fn createSampler(vkd: vk.DeviceProxy, mag_filter: vk.Filter, address_mode_u: vk.
     }, null) catch |err| return failed("creating a texture sampler", err);
 }
 
+/// Compares with reverse depth, where nearer is greater and cleared depth 0
+/// hides nothing, blending the results of the four nearest pixels.
+fn createShadowSampler(vkd: vk.DeviceProxy) Error!vk.Sampler {
+    return vkd.createSampler(&.{
+        .mag_filter = .linear,
+        .min_filter = .linear,
+        .mipmap_mode = .nearest,
+        .address_mode_u = .clamp_to_edge,
+        .address_mode_v = .clamp_to_edge,
+        .address_mode_w = .clamp_to_edge,
+        .mip_lod_bias = 0,
+        .anisotropy_enable = .false,
+        .max_anisotropy = 1,
+        .compare_enable = .true,
+        .compare_op = .greater_or_equal,
+        .min_lod = 0,
+        .max_lod = 0,
+        .border_color = .float_transparent_black,
+        .unnormalized_coordinates = .false,
+    }, null) catch |err| return failed("creating the shadow sampler", err);
+}
+
 fn createMaterialSamplers(vkd: vk.DeviceProxy, anisotropy: f32) Error![material_sampler_count]vk.Sampler {
     var samplers: [material_sampler_count]vk.Sampler = undefined;
     var created: usize = 0;
@@ -532,7 +576,7 @@ fn createMaterialSamplers(vkd: vk.DeviceProxy, anisotropy: f32) Error![material_
     return samplers;
 }
 
-fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_samplers: *const [material_sampler_count]vk.Sampler, nearest_sampler: *const vk.Sampler) Error!vk.DescriptorSetLayout {
+fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_samplers: *const [material_sampler_count]vk.Sampler, nearest_sampler: *const vk.Sampler, shadow_sampler: *const vk.Sampler) Error!vk.DescriptorSetLayout {
     const bindings = [_]vk.DescriptorSetLayoutBinding{
         .{
             .binding = textures_binding,
@@ -570,6 +614,19 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_sam
             .descriptor_count = Texture.max_count,
             .stage_flags = .{ .fragment = true },
         },
+        .{
+            .binding = shadow_maps_binding,
+            .descriptor_type = .sampled_image,
+            .descriptor_count = shadow_maps_max,
+            .stage_flags = .{ .fragment = true },
+        },
+        .{
+            .binding = shadow_sampler_binding,
+            .descriptor_type = .sampler,
+            .descriptor_count = 1,
+            .stage_flags = .{ .fragment = true },
+            .p_immutable_samplers = @ptrCast(shadow_sampler),
+        },
     };
     // Slots are written while frames that sample other slots are in flight,
     // and slots never written are never sampled.
@@ -579,6 +636,8 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_sam
         .{},
         .{},
         .{ .update_after_bind = true, .update_unused_while_pending = true, .partially_bound = true },
+        .{ .update_after_bind = true, .update_unused_while_pending = true, .partially_bound = true },
+        .{},
     };
     const flags_info: vk.DescriptorSetLayoutBindingFlagsCreateInfo = .{
         .binding_count = binding_flags.len,

@@ -40,7 +40,8 @@ pub const Desc = struct {
     /// The module holding the fragment entry point, when it is not `spirv`.
     fragment_spirv: ?[]align(4) const u8 = null,
     vertex_entry: [:0]const u8,
-    fragment_entry: [:0]const u8,
+    /// Null runs no fragment stage, for pipelines that only write depth.
+    fragment_entry: ?[:0]const u8,
     /// `.undefined` when rendering has no colour attachment.
     color_format: vk.Format = .undefined,
     /// The depth attachment's format, or `.undefined` when rendering has none.
@@ -102,8 +103,9 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
 
     const stages = [_]vk.PipelineShaderStageCreateInfo{
         .{ .stage = .{ .vertex = true }, .module = module, .p_name = desc.vertex_entry },
-        .{ .stage = .{ .fragment = true }, .module = fragment_module, .p_name = desc.fragment_entry },
+        .{ .stage = .{ .fragment = true }, .module = fragment_module, .p_name = desc.fragment_entry orelse "" },
     };
+    const stage_count: u32 = if (desc.fragment_entry == null) stages.len - 1 else stages.len;
     const color_formats = [_]vk.Format{desc.color_format};
     const color_count: u32 = if (desc.color_format == .undefined) 0 else color_formats.len;
     const rendering: vk.PipelineRenderingCreateInfo = .{
@@ -138,7 +140,7 @@ pub fn init(device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pi
     var handle: vk.Pipeline = .null;
     _ = vkd.createGraphicsPipelines(cache, &.{.{
         .p_next = &rendering,
-        .stage_count = stages.len,
+        .stage_count = stage_count,
         .p_stages = &stages,
         .p_vertex_input_state = &.{
             .vertex_binding_description_count = binding_count,
