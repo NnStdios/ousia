@@ -33,6 +33,9 @@ pub const Spec = struct {
     /// What a menu's slider moves in; must be positive, and whole for an
     /// integer cvar. Integers default to 1.
     step: ?f64 = null,
+    /// A menu's slider gives each doubling the same room, for ranges over many
+    /// sizes; needs a `min`, a `max`, and a step.
+    logarithmic: bool = false,
     /// A label per value, for an integer cvar whose `min` is 0 and whose
     /// `max` is the last label's index; must outlive `register`.
     choices: []const []const u8 = &.{},
@@ -130,6 +133,7 @@ pub fn register(reg: *CvarRegistry, spec: Spec) Error!*const Cvar {
         .min = spec.min,
         .max = spec.max,
         .step = spec.step orelse if (spec.default == .integer) 1 else null,
+        .logarithmic = spec.logarithmic,
         .choices = try dupeLabels(a, spec.choices),
         .value = try dupeValue(a, spec.default),
         .default = try dupeValue(a, spec.default),
@@ -259,6 +263,10 @@ fn validateSpec(spec: *const Spec) Error!void {
 }
 
 fn validateStep(spec: *const Spec) Error!void {
+    if (spec.logarithmic) {
+        if (spec.min == null or spec.max == null) return error.InvalidValue;
+        if (spec.step == null and spec.default != .integer) return error.InvalidValue;
+    }
     const step = spec.step orelse return;
     if (!std.math.isFinite(step) or step <= 0) return error.InvalidValue;
     switch (spec.default) {
@@ -531,6 +539,8 @@ test "CvarRegistry refuses choices that disagree with the range, and bad steps" 
     try std.testing.expectError(error.InvalidValue, reg.register(.{ .name = "a", .default = .{ .integer = 1 }, .step = 0.5 }));
     try std.testing.expectError(error.InvalidValue, reg.register(.{ .name = "a", .default = .{ .floating = 1 }, .step = 0 }));
     try std.testing.expectError(error.InvalidValue, reg.register(.{ .name = "a", .default = .{ .boolean = true }, .step = 1 }));
+    try std.testing.expectError(error.InvalidValue, reg.register(.{ .name = "a", .default = .{ .integer = 1 }, .logarithmic = true }));
+    try std.testing.expectError(error.InvalidValue, reg.register(.{ .name = "a", .default = .{ .floating = 1 }, .min = 0, .max = 2, .logarithmic = true }));
     const fine = try reg.register(.{ .name = "fine", .default = .{ .floating = 1 }, .step = 0.25 });
     try std.testing.expectEqual(0.25, fine.step);
     try std.testing.expectEqual(null, (try reg.register(.{ .name = "free", .default = .{ .floating = 1 } })).step);

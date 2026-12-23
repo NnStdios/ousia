@@ -69,6 +69,8 @@ max: ?f64,
 /// What a slider moves in; 1 for integers unless the spec says otherwise,
 /// null for floats with no step, booleans, and strings.
 step: ?f64,
+/// A slider gives each doubling the same room, for ranges over many sizes.
+logarithmic: bool,
 /// A label per value of an integer cvar that runs from 0 to the last
 /// label, for a menu's drop-down; empty for every other cvar.
 choices: []const []const u8,
