@@ -13,6 +13,7 @@ const GpuAllocator = @import("GpuAllocator.zig");
 const FrameSync = @import("FrameSync.zig");
 const BufferUploads = @import("BufferUploads.zig");
 const Mesh = @import("../Mesh.zig");
+const MeshBounds = @import("../MeshBounds.zig");
 
 const log = core.log;
 
@@ -40,6 +41,7 @@ const skin_alignment = 16;
 
 const Slot = struct {
     drawable: Drawable,
+    bounds: MeshBounds,
     allocation: GpuAllocator.Allocation,
     /// Frames submitted when it was destroyed; set while it waits to be freed.
     destroyed_at: ?u64 = null,
@@ -48,22 +50,23 @@ const Slot = struct {
 /// Handles from this pool are exactly `Mesh.Handle`.
 const Slots = zpool.Pool(Mesh.index_bits, Mesh.generation_bits, Mesh, Slot);
 
+gpa: std.mem.Allocator,
 slots: Slots,
 uploads: BufferUploads,
 /// Destroyed meshes not freed yet, so `collect` skips its scan when none are.
 dying_count: u32 = 0,
 
-/// An empty store; `gpa` owns the slot storage.
+/// An empty store; `gpa` owns the slots and the meshes' bounds.
 pub fn init(gpa: std.mem.Allocator) Error!Meshes {
     const slots = Slots.initMaxCapacity(gpa) catch return failed("reserving mesh slots", error.OutOfMemory);
-    return .{ .slots = slots, .uploads = .init(gpa) };
+    return .{ .gpa = gpa, .slots = slots, .uploads = .init(gpa) };
 }
 
 /// Destroys every mesh, dying ones included, and the upload queue. The GPU must be idle.
 pub fn deinit(meshes: *Meshes, context: *const Context, allocator: *GpuAllocator) void {
     const vkd = context.device.api();
     var live = meshes.slots.liveHandles();
-    while (live.next()) |handle| destroySlot(vkd, allocator, meshes.slots.getColumnsAssumeLive(handle));
+    while (live.next()) |handle| meshes.destroySlot(vkd, allocator, meshes.slots.getColumnsAssumeLive(handle));
     meshes.slots.deinit();
     meshes.uploads.deinit(context, allocator);
 }
@@ -92,6 +95,8 @@ pub fn create(meshes: *Meshes, context: *const Context, allocator: *GpuAllocator
     try meshes.uploads.write(buffer, vertex_bytes.len, index_bytes);
     if (skin_bytes.len != 0) try meshes.uploads.write(buffer, skin_offset, skin_bytes);
     const address = vkd.getBufferDeviceAddress(&.{ .buffer = buffer });
+    const bounds: MeshBounds = try .init(meshes.gpa, desc.vertices, desc.skin);
+    errdefer bounds.free(meshes.gpa);
     const handle = meshes.slots.add(.{
         .drawable = .{
             .buffer = buffer,
@@ -100,6 +105,7 @@ pub fn create(meshes: *Meshes, context: *const Context, allocator: *GpuAllocator
             .index_offset = vertex_bytes.len,
             .index_count = @intCast(desc.indices.len),
         },
+        .bounds = bounds,
         .allocation = allocation,
     }) catch {
         log.err(.render, "cannot create mesh {s}: all {d} mesh slots are in use", .{ desc.name, Mesh.Handle.max_count });
@@ -131,7 +137,7 @@ pub fn collect(meshes: *Meshes, context: *const Context, allocator: *GpuAllocato
         const slot = meshes.slots.getColumnsAssumeLive(handle);
         const destroyed_at = slot.destroyed_at orelse continue;
         if (!FrameSync.isRetired(destroyed_at, submitted)) continue;
-        destroySlot(vkd, allocator, slot);
+        meshes.destroySlot(vkd, allocator, slot);
         meshes.slots.removeAssumeLive(handle);
         meshes.dying_count -= 1;
     }
@@ -148,12 +154,19 @@ pub fn get(meshes: *const Meshes, mesh: Mesh) ?Drawable {
     return liveDrawable(&meshes.slots, mesh);
 }
 
+/// What `mesh` takes up, valid until it is destroyed, or null for a handle that is.
+pub fn boundsOf(meshes: *const Meshes, mesh: Mesh) ?MeshBounds {
+    const slot = meshes.slots.getColumnsIfLive(mesh.handle) orelse return null;
+    return if (slot.destroyed_at == null) slot.bounds else null;
+}
+
 fn liveDrawable(slots: *const Slots, mesh: Mesh) ?Drawable {
     const slot = slots.getColumnsIfLive(mesh.handle) orelse return null;
     return if (slot.destroyed_at == null) slot.drawable else null;
 }
 
-fn destroySlot(vkd: vk.DeviceProxy, allocator: *GpuAllocator, slot: Slot) void {
+fn destroySlot(meshes: *const Meshes, vkd: vk.DeviceProxy, allocator: *GpuAllocator, slot: Slot) void {
+    slot.bounds.free(meshes.gpa);
     vkd.destroyBuffer(slot.drawable.buffer, null);
     allocator.free(slot.allocation);
 }
@@ -186,6 +199,7 @@ const testing = std.testing;
 
 const test_slot: Slot = .{
     .drawable = .{ .buffer = .null, .vertices = 0, .index_offset = 0, .index_count = 3 },
+    .bounds = .{ .box = .{ .min = .zero, .max = .zero } },
     .allocation = .{ .memory = .null, .offset = 0, .size = 0, .mapped = null, .block = null },
 };
 

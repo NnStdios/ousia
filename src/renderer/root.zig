@@ -91,6 +91,8 @@ test {
     _ = &ktx2;
     _ = &Frustum;
     _ = @import("DynamicLights.zig");
+    _ = @import("SunShadowLevels.zig");
+    _ = @import("MeshBounds.zig");
     _ = @import("noise_image.zig");
     _ = @import("vulkan/Shaders.zig");
     _ = @import("vulkan/MeshParts.zig");
