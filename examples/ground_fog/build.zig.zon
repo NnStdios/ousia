@@ -1,0 +1,9 @@
+.{
+    .name = .ground_fog_example,
+    .version = "0.0.1",
+    .dependencies = .{
+        .ousia = .{ .path = "../.." },
+    },
+    .fingerprint = 0x4bec382b0d4b9923,
+    .paths = .{""},
+}

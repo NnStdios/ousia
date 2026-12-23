@@ -41,6 +41,7 @@ const ParticleBurst = @import("../ParticleBurst.zig");
 const ParticleCounts = @import("../ParticleCounts.zig");
 const ParticleShape = @import("../ParticleShape.zig");
 const GroundFog = @import("../GroundFog.zig");
+const GroundFogQuality = @import("../GroundFogQuality.zig");
 const ParticleWorld = @import("../ParticleWorld.zig");
 const frame_plan = @import("../frame_plan.zig");
 const WarmUpProgress = @import("../WarmUpProgress.zig");
@@ -346,6 +347,11 @@ pub fn setGroundFogs(backend: *Backend, fogs: []const GroundFog.Desc) GroundFogE
 /// Moves the ground fogs on; see `Renderer.stepGroundFog`.
 pub fn stepGroundFog(backend: *Backend, seconds: f32, stirrers: []const GroundFog.Stirrer) void {
     backend.recorder.ground_fog.step(seconds, stirrers);
+}
+
+/// Sets how ground fog is drawn; see `Renderer.setGroundFogQuality`.
+pub fn setGroundFogQuality(backend: *Backend, quality: GroundFogQuality) void {
+    backend.recorder.scenes.ground_fog_pass.quality = quality.clamped();
 }
 
 /// How many particles there are; see `Renderer.particleCounts`.

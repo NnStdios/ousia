@@ -24,6 +24,7 @@ const ParticleBurst = @import("ParticleBurst.zig");
 const ParticleCounts = @import("ParticleCounts.zig");
 const ParticleShape = @import("ParticleShape.zig");
 const GroundFog = @import("GroundFog.zig");
+const GroundFogQuality = @import("GroundFogQuality.zig");
 const ParticleWorld = @import("ParticleWorld.zig");
 const Shader = @import("Shader.zig");
 const Sky = @import("Sky.zig");
@@ -366,6 +367,11 @@ pub fn setGroundFogs(renderer: *Renderer, fogs: []const GroundFog.Desc) GroundFo
 /// from any fog first.
 pub fn stepGroundFog(renderer: *Renderer, seconds: f32, stirrers: []const GroundFog.Stirrer) void {
     renderer.backend.stepGroundFog(seconds, stirrers);
+}
+
+/// Sets how finely ground fog is drawn. Cheap to call every frame. Applies from the next.
+pub fn setGroundFogQuality(renderer: *Renderer, quality: GroundFogQuality) void {
+    renderer.backend.setGroundFogQuality(quality);
 }
 
 /// How many particles there were a few frames ago.

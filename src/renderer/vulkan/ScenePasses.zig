@@ -16,6 +16,8 @@ const FrameArena = @import("FrameArena.zig");
 const Context = @import("Context.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const GpuTimers = @import("GpuTimers.zig");
+const GroundFogPass = @import("GroundFogPass.zig");
+const GroundFogSim = @import("GroundFogSim.zig");
 const MeshPass = @import("MeshPass.zig");
 const Meshes = @import("Meshes.zig");
 const MeshParts = @import("MeshParts.zig");
@@ -70,6 +72,8 @@ pub const Scene = struct {
     transparent: TransparentPass.Prepared,
     /// Of `ParticleView.scenes`; null when it shows none.
     particles: ?u32 = null,
+    /// Null when it shows none.
+    ground_fog: ?GroundFogPass.Prepared,
     frustum: Frustum,
     view_projection: Mat4,
     projection: DynamicLights.Projection,
@@ -142,6 +146,7 @@ world_pass: WorldPass = .{},
 particle_pass: ParticlePass = .{},
 transparent_pass: TransparentPass = .{},
 subsurface: SubsurfacePass,
+ground_fog_pass: GroundFogPass = .{},
 dynamic_lights: DynamicLights,
 reflection_probes: ReflectionProbeList,
 layer_tables: LayerTables.Addresses,
@@ -159,6 +164,8 @@ sun_shadows: ?*const SunShadowPass = null,
 particle_view: ?*ParticleView = null,
 /// Traces what the frame's shiny surfaces mirror; null traces nothing.
 rays: ?*ReflectionRays = null,
+/// The frame's ground fogs; null shows none.
+ground_fog: ?*const GroundFogSim = null,
 warned_transparent_scattering: bool = false,
 
 /// `layer_tables` are read by every scene's layered materials.
@@ -174,6 +181,7 @@ pub fn deinit(passes: *ScenePasses, context: *const Context, allocator: *GpuAllo
     passes.particle_pass.deinit(builder);
     passes.transparent_pass.deinit(passes.gpa);
     passes.subsurface.deinit(context, allocator, builder);
+    passes.ground_fog_pass.deinit(builder);
     passes.dynamic_lights.deinit();
     passes.reflection_probes.deinit();
     passes.scenes.deinit(passes.gpa);
@@ -213,6 +221,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .probes = passes.reflection_probes.probes.items,
         .lights = if (passes.dynamic_lights_max == 0) &.{} else list.lights.items,
     }, submitted) else 0) else 0;
+    const ground_fog = if (passes.ground_fog) |sim| (if (list.ground_fog and light == .all) try passes.ground_fog_pass.prepare(arena, sim, frustum, brightness) else null) else null;
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,
@@ -227,6 +236,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .skinned = skinned,
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),
         .transparent = transparent,
+        .ground_fog = ground_fog,
         .view_projection = view_projection,
         .frustum = frustum,
         .projection = .fromPerspective(projection),
@@ -266,7 +276,7 @@ pub fn prepareParticles(passes: *ScenePasses, context: *const Context, allocator
 pub fn mayPause(passes: *const ScenePasses, index: u32) bool {
     const scene = &passes.scenes.items[index];
     const apart = passes.subsurface.settings.drawsApart() and scene.light == .all and scene.scattering.any();
-    return apart or passes.transparent_pass.mayPause(scene.transparent);
+    return apart or scene.ground_fog != null or passes.transparent_pass.mayPause(scene.transparent);
 }
 
 /// What `record` draws with and into.
@@ -320,6 +330,7 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
     try passes.recordSolids(pipelines, surfaces, scene, scene_parts, viewport, scissor, r);
     if (apart) |a| try passes.recordSubsurface(a, pipelines, surfaces, scene, .scene, viewport, scissor, r);
     if (r.parts.world) try passes.recordSky(builder, key, scene, scene_viewport, scissor, r);
+    if (r.parts.world) try passes.recordGroundFog(builder, scene, scene_viewport, scissor, r);
     try passes.recordTransparent(pipelines, surfaces, scene, particles, .scene, viewport, scissor, r);
     if (r.parts.held) {
         try passes.recordSolids(pipelines, surfaces, scene, .only_held, viewport, scissor, r);
@@ -424,6 +435,27 @@ fn recordSky(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipel
     r.vkd.cmdSetScissor(r.command_buffer, 0, &.{scissor});
     sky.record(pipeline, r.vkd, r.command_buffer, r.textures, scene.constants);
     r.timers.mark(r.vkd, r.command_buffer, r.label, "sky");
+}
+
+/// Records the ground fog in front of the solids and sky, which glass then
+/// sees too. Nothing into masks and targets whose depth cannot be read.
+fn recordGroundFog(passes: *ScenePasses, builder: PipelineVariants.Builder, scene: *const Scene, viewport: vk.Viewport, scissor: vk.Rect2D, r: Recording) Error!void {
+    const prepared = if (scene.ground_fog) |*prepared| prepared else return;
+    const rendering = r.rendering orelse return;
+    if (rendering.depth.descriptor == null) return;
+    const area = try passes.ground_fog_pass.record(builder, prepared, .{
+        .vkd = r.vkd,
+        .command_buffer = r.command_buffer,
+        .textures = r.textures,
+        .rendering = rendering,
+        .viewport = viewport,
+        .scissor = scissor,
+        .camera = scene.camera,
+        .view_projection = scene.view_projection,
+        .projection = scene.projection,
+    });
+    r.glass.drew(area);
+    r.timers.mark(r.vkd, r.command_buffer, r.label, "ground fog");
 }
 
 /// Records the meshes of `parts`, opaque and masked.

@@ -72,6 +72,8 @@ pub const Image = struct {
     allocation: GpuAllocator.Allocation,
     /// Its slot among the target descriptors; see `Textures.targetDescriptor`.
     slot: u32,
+    /// Whether shaders can read it through its descriptor.
+    sampled: bool,
     state: State = .{},
     /// Frames submitted when it was last part of one.
     used_at: u64,
@@ -102,7 +104,8 @@ pub fn deinit(targets: *Targets, context: *const Context, allocator: *GpuAllocat
 }
 
 /// Finds or makes an image for each of `wanted`, in order, and frees those
-/// long unused. Call after waiting for the fence of the frame about to
+/// long unused. Those of depth can be read by shaders, private or not, if
+/// `samples_depth`. Call after waiting for the fence of the frame about to
 /// record, `submitted` frames in.
 pub fn ready(
     targets: *Targets,
@@ -111,13 +114,15 @@ pub fn ready(
     textures: *const Textures,
     wanted: []const frame_plan.ImageDesc,
     screen_format: vk.Format,
+    samples_depth: bool,
     submitted: u64,
 ) (Error || std.mem.Allocator.Error)!void {
     targets.freeUnused(context, allocator, submitted);
     targets.current.clearRetainingCapacity();
     try targets.current.ensureTotalCapacity(targets.gpa, wanted.len);
     for (wanted) |desc| {
-        const index = targets.find(desc, vulkanFormat(desc.format, screen_format)) orelse try targets.create(context, allocator, textures, desc, screen_format);
+        const sampled = !desc.private or (samples_depth and desc.format == .depth);
+        const index = targets.find(desc, vulkanFormat(desc.format, screen_format), sampled) orelse try targets.create(context, allocator, textures, desc, screen_format, sampled);
         targets.images.items[index].used_at = submitted;
         targets.current.appendAssumeCapacity(index);
     }
@@ -141,9 +146,9 @@ pub fn vulkanFormat(format: Frame.Format, screen_format: vk.Format) vk.Format {
 }
 
 /// An image like `desc` that this frame's plan does not use yet.
-fn find(targets: *const Targets, desc: frame_plan.ImageDesc, format: vk.Format) ?u32 {
+fn find(targets: *const Targets, desc: frame_plan.ImageDesc, format: vk.Format, sampled: bool) ?u32 {
     for (targets.images.items, 0..) |image, i| {
-        if (image.format != format or !std.meta.eql(image.desc, desc)) continue;
+        if (image.format != format or image.sampled != sampled or !std.meta.eql(image.desc, desc)) continue;
         if (std.mem.findScalar(u32, targets.current.items, @intCast(i)) == null) return @intCast(i);
     }
     return null;
@@ -170,6 +175,7 @@ fn create(
     textures: *const Textures,
     desc: frame_plan.ImageDesc,
     screen_format: vk.Format,
+    sampled: bool,
 ) (Error || std.mem.Allocator.Error)!u32 {
     const max = context.gpu.properties.limits.max_image_dimension_2d;
     if (desc.size.width > max or desc.size.height > max) {
@@ -191,7 +197,7 @@ fn create(
         .samples = .{ .@"1" = true },
         .tiling = .optimal,
         // A scene's own depth is still copied from, by glass.
-        .usage = if (desc.private) attachment.merge(.{ .transfer_src = true }) else attachment.merge(readable),
+        .usage = attachment.merge(if (desc.private) .{ .transfer_src = true, .sampled = sampled } else readable),
         .sharing_mode = .exclusive,
         .initial_layout = .undefined,
     }, null) catch |err| return failed("creating the image", err);
@@ -212,7 +218,7 @@ fn create(
             .layer_count = 1,
         },
     }, null) catch |err| return failed("creating its view", err);
-    if (!desc.private) textures.writeTarget(vkd, slot, view);
+    if (sampled) textures.writeTarget(vkd, slot, view);
     log.debug(.render, "{t} target {d}x{d}", .{ desc.format, desc.size.width, desc.size.height });
     targets.images.appendAssumeCapacity(.{
         .desc = desc,
@@ -221,6 +227,7 @@ fn create(
         .view = view,
         .allocation = allocation,
         .slot = slot,
+        .sampled = sampled,
         .used_at = 0,
     });
     return @intCast(targets.images.items.len - 1);

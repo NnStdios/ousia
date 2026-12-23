@@ -324,6 +324,7 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
     try recorder.sun_shadows.prepare(gpu.context, gpu.allocator, gpu.textures, gpu.meshes, &recorder.arena, sky, recorder.shadowSource(frame), submitted);
     recorder.scenes.sun_shadows = &recorder.sun_shadows;
     try recorder.ground_fog.prepare(gpu.context, gpu.allocator, gpu.builder(), gpu.textures, &recorder.arena, recorder.fogAround(frame));
+    recorder.scenes.ground_fog = &recorder.ground_fog;
     try recorder.readyRays(submitted);
     for (frame.passes.items, recorder.prepared.items, 0..) |*pass, *prepared, i| {
         if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
@@ -337,7 +338,7 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
         prepared.* = .{ .scene = scene };
     }
     if (recorder.scenes.rays) |rays| try rays.readyScratch(gpu.context, gpu.allocator, submitted);
-    try recorder.targets.ready(gpu.context, gpu.allocator, gpu.textures, recorder.plan.images.items, recorder.screen_format, submitted);
+    try recorder.targets.ready(gpu.context, gpu.allocator, gpu.textures, recorder.plan.images.items, recorder.screen_format, recorder.ground_fog.prepared != null, submitted);
 }
 
 /// Readies what the frame does to the particles, if a scene shows them. The
@@ -529,7 +530,7 @@ fn surface(recorder: *FrameRecorder, r: Recording, target: Target) Surface {
         .format = image.format,
         .state = &image.state,
         .layout = layout,
-        .descriptor = if (image.desc.private) null else Textures.targetDescriptor(image.slot),
+        .descriptor = if (image.sampled) Textures.targetDescriptor(image.slot) else null,
     };
 }
 
