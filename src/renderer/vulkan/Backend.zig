@@ -25,6 +25,7 @@ const Shaders = @import("Shaders.zig");
 const Textures = @import("Textures.zig");
 const Meshes = @import("Meshes.zig");
 const LayerTables = @import("LayerTables.zig");
+const ParticlePool = @import("ParticlePool.zig");
 const DynamicLights = @import("../DynamicLights.zig");
 const Frame = @import("../Frame.zig");
 const Shader = @import("../Shader.zig");
@@ -32,6 +33,8 @@ const Texture = @import("../Texture.zig");
 const Sky = @import("../Sky.zig");
 const SunShadows = @import("../SunShadows.zig");
 const Mesh = @import("../Mesh.zig");
+const ParticleBurst = @import("../ParticleBurst.zig");
+const ParticleCounts = @import("../ParticleCounts.zig");
 const frame_plan = @import("../frame_plan.zig");
 const WarmUpProgress = @import("../WarmUpProgress.zig");
 const scaling = @import("../scaling.zig");
@@ -280,6 +283,31 @@ pub fn setSunShadows(backend: *Backend, shadows: SunShadows) void {
 /// Whether suns cast shadows in the last frame drawn; see `Renderer.drawsSunShadows`.
 pub fn drawsSunShadows(backend: *const Backend) bool {
     return backend.recorder.draws_sun_shadows;
+}
+
+/// Plays particles; see `Renderer.playParticles`.
+pub fn playParticles(backend: *Backend, burst: ParticleBurst) std.mem.Allocator.Error!void {
+    return backend.recorder.particles.play(burst);
+}
+
+/// Moves the particles; see `Renderer.stepParticles`.
+pub fn stepParticles(backend: *Backend, seconds: f32) void {
+    backend.recorder.particles.bursts.step(seconds);
+}
+
+/// Removes the particles; see `Renderer.clearParticles`.
+pub fn clearParticles(backend: *Backend) void {
+    backend.recorder.particles.clear();
+}
+
+/// Caps the particles alive; see `Renderer.setParticlesMax`.
+pub fn setParticlesMax(backend: *Backend, max: u32) void {
+    backend.recorder.particles.alive_max = @min(max, ParticlePool.particles_limit);
+}
+
+/// How many particles there are; see `Renderer.particleCounts`.
+pub fn particleCounts(backend: *const Backend) ParticleCounts {
+    return backend.recorder.particles.counts;
 }
 
 /// Sets the wavelengths dispersive glass is followed at; see `Renderer.setGlassSpectrumSamples`.

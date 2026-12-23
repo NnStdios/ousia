@@ -13,6 +13,7 @@ const FullscreenPass = @import("FullscreenPass.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const GpuTimers = @import("GpuTimers.zig");
 const Meshes = @import("Meshes.zig");
+const ParticlePool = @import("ParticlePool.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const QuadPass = @import("QuadPass.zig");
@@ -44,7 +45,7 @@ const Target = Frame.Target;
 pub const FrameRecorder = @This();
 
 /// Failures that end rendering; the reason is logged before returning.
-pub const Error = FrameArena.Error || Targets.Error || PipelineVariants.Error || ScenePasses.Error || SkyPass.Error || SunShadowPass.Error;
+pub const Error = FrameArena.Error || Targets.Error || PipelineVariants.Error || ScenePasses.Error || SkyPass.Error || SunShadowPass.Error || ParticlePool.Error;
 
 /// What the recorder uses and the backend owns; all must outlive it.
 pub const Gpu = struct {
@@ -112,6 +113,9 @@ shaders: Shaders,
 /// Made with the first frame drawn under a sky.
 sky: ?SkyPass = null,
 sun_shadows: SunShadowPass,
+particles: ParticlePool,
+/// How far the pipelines of `particles` have come.
+particle_pipelines: enum { not_wanted, compiling, ready } = .not_wanted,
 /// The kinds of targets scenes with suns' shadow maps are drawn into, their
 /// pipelines compiled or being compiled.
 shadowed_keys: std.ArrayList(PipelineVariants.Key) = .empty,
@@ -123,6 +127,8 @@ draws_sun_shadows: bool = false,
 wanted_sky: ?Sky = null,
 /// Frames submitted, as `begin` was told.
 submitted: u64 = 0,
+/// The frame slot being recorded.
+slot: usize = 0,
 prepared: std.ArrayList(Prepared) = .empty,
 instances: FrameArena.Piece = undefined,
 params: vk.DeviceAddress = 0,
@@ -151,6 +157,7 @@ pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
         .scenes = scenes,
         .glass = .init(gpu.gpa),
         .sun_shadows = .init(gpu.gpa, gpu.context),
+        .particles = .init(gpu.gpa),
         .shaders = try .init(gpu.gpa),
     };
 }
@@ -165,6 +172,7 @@ pub fn deinit(recorder: *FrameRecorder) void {
     if (recorder.sky) |*sky| sky.deinit(gpu.context, gpu.allocator, builder);
     recorder.sun_shadows.deinit(gpu.context, gpu.allocator, builder);
     recorder.shadowed_keys.deinit(gpu.gpa);
+    recorder.particles.deinit(gpu.context, gpu.allocator);
     recorder.glass.deinit(gpu.context, gpu.allocator);
     recorder.quad_pass.deinit(builder);
     recorder.batcher.deinit();
@@ -193,7 +201,8 @@ pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.Vi
         const key = targetKey(frame, group, screen_format);
         for (frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
             if (recorder.plan.isLive(i)) switch (pass.work) {
-                .scene => {
+                .scene => |work| {
+                    if (work.list.particles and work.parts.sprites) try recorder.particles.warmUp(warm_up);
                     try recorder.scenes.warmUp(builder, &recorder.shaders, key, warm_up);
                     if (recorder.isShadowed(key)) try recorder.warmUpShadowed(key, warm_up);
                 },
@@ -253,6 +262,8 @@ fn readyShadows(recorder: *FrameRecorder, frame: *const Frame) std.mem.Allocator
 pub fn begin(recorder: *FrameRecorder, slot: usize, submitted: u64, screen_format: vk.Format) Error!void {
     recorder.screen_format = screen_format;
     recorder.submitted = submitted;
+    recorder.slot = slot;
+    recorder.particles.collect(recorder.gpu.context, recorder.gpu.allocator, slot, submitted);
     recorder.shaders.collect(recorder.gpu.builder(), submitted);
     try recorder.arena.reset(slot);
 }
@@ -282,6 +293,7 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
     recorder.scenes.reset();
     recorder.draws_sun_shadows = try recorder.readyShadows(frame);
     try recorder.readySky();
+    try recorder.prepareParticles(frame);
     const sky = if (recorder.sky) |*sky| sky.wanted else null;
     try recorder.sun_shadows.prepare(gpu.context, gpu.allocator, gpu.textures, gpu.meshes, &recorder.arena, sky, recorder.shadowSource(frame), submitted);
     recorder.scenes.sun_shadows = &recorder.sun_shadows;
@@ -293,6 +305,33 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
         prepared.* = .{ .scene = try recorder.scenes.prepare(&recorder.arena, gpu.textures, work.list, camera, content, if (work.dim) work.list.sceneBrightness() else 1, work.light) };
     }
     try recorder.targets.ready(gpu.context, gpu.allocator, gpu.textures, recorder.plan.images.items, recorder.screen_format, submitted);
+}
+
+/// Readies what the frame does to the particles, if a scene shows them. The
+/// first time one does, what that needs is compiled in the background, and
+/// particles wait for it, those played meanwhile growing older.
+fn prepareParticles(recorder: *FrameRecorder, frame: *const Frame) Error!void {
+    const gpu = recorder.gpu;
+    const particles = &recorder.particles;
+    if (!recorder.showsParticles(frame)) return particles.skip();
+    if (recorder.particle_pipelines == .not_wanted) {
+        try particles.warmUp(gpu.warm_up);
+        gpu.warm_up.start();
+        recorder.particle_pipelines = .compiling;
+    }
+    if (recorder.particle_pipelines == .compiling) {
+        if (!gpu.warm_up.progress().isDone()) return particles.skip();
+        recorder.particle_pipelines = .ready;
+    }
+    try particles.prepare(gpu.context, gpu.allocator, gpu.builder(), gpu.textures, &recorder.arena, recorder.submitted);
+}
+
+fn showsParticles(recorder: *const FrameRecorder, frame: *const Frame) bool {
+    for (frame.passes.items, 0..) |*pass, i| {
+        if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
+        if (pass.work.scene.list.particles and pass.work.scene.parts.sprites) return true;
+    }
+    return false;
 }
 
 /// Makes the sky's pass if a sky is wanted for the first time, and hands it to the scenes.
@@ -346,6 +385,8 @@ pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame:
             try recorder.sun_shadows.record(vkd, command_buffer, recorder.gpu.builder(), recorder.gpu.textures, recorder.gpu.meshes, scene.draws, scene.skinned, timers);
         }
     }
+    recorder.particles.record(vkd, command_buffer, timers);
+    recorder.particles.recordCounts(vkd, command_buffer, recorder.slot);
     var screen_drawn = false;
     for (recorder.plan.groups.items) |group| {
         if (group.color == Target.screen) screen_drawn = true;

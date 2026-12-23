@@ -4,6 +4,9 @@
 
 static const float tau = 6.28318530718;
 
+// Particles each group of a compute pass over many takes.
+public static const uint particle_group_size = 64;
+
 // One particle. Must match `ParticleState` in src/renderer/vulkan/ParticlePool.zig.
 public struct ParticleState
 {

@@ -20,6 +20,8 @@ const DrawList = @import("DrawList.zig");
 const Frame = @import("Frame.zig");
 const GlassDetail = @import("GlassDetail.zig");
 const Mesh = @import("Mesh.zig");
+const ParticleBurst = @import("ParticleBurst.zig");
+const ParticleCounts = @import("ParticleCounts.zig");
 const Shader = @import("Shader.zig");
 const Sky = @import("Sky.zig");
 const SunShadows = @import("SunShadows.zig");
@@ -262,6 +264,38 @@ pub fn setSunShadows(renderer: *Renderer, shadows: SunShadows) void {
 /// captured again to match.
 pub fn drawsSunShadows(renderer: *const Renderer) bool {
     return renderer.backend.drawsSunShadows();
+}
+
+/// Plays `burst`, its particles born with the next frame drawn and shown by
+/// every draw list with `DrawList.particles` set. They live on the GPU and
+/// cannot be read back; those the pool has no room for are dropped. Moves
+/// nothing by itself: see `stepParticles`.
+pub fn playParticles(renderer: *Renderer, burst: ParticleBurst) std.mem.Allocator.Error!void {
+    return renderer.backend.playParticles(burst);
+}
+
+/// Moves every particle played so far by `seconds`, with the next frame drawn.
+pub fn stepParticles(renderer: *Renderer, seconds: f32) void {
+    renderer.backend.stepParticles(seconds);
+}
+
+/// Removes every particle at once. Call before destroying textures they use.
+pub fn clearParticles(renderer: *Renderer) void {
+    renderer.backend.clearParticles();
+}
+
+/// Lets at most `max` particles live at once, and never more than
+/// `particles_limit` in the renderer's root; those alive over a lowered one
+/// finish, and 0 plays none. Memory is taken for a power of two of them, 60
+/// bytes each, once particles are first shown; raising `max` past it removes
+/// those alive. Applies from the next frame.
+pub fn setParticlesMax(renderer: *Renderer, max: u32) void {
+    renderer.backend.setParticlesMax(max);
+}
+
+/// How many particles there were a few frames ago.
+pub fn particleCounts(renderer: *const Renderer) ParticleCounts {
+    return renderer.backend.particleCounts();
 }
 
 /// The size draw lists are laid out in, in content pixels: the scaling's

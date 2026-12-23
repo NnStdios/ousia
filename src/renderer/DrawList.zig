@@ -345,7 +345,7 @@ gpa: std.mem.Allocator,
 /// precision after some hours. `reset` leaves it, and `App` moves on its own
 /// list's; set any other's.
 time_seconds: f64 = 0,
-/// Null draws no 3D scene, and `world`, `meshes`, `skinned`, `sprites`, and `lights` are ignored.
+/// Null draws no 3D scene, and `world`, `meshes`, `skinned`, `sprites`, `particles`, and `lights` are ignored.
 camera: ?Camera = null,
 /// Drawn in the 3D scene with `meshes`; nothing when null.
 world: ?World = null,
@@ -359,6 +359,9 @@ joints: std.ArrayList(Mat4) = .empty,
 /// far to near with transparent surfaces; the renderer orders them, so
 /// their order here does not matter.
 sprites: std.ArrayList(Sprite) = .empty,
+/// Whether the 3D scene shows the particles played with
+/// `Renderer.playParticles`, wherever they are.
+particles: bool = false,
 /// Reflected by the world and meshes inside their boxes; see
 /// `ReflectionProbe`. Must stay alive until the list is drawn; `reset` leaves it.
 reflection_probes: []const ReflectionProbe = &.{},
@@ -391,12 +394,13 @@ pub fn deinit(list: *DrawList) void {
 }
 
 /// Empties the list for a new frame cleared to `clear_color`, with no
-/// camera, world, or lights, keeping its memory.
+/// camera, world, particles, or lights, keeping its memory.
 pub fn reset(list: *DrawList, clear_color: Color) void {
     list.clear_color = clear_color;
     list.camera = null;
     list.world = null;
     list.clip = null;
+    list.particles = false;
     list.quads.clearRetainingCapacity();
     list.backdrops.clearRetainingCapacity();
     list.meshes.clearRetainingCapacity();

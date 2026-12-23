@@ -56,6 +56,12 @@ pub const glass_spectrum_samples_max = @import("vulkan/GlassPass.zig").spectrum_
 pub const ParticleEmitter = @import("ParticleEmitter.zig");
 /// Particles of one emitter, all born at once.
 pub const ParticleBurst = @import("ParticleBurst.zig");
+/// How many particles there are; see `Renderer.particleCounts`.
+pub const ParticleCounts = @import("ParticleCounts.zig");
+/// How many particles may live at once unless `Renderer.setParticlesMax` changes it.
+pub const particles_max_default = @import("vulkan/ParticlePool.zig").particles_max_default;
+/// The most particles alive at once, whatever `Renderer.setParticlesMax` asks for.
+pub const particles_limit = @import("vulkan/ParticlePool.zig").particles_limit;
 /// Content size and scale modes: how the game's content maps onto the window.
 pub const scaling = @import("scaling.zig");
 
@@ -97,6 +103,9 @@ test {
     _ = @import("Batcher2d.zig");
     std.testing.refAllDecls(ParticleEmitter);
     std.testing.refAllDecls(ParticleBurst);
+    _ = @import("ParticleBursts.zig");
+    _ = @import("vulkan/ParticleKinds.zig");
+    _ = @import("vulkan/ParticlePool.zig");
     _ = &scaling;
     _ = &ktx2;
     _ = &Frustum;

@@ -1,0 +1,105 @@
+// The pool of particles: each frame the living move, the dead give their
+// slots back, and bursts take free slots. Slots are listed as alive or dead,
+// so nothing is moved in memory. `ParticlePool` runs the passes in the order
+// they are here, with a barrier between each.
+
+import particle_model;
+
+// Must match `Constants` in src/renderer/vulkan/ParticlePool.zig.
+struct PoolConstants
+{
+    ParticleState* particles;
+    // Slots free to take, the last first.
+    uint* dead;
+    // Slots of the living, last frame's and this frame's.
+    uint* alive_before;
+    uint* alive;
+    ParticleCounters* counters;
+    // Indirect dispatch groups for a pass over the living.
+    uint* alive_groups;
+    ParticleKind* kinds;
+    ParticleBurst* bursts;
+    uint burst_count;
+    // Particles all bursts ask for.
+    uint requested;
+    uint alive_max;
+    // Slots in the pool.
+    uint capacity;
+    // How far the living move.
+    float seconds;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<PoolConstants> pool;
+
+void setAliveGroups(uint alive)
+{
+    pool.alive_groups[0] = (alive + particle_group_size - 1) / particle_group_size;
+    pool.alive_groups[1] = 1;
+    pool.alive_groups[2] = 1;
+}
+
+// Empties the pool.
+[shader("compute")]
+[numthreads(particle_group_size, 1, 1)]
+void reset(uint3 thread : SV_DispatchThreadID)
+{
+    pool.dead[thread.x] = thread.x;
+    if (thread.x != 0)
+        return;
+    ParticleCounters counters = {};
+    counters.dead = pool.capacity;
+    *pool.counters = counters;
+    setAliveGroups(0);
+}
+
+// Moves the living, and sorts out who still lives.
+[shader("compute")]
+[numthreads(particle_group_size, 1, 1)]
+void simulate(uint3 thread : SV_DispatchThreadID)
+{
+    if (thread.x >= pool.counters.alive)
+        return;
+    uint slot = pool.alive_before[thread.x];
+    ParticleState particle = pool.particles[slot];
+    ParticleKind kind = pool.kinds[particle.kind];
+    stepParticle(particle, kind.gravity, kind.drag, pool.seconds);
+    uint at;
+    if (isParticleDead(particle))
+    {
+        InterlockedAdd(pool.counters.dead, 1, at);
+        pool.dead[at] = slot;
+        return;
+    }
+    pool.particles[slot] = particle;
+    InterlockedAdd(pool.counters.survivors, 1, at);
+    pool.alive[at] = slot;
+}
+
+// Works out how many are born, and how many then live.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void plan()
+{
+    ParticleCounters counters = *pool.counters;
+    planParticles(counters, pool.requested, pool.alive_max);
+    *pool.counters = counters;
+    setAliveGroups(counters.alive);
+}
+
+// Bears particles as old as their burst is.
+[shader("compute")]
+[numthreads(particle_group_size, 1, 1)]
+void spawn(uint3 thread : SV_DispatchThreadID)
+{
+    uint index = thread.x;
+    if (index >= pool.counters.accepted)
+        return;
+    ParticleBurst burst = pool.bursts[findParticleBurst(pool.bursts, pool.burst_count, index)];
+    ParticleKind kind = pool.kinds[burst.kind];
+    ParticleState particle = bornParticle(burst, index - burst.first);
+    stepParticle(particle, kind.gravity, kind.drag, burst.seconds);
+    uint slot = pool.dead[pool.counters.dead_base - 1 - index];
+    pool.particles[slot] = particle;
+    pool.alive[pool.counters.alive_base + index] = slot;
+}

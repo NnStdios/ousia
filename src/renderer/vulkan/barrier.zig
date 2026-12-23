@@ -59,3 +59,14 @@ pub fn memory(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, b: vk.Memor
         .p_memory_barriers = &barriers,
     });
 }
+
+/// Records the barrier between a compute pass and one after it, which may
+/// read and write what the first wrote, or be dispatched by it.
+pub fn betweenComputes(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer) void {
+    memory(vkd, command_buffer, .{
+        .src_stage_mask = .{ .compute_shader = true },
+        .src_access_mask = .{ .shader_storage_write = true },
+        .dst_stage_mask = .{ .compute_shader = true, .draw_indirect = true },
+        .dst_access_mask = .{ .shader_storage_read = true, .shader_storage_write = true, .indirect_command_read = true },
+    });
+}
