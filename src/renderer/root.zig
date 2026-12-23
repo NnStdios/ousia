@@ -103,6 +103,7 @@ test {
     _ = @import("Batcher2d.zig");
     std.testing.refAllDecls(ParticleEmitter);
     std.testing.refAllDecls(ParticleBurst);
+    _ = @import("CollisionGrid.zig");
     _ = @import("ParticleBursts.zig");
     _ = @import("vulkan/ParticleKinds.zig");
     _ = @import("vulkan/particle_order.zig");
