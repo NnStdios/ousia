@@ -1,5 +1,7 @@
 //! Draws ground fog, by `shaders/ground_fog_draw.slang`, over the solid
-//! things and sky of a scene, whose drawing it pauses to read their depth.
+//! things and sky of a scene, whose drawing it pauses to read their depth:
+//! at each pixel, or at half the pixels each way and then spread over them,
+//! worked out anew where surfaces meet.
 
 const std = @import("std");
 const core = @import("core");
@@ -13,6 +15,10 @@ const DynamicLights = @import("../DynamicLights.zig");
 const depth = @import("depth.zig");
 const FrameArena = @import("FrameArena.zig");
 const GroundFogSim = @import("GroundFogSim.zig");
+const GroundFogTargets = @import("GroundFogTargets.zig");
+const GpuAllocator = @import("GpuAllocator.zig");
+const Context = @import("Context.zig");
+const PassImage = @import("PassImage.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PixelRect = @import("PixelRect.zig");
@@ -28,6 +34,8 @@ const State = Targets.State;
 
 /// Owns its pipelines; free with `deinit` once the GPU is done with them. Main thread only.
 pub const GroundFogPass = @This();
+
+pub const Error = GroundFogTargets.Error || std.mem.Allocator.Error;
 
 /// Must match `DrawnGroundFog` in `shaders/ground_fogs.slang`.
 const GpuFog = extern struct {
@@ -66,7 +74,12 @@ const Constants = extern struct {
     depth_scale: f32,
     fogs: vk.DeviceAddress,
     depth: u32,
+    half_fog: u32 = 0,
+    half_depth: u32 = 0,
     padding3: u32 = 0,
+    last: [2]i32,
+    half_first: [2]i32 = .{ 0, 0 },
+    half_last: [2]i32 = .{ 0, 0 },
 };
 
 /// The fogs one camera sees, written for the frame.
@@ -81,7 +94,11 @@ pub const Prepared = struct {
 pub const Recording = struct {
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
+    context: *const Context,
+    allocator: *GpuAllocator,
     textures: *const Textures,
+    /// Frames submitted.
+    submitted: u64,
     /// Being drawn into; its depth must have a descriptor.
     rendering: SceneRendering,
     /// Of the scene's layer.
@@ -94,11 +111,20 @@ pub const Recording = struct {
 };
 
 quality: GroundFogQuality = .{},
+targets: GroundFogTargets = .{},
+/// Works the fog out at each pixel.
 whole: PipelineVariants = .{},
+/// Works it out at half the pixels, into `GroundFogTargets`.
+half: PipelineVariants = .{},
+/// Spreads that over all pixels.
+halved: PipelineVariants = .{},
 
-/// Frees the pipelines. The GPU must be done with them.
-pub fn deinit(pass: *GroundFogPass, builder: PipelineVariants.Builder) void {
+/// Frees the images and pipelines. The GPU must be done with them.
+pub fn deinit(pass: *GroundFogPass, context: *const Context, allocator: *GpuAllocator, builder: PipelineVariants.Builder) void {
+    pass.targets.deinit(context, allocator);
     pass.whole.free(builder);
+    pass.half.free(builder);
+    pass.halved.free(builder);
 }
 
 /// Writes what of the fogs of `sim`, readied for the frame, `frustum` can
@@ -135,22 +161,84 @@ pub fn prepare(pass: *const GroundFogPass, arena: *FrameArena, sim: *const Groun
 /// Draws `prepared` over the scene, pausing its drawing; the pixels it may
 /// have changed. None until its pipelines are compiled in the background,
 /// which the first call starts.
-pub fn record(pass: *GroundFogPass, builder: PipelineVariants.Builder, prepared: *const Prepared, r: Recording) std.mem.Allocator.Error!PixelRect {
+pub fn record(pass: *GroundFogPass, builder: PipelineVariants.Builder, prepared: *const Prepared, r: Recording) Error!PixelRect {
     const area = areaOf(prepared, r);
     if (area.isEmpty()) return .empty;
-    const key: PipelineVariants.Key = .{ .color_format = r.rendering.color.format, .blend = .premultiplied };
-    const pipeline = try pass.whole.getCompiled(builder, key, pipelineDesc("fragmentWhole")) orelse return .empty;
-    const constants = constantsFor(prepared, r);
+    const pipelines = try pass.pipelinesFor(builder, r.rendering.color.format) orelse return .empty;
+    const set = if (pipelines.half != null) try pass.targets.get(r.context, r.allocator, r.textures, r.rendering.extent, r.submitted) else null;
+    const pipeline = if (pipelines.half != null and set == null) pass.whole.find(wholeKey(r.rendering.color.format)) orelse return .empty else pipelines.last;
+    var constants = constantsFor(prepared, r);
 
     const scene = r.rendering;
     scene.pause(r.vkd, r.command_buffer);
     SceneRendering.use(r.vkd, r.command_buffer, scene.depth.image, scene.depth.state, .{ .depth = true }, State.sampled, 1);
+    if (set) |images| recordHalf(pipelines.half.?, images, r, &constants, area);
     SceneRendering.use(r.vkd, r.command_buffer, scene.color.image, scene.color.state, .{ .color = true }, State.color, 1);
     SceneRendering.begin(r.vkd, r.command_buffer, area.area(), &.{SceneRendering.attachment(scene.color.view, .color_attachment_optimal)}, null);
     draw(pipeline, r, &constants, area);
     r.vkd.cmdEndRendering(r.command_buffer);
     scene.proceed(r.vkd, r.command_buffer);
     return area;
+}
+
+/// Works the fog out at half resolution into `images`, for `area` of the
+/// scene, and has `constants` name them.
+fn recordHalf(pipeline: Pipeline, images: *GroundFogTargets.Set, r: Recording, constants: *Constants, area: PixelRect) void {
+    const half = halfArea(area, images.extent);
+    constants.half_fog = Textures.groundFogHalfDescriptor(images.fog.slot);
+    constants.half_depth = Textures.groundFogHalfDescriptor(images.depth.slot);
+    constants.half_first = .{ half.x0, half.y0 };
+    constants.half_last = .{ half.x1 - 1, half.y1 - 1 };
+    const drawn = [_]*PassImage{ &images.fog, &images.depth };
+    var colors: [drawn.len]vk.RenderingAttachmentInfo = undefined;
+    for (drawn, &colors) |image, *color| {
+        SceneRendering.use(r.vkd, r.command_buffer, image.handle, &image.state, .{ .color = true }, State.color, 1);
+        color.* = SceneRendering.attachment(image.view, .color_attachment_optimal);
+        color.load_op = .dont_care;
+    }
+    SceneRendering.begin(r.vkd, r.command_buffer, half.area(), &colors, null);
+    draw(pipeline, r, constants, half);
+    r.vkd.cmdEndRendering(r.command_buffer);
+    for (drawn) |image| SceneRendering.use(r.vkd, r.command_buffer, image.handle, &image.state, .{ .color = true }, State.sampled, 1);
+}
+
+/// The half-size pixels that those of `area` are blended from, one more on every side.
+fn halfArea(area: PixelRect, extent: vk.Extent2D) PixelRect {
+    const grown: PixelRect = .{
+        .x0 = @divFloor(area.x0, 2) - 1,
+        .y0 = @divFloor(area.y0, 2) - 1,
+        .x1 = @divFloor(area.x1 + 1, 2) + 1,
+        .y1 = @divFloor(area.y1 + 1, 2) + 1,
+    };
+    return grown.clamped(extent);
+}
+
+/// What the fog is drawn with: `half` first, if at half resolution, then `last` over the scene.
+const Pipelines = struct { half: ?Pipeline, last: Pipeline };
+
+/// Those `quality` wants, or while they are being compiled those of the other
+/// way if it was drawn before, so that a change of settings leaves no frame without fog.
+fn pipelinesFor(pass: *GroundFogPass, builder: PipelineVariants.Builder, color_format: vk.Format) std.mem.Allocator.Error!?Pipelines {
+    const scene_key = wholeKey(color_format);
+    const half_key: PipelineVariants.Key = .{ .color_format = GroundFogTargets.fog_format };
+    if (pass.quality.half_resolution) {
+        const half = try pass.half.getCompiled(builder, half_key, halfDesc());
+        const halved = try pass.halved.getCompiled(builder, scene_key, pipelineDesc("fragmentHalved"));
+        if (half != null and halved != null) return .{ .half = half, .last = halved.? };
+        return .{ .half = null, .last = pass.whole.find(scene_key) orelse return null };
+    }
+    if (try pass.whole.getCompiled(builder, scene_key, pipelineDesc("fragmentWhole"))) |whole| return .{ .half = null, .last = whole };
+    return .{ .half = pass.half.find(half_key) orelse return null, .last = pass.halved.find(scene_key) orelse return null };
+}
+
+fn wholeKey(color_format: vk.Format) PipelineVariants.Key {
+    return .{ .color_format = color_format, .blend = .premultiplied };
+}
+
+fn halfDesc() Pipeline.Desc {
+    var desc = pipelineDesc("fragmentHalf");
+    desc.extra_color_formats = &.{GroundFogTargets.depth_format};
+    return desc;
 }
 
 /// Draws one triangle over `area` with `pipeline`.
@@ -204,6 +292,7 @@ fn constantsFor(prepared: *const Prepared, r: Recording) Constants {
         .depth_scale = r.camera.near * depth.layerRange(.scene).max,
         .fogs = prepared.fogs,
         .depth = r.rendering.depth.descriptor.?,
+        .last = .{ @intCast(r.rendering.extent.width - 1), @intCast(r.rendering.extent.height - 1) },
     };
 }
 
@@ -235,7 +324,18 @@ const Rays = struct {
 
 comptime {
     std.debug.assert(@sizeOf(GpuFog) == 80 and @offsetOf(GpuFog, "corner") == 48 and @sizeOf(GpuFogs) == 16 + 80 * GroundFog.fogs_max);
-    std.debug.assert(@offsetOf(Constants, "fogs") == 64 and @sizeOf(Constants) == 80);
+    std.debug.assert(@offsetOf(Constants, "fogs") == 64 and @offsetOf(Constants, "last") == 88 and @sizeOf(Constants) == 112);
+}
+
+test "every pixel's neighbours at half resolution are drawn" {
+    const area: PixelRect = .{ .x0 = 3, .y0 = 0, .x1 = 11, .y1 = 5 };
+    const half = halfArea(area, .{ .width = 6, .height = 100 });
+    for ([_]i32{ area.x0, area.x1 - 1 }) |x| {
+        const first = @divFloor(x - 1, 2);
+        try std.testing.expect(first >= half.x0 and @min(first + 1, 5) < half.x1);
+    }
+    // Inside the image.
+    try std.testing.expectEqual(PixelRect{ .x0 = 0, .y0 = 0, .x1 = 6, .y1 = 4 }, half);
 }
 
 test "a pixel's ray leads to the points drawn there" {

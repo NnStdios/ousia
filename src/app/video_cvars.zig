@@ -138,6 +138,7 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
         .default = .{ .boolean = true },
     });
     try registerSubsurface(cvars);
+    try registerGroundFog(cvars);
     try registerGlassDetail(cvars);
     try registerSunShadows(cvars);
     try registerTracedReflections(cvars);
@@ -170,6 +171,10 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
         .blur = cvars.boolean("render_subsurface_blur"),
         .blur_samples = @intCast(cvars.integer("render_subsurface_blur_samples")),
         .transmission = cvars.boolean("render_subsurface_transmission"),
+    });
+    gfx.setGroundFogQuality(.{
+        .steps = @intCast(cvars.integer("render_ground_fog_steps")),
+        .half_resolution = cvars.boolean("render_ground_fog_half_resolution"),
     });
     gfx.setGlassDetail(glassDetailFromCvars(cvars));
     gfx.setTransparentLayersMax(@intCast(cvars.integer("render_transparent_layers_max")));
@@ -208,6 +213,24 @@ fn registerSubsurface(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
         .description = "Let light from behind glow through thin skin, wax, and the like, such as ears; off is cheaper",
         .flags = .initOne(.client),
         .default = .{ .boolean = defaults.transmission },
+    });
+}
+
+fn registerGroundFog(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
+    const defaults: renderer.GroundFogQuality = .{};
+    _ = try cvars.register(.{
+        .name = "render_ground_fog_steps",
+        .description = "Steps ground fog is added up in along each view ray; fewer is faster and blurs thin wisps far away",
+        .flags = .initOne(.client),
+        .default = .{ .integer = defaults.steps },
+        .min = renderer.GroundFogQuality.steps_min,
+        .max = renderer.GroundFogQuality.steps_max,
+    });
+    _ = try cvars.register(.{
+        .name = "render_ground_fog_half_resolution",
+        .description = "Work ground fog out at half the pixels each way, and again in full along edges; off works it out at every pixel",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = defaults.half_resolution },
     });
 }
 

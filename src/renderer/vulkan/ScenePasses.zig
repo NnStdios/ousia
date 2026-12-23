@@ -48,7 +48,7 @@ const Mat4 = core.math.Mat4;
 /// Owns the passes; free with `deinit` once the GPU is done with them. Main thread only.
 pub const ScenePasses = @This();
 
-pub const Error = TransparentPass.Error || ParticleView.Error || ReflectionRays.Error || SubsurfacePass.Error;
+pub const Error = TransparentPass.Error || ParticleView.Error || ReflectionRays.Error || SubsurfacePass.Error || GroundFogPass.Error;
 
 /// A draw list as one camera sees it, its data in the frame's memory.
 pub const Scene = struct {
@@ -181,7 +181,7 @@ pub fn deinit(passes: *ScenePasses, context: *const Context, allocator: *GpuAllo
     passes.particle_pass.deinit(builder);
     passes.transparent_pass.deinit(passes.gpa);
     passes.subsurface.deinit(context, allocator, builder);
-    passes.ground_fog_pass.deinit(builder);
+    passes.ground_fog_pass.deinit(context, allocator, builder);
     passes.dynamic_lights.deinit();
     passes.reflection_probes.deinit();
     passes.scenes.deinit(passes.gpa);
@@ -446,7 +446,10 @@ fn recordGroundFog(passes: *ScenePasses, builder: PipelineVariants.Builder, scen
     const area = try passes.ground_fog_pass.record(builder, prepared, .{
         .vkd = r.vkd,
         .command_buffer = r.command_buffer,
+        .context = r.gpu.context,
+        .allocator = r.gpu.allocator,
         .textures = r.textures,
+        .submitted = r.gpu.submitted,
         .rendering = rendering,
         .viewport = viewport,
         .scissor = scissor,

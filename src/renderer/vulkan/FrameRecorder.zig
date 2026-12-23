@@ -290,6 +290,7 @@ pub fn begin(recorder: *FrameRecorder, slot: usize, submitted: u64, screen_forma
     recorder.slot = slot;
     recorder.particles.collect(recorder.gpu.context, recorder.gpu.allocator, slot, submitted);
     recorder.ground_fog.collect(recorder.gpu.context, recorder.gpu.allocator, submitted);
+    recorder.scenes.ground_fog_pass.targets.freeUnused(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.shaders.collect(recorder.gpu.builder(), submitted);
     try recorder.arena.reset(slot);
 }

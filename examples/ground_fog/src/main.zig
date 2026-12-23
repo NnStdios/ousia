@@ -4,7 +4,8 @@
 //! `--down DEGREES` turn the camera, `--turning` keeps it turning, and `--eye
 //! HEIGHT` puts it that high. `--no-fog` hides the fog, `--even` has nothing
 //! stir it, and `--size METRES` makes it that wide. `--sky` lights the yard by
-//! a sky with a sun casting shadows. `--profile` logs the frame, the slowest
+//! a sky with a sun casting shadows. `--steps N` and `--full` set how finely
+//! the fog is drawn, each through its cvar. `--profile` logs the frame, the slowest
 //! one, and each GPU pass's time twice a second, without vsync.
 
 const std = @import("std");
@@ -33,6 +34,8 @@ pub fn main(init: std.process.Init) !void {
     const stirs = !flag(args, "--even");
     try app.start();
     if (flag(args, "--sky")) app.gfx.setSky(Scene.sky);
+    if (try option(args, "--steps")) |count| try app.cvars.set("render_ground_fog_steps", .{ .integer = @intFromFloat(count) });
+    if (flag(args, "--full")) try app.cvars.set("render_ground_fog_half_resolution", .{ .boolean = false });
 
     const profiled = flag(args, "--profile");
     app.profile.setEnabled(profiled);

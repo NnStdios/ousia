@@ -83,8 +83,12 @@ const subsurface_descriptor_first = sky_descriptor_first + sky_tables;
 pub const ground_fog_images_max = 48;
 /// Where their descriptors start, after the subsurface images.
 const ground_fog_descriptor_first = subsurface_descriptor_first + subsurface_images_max;
+/// How many images of fog worked out at half resolution can have a descriptor; see `GroundFogTargets`.
+pub const ground_fog_half_images_max = 8;
+/// Where their descriptors start, after the other images of ground fog.
+const ground_fog_half_descriptor_first = ground_fog_descriptor_first + ground_fog_images_max;
 /// Textures, targets, the noise, glass images, the sky's tables, subsurface images, and ground fog's.
-const descriptor_count = ground_fog_descriptor_first + ground_fog_images_max;
+const descriptor_count = ground_fog_half_descriptor_first + ground_fog_half_images_max;
 
 /// The texture-array binding in the set; must match `shaders/ousia_quad.slang`.
 const textures_binding = 0;
@@ -472,8 +476,13 @@ pub fn groundFogDescriptor(slot: u32) u32 {
     return ground_fog_descriptor_first + slot;
 }
 
-/// Points `descriptor`, from `glassDescriptor`, `subsurfaceDescriptor`, or
-/// `groundFogDescriptor`, at `view`, sampled in `layout`. No frame in flight may be using it.
+/// The descriptor-array slot of half resolution fog image slot `slot`, under `ground_fog_half_images_max`.
+pub fn groundFogHalfDescriptor(slot: u32) u32 {
+    return ground_fog_half_descriptor_first + slot;
+}
+
+/// Points `descriptor`, from `glassDescriptor` or another pass's, at `view`,
+/// sampled in `layout`. No frame in flight may be using it.
 pub fn writePassImage(textures: *const Textures, vkd: vk.DeviceProxy, descriptor: u32, view: vk.ImageView, layout: vk.ImageLayout) void {
     textures.writeDescriptorIn(vkd, textures_binding, descriptor, view, layout);
 }
