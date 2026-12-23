@@ -1,0 +1,9 @@
+.{
+    .name = .subsurface_example,
+    .version = "0.0.1",
+    .dependencies = .{
+        .ousia = .{ .path = "../.." },
+    },
+    .fingerprint = 0xccdcf64d3a41e15c,
+    .paths = .{""},
+}
