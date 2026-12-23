@@ -90,10 +90,10 @@ layout: vk.PipelineLayout,
 pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pipeline {
     const vkd = device.api();
     // A shader module is only read while pipelines are created.
-    const module = try createModule(gpa, vkd, desc.spirv, desc);
+    const module = try createModule(gpa, vkd, desc.spirv, desc.vertex_entry, desc);
     defer vkd.destroyShaderModule(module, null);
-    const fragment_module = if (desc.fragment_spirv) |spirv| try createModule(gpa, vkd, spirv, desc) else module;
-    defer if (fragment_module != module) vkd.destroyShaderModule(fragment_module, null);
+    const fragment_module: vk.ShaderModule = if (desc.fragment_entry) |entry| try createModule(gpa, vkd, desc.fragment_spirv orelse desc.spirv, entry, desc) else .null;
+    defer vkd.destroyShaderModule(fragment_module, null);
 
     const push_constants = [_]vk.PushConstantRange{.{
         .stage_flags = desc.push_constant_stages,
@@ -206,10 +206,12 @@ pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCac
     return .{ .handle = handle, .layout = layout };
 }
 
-fn createModule(gpa: std.mem.Allocator, vkd: vk.DeviceProxy, spirv: []align(4) const u8, desc: Desc) Error!vk.ShaderModule {
+fn createModule(gpa: std.mem.Allocator, vkd: vk.DeviceProxy, spirv: []align(4) const u8, entry: []const u8, desc: Desc) Error!vk.ShaderModule {
+    const own = try spirv_code.onlyEntry(gpa, @ptrCast(spirv), entry);
+    defer gpa.free(own);
     // Not `VkSpecializationInfo`: the validation layers check a module with
     // specialization constants again for each pipeline, half a second for a scene's.
-    const words = try spirv_code.frozen(gpa, @ptrCast(spirv), sun_shadows_constant, desc.sun_shadows);
+    const words = try spirv_code.frozen(gpa, own, sun_shadows_constant, desc.sun_shadows);
     defer gpa.free(words);
     return vkd.createShaderModule(&.{
         .code_size = words.len * @sizeOf(u32),
