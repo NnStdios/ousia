@@ -18,6 +18,16 @@ pub const Range = struct {
     }
 };
 
+/// What happens where particles meet the world: `Renderer.setParticleWorld`
+/// and `Renderer.setParticleShapes`. They collide as points, whatever their size.
+pub const Collision = struct {
+    /// Share of its speed into a surface a particle leaves it with, 0 to 1:
+    /// 0 lands dead.
+    bounce: f32 = 0.3,
+    /// Grip while sliding: 0 is ice, and at 1 it stays put on slopes up to 45 deg.
+    friction: f32 = 0.5,
+};
+
 count: u32,
 /// Must stay alive while its particles do; null draws solid colour.
 texture: ?Texture,
@@ -39,3 +49,5 @@ gravity: f32 = 0,
 drag: f32 = 0,
 /// Radians per second, either way.
 spin: Range = .exactly(0),
+/// Null flies through everything, which is cheaper.
+collision: ?Collision = null,

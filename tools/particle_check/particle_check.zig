@@ -1,11 +1,12 @@
 //! Checks `shaders/particle_model.slang`, compiled to C++: how particles are
-//! born, move, die, and are ordered.
+//! born, move, die, and are ordered. How they collide is in `collision_check.zig`.
 
 const std = @import("std");
 const testing = std.testing;
+const collision_check = @import("collision_check.zig");
 
 /// Must match `ParticleState` in `shaders/particle_model.slang`.
-const State = extern struct {
+pub const State = extern struct {
     position: [3]f32,
     age: f32,
     velocity: [3]f32,
@@ -57,10 +58,10 @@ const Crossing = extern struct {
 };
 
 /// In the order of `entries` in runner.cpp.
-const Check = enum(u32) { step, born, size, burst, plan, key, gap, crossing };
+pub const Check = enum(u32) { step, born, size, burst, plan, key, gap, crossing, trace, collide };
 
 /// Must match `Inputs` in runner.cpp; an entry point reads and writes only some.
-const Inputs = extern struct {
+pub const Inputs = extern struct {
     particles: ?[*]State = null,
     bursts: ?[*]const Burst = null,
     counters: ?[*]Counters = null,
@@ -68,11 +69,17 @@ const Inputs = extern struct {
     results: ?[*]u32 = null,
     boundaries: ?[*]const f32 = null,
     crossings: ?[*]const Crossing = null,
+    kinds: ?*const collision_check.Kind = null,
+    world: ?*const collision_check.World = null,
     numbers: [2]u32 = @splat(0),
     motion: [3]f32 = @splat(0),
 };
 
-extern fn particle_check_run(check: Check, count: u32, inputs: *const Inputs) void;
+pub extern fn particle_check_run(check: Check, count: u32, inputs: *const Inputs) void;
+
+test {
+    _ = collision_check;
+}
 
 fn length(v: [3]f32) f32 {
     return @sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);

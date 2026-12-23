@@ -25,6 +25,10 @@ pub const GpuKind = extern struct {
     drag: f32,
     texture: u32,
     additive: u32,
+    collides: u32,
+    bounce: f32,
+    friction: f32,
+    padding: u32 = 0,
 };
 
 /// The part of an emitter its living particles still need.
@@ -35,6 +39,7 @@ const Look = struct {
     color_end: DrawList.Color,
     gravity: f32,
     drag: f32,
+    collision: ?ParticleEmitter.Collision,
 
     fn of(emitter: ParticleEmitter) Look {
         return .{
@@ -44,6 +49,7 @@ const Look = struct {
             .color_end = emitter.color_end,
             .gravity = emitter.gravity,
             .drag = emitter.drag,
+            .collision = emitter.collision,
         };
     }
 };
@@ -108,6 +114,7 @@ pub fn count(kinds: *const ParticleKinds) usize {
 pub fn write(kinds: *ParticleKinds, out: []GpuKind, textures: *const Textures) void {
     for (kinds.records.items, out) |record, *gpu| {
         const look = record.look;
+        const collision: ParticleEmitter.Collision = look.collision orelse .{};
         gpu.* = .{
             .color_start = look.color_start,
             .color_end = look.color_end,
@@ -118,6 +125,9 @@ pub fn write(kinds: *ParticleKinds, out: []GpuKind, textures: *const Textures) v
                 break :white textures.descriptorIndex(null).?;
             },
             .additive = @intFromBool(look.blend == .additive),
+            .collides = @intFromBool(look.collision != null),
+            .bounce = collision.bounce,
+            .friction = collision.friction,
         };
     }
 }
@@ -129,7 +139,7 @@ fn warnStaleTexture(kinds: *ParticleKinds) void {
 }
 
 comptime {
-    std.debug.assert(@offsetOf(GpuKind, "gravity") == 32 and @sizeOf(GpuKind) == 48);
+    std.debug.assert(@offsetOf(GpuKind, "gravity") == 32 and @sizeOf(GpuKind) == 64);
 }
 
 const testing = std.testing;

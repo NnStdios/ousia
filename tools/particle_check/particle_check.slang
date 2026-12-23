@@ -1,7 +1,9 @@
-// Runs the functions of `shaders/particle_model.slang` over cases from Zig,
+// Runs the functions of `shaders/particle_model.slang` and
+// `shaders/particle_collision.slang` over cases from Zig,
 // compiled to C++ by `shaderc --cpp` for `particle_check.zig`.
 
 import particle_model;
+import particle_collision;
 
 RWStructuredBuffer<ParticleState> particles;
 RWStructuredBuffer<ParticleBurst> bursts;
@@ -11,6 +13,8 @@ RWStructuredBuffer<uint> results;
 uniform ParticleBurst* burst_list;
 uniform float* boundaries;
 uniform ParticleCrossing* crossings;
+uniform ParticleKind* kinds;
+uniform ParticleWorld* world;
 // What the entry point in use says.
 uniform uint4 numbers;
 uniform float3 motion;
@@ -77,4 +81,26 @@ void checkGap(uint3 group : SV_GroupID)
 void checkCrossing(uint3 group : SV_GroupID)
 {
     results[group.x] = particleCrossing(crossings, numbers.x, particles[group.x].position, motion.xy);
+}
+
+// Where a path from each particle's position, as long as its velocity,
+// first meets the world's first grid: how far along in its age, the normal
+// in its velocity, and in `results` whether it does.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkTrace(uint3 group : SV_GroupID)
+{
+    PathEnd end = traceGrid(world.grids[0], particles[group.x].position, particles[group.x].velocity);
+    particles[group.x].age = end.share;
+    particles[group.x].velocity = end.normal;
+    results[group.x] = end.hit ? 1 : 0;
+}
+
+// Moves each particle `numbers.x` times by `motion.z` seconds, the shapes the same way each time.
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void checkCollide(uint3 group : SV_GroupID)
+{
+    for (uint i = 0; i < numbers.x; i++)
+        stepCollidingParticle(particles[group.x], kinds[particles[group.x].kind], *world, motion.z);
 }

@@ -712,7 +712,14 @@ fn addOpenPbrCheck(b: *Build) Error!*Build.Step.Compile {
 /// The tests of `tools/particle_check`: the particle shaders' maths,
 /// compiled to C++, for the build machine.
 fn addParticleCheck(b: *Build) Error!*Build.Step.Compile {
-    return b.addTest(.{ .root_module = try shaderCheckModule(b, "particle_check", b.path("shaders")) });
+    const module = try shaderCheckModule(b, "particle_check", b.path("shaders"));
+    const core = try hostCore(b);
+    module.addImport("core", core);
+    module.addImport("CollisionGrid", b.createModule(.{
+        .root_source_file = b.path("src/renderer/CollisionGrid.zig"),
+        .imports = &.{.{ .name = "core", .module = core }},
+    }));
+    return b.addTest(.{ .root_module = module });
 }
 
 /// `tools/<name>/<name>.zig` with `<name>.slang` beside it, compiled to C++

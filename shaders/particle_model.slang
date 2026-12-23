@@ -36,6 +36,13 @@ public struct ParticleKind
     public uint texture;
     // 1 adds its light to what is behind, 0 covers it by its alpha.
     public uint additive;
+    // 1 for particles that collide; the rest is only used then.
+    public uint collides;
+    // The share of its speed into a surface a particle leaves it with.
+    public float bounce;
+    // How much speed along a surface it loses for each m/s into or off it.
+    public float friction;
+    public uint padding;
 };
 
 // Particles to be born; ranges are the least and the most. Must match
@@ -158,13 +165,19 @@ public ParticleState bornParticle(ParticleBurst burst, uint index)
     return particle;
 }
 
-public void stepParticle(inout ParticleState particle, float gravity, float drag, float seconds)
+// All of a step but the move itself.
+public void ageParticle(inout ParticleState particle, float gravity, float drag, float seconds)
 {
     particle.age += seconds;
     particle.velocity.y -= gravity * seconds;
     particle.velocity *= exp(-drag * seconds);
-    particle.position += particle.velocity * seconds;
     particle.rotation += particle.spin * seconds;
+}
+
+public void stepParticle(inout ParticleState particle, float gravity, float drag, float seconds)
+{
+    ageParticle(particle, gravity, drag, seconds);
+    particle.position += particle.velocity * seconds;
 }
 
 public bool isParticleDead(ParticleState particle)
