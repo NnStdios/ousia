@@ -57,6 +57,9 @@ static const float hit_thickness = 0.25;
 // How far in from the screen's edges, as a share of it, glass bends less,
 // down to none at the edge, so rays leaving the screen show no seam.
 static const float edge_fade = 0.08;
+// The most of the copy's pixels, across, one pixel of glass takes in for how
+// its rays part: at an outline they part without end.
+static const float squeezed_pixels_max = 32.0;
 // The projection scale `GlassDetail`'s distances are measured at; see
 // `GlassDetail.reference_projection_scale`.
 static const float detail_reference_projection_scale = 16.0 / 9.0;
@@ -379,8 +382,45 @@ float3 behindRead(Scene* scene, Glass glass, GroundFogSeen fog, float2 straight,
 {
     float2 pixel = lerp(straight, behind.pixel, awayFromEdges(glass, behind.pixel));
     float pixels = width * scene.projection_scale.y * 0.5 * abs(glass.viewport.w) / max(behind.distance, 1e-4);
-    float level = clamp(log2(max(pixels, 1.0)), 0.0, glass.behind_last_level);
-    return max(textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, pixel * glass.inverse_size, level).rgb - fog.light, 0.0);
+    // Where the glass squeezes much of the scene into few pixels, each takes in all of its share.
+    float squeezed = min(max(length(ddx(behind.pixel)), length(ddy(behind.pixel))), squeezed_pixels_max);
+    float level = clamp(log2(max(max(pixels, squeezed), 1.0)), 0.0, glass.behind_last_level);
+    // Only frosted glass shows a level large enough for its pixels to be seen.
+    float3 light = pixels > 1.0 ? smoothBehind(glass, pixel, level) : textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, pixel * glass.inverse_size, level).rgb;
+    return max(light - fog.light, 0.0);
+}
+
+// The copy at `pixel` of its first level, `level` levels down.
+float3 smoothBehind(Glass glass, float2 pixel, float level)
+{
+    float below = floor(level);
+    return lerp(smoothLevel(glass, pixel, below), smoothLevel(glass, pixel, min(below + 1.0, glass.behind_last_level)), level - below);
+}
+
+// One level of the copy through a cubic B-spline, in four bilinear reads: read
+// bilinearly, a small level shows its square pixels. The first level is
+// sharp, and stays so.
+float3 smoothLevel(Glass glass, float2 pixel, float level)
+{
+    Texture2D copy = textures[NonUniformResourceIndex(glass.behind)];
+    if (level < 1.0)
+        return copy.SampleLevel(clamp_sampler, pixel * glass.inverse_size, 0.0).rgb;
+    float2 texel_size = exp2(level) * glass.inverse_size;
+    float2 texel = pixel * glass.inverse_size / texel_size - 0.5;
+    float2 corner = floor(texel);
+    float2 f = texel - corner;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+    float2 w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
+    float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    float2 w3 = f3 / 6.0;
+    float2 low = w0 + w1;
+    float2 high = 1.0 - low;
+    // Between each two texels, where the bilinear read weighs them as wanted.
+    float2 low_uv = (corner - 0.5 + w1 / low) * texel_size;
+    float2 high_uv = (corner + 1.5 + w3 / high) * texel_size;
+    return low.y * (low.x * copy.SampleLevel(clamp_sampler, low_uv, level).rgb + high.x * copy.SampleLevel(clamp_sampler, float2(high_uv.x, low_uv.y), level).rgb)
+        + high.y * (low.x * copy.SampleLevel(clamp_sampler, float2(low_uv.x, high_uv.y), level).rgb + high.x * copy.SampleLevel(clamp_sampler, high_uv, level).rgb);
 }
 
 // Beer-Lambert: `color` after `depth` metres, through `distance` of the glass.
