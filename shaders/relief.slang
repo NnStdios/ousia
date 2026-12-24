@@ -61,7 +61,11 @@ public float reliefVisibility(Relief relief, float3 direction)
 {
     if (!relief.shades)
         return 1.0;
-    float turn = atan2(dot(direction, relief.bitangent), dot(direction, relief.tangent)) * (4.0 / relief_pi);
+    float2 along = float2(dot(direction, relief.tangent), dot(direction, relief.bitangent));
+    // Light straight down the normal comes from no side, for which GPUs may return NaN. Any side does.
+    if (all(along == 0.0))
+        along.x = 1.0;
+    float turn = atan2(along.y, along.x) * (4.0 / relief_pi);
     float before = floor(turn);
     uint from = uint(int(before) + 8);
     float tangent = lerp(horizonToward(relief, from), horizonToward(relief, from + 1), turn - before);
