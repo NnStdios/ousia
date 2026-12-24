@@ -27,8 +27,9 @@ caret: usize = 0,
 anchor: usize = 0,
 /// Pixels hidden left of the box the line shows in.
 scroll: f32 = 0,
-/// What the last `press` selected, which a drag never lets go of.
-pressed: Range = .{},
+/// What the last `press` selected, which a drag never lets go of; null once
+/// the text has changed, which ends the drag.
+pressed: ?Range = null,
 pressed_unit: Unit = .character,
 
 /// The whole line.
@@ -69,7 +70,7 @@ pub fn set(edit: *LineEdit, utf8: []const u8) void {
 pub fn clear(edit: *LineEdit) void {
     edit.len = 0;
     edit.scroll = 0;
-    edit.pressed = .{};
+    edit.pressed = null;
     edit.moveTo(0);
 }
 
@@ -147,18 +148,21 @@ pub fn handleSelectionKey(edit: *LineEdit, key: Key, clipboard: Clipboard) bool 
 /// a character boundary.
 pub fn press(edit: *LineEdit, offset: usize, unit: Unit) void {
     edit.pressed_unit = unit;
-    edit.pressed = edit.unitAt(offset);
-    edit.anchor = edit.pressed.start;
-    edit.caret = edit.pressed.end;
+    const pressed = edit.unitAt(offset);
+    edit.pressed = pressed;
+    edit.anchor = pressed.start;
+    edit.caret = pressed.end;
 }
 
 /// Selects from what was pressed to `offset`, by whole words after
-/// pressing a word. `offset` must be a character boundary.
+/// pressing a word; nothing once an edit followed the press. `offset` must
+/// be a character boundary.
+    const pressed = edit.pressed orelse return;
 pub fn drag(edit: *LineEdit, offset: usize) void {
     const reached = edit.unitAt(offset);
-    const backwards = reached.start < edit.pressed.start;
-    edit.anchor = if (backwards) edit.pressed.end else edit.pressed.start;
-    edit.caret = if (backwards) reached.start else @max(reached.end, edit.pressed.end);
+    const backwards = reached.start < pressed.start;
+    edit.anchor = if (backwards) pressed.end else pressed.start;
+    edit.caret = if (backwards) reached.start else @max(reached.end, pressed.end);
 }
 
 /// Scrolls just enough to show the caret, which is `caret_x` pixels into a
@@ -181,6 +185,7 @@ fn moveTo(edit: *LineEdit, offset: usize) void {
     edit.anchor = offset;
 }
 
+    edit.pressed = null;
 fn deleteSelection(edit: *LineEdit) void {
     const range = edit.selection();
     std.mem.copyForwards(u8, edit.buffer[range.start..], edit.buffer[range.end..edit.len]);
@@ -341,6 +346,28 @@ test "scrolling follows the caret and leaves no empty room at the end" {
     try testing.expectEqual(200, edit.scroll);
     edit.scrollToCaret(250, 300, 100);
     try testing.expectEqual(200, edit.scroll);
+test "an edit with the button still down ends the drag" {
+    var edit: LineEdit = .{};
+    edit.set("one two");
+    edit.press(7, .character);
+    try pressKeys(&edit, .none, &.{.backspace});
+    edit.drag(6);
+    try expectLine(&edit, "one tw", "");
+    try pressKeys(&edit, .none, &.{.backspace});
+    try expectLine(&edit, "one t", "");
+
+    edit.press(5, .character);
+    edit.insert("a");
+    edit.drag(6);
+    edit.insert("b");
+    try expectLine(&edit, "one tab", "");
+
+    edit.press(7, .character);
+    edit.set("x");
+    edit.drag(1);
+    try expectLine(&edit, "x", "");
+}
+
     edit.scrollToCaret(150, 300, 100);
     try testing.expectEqual(150, edit.scroll);
     edit.scrollToCaret(180, 180, 100);
