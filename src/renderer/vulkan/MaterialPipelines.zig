@@ -6,7 +6,7 @@ const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const Material = @import("../Material.zig");
 
-/// The code a pipeline has beside the usual.
+/// The code a pipeline has beside the usual, what is missed most last.
 pub const Extra = enum(u3) {
     none = 0,
     /// Traces rays for reflections.
@@ -37,6 +37,10 @@ pub const Extra = enum(u3) {
     /// The scene's `key` with this and nothing else it may need.
     pub fn only(extra: Extra, key: PipelineVariants.Key) PipelineVariants.Key {
         return key.tracing(extra.traces()).shadingRelief(extra.shadesRelief()).inGroundFog(extra.showsFog());
+    }
+
+    fn isPartOf(extra: Extra, whole: Extra) bool {
+        return @backingInt(extra) & ~@backingInt(whole) == 0;
     }
 
     fn traces(extra: Extra) bool {
@@ -84,13 +88,18 @@ pub fn MaterialPipelines(comptime Variant: type) type {
             return .of(pipelines.traces and material.canMirror(pipelines.roughness_max), pipelines.shades_relief and material.hasRelief(), pipelines.in_fog and material.isTransparent());
         }
 
-        /// The one without its extra also while that is not compiled yet, and
-        /// `material`'s usual one while neither is.
+        /// While the one with its extra is not compiled yet, the one with most
+        /// of it that is, and `material`'s usual one while none is.
         pub fn get(pipelines: *const Pipelines, variant: Variant, material: *const Material) Pipeline {
             const extra = pipelines.extraOf(material);
             pipelines.wanted.getPtr(extra).insert(variant);
-            if (pipelines.sets.get(extra).get(variant)) |own| return own;
-            return pipelines.plain(variant) orelse pipelines.plain(.usual(material)).?;
+            if (pipelines.sets.getPtrConst(extra).get(variant)) |own| return own;
+            var parts = std.mem.reverseIterator(std.enums.values(Extra));
+            while (parts.next()) |part| {
+                if (!part.isPartOf(extra)) continue;
+                if (pipelines.sets.getPtrConst(part).get(variant)) |ready| return ready;
+            }
+            return pipelines.plain(.usual(material)).?;
         }
 
         /// The one without extras; null until it is compiled.
@@ -181,6 +190,29 @@ test "a surface asks for the pipeline with its extra and is drawn plainly until 
     try testing.expect(wanted.get(.traced).contains(.glass_one) and !wanted.get(.traced).contains(.opaque_one));
     pipelines.sets.getPtr(.traced).set(.glass_one, testPipeline(2));
     try testing.expectEqual(testPipeline(2), pipelines.get(.glass_one, &smooth));
+}
+
+test "while a surface's extras are not all compiled, it is drawn with those that are" {
+    const image: Material.Image = .{ .texture = undefined };
+    var tiles = smooth;
+    tiles.horizons_even.image = image;
+    tiles.horizons_odd.image = image;
+    var window = smooth;
+    window.blend = true;
+    var wanted: TestPipelines.Wanted = .initFill(.empty);
+    var pipelines: TestPipelines = .{ .sets = testSets(), .wanted = &wanted, .roughness_max = 0.3, .traces = true, .shades_relief = true, .in_fog = true };
+    pipelines.sets.getPtr(.fog).set(.glass_one, testPipeline(4));
+    try testing.expectEqual(testPipeline(1), pipelines.get(.glass_one, &tiles));
+    try testing.expectEqual(testPipeline(4), pipelines.get(.glass_one, &window));
+    pipelines.sets.getPtr(.traced).set(.glass_one, testPipeline(2));
+    try testing.expectEqual(testPipeline(2), pipelines.get(.glass_one, &tiles));
+    try testing.expectEqual(testPipeline(4), pipelines.get(.glass_one, &window));
+    pipelines.sets.getPtr(.relief).set(.glass_one, testPipeline(3));
+    try testing.expectEqual(testPipeline(3), pipelines.get(.glass_one, &tiles));
+    // Only what it wants whole is compiled for it.
+    try testing.expect(wanted.get(.traced_relief).contains(.glass_one) and !wanted.get(.relief).contains(.glass_one));
+    pipelines.sets.getPtr(.traced_relief).set(.glass_one, testPipeline(5));
+    try testing.expectEqual(testPipeline(5), pipelines.get(.glass_one, &tiles));
 }
 
 test "a surface is drawn as usual while the pipeline of its own is not compiled" {
