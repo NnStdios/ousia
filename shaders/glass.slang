@@ -117,10 +117,16 @@ float sectionValue(Sections* sections, float value, uint which, uint channel, fl
 
 // What a back face writes to `GlassTargets.back_format`: its stored depth
 // and outward normal. A stored depth of 0, the far plane, is no back face.
+// Where the scene hides the back face, as a floor the glass stands on or a
+// frame it is sunk into does, the glass is seen through as far as that.
 public float2 glassBack(Sections* sections, float4 position, float3 outward)
 {
-    peelOut(sections, position);
-    return float2(position.z, encodeNormal(normalize(outward)));
+    Peel peel = sections.peel;
+    float scene_depth = peel.scene != 0 ? depthImageAt(peel.scene, position.xy) : 0.0;
+    peel.scene = 0;
+    if (!peelKeeps(peel, position))
+        discard;
+    return float2(max(position.z, scene_depth), encodeNormal(normalize(outward)));
 }
 
 // Where `world` lands in the target.

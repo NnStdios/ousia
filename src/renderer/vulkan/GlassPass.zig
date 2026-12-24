@@ -131,8 +131,8 @@ pub fn refresh(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.Command
 }
 
 /// Begins drawing back faces into the glass's back-face image, the nearest
-/// kept, both cleared in `rects`; paused only. They are tested against the
-/// scene's depth by their shader, through `Peel.scene`.
+/// kept, both cleared in `rects`; paused only. Where the
+/// scene hides them, their shader takes its depth instead, through `Peel.scene`.
 pub fn beginBack(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, rects: []const PixelRect) void {
     const scene = &pass.scene.?;
     const set = scene.set.?;

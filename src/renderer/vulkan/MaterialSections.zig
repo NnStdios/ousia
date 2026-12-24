@@ -237,7 +237,8 @@ pub const Peel = extern struct {
     /// Only fragments at this one's depth are drawn.
     layer: u32 = 0,
     /// Only fragments not hidden by this one's depth are drawn, for draws
-    /// into targets without the scene's depth.
+    /// into targets without the scene's depth. Back faces hidden by it are
+    /// drawn at its depth instead.
     scene: u32 = 0,
 };
 
