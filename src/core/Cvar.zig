@@ -76,6 +76,9 @@ logarithmic: bool,
 choices: []const []const u8,
 value: Value,
 default: Value,
+/// Whether someone chose the value, be it the default, since the start or the
+/// last reset. What nobody chose follows `CvarRegistry.setDefault`.
+is_chosen: bool = false,
 callbacks: std.ArrayList(Callback) = .empty,
 in_callback: bool = false,
 

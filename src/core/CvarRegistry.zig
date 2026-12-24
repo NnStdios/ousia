@@ -151,8 +151,24 @@ pub fn list(reg: *const CvarRegistry) []const *const Cvar {
 /// change; a cvar already at its default, readonly ones included, is left alone.
 pub fn reset(reg: *CvarRegistry, name: []const u8) Error!void {
     const cvar = reg.getMutable(name) orelse return error.UnknownName;
-    if (Cvar.valuesEqual(cvar.value, cvar.default)) return;
+    if (Cvar.valuesEqual(cvar.value, cvar.default)) {
+        cvar.is_chosen = false;
+        return;
+    }
     try reg.setCvar(cvar, cvar.default);
+    cvar.is_chosen = false;
+}
+
+/// Gives the named cvar another default until the registry goes, as a map
+/// may for what it shows; its value follows unless someone chose one. As a
+/// value at its default is not saved, neither is this. Takes the same text
+/// and refuses the same values as `setFromString`.
+pub fn setDefault(reg: *CvarRegistry, name: []const u8, text: []const u8) Error!void {
+    const cvar = reg.getMutable(name) orelse return error.UnknownName;
+    const new = Cvar.parseValue(cvar.type, text) orelse return error.InvalidValue;
+    try reg.check(cvar, new);
+    cvar.default = try dupeValue(reg.arena.allocator(), new);
+    if (!cvar.is_chosen) try reg.setCvar(cvar, cvar.default);
 }
 
 /// Sets by name with full validation; leaves the old value untouched on
@@ -162,6 +178,7 @@ pub fn reset(reg: *CvarRegistry, name: []const u8) Error!void {
 pub fn set(reg: *CvarRegistry, name: []const u8, new: Cvar.Value) Error!void {
     const cvar = reg.getMutable(name) orelse return error.UnknownName;
     try reg.setCvar(cvar, new);
+    cvar.is_chosen = true;
 }
 
 /// Sets from text (`"64"`, `"on"`, `"0.5"`, plain strings): the config
@@ -170,6 +187,7 @@ pub fn setFromString(reg: *CvarRegistry, name: []const u8, text: []const u8) Err
     const cvar = reg.getMutable(name) orelse return error.UnknownName;
     const value = Cvar.parseValue(cvar.type, text) orelse return error.InvalidValue;
     try reg.setCvar(cvar, value);
+    cvar.is_chosen = true;
 }
 
 /// Applies `<prefix><UPPERCASED NAME>` overrides (`prefix` is the game's own,
@@ -199,7 +217,8 @@ pub fn applyEnvMap(reg: *CvarRegistry, env: anytype, prefix: []const u8) usize {
     return applied;
 }
 
-fn setCvar(reg: *CvarRegistry, cvar: *Cvar, new: Cvar.Value) Error!void {
+/// Whether `cvar` may take `new`.
+fn check(reg: *const CvarRegistry, cvar: *const Cvar, new: Cvar.Value) Error!void {
     if (std.meta.activeTag(new) != cvar.type) return error.InvalidValue;
     if (cvar.flags.contains(.readonly)) return error.ReadOnly;
     if (cvar.flags.contains(.cheat) and !reg.cheatsAllowed() and !Cvar.valuesEqual(new, cvar.default)) {
@@ -220,7 +239,10 @@ fn setCvar(reg: *CvarRegistry, cvar: *Cvar, new: Cvar.Value) Error!void {
         .string => |v| if (v.len > Cvar.max_string_len) return error.InvalidValue,
         .boolean => {},
     }
+}
 
+fn setCvar(reg: *CvarRegistry, cvar: *Cvar, new: Cvar.Value) Error!void {
+    try reg.check(cvar, new);
     if (Cvar.valuesEqual(cvar.value, new)) return;
     const old = cvar.value;
     cvar.value = try dupeValue(reg.arena.allocator(), new);
@@ -595,4 +617,27 @@ test "cheat cvars stay at their defaults until sv_cheats is on, and go back when
     try reg.setFromString(cheats_name, "0");
     try std.testing.expectEqual(0, reg.get("fake_loss").?.value.floating);
     try std.testing.expectError(error.CheatsOff, reg.setFromString("fake_loss", "0.5"));
+}
+
+test "another default moves a value nobody chose, and a reset goes to it" {
+    var reg: CvarRegistry = .init(std.testing.allocator);
+    defer reg.deinit();
+    const glow = try reg.register(.{ .name = "glow", .default = .{ .boolean = false } });
+    const size = try reg.register(.{ .name = "size", .default = .{ .integer = 1 }, .max = 8 });
+    // Chosen, though it is the default.
+    try reg.setFromString("size", "1");
+
+    try reg.setDefault("glow", "true");
+    try reg.setDefault("size", "4");
+    try std.testing.expectEqual(true, glow.value.boolean);
+    try std.testing.expectEqual(1, size.value.integer);
+    try std.testing.expectError(error.OutOfRange, reg.setDefault("size", "9"));
+
+    try reg.set("glow", .{ .boolean = false });
+    try reg.setDefault("glow", "true");
+    try std.testing.expectEqual(false, glow.value.boolean);
+    try reg.reset("glow");
+    try reg.reset("size");
+    try std.testing.expectEqual(true, glow.value.boolean);
+    try std.testing.expectEqual(4, size.value.integer);
 }
