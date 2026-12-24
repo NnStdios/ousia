@@ -3,7 +3,8 @@
 //! scene's depth, the glass's own back faces and their depth, and the depths
 //! of two layers peeled from transparent things that need ordering per
 //! pixel. A set is made when the first such thing is drawn into such a
-//! target and freed once none was for a few frames.
+//! target and freed once none was for some seconds, or sooner to make room
+//! for another size.
 
 const std = @import("std");
 const core = @import("core");
@@ -32,8 +33,9 @@ const behind_levels_max = GlassChain.levels_max;
 
 /// Images in a set.
 const images_per_set = 6;
-/// Enough that a set missing from a frame or two is not made again.
-const unused_frames_max = 8;
+/// Some seconds, as making a set takes milliseconds, and glass
+/// that leaves the view often comes back.
+const unused_frames_max = 1000;
 
 /// The images glass reads in targets of one size and format.
 pub const Set = struct {
@@ -77,7 +79,8 @@ pub fn get(targets: *GlassTargets, context: *const Context, allocator: *GpuAlloc
             return set;
         }
     }
-    targets.freeUnused(context, allocator, chain, submitted);
+    // A window being resized wants a new size every frame, more than there are descriptors for.
+    targets.freeUnusedFor(FrameSync.frames_in_flight, context, allocator, chain, submitted);
     try targets.sets.ensureUnusedCapacity(targets.gpa, 1);
     const set = try targets.create(context, allocator, textures, chain, extent, color_format);
     targets.sets.appendAssumeCapacity(set);
@@ -86,12 +89,19 @@ pub fn get(targets: *GlassTargets, context: *const Context, allocator: *GpuAlloc
     return added;
 }
 
-fn freeUnused(targets: *GlassTargets, context: *const Context, allocator: *GpuAllocator, chain: *const GlassChain, submitted: u64) void {
-    comptime std.debug.assert(unused_frames_max > FrameSync.frames_in_flight);
+/// Frees the sets no frame used for some seconds, `submitted` frames in. Call
+/// after waiting for the fence of the frame about to be recorded.
+pub fn freeUnused(targets: *GlassTargets, context: *const Context, allocator: *GpuAllocator, chain: *const GlassChain, submitted: u64) void {
+    targets.freeUnusedFor(unused_frames_max, context, allocator, chain, submitted);
+}
+
+/// Frees the sets the last `frames` frames did not use, at least those in flight.
+fn freeUnusedFor(targets: *GlassTargets, comptime frames: u64, context: *const Context, allocator: *GpuAllocator, chain: *const GlassChain, submitted: u64) void {
+    comptime std.debug.assert(frames >= FrameSync.frames_in_flight);
     var i: usize = 0;
     while (i < targets.sets.items.len) {
         const set = &targets.sets.items[i];
-        if (set.used_at + unused_frames_max >= submitted) {
+        if (set.used_at + frames > submitted) {
             i += 1;
             continue;
         }

@@ -70,6 +70,12 @@ pub fn deinit(pass: *GlassPass, context: *const Context, allocator: *GpuAllocato
     }
 }
 
+/// Frees the glass images no frame used for some seconds, `submitted` frames
+/// in. Call after waiting for the fence of the frame about to be recorded.
+pub fn collect(pass: *GlassPass, context: *const Context, allocator: *GpuAllocator, submitted: u64) void {
+    if (pass.chain) |*chain| pass.targets.freeUnused(context, allocator, chain, submitted);
+}
+
 /// Starts a scene drawn into `rendering`, whose colour has a descriptor, of which nothing is copied yet.
 pub fn beginScene(pass: *GlassPass, gpu: Gpu, rendering: SceneRendering) void {
     pass.scene = .{ .rendering = rendering, .gpu = gpu, .dirty = .whole(rendering.extent) };

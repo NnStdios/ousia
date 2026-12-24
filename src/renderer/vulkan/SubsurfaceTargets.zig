@@ -3,7 +3,8 @@
 //! with, their shape, and the light spread across the screen only. For light
 //! through thin parts: their back faces. A set is made when the first such
 //! surface is drawn into such a target, each part of it once it is wanted,
-//! and freed once none was for a few frames.
+//! and freed once none was for some seconds, or sooner to make room for
+//! another size.
 
 const std = @import("std");
 const core = @import("core");
@@ -31,8 +32,9 @@ pub const drawn_formats = [_]vk.Format{ light_format, .r8g8b8a8_srgb, .r32g32_sf
 /// Of `Spread.across`.
 pub const across_format = light_format;
 
-/// Enough that a set missing from a frame or two is not made again.
-const unused_frames_max = 8;
+/// Some seconds, as making a set takes milliseconds, and a surface
+/// that leaves the view often comes back.
+const unused_frames_max = 1000;
 
 /// What light is spread over the screen through.
 pub const Spread = struct {
@@ -82,7 +84,8 @@ pub fn deinit(targets: *SubsurfaceTargets, context: *const Context, allocator: *
 /// `submitted` frames in.
 pub fn get(targets: *SubsurfaceTargets, context: *const Context, allocator: *GpuAllocator, textures: *const Textures, extent: vk.Extent2D, wanted: Wanted, submitted: u64) Error!*Set {
     const set = targets.find(extent) orelse set: {
-        targets.freeUnused(context, allocator, submitted);
+        // A window being resized wants a new size every frame, more than there are descriptors for.
+        targets.freeUnusedFor(FrameSync.frames_in_flight, context, allocator, submitted);
         try targets.sets.append(targets.gpa, .{ .extent = extent, .used_at = submitted });
         break :set &targets.sets.items[targets.sets.items.len - 1];
     };
@@ -112,12 +115,19 @@ fn find(targets: *const SubsurfaceTargets, extent: vk.Extent2D) ?*Set {
     return null;
 }
 
-fn freeUnused(targets: *SubsurfaceTargets, context: *const Context, allocator: *GpuAllocator, submitted: u64) void {
-    comptime std.debug.assert(unused_frames_max > FrameSync.frames_in_flight);
+/// Frees the sets no frame used for some seconds, `submitted` frames in. Call
+/// after waiting for the fence of the frame about to be recorded.
+pub fn freeUnused(targets: *SubsurfaceTargets, context: *const Context, allocator: *GpuAllocator, submitted: u64) void {
+    targets.freeUnusedFor(unused_frames_max, context, allocator, submitted);
+}
+
+/// Frees the sets the last `frames` frames did not use, at least those in flight.
+fn freeUnusedFor(targets: *SubsurfaceTargets, comptime frames: u64, context: *const Context, allocator: *GpuAllocator, submitted: u64) void {
+    comptime std.debug.assert(frames >= FrameSync.frames_in_flight);
     var i: usize = 0;
     while (i < targets.sets.items.len) {
         const set = &targets.sets.items[i];
-        if (set.used_at + unused_frames_max >= submitted) {
+        if (set.used_at + frames > submitted) {
             i += 1;
             continue;
         }

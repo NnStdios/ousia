@@ -54,13 +54,15 @@ pub fn halfOf(full: vk.Extent2D) vk.Extent2D {
 }
 
 /// The set for targets of `full` pixels, made if there is none; null when
-/// too many sizes are in use at once. Call while recording a frame,
-/// `submitted` frames in.
+/// too many sizes are in use at once. Call after waiting for the fence of
+/// the frame about to record, `submitted` frames in.
 pub fn get(targets: *GroundFogTargets, context: *const Context, allocator: *GpuAllocator, textures: *const Textures, full: vk.Extent2D, submitted: u64) Error!?*Set {
     for (&targets.sets) |*place| if (place.*) |*set| if (std.meta.eql(set.full, full)) {
         set.used_at = submitted;
         return set;
     };
+    // A window being resized wants a new size every frame, more than there are descriptors for.
+    targets.freeUnusedFor(FrameSync.frames_in_flight, context, allocator, submitted);
     for (&targets.sets, 0..) |*place, i| {
         if (place.* != null) continue;
         const extent = halfOf(full);
@@ -79,9 +81,14 @@ pub fn get(targets: *GroundFogTargets, context: *const Context, allocator: *GpuA
 /// Frees the sets no frame used for a while, `submitted` frames in. Call
 /// after waiting for the fence of the frame about to be recorded.
 pub fn freeUnused(targets: *GroundFogTargets, context: *const Context, allocator: *GpuAllocator, submitted: u64) void {
-    comptime std.debug.assert(unused_frames_max > FrameSync.frames_in_flight);
+    targets.freeUnusedFor(unused_frames_max, context, allocator, submitted);
+}
+
+/// Frees the sets the last `frames` frames did not use, at least those in flight.
+fn freeUnusedFor(targets: *GroundFogTargets, comptime frames: u64, context: *const Context, allocator: *GpuAllocator, submitted: u64) void {
+    comptime std.debug.assert(frames >= FrameSync.frames_in_flight);
     for (&targets.sets) |*place| if (place.*) |*set| {
-        if (set.used_at + unused_frames_max >= submitted) continue;
+        if (set.used_at + frames > submitted) continue;
         destroy(context, allocator, set);
         place.* = null;
     };
