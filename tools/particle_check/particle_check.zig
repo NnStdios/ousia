@@ -93,17 +93,31 @@ fn isWithin(range: [2]f32, value: f32) bool {
     return value >= range[0] - slack and value <= range[1] + slack;
 }
 
-/// How a particle is to move, written out by hand; true when it died.
+/// `velocity` after `seconds` of gravity and drag, added up in a thousand small steps.
+fn slowed(velocity: [3]f32, gravity: f32, drag: f32, seconds: f32) [3]f32 {
+    var result: [3]f32 = undefined;
+    const dt = @as(f64, seconds) / 1000;
+    for (&result, velocity, [_]f64{ 0, -gravity, 0 }) |*out, start, pull| {
+        var v: f64 = start;
+        for (0..1000) |_| {
+            const halfway = v + (pull - drag * v) * dt / 2;
+            v += (pull - drag * halfway) * dt;
+        }
+        out.* = @floatCast(v);
+    }
+    return result;
+}
+
+/// How a particle is to move; true when it died.
 fn expectedStep(state: *State, gravity: f32, drag: f32, seconds: f32) bool {
     state.age += seconds;
-    state.velocity[1] -= gravity * seconds;
-    for (&state.velocity) |*v| v.* *= @exp(-drag * seconds);
+    state.velocity = slowed(state.velocity, gravity, drag, seconds);
     for (&state.position, state.velocity) |*p, v| p.* += v * seconds;
     state.rotation += state.spin * seconds;
     return state.age >= state.lifetime;
 }
 
-test "a step ages, pulls down, slows, then moves, in that order" {
+test "a step ages, pulls down and slows, then moves as fast as that leaves it" {
     var prng: std.Random.DefaultPrng = .init(1);
     const random = prng.random();
     for (0..2000) |_| {
@@ -126,6 +140,20 @@ test "a step ages, pulls down, slows, then moves, in that order" {
         for (expected.position, stepped.position) |a, b| try testing.expectApproxEqAbs(a, b, 1e-4);
         for (expected.velocity, stepped.velocity) |a, b| try testing.expectApproxEqAbs(a, b, 1e-4);
         try testing.expectApproxEqAbs(expected.rotation, stepped.rotation, 1e-4);
+    }
+}
+
+test "what falls through air gets as fast at any frame rate" {
+    // As the snow module's flakes, a light smoke, and drag too weak to notice.
+    for ([_][2]f32{ .{ 4, 4 }, .{ -0.5, 1.5 }, .{ 9.8, 1e-4 } }) |motion| {
+        const gravity, const drag = motion;
+        const expected = -gravity / drag * -std.math.expm1(-@as(f64, drag) * 2);
+        for ([_]u32{ 10, 30, 60, 1000 }) |rate| {
+            var state: State = .{ .position = @splat(0), .age = 0, .velocity = @splat(0), .lifetime = 10, .rotation = 0, .spin = 0, .sizes = 0, .kind = 0 };
+            var died: u32 = 0;
+            for (0..2 * rate) |_| particle_check_run(.step, 1, &.{ .particles = (&state)[0..1], .results = (&died)[0..1], .motion = .{ gravity, drag, 1 / @as(f32, @floatFromInt(rate)) } });
+            try testing.expectApproxEqRel(expected, state.velocity[1], 1e-3);
+        }
     }
 }
 

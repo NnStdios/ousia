@@ -187,12 +187,23 @@ public ParticleState bornParticle(ParticleBurst burst, uint index)
     return particle;
 }
 
+// How long a pull lasting `seconds` would last without `drag` to do as much:
+// at most 1 / drag, so that what falls gets as fast in short steps as in long.
+float slowedSeconds(float drag, float seconds)
+{
+    float slowing = drag * seconds;
+    // Too little for 1 - exp to be exact, or to divide by.
+    if (abs(slowing) < 1e-3)
+        return seconds * (1.0 - 0.5 * slowing);
+    return (1.0 - exp(-slowing)) / drag;
+}
+
 // All of a step but the move itself, in air that moves at `air`.
 public void ageParticle(inout ParticleState particle, float gravity, float drag, float seconds, float3 air = float3(0.0))
 {
     particle.age += seconds;
-    particle.velocity.y -= gravity * seconds;
     particle.velocity = air + (particle.velocity - air) * exp(-drag * seconds);
+    particle.velocity.y -= gravity * slowedSeconds(drag, seconds);
     particle.rotation += particle.spin * seconds;
 }
 
