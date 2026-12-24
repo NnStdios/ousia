@@ -225,6 +225,22 @@ test "a path longer than what is looked into ends before what was not" {
     try testing.expectApproxEqAbs(89.999, states[0].position[0], 1e-3);
 }
 
+test "a hit past the cells looked into does not hide what is before it" {
+    var yard: Builder = .{};
+    defer yard.deinit();
+    // The floor's triangles are in every cell of the way, so its far hit is found in the first.
+    try yard.box(v(0, -1, 0), v(100, 0, 4));
+    try yard.box(v(50, 0, 0), v(50.5, 3, 4));
+    var grid = try yard.grid();
+    defer grid.deinit(testing.allocator);
+    const world: World = .{ .grids = &.{Grid.of(&grid)} };
+    var states = [_]State{particle(v(0.2, 0.5, 2), v(80, -0.6, 0))};
+    step(&states, .{ .gravity = 0, .bounce = 0, .friction = 0 }, world, 1, 1);
+    try testing.expect(states[0].position[0] < 50);
+    step(&states, .{ .gravity = 0, .bounce = 0, .friction = 0 }, world, 1, 3);
+    try testing.expectApproxEqAbs(49.999, states[0].position[0], 1e-3);
+}
+
 /// A floor of 12 by 12 m, its top at 0, and a roof of 6 by 6 m 3 m over it on two 3 cm walls, open at the other sides.
 pub fn shed(builder: *Builder) !void {
     try builder.box(v(-6, -1, -6), v(6, 0, 6));

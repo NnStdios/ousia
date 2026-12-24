@@ -185,9 +185,13 @@ public PathEnd traceGrid(CollisionGrid grid, float3 from, float3 path)
         if (any(cell < int3(0)) || any(cell > cells_last))
             return end;
     }
-    // Something may be in the cells not looked into.
-    if (!end.hit)
+    // Something may be in the cells not looked into, also before a hit past
+    // them on a triangle that reaches back to those that were.
+    if (!end.hit || nearest > share)
+    {
+        end = freePath();
         end.share = max(share, 0.0);
+    }
     return end;
 }
 
