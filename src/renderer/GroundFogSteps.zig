@@ -36,9 +36,15 @@ pub fn add(steps: *GroundFogSteps, seconds: f32, stirrers: []const Stirrer, fogs
     steps.seconds = @min(steps.seconds + @max(seconds, 0), (steps_max + 1) * step_seconds);
     steps.stirrer_count = 0;
     for (stirrers) |stirrer| {
-        if (!(stirrer.velocity.length() >= speed_min)) continue;
+        // One NaN or infinity would spread through the whole fog, for as long as it is shown.
+        if (!isFinite(stirrer.position) or !isFinite(stirrer.velocity)) continue;
+        if (stirrer.velocity.length() < speed_min) continue;
         steps.keep(stirrer, distanceToFogs(stirrer, fogs));
     }
+}
+
+fn isFinite(v: Vec3) bool {
+    return std.math.isFinite(v.x) and std.math.isFinite(v.y) and std.math.isFinite(v.z);
 }
 
 fn keep(steps: *GroundFogSteps, stirrer: Stirrer, away: f32) void {
@@ -158,6 +164,18 @@ test "past the most stirrers, those farthest from any fog are left out" {
     steps.add(0, &all, &.{test_fog});
     try testing.expectEqual(stirrers_max, steps.stirring().len);
     for (steps.stirring()) |stirrer| try testing.expect(stirrer.position.x <= stirrers_max);
+}
+
+test "what is nowhere or infinitely fast stirs nothing" {
+    var steps: GroundFogSteps = .{};
+    var nowhere = runner(0);
+    nowhere.position.z = std.math.nan(f32);
+    var fast = runner(0);
+    fast.velocity.x = std.math.inf(f32);
+    var unknown = runner(0);
+    unknown.velocity.x = std.math.nan(f32);
+    steps.add(0, &.{ nowhere, fast, unknown, runner(1) }, &.{test_fog});
+    try testing.expectEqualSlices(Stirrer, &.{runner(1)}, steps.stirring());
 }
 
 test "what stands still stirs nothing" {
