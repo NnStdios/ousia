@@ -189,6 +189,13 @@ pub fn begin(view: *ParticleView, context: *const Context, allocator: *GpuAlloca
     }
 }
 
+/// Forgets the last frame's scenes, for a frame showing no particles: what
+/// they point to on the GPU is soon written over.
+pub fn skip(view: *ParticleView) void {
+    view.scenes.clearRetainingCapacity();
+    view.living = null;
+}
+
 /// Boxes holding this frame's particles but for weather, whose crossing
 /// glass is to be peeled; none before `begin`.
 pub fn cloudsNow(view: *const ParticleView) []const Aabb {

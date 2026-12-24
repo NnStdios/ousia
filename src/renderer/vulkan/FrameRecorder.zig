@@ -351,7 +351,11 @@ fn prepareParticles(recorder: *FrameRecorder, frame: *const Frame) Error!void {
     const gpu = recorder.gpu;
     const particles = &recorder.particles;
     recorder.scenes.particle_view = null;
-    if (!try recorder.readyParticles(frame)) return particles.skip();
+    if (!try recorder.readyParticles(frame)) {
+        particles.skip();
+        recorder.particle_view.skip();
+        return;
+    }
     try particles.prepare(gpu.context, gpu.allocator, gpu.builder(), gpu.textures, &recorder.arena, recorder.submitted);
     try recorder.particle_view.begin(gpu.context, gpu.allocator, gpu.builder(), particles.living(), &particles.bursts, recorder.submitted);
     recorder.scenes.particle_view = &recorder.particle_view;
