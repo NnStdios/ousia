@@ -293,9 +293,9 @@ fn readClipboard(_: ?*anyopaque, buffer: []u8) []const u8 {
     return platform.clipboard.read(buffer);
 }
 
-fn writeClipboard(ctx: ?*anyopaque, utf8: []const u8) void {
+fn writeClipboard(ctx: ?*anyopaque, utf8: []const u8) bool {
     const app: *App = @ptrCast(@alignCast(ctx.?));
-    platform.clipboard.write(app.gpa, utf8);
+    return platform.clipboard.write(app.gpa, utf8);
 }
 
 fn openWindow(app: *App) InitError!void {

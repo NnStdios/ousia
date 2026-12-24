@@ -183,7 +183,7 @@ fn handleEditKey(console: *Console, key: EditKey) std.mem.Allocator.Error!void {
 fn copyLines(console: *Console) std.mem.Allocator.Error!void {
     const text = try console.selection.dupe(&console.scrollback, console.gpa);
     defer console.gpa.free(text);
-    if (text.len > 0) console.clipboard.write(text);
+    if (text.len > 0) _ = console.clipboard.write(text);
 }
 
 /// Types `utf8` at the caret.

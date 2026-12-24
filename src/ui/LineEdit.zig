@@ -110,10 +110,7 @@ pub fn handleKey(edit: *LineEdit, key: Key, clipboard: Clipboard) bool {
         .word_right => edit.moveTo(text_units.nextWord(line, edit.caret)),
         .home => edit.moveTo(0),
         .end => edit.moveTo(edit.len),
-        .cut => if (has_selection) {
-            clipboard.write(edit.selectedText());
-            edit.deleteSelection();
-        },
+        .cut => if (has_selection and clipboard.write(edit.selectedText())) edit.deleteSelection(),
         .paste => {
             var buffer: [max_len]u8 = undefined;
             edit.insert(clipboard.read(&buffer));
@@ -138,7 +135,9 @@ pub fn handleSelectionKey(edit: *LineEdit, key: Key, clipboard: Clipboard) bool 
             edit.anchor = 0;
             edit.caret = edit.len;
         },
-        .copy => if (edit.anchor != edit.caret) clipboard.write(edit.selectedText()),
+        .copy => if (edit.anchor != edit.caret) {
+            _ = clipboard.write(edit.selectedText());
+        },
         else => return false,
     }
     return true;
@@ -157,8 +156,8 @@ pub fn press(edit: *LineEdit, offset: usize, unit: Unit) void {
 /// Selects from what was pressed to `offset`, by whole words after
 /// pressing a word; nothing once an edit followed the press. `offset` must
 /// be a character boundary.
-    const pressed = edit.pressed orelse return;
 pub fn drag(edit: *LineEdit, offset: usize) void {
+    const pressed = edit.pressed orelse return;
     const reached = edit.unitAt(offset);
     const backwards = reached.start < pressed.start;
     edit.anchor = if (backwards) pressed.end else pressed.start;
@@ -185,8 +184,8 @@ fn moveTo(edit: *LineEdit, offset: usize) void {
     edit.anchor = offset;
 }
 
-    edit.pressed = null;
 fn deleteSelection(edit: *LineEdit) void {
+    edit.pressed = null;
     const range = edit.selection();
     std.mem.copyForwards(u8, edit.buffer[range.start..], edit.buffer[range.end..edit.len]);
     edit.len -= range.end - range.start;
@@ -298,9 +297,16 @@ test "copy and cut write only a selection, and paste replaces one" {
     try testing.expectEqualStrings("o", fake.text());
 }
 
+test "a cut that does not reach the clipboard keeps the text" {
+    var edit: LineEdit = .{};
+    edit.set("one two");
+    try pressKeys(&edit, .none, &.{ .select_word_left, .cut });
+    try expectLine(&edit, "one two", "two");
+}
+
 test "pasted line breaks become one space each, and other control characters are dropped" {
     var fake: Clipboard.Fake = .{};
-    fake.clipboard().write("\u{3b1}\r\nb\n\nc\td\x1b[0m\x7f\r\n");
+    _ = fake.clipboard().write("\u{3b1}\r\nb\n\nc\td\x1b[0m\x7f\r\n");
     var edit: LineEdit = .{};
     try pressKeys(&edit, fake.clipboard(), &.{.paste});
     try expectLine(&edit, "\u{3b1} b c d[0m", "");
@@ -308,7 +314,7 @@ test "pasted line breaks become one space each, and other control characters are
 
 test "a paste past the limit keeps the whole characters that fit, counting the room a selection frees" {
     var fake: Clipboard.Fake = .{};
-    fake.clipboard().write("\u{20ac}\u{20ac}\u{20ac}");
+    _ = fake.clipboard().write("\u{20ac}\u{20ac}\u{20ac}");
     var edit: LineEdit = .{};
     const filler: [max_len]u8 = @splat('a');
     edit.set(&filler);
@@ -340,12 +346,6 @@ test "dragging selects either way from the press, by whole words after a word" {
     try testing.expectEqualStrings("two \u{3b1}\u{3b2}", edit.selectedText());
 }
 
-test "scrolling follows the caret and leaves no empty room at the end" {
-    var edit: LineEdit = .{};
-    edit.scrollToCaret(300, 300, 100);
-    try testing.expectEqual(200, edit.scroll);
-    edit.scrollToCaret(250, 300, 100);
-    try testing.expectEqual(200, edit.scroll);
 test "an edit with the button still down ends the drag" {
     var edit: LineEdit = .{};
     edit.set("one two");
@@ -368,6 +368,12 @@ test "an edit with the button still down ends the drag" {
     try expectLine(&edit, "x", "");
 }
 
+test "scrolling follows the caret and leaves no empty room at the end" {
+    var edit: LineEdit = .{};
+    edit.scrollToCaret(300, 300, 100);
+    try testing.expectEqual(200, edit.scroll);
+    edit.scrollToCaret(250, 300, 100);
+    try testing.expectEqual(200, edit.scroll);
     edit.scrollToCaret(150, 300, 100);
     try testing.expectEqual(150, edit.scroll);
     edit.scrollToCaret(180, 180, 100);
