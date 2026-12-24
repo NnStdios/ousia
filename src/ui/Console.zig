@@ -23,6 +23,7 @@ const laid_out_text = @import("laid_out_text.zig");
 
 const log = core.log;
 const Color = renderer.DrawList.Color;
+const Theme = @import("Theme.zig");
 
 /// Owns its scrollback, history, and log queue; free with `deinit`. While
 /// alive it is the logger's sink, so it must not move after `init`. Main
@@ -53,10 +54,6 @@ const prompt = "] ";
 const caret_width = 2;
 /// How much of the screen's height the open console covers.
 const screen_fraction = 0.5;
-
-const background_color: Color = .{ 0.015, 0.018, 0.025, 0.93 };
-const separator_color: Color = .{ 0.25, 0.3, 0.4, 1 };
-const caret_color: Color = .{ 1.0, 0.6, 0.1, 1 };
 
 const lines_id = "console_lines";
 const input_id = "console_input";
@@ -298,10 +295,10 @@ pub fn declare(console: *Console, ui: *Ui, face: FontSet.FaceId) void {
             .padding = .all(8),
             .child_gap = 6,
         },
-        .background_color = background_color,
+        .background_color = ui.theme.panel,
     })({
         console.declareLines(ui, font);
-        zclay.UI()(.{ .layout = .{ .sizing = .{ .w = .grow, .h = .fixed(1) } }, .background_color = separator_color })({});
+        zclay.UI()(.{ .layout = .{ .sizing = .{ .w = .grow, .h = .fixed(1) } }, .background_color = ui.theme.separator })({});
         console.declareInput(ui, face);
     });
 }
@@ -342,7 +339,7 @@ fn declareLines(console: *const Console, ui: *Ui, font: u16) void {
         for (0..console.scrollback.count) |i| {
             const line = console.scrollback.get(i);
             ui.highlight(null, console.selection.inLine(&console.scrollback, i));
-            zclay.text(line.text, .{ .font_id = font, .font_size = font_size, .color = colorOf(line.kind) });
+            zclay.text(line.text, .{ .font_id = font, .font_size = font_size, .color = colorOf(&ui.theme, line.kind) });
         }
     });
 }
@@ -351,8 +348,8 @@ fn declareInput(console: *Console, ui: *Ui, face: FontSet.FaceId) void {
     const element: zclay.ElementId = .ID(input_id);
     const text_element: zclay.ElementId = .ID(input_text_id);
     const look: edit_line.Style = .{
-        .text = .{ .face = face, .size = font_size, .color = colorOf(.input) },
-        .caret = caret_color,
+        .text = .{ .face = face, .size = font_size, .color = colorOf(&ui.theme, .input) },
+        .caret = ui.theme.caret,
         .caret_width = caret_width,
         .z_index = 101,
     };
@@ -363,7 +360,7 @@ fn declareInput(console: *Console, ui: *Ui, face: FontSet.FaceId) void {
         } else if (ui.isActive(element)) edit_line.drag(ui, &console.edit, view);
     }
     zclay.UI()(.{ .id = element, .layout = .{ .sizing = .{ .w = .grow, .h = .fit } } })({
-        zclay.text(prompt, .{ .font_id = Ui.fontId(face), .font_size = font_size, .color = colorOf(.input), .wrap_mode = .none });
+        zclay.text(prompt, .{ .font_id = Ui.fontId(face), .font_size = font_size, .color = colorOf(&ui.theme, .input), .wrap_mode = .none });
         edit_line.draw(ui, text_element, &console.edit, look);
     });
 }
@@ -409,14 +406,13 @@ fn positionAt(console: *const Console, ui: *const Ui, point: [2]f32, view: zclay
     return nearest;
 }
 
-fn colorOf(kind: Scrollback.Kind) Color {
+fn colorOf(theme: *const Theme, kind: Scrollback.Kind) Color {
     return switch (kind) {
-        .input => .{ 0.95, 0.85, 0.6, 1 },
-        .output => .{ 0.85, 0.87, 0.9, 1 },
-        .debug => .{ 0.45, 0.5, 0.55, 1 },
-        .info => .{ 0.65, 0.7, 0.78, 1 },
-        .warn => .{ 1.0, 0.8, 0.3, 1 },
-        .err => .{ 1.0, 0.4, 0.35, 1 },
+        .input => theme.text_typed,
+        .output => theme.text,
+        .debug, .info => theme.text_dim,
+        .warn => theme.text_warning,
+        .err => theme.text_invalid,
     };
 }
 

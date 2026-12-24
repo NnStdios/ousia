@@ -27,6 +27,9 @@ pub const CustomElement = @import("CustomElement.zig").CustomElement;
 pub const clay_render = @import("clay_render.zig");
 /// Every colour, size, and timing the widgets use.
 pub const Theme = @import("Theme.zig");
+
+/// The colours the default theme is made of, and how to mix others.
+pub const palette = @import("palette.zig");
 /// Buttons, sliders, fields, drop-downs, tabs, and containers.
 pub const widgets = @import("widgets.zig");
 /// A scroll position eased towards its target.
