@@ -410,8 +410,10 @@ fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: Sk
     var sum: Rgb = @splat(0);
     var sky: SkyMoment = @splat(0);
     var back_faces: u32 = 0;
-    for (0..rays) |_| {
-        const direction = sampling.cosineDirection(random, sample.normal);
+    const turn: Vec2 = .{ .x = random.float(f32), .y = random.float(f32) };
+    for (0..rays) |i| {
+        const at = evenPoint(@intCast(i), turn);
+        const direction = sampling.cosineDirection(at.x, at.y, sample.normal);
         if (direction.dot(sample.face_normal) <= 0) continue;
         const hit = scene_rays.bvh.intersect(origin, direction, RayScene.far) orelse {
             for (&sum, scene_rays.sky_color) |*s, sky_color| s.* += sky_color;
@@ -434,6 +436,18 @@ fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: Sk
     for (&sky) |*m| m.* /= count;
     // Cosine-weighted rays: the average is already the irradiance over pi.
     return .{ .light = .{ sum[0] / count, sum[1] / count, sum[2] / count }, .sky = sky, .inside = inside };
+}
+
+/// Point `index` of a sequence that covers the unit square evenly however
+/// many are taken, which is far less noisy than random points; `turn` shifts
+/// it, so that no two texels share theirs.
+fn evenPoint(index: u32, turn: Vec2) Vec2 {
+    // The R2 sequence: steps of the inverse plastic number and its square, as
+    // fractions of 2^32, where wrapping keeps every step exact.
+    const x: f32 = @floatFromInt((index *% 3242174889) >> 8);
+    const y: f32 = @floatFromInt((index *% 2447445414) >> 8);
+    const scale = 1.0 / @as(f32, 1 << 24);
+    return .{ .x = @mod(x * scale + turn.x, 1), .y = @mod(y * scale + turn.y, 1) };
 }
 
 fn addSkyMoment(sum: *SkyMoment, moment: SkyMoment) void {
@@ -736,4 +750,36 @@ test "bounced light takes the colour of the surface it bounces off" {
         try testing.expect(lit[0] > direct[0] * 1.05);
         try testing.expectApproxEqAbs(direct[1], lit[1], 1e-6);
     }
+}
+
+test "a few gather rays come close to what very many give" {
+    const allocator = testing.allocator;
+    var charted = try testScene(allocator, 2, &.{ 0, 1 });
+    defer charted.deinit(allocator);
+    const map: Map = .{
+        .vertices = charted.vertices,
+        .indices = charted.indices,
+        .surfaces = &.{.{ .first_index = 0, .index_count = 12, .material = 0 }},
+        .lights = &.{.{ .kind = .point, .position = .{ .x = 0.4, .y = 0.5, .z = 0 }, .intensity = 1 }},
+    };
+    const colors = [_]Rgb{.{ 0.8, 0.8, 0.8 }};
+    var params: Params = .{ .bounces = 1, .shadow_rays = 1, .light_radius = 0, .gather_rays = 32768 };
+    var exact = try testBake(allocator, &map, charted.atlas, &colors, @splat(0), params);
+    defer exact.deinit(allocator);
+    params.bounces = 0;
+    var direct = try testBake(allocator, &map, charted.atlas, &colors, @splat(0), params);
+    defer direct.deinit(allocator);
+    params.bounces = 1;
+    params.gather_rays = 64;
+    var image = try testBake(allocator, &map, charted.atlas, &colors, @splat(0), params);
+    defer image.deinit(allocator);
+
+    var error_squares: f32 = 0;
+    var bounced_squares: f32 = 0;
+    for (image.texels, exact.texels, direct.texels) |got, want, unbounced| {
+        error_squares += (got[0] - want[0]) * (got[0] - want[0]);
+        bounced_squares += (want[0] - unbounced[0]) * (want[0] - unbounced[0]);
+    }
+    const share = @sqrt(error_squares / bounced_squares);
+    try testing.expect(share < 0.1);
 }

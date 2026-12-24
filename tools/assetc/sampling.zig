@@ -10,10 +10,12 @@ pub fn tangents(n: Vec3) [2]Vec3 {
     return .{ t, n.cross(t) };
 }
 
-/// A direction around `n`, more likely the closer it is to `n` (cosine weighted).
-pub fn cosineDirection(random: std.Random, n: Vec3) Vec3 {
-    const r = @sqrt(random.float(f32));
-    const angle = 2 * std.math.pi * random.float(f32);
+/// The direction around `n` at `u` and `v`, 0 to 1, more likely the closer it
+/// is to `n` (cosine weighted). Evenly spread points give evenly spread
+/// directions.
+pub fn cosineDirection(u: f32, v: f32, n: Vec3) Vec3 {
+    const r = @sqrt(u);
+    const angle = 2 * std.math.pi * v;
     const t = tangents(n);
     const up = @sqrt(@max(0, 1 - r * r));
     return t[0].scale(r * @cos(angle)).add(t[1].scale(r * @sin(angle))).add(n.scale(up)).normalized();
