@@ -2,11 +2,15 @@
 //! them and change it. `standard` shows how they go together.
 
 const std = @import("std");
+const core = @import("core");
 const shader_code = @import("shaders");
 const DrawList = @import("DrawList.zig");
 const Frame = @import("Frame.zig");
 const Renderer = @import("Renderer.zig");
 const Shader = @import("Shader.zig");
+const scaling = @import("scaling.zig");
+
+const Vec3 = core.math.Vec3;
 
 /// What `Look.bloom_strength` is unless set.
 pub const bloom_strength_default = 0.5;
@@ -30,6 +34,7 @@ pub const Shaders = struct {
     bloom_down: Shader,
     bloom_up: Shader,
     reflection_filter: Shader,
+    panel: Shader,
 
     /// They are freed with `gfx`.
     pub fn create(gfx: *Renderer) Renderer.ShaderError!Shaders {
@@ -38,6 +43,7 @@ pub const Shaders = struct {
             .bloom_down = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.bloom_down, .name = "bloom_down" }),
             .bloom_up = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.bloom_up, .name = "bloom_up" }),
             .reflection_filter = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.reflection_filter, .name = "reflection_filter" }),
+            .panel = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.panel, .name = "panel" }),
         };
     }
 };
@@ -49,9 +55,10 @@ pub fn standard(frame: *Frame, gfx: *const Renderer, list: *const DrawList) Fram
     const look = gfx.look;
     frame.clear_color = list.dimmedClearColor();
     if (list.camera != null) {
+        const depth: ?Frame.Target = if (hasPanels(list)) try frame.target(.{ .format = .depth }) else null;
         if (look.tone_mapping or look.glows()) {
             const color = try frame.target(.{ .format = .hdr, .clear = list.clear_color });
-            try frame.scene(.{ .list = list, .color = color, .dim = false });
+            try frame.scene(.{ .list = list, .color = color, .depth = depth, .dim = false });
             try toneMap(frame, gfx, .{
                 .from = color,
                 .into = .screen,
@@ -61,8 +68,9 @@ pub fn standard(frame: *Frame, gfx: *const Renderer, list: *const DrawList) Fram
                 .brightness = list.sceneBrightness(),
             });
         } else {
-            try frame.scene(.{ .list = list, .color = .screen });
+            try frame.scene(.{ .list = list, .color = .screen, .depth = depth });
         }
+        if (depth) |scene_depth| try panels(frame, gfx, .{ .list = list, .depth = scene_depth, .into = .screen, .brightness = list.sceneBrightness() });
     }
     try frame.quads(.{ .list = list, .into = .screen });
 }
@@ -147,6 +155,116 @@ fn bloomLevels(height: u32) usize {
     return @intFromFloat(std.math.clamp(@round(halvings), 1, bloom_levels_max));
 }
 
+/// Puts a draw list's panels over its scene.
+pub const PanelsPass = struct {
+    /// Whose `panels`, `panel_picture`, and camera to use. Nothing is drawn without all three.
+    list: *const DrawList,
+    /// The scene's, of the same size as `into`.
+    depth: Frame.Target,
+    into: Frame.Target,
+    /// Multiplies the panels' colours.
+    brightness: f32 = 1,
+};
+
+/// Must match `Params` in `shaders/panel.slang`.
+const PanelParams = extern struct {
+    center: [4]f32,
+    right: [4]f32,
+    up: [4]f32,
+    area: [4]f32,
+    part: [4]f32,
+    slope: [2]f32,
+    brightness: f32,
+    opacity: f32,
+};
+
+fn hasPanels(list: *const DrawList) bool {
+    return list.panels.items.len > 0 and list.panel_picture != null;
+}
+
+/// Adds passes drawing `pass.list`'s panel picture and then every panel in view, in order.
+pub fn panels(frame: *Frame, gfx: *const Renderer, pass: PanelsPass) Frame.Error!void {
+    const list = pass.list;
+    const camera = list.camera orelse return;
+    const picture = list.panel_picture orelse return;
+    if (list.panels.items.len == 0) return;
+    const label = "panels";
+    const color = try frame.target(.{ .format = .color, .size = .{ .pixels = picture.size } });
+    try frame.quads(.{ .list = picture.list, .into = color, .label = label });
+
+    const slope = viewSlope(camera.fov_y, gfx.contentSize());
+    for (list.panels.items) |panel| {
+        const params = panelParams(panel, camera, slope, picture.size, pass.brightness) orelse continue;
+        try frame.fullscreen(.{
+            .shader = gfx.shaders.panel,
+            .read = &.{ color, pass.depth },
+            .into = pass.into,
+            .params = std.mem.asBytes(&params),
+            .blend = .over,
+            .area = .{ .x = params.area[0], .y = params.area[1], .width = params.area[2], .height = params.area[3] },
+            .label = label,
+        });
+    }
+}
+
+/// How far right and up a view of `size` pixels reaches 1 m ahead.
+fn viewSlope(fov_y: f32, size: scaling.Size) [2]f32 {
+    const up = @tan(fov_y / 2);
+    return .{ up * @as(f32, @floatFromInt(size.width)) / @as(f32, @floatFromInt(@max(size.height, 1))), up };
+}
+
+/// Null when `panel` is out of view or seen from behind.
+fn panelParams(panel: DrawList.Panel, camera: DrawList.Camera, slope: [2]f32, picture: scaling.Size, brightness: f32) ?PanelParams {
+    const center = camera.view.transformPoint(panel.center);
+    const right = camera.view.transformDir(panel.right);
+    const up = camera.view.transformDir(panel.up);
+    if (right.cross(up).dot(center) <= 0) return null;
+    const area = panelArea(center, right, up, camera.near, slope) orelse return null;
+    const width: f32 = @floatFromInt(picture.width);
+    const height: f32 = @floatFromInt(picture.height);
+    return .{
+        .center = .{ center.x, center.y, center.z, 0 },
+        .right = .{ right.x, right.y, right.z, 0 },
+        .up = .{ up.x, up.y, up.z, 0 },
+        .area = .{ area.x, area.y, area.width, area.height },
+        .part = .{ panel.part.x / width, panel.part.y / height, panel.part.width / width, panel.part.height / height },
+        .slope = slope,
+        .brightness = brightness,
+        .opacity = panel.opacity,
+    };
+}
+
+/// The part of the screen around a panel given in view space, all of it when
+/// the panel reaches behind the near plane; null when none of it is in view.
+fn panelArea(center: Vec3, right: Vec3, up: Vec3, near: f32, slope: [2]f32) ?Frame.Area {
+    var low: [2]f32 = @splat(std.math.inf(f32));
+    var high: [2]f32 = @splat(-std.math.inf(f32));
+    var behind: u32 = 0;
+    for ([_][2]f32{ .{ -1, -1 }, .{ 1, -1 }, .{ -1, 1 }, .{ 1, 1 } }) |side| {
+        const corner = center.add(right.scale(side[0])).add(up.scale(side[1]));
+        if (corner.z <= near) {
+            behind += 1;
+            continue;
+        }
+        const at: [2]f32 = .{ 0.5 + 0.5 * corner.x / (corner.z * slope[0]), 0.5 - 0.5 * corner.y / (corner.z * slope[1]) };
+        for (&low, &high, at) |*least, *most, value| {
+            least.* = @min(least.*, value);
+            most.* = @max(most.*, value);
+        }
+    }
+    if (behind == 4) return null;
+    if (behind > 0) return .{};
+    for (&low, &high) |*least, *most| {
+        least.* = std.math.clamp(least.* - panel_area_margin, 0, 1);
+        most.* = std.math.clamp(most.* + panel_area_margin, 0, 1);
+        if (most.* - least.* <= panel_area_margin) return null;
+    }
+    return .{ .x = low[0], .y = low[1], .width = high[0] - low[0], .height = high[1] - low[1] };
+}
+
+/// Room for a panel's smoothed edges, in shares of the screen.
+const panel_area_margin = 0.002;
+
 const testing = std.testing;
 
 test "a glow spreads to about the same part of the screen at any resolution" {
@@ -157,4 +275,33 @@ test "a glow spreads to about the same part of the screen at any resolution" {
     try testing.expectEqual(6, bloomLevels(1440));
     try testing.expectEqual(7, bloomLevels(2160));
     try testing.expectEqual(bloom_levels_max, bloomLevels(65536));
+}
+
+test "a panel ahead covers its part of the screen, and one behind or out of view none" {
+    const slope: [2]f32 = .{ 2, 1 };
+    const right: Vec3 = .{ .x = 1, .y = 0, .z = 0 };
+    const up: Vec3 = .{ .x = 0, .y = 0.5, .z = 0 };
+    const ahead = panelArea(.{ .x = 0, .y = 0, .z = 2 }, right, up, 0.05, slope).?;
+    try testing.expectApproxEqAbs(0.375, ahead.x, 0.01);
+    try testing.expectApproxEqAbs(0.25, ahead.width, 0.01);
+    try testing.expectApproxEqAbs(0.375, ahead.y, 0.01);
+    try testing.expectApproxEqAbs(0.25, ahead.height, 0.01);
+    try testing.expectEqual(null, panelArea(.{ .x = 0, .y = 0, .z = -2 }, right, up, 0.05, slope));
+    try testing.expectEqual(null, panelArea(.{ .x = 9, .y = 0, .z = 2 }, right, up, 0.05, slope));
+    const cut = panelArea(.{ .x = 0, .y = 0, .z = 0.5 }, .{ .x = 0, .y = 0, .z = 1 }, up, 0.05, slope).?;
+    try testing.expectEqual(Frame.Area{}, cut);
+}
+
+test "a panel shows from its front only" {
+    const camera: DrawList.Camera = .{ .view = .identity, .fov_y = 1 };
+    var panel: DrawList.Panel = .{
+        .part = .{ .x = 0, .y = 0, .width = 50, .height = 25 },
+        .center = .{ .x = 0, .y = 0, .z = 2 },
+        .right = .{ .x = 1, .y = 0, .z = 0 },
+        .up = .{ .x = 0, .y = 0.5, .z = 0 },
+    };
+    const picture: scaling.Size = .{ .width = 100, .height = 100 };
+    try testing.expectEqual([4]f32{ 0, 0, 0.5, 0.25 }, panelParams(panel, camera, .{ 1, 1 }, picture, 1).?.part);
+    panel.right = panel.right.scale(-1);
+    try testing.expectEqual(null, panelParams(panel, camera, .{ 1, 1 }, picture, 1));
 }

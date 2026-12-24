@@ -11,6 +11,7 @@ const Vec3 = math.Vec3;
 const Mesh = @import("Mesh.zig");
 const Shader = @import("Shader.zig");
 const Texture = @import("Texture.zig");
+const scaling = @import("scaling.zig");
 
 /// Owns its quad and mesh storage; free with `deinit`. One thread at a time.
 pub const DrawList = @This();
@@ -344,6 +345,29 @@ pub const Light = struct {
     };
 };
 
+/// Part of a picture on a flat rectangle standing in the 3D scene, as a sign or a
+/// screen; seen from its front only. See `panels`.
+pub const Panel = struct {
+    /// What it shows of `PanelPicture`, in its pixels.
+    part: Rect,
+    /// Its middle, m.
+    center: Vec3,
+    /// From its middle to its right edge, as seen from its front.
+    right: Vec3,
+    /// From its middle to its top edge.
+    up: Vec3,
+    /// 1 hides what is behind it.
+    opacity: f32 = 1,
+};
+
+/// The 2D `panels` show parts of.
+pub const PanelPicture = struct {
+    /// Its quads alone are drawn. Must stay alive until the panels' list is drawn.
+    list: *const DrawList,
+    /// Pixels its quads are laid out in; at most 16384 each way.
+    size: scaling.Size,
+};
+
 gpa: std.mem.Allocator,
 /// What games' shaders on 3D surfaces take the time from, seconds; they lose
 /// precision after some hours. `reset` leaves it, and `App` moves on its own
@@ -375,6 +399,12 @@ reflection_probes: []const ReflectionProbe = &.{},
 /// Light the world and meshes; the renderer draws at most its cap of
 /// them (see `Renderer.setDynamicLightsMax`), nearest the camera first.
 lights: std.ArrayList(Light) = .empty,
+/// Drawn in the 3D scene by `passes.standard`, later ones over earlier ones, hidden behind what is nearer.
+/// They keep their picture's colours: no light, tone mapping, or glow. Glass and
+/// other transparent things in front do not show over them.
+panels: std.ArrayList(Panel) = .empty,
+/// Null draws no `panels`.
+panel_picture: ?PanelPicture = null,
 /// The colour the window is cleared to before anything is drawn.
 clear_color: Color = .{ 0, 0, 0, 1 },
 /// Drawn in order over the 3D scene, later quads over earlier ones.
@@ -389,7 +419,7 @@ pub fn init(gpa: std.mem.Allocator) DrawList {
     return .{ .gpa = gpa };
 }
 
-/// Frees the quad, mesh, joint, sprite, and light storage.
+/// Frees the quad, mesh, joint, sprite, light, and panel storage.
 pub fn deinit(list: *DrawList) void {
     list.quads.deinit(list.gpa);
     list.backdrops.deinit(list.gpa);
@@ -398,10 +428,11 @@ pub fn deinit(list: *DrawList) void {
     list.joints.deinit(list.gpa);
     list.sprites.deinit(list.gpa);
     list.lights.deinit(list.gpa);
+    list.panels.deinit(list.gpa);
 }
 
 /// Empties the list for a new frame cleared to `clear_color`, with no
-/// camera, world, particles, or lights, keeping its memory.
+/// camera, world, particles, lights, or panels, keeping its memory.
 pub fn reset(list: *DrawList, clear_color: Color) void {
     list.clear_color = clear_color;
     list.camera = null;
@@ -416,6 +447,8 @@ pub fn reset(list: *DrawList, clear_color: Color) void {
     list.joints.clearRetainingCapacity();
     list.sprites.clearRetainingCapacity();
     list.lights.clearRetainingCapacity();
+    list.panels.clearRetainingCapacity();
+    list.panel_picture = null;
 }
 
 /// Adds `draw` to the 3D scene. Its mesh must stay alive until the list is
