@@ -169,7 +169,10 @@ ShadedHit shadeHit(Scene* scene, TracedScene* t, RayHit hit, float3 direction, f
     float3 w = float3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
     float4x4 model = thing.data.model;
     float3 position = a.position * w.x + b.position * w.y + c.position * w.z;
-    float3 cross_world = mul(float4(cross(b.position - a.position, c.position - a.position), 0.0), model).xyz;
+    float3 edge_b = mul(float4(b.position - a.position, 0.0), model).xyz;
+    float3 edge_c = mul(float4(c.position - a.position, 0.0), model).xyz;
+    // As long as twice the triangle's area, so taken after the model's scale.
+    float3 cross_world = cross(edge_b, edge_c);
     float2 uv = a.uv * w.x + b.uv * w.y + c.uv * w.z;
     float2 e1 = b.uv - a.uv;
     float2 e2 = c.uv - a.uv;
