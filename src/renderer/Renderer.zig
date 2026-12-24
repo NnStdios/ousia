@@ -323,7 +323,7 @@ pub fn playParticles(renderer: *Renderer, burst: ParticleBurst) std.mem.Allocato
 /// Has `weather` be in the air from the next frame drawn, as if it had been
 /// there for long, copied during the call. Call every frame with where its
 /// middle, wind, and light then are, before `stepParticles`; with other
-/// emitters, or none, what was there before lives on to its end. Its
+/// emitters, or none, what was there before fades out. Its
 /// particles are among those of `playParticles`, of which they take at most
 /// half of `setParticlesMax`. Needs `setParticleWorld` first, or it falls through everything.
 pub fn setWeather(renderer: *Renderer, weather: Weather) std.mem.Allocator.Error!void {

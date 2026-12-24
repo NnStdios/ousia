@@ -213,18 +213,52 @@ test "snow lies still where it lands, whatever the wind, and a door still sweeps
     }
 }
 
-test "weather that stops lives on to its end, and is gone at once when told so" {
+test "snow lies still on a lift going up and down, and turns again once born again" {
+    var kind = snow;
+    kind.wind = v(1, 0, 0);
+    for ([_]u32{ 20, 144, 1000 }) |rate| {
+        const seconds = 1 / @as(f32, @floatFromInt(rate));
+        var states: [50]State = undefined;
+        for (&states, 0..) |*state, i| {
+            state.* = collision.particle(v(@as(f32, @floatFromInt(i)) * 0.01, 0.4, 0), v(1, -1, 0));
+            state.lifetime = 4;
+            state.spin = 2;
+        }
+        var shape: collision.Shape = .{ .form = collision.Shape.box, .half_size = v(5, 0.1, 5) };
+        var height: f32 = 0;
+        var landed: [states.len]State = undefined;
+        // Up 1 m/s for two seconds, then down slower than they fall.
+        for (0..3 * rate) |i| {
+            if (i == rate) landed = states;
+            const next = height + if (i < 2 * rate) seconds else -0.3 * seconds;
+            shape.move(.{ .position = v(0, height, 0) }, .{ .position = v(0, next, 0) });
+            height = next;
+            step(&states, kind, .{ .grids = nowhere.grids, .shapes = (&shape)[0..1], .shape_count = 1, .seconds = seconds }, seconds, 1);
+        }
+        for (states, landed) |now, was| {
+            try testing.expectApproxEqAbs(height + 0.1, now.position[1], 0.02);
+            try testing.expectEqual(was.rotation, now.rotation);
+        }
+        step(&states, kind, nowhere, seconds, rate + rate / 2);
+        for (states, landed) |now, was| try testing.expect(now.rotation != was.rotation);
+    }
+}
+
+test "weather that stops thins out till none is left after a second and a half, and is gone at once when told so" {
     var states: [500]State = undefined;
     var kind = snow;
     start(&states, kind, nowhere);
     step(&states, kind, nowhere, 1, 30);
     for (states) |state| try testing.expect(state.age < state.lifetime);
     kind.weather = weather_ending;
-    step(&states, kind, nowhere, 0.5, 6);
-    var alive: usize = 0;
-    for (states) |state| alive += @intFromBool(state.age < state.lifetime);
-    try testing.expect(alive > 200 and alive < 450);
-    step(&states, kind, nowhere, 0.5, 15);
+    // About a third each half second, whatever the frame rate.
+    for ([_]f32{ 330, 170 }) |left| {
+        step(&states, kind, nowhere, 0.01, 50);
+        var alive: f32 = 0;
+        for (states) |state| alive += @floatFromInt(@intFromBool(state.age < state.lifetime));
+        try testing.expect(alive > left - 70 and alive < left + 30);
+    }
+    step(&states, kind, nowhere, 0.5, 1);
     for (states) |state| try testing.expect(state.age >= state.lifetime);
     start(&states, snow, nowhere);
     kind.weather = weather_gone;

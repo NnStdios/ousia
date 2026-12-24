@@ -10,10 +10,13 @@ import particle_collision;
 // For `ParticleKind.weather`; must match `ParticleKinds.Weather.Course`.
 // Those that die are born again.
 public static const uint weather_on = 1;
-// Those alive live on to their end.
+// None is born again, and those alive age so fast that all are gone after `ending_seconds`.
 public static const uint weather_ending = 2;
 // None is left.
 public static const uint weather_gone = 3;
+
+// Must match `Weather.ending_seconds`.
+static const float ending_seconds = 1.5;
 
 // How far below the place the box starts, of its reach, as below is mostly
 // ground. Must match `Weather.box`.
@@ -87,6 +90,8 @@ public void stepWeatherParticle(inout ParticleState particle, ParticleKind kind,
         particle.age = particle.lifetime;
         return;
     }
+    if (kind.weather == weather_ending)
+        particle.age += particle.lifetime * seconds / ending_seconds;
     if ((particle.kind & particle_hidden) != 0)
     {
         // What covers it covers all of this line.

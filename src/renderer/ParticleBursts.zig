@@ -38,7 +38,8 @@ pub const Played = struct {
 
     /// `clock` when its last particle is dead.
     fn end(played: Played) f64 {
-        return (played.stopped_at orelse played.played_at) + @as(f64, played.burst.emitter.lifetime_seconds.max) * life_slack;
+        if (played.stopped_at) |stopped_at| return stopped_at + @as(f64, Weather.ending_seconds) * life_slack;
+        return played.played_at + @as(f64, played.burst.emitter.lifetime_seconds.max) * life_slack;
     }
 };
 
@@ -80,7 +81,7 @@ pub fn playWeather(bursts: *ParticleBursts, burst: ParticleBurst, kind: u32) std
     bursts.pending.items[bursts.pending.items.len - 1].stopped_at = std.math.inf(f64);
 }
 
-/// Has the weather of `kind` live on to its end, or be gone with the next frame recorded.
+/// Has the weather of `kind` fade out in `Weather.ending_seconds`, or be gone with the next frame recorded.
 pub fn stopWeather(bursts: *ParticleBursts, kind: u32, at_once: bool) void {
     for (bursts.pending.items, 0..) |played, i| {
         if (played.kind != kind or played.stopped_at == null) continue;
@@ -445,7 +446,7 @@ test "weather goes on until it is stopped, and is born again when its particles 
     try testing.expectEqual(0, bursts.living.items.len);
     bursts.recorded();
     bursts.stopWeather(3, false);
-    bursts.step(1.9);
+    bursts.step(Weather.ending_seconds - 0.1);
     bursts.recorded();
     try testing.expectEqual(1, bursts.living.items.len);
     try bursts.restartWeather();

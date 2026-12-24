@@ -21,7 +21,7 @@ public struct ParticleState
     // Width at birth and at death, as half floats.
     public uint sizes;
     // Index among the frame's kinds in the low half, `particleKind`, and
-    // `particle_resting` and `particle_hidden`.
+    // `particle_resting`, `particle_hidden`, and `particle_landed`.
     public uint kind;
 };
 
@@ -29,6 +29,9 @@ public struct ParticleState
 public static const uint particle_resting = 1u << 31;
 // Weather where something is between it and the sky: not drawn, and flies through everything.
 public static const uint particle_hidden = 1u << 30;
+// Once something that moves has held it still against itself: it does not
+// turn any more, also when that has gone from under it.
+public static const uint particle_landed = 1u << 29;
 
 public uint particleKind(ParticleState particle)
 {

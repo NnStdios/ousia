@@ -45,7 +45,7 @@ pub const Weather = struct {
     pub const Course = enum(u32) {
         /// Those that die are born again.
         on = 1,
-        /// Those alive live on to their end.
+        /// None is born again, and those alive are gone after `renderer.Weather.ending_seconds`.
         ending,
         /// None is left.
         gone,

@@ -321,7 +321,12 @@ public void stepCollidingParticle(inout ParticleState particle, ParticleKind kin
     if ((particle.kind & particle_resting) != 0)
         particle.age += seconds;
     else
+    {
+        float rotation = particle.rotation;
         ageParticle(particle, kind.gravity, kind.drag, seconds, air);
+        if ((particle.kind & particle_landed) != 0)
+            particle.rotation = rotation;
+    }
     // What a frame's gravity alone gives a particle at rest must not make it bounce.
     float rest = rest_speed + abs(kind.gravity) * seconds;
     CollisionGrid map = world.grids[0];
@@ -358,6 +363,8 @@ public void stepCollidingParticle(inout ParticleState particle, ParticleKind kin
         if (hit_shape < world.shape_count)
             surface = meetShape(particle.position, normal, world, hit_shape, left, end.lift, i + 1 == hits_max);
         particle.velocity = bounceOff(particle.velocity, surface, normal, kind, rest);
+        if (hit_shape < world.shape_count && all(particle.velocity == surface))
+            particle.kind |= particle_landed;
         if (pressed && all(particle.velocity == 0.0))
         {
             particle.kind |= particle_resting;

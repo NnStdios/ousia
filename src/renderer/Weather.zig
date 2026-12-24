@@ -17,7 +17,7 @@ pub const Weather = @This();
 /// The most emitters; more are left out.
 pub const emitters_max = 16;
 
-/// None stops the weather: what is in the air lives on to its end. Of each,
+/// None stops the weather: what is in the air fades out in `ending_seconds`. Of each,
 /// `count` is how many are there at once, and `start_radius.max`, over 0,
 /// how far from `center` they are at most, m, having faded away by then.
 /// They fall at `gravity / drag` m/s, and swing sideways if they `spin`;
@@ -33,6 +33,10 @@ wind: Vec3 = .zero,
 /// surface sends back of it. With it only suns casting shadows light the
 /// weather, as others are baked too. Null where nothing is baked.
 baked_light: ?[3]f32 = null,
+
+/// How long after it was stopped the last of it is gone, s. Must match
+/// `ending_seconds` in `shaders/particle_weather.slang`.
+pub const ending_seconds: f32 = 1.5;
 
 /// The share of the particles allowed that weather takes at most, so that
 /// other effects always have the rest.
