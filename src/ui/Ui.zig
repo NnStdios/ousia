@@ -86,6 +86,8 @@ const no_pointer: zclay.Vector2 = .{ .x = -1e9, .y = -1e9 };
 gpa: std.mem.Allocator,
 memory: []u8,
 context: *zclay.Context,
+/// The layout this one is declared in the middle of, which `endLayout` goes on with.
+outer_context: ?*zclay.Context = null,
 measure: TextMeasure,
 /// Where layout and text time is reported; set after `init` to measure it.
 probe: core.FrameProfile.Probe = .{},
@@ -147,6 +149,9 @@ highlights_used: usize = 0,
 /// must outlive it, with widget text in `face`.
 pub fn init(ui: *Ui, gpa: std.mem.Allocator, shaper: *Shaper, face: FontSet.FaceId) std.mem.Allocator.Error!void {
     const memory = try gpa.alloc(u8, zclay.minMemorySize());
+    // Clay makes a new context the current one.
+    const outer_context = currentContext();
+    defer if (outer_context) |context| setCurrentContext(context);
     ui.* = .{
         .gpa = gpa,
         .memory = memory,
@@ -180,13 +185,16 @@ pub fn fontId(face: FontSet.FaceId) u16 {
 /// or a face is added, since text measured before may now be a different size.
 pub fn fontsChanged(ui: *Ui) void {
     ui.measure.shaper.fontsChanged();
+    const outer_context = currentContext();
+    defer setCurrentContext(outer_context);
     zclay.setCurrentContext(ui.context);
     zclay.resetMeasureTextCache();
 }
 
 /// Starts a frame laid out in `size` content pixels. Declare elements
-/// between this and `end`.
+/// between this and `end`. Another instance's whole frame may be declared in between.
 pub fn begin(ui: *Ui, size: renderer.scaling.Size, input: Input) void {
+    ui.outer_context = currentContext();
     zclay.setCurrentContext(ui.context);
     ui.was_down = ui.input.pointer_down;
     ui.input = input;
@@ -254,6 +262,7 @@ pub fn endLayout(ui: *Ui) []zclay.RenderCommand {
         }
     }
     ui.selected.update(ui);
+    setCurrentContext(ui.outer_context);
     return commands;
 }
 
@@ -358,4 +367,29 @@ fn measureText(utf8: []const u8, config: *zclay.TextElementConfig, ui: *Ui) zcla
 fn logClayError(data: zclay.ErrorData) callconv(.c) void {
     const message = data.error_text.chars[0..@intCast(data.error_text.length)];
     log.warn(.ui, "layout: {t}: {s}", .{ data.error_type, message });
+}
+
+test "a frame of another instance fits inside a frame, each with its own presses" {
+    const TestUi = @import("widgets/TestUi.zig");
+    const button = @import("widgets/button.zig").button;
+    var fixture: TestUi = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const outer = &fixture.ui;
+    var inner: Ui = undefined;
+    try inner.init(std.testing.allocator, outer.measure.shaper, outer.face);
+    defer inner.deinit();
+    const size: renderer.scaling.Size = .{ .width = 400, .height = 300 };
+    var outer_clicks: u32 = 0;
+    var inner_clicks: u32 = 0;
+    for ([_]bool{ false, false, true, false }) |down| {
+        outer.begin(size, .{});
+        inner.begin(size, .{ .pointer = .{ 5, 5 }, .pointer_down = down });
+        if (button(&inner, .{ .name = "same" }, "inner")) inner_clicks += 1;
+        _ = inner.endLayout();
+        if (button(outer, .{ .name = "same" }, "outer")) outer_clicks += 1;
+        _ = outer.endLayout();
+    }
+    try std.testing.expectEqual(1, inner_clicks);
+    try std.testing.expectEqual(0, outer_clicks);
 }

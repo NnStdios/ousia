@@ -19,6 +19,8 @@ pub const panel = layout.panel;
 pub const centered = layout.centered;
 /// A line of text in the theme's font.
 pub const label = layout.label;
+/// Text over as many lines as it needs.
+pub const paragraph = layout.paragraph;
 /// Text clipped to its room, sliding to show the rest while asked to.
 pub const scrollingText = layout.scrollingText;
 /// Room that grows to push its siblings apart.

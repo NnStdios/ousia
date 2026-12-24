@@ -129,6 +129,12 @@ pub fn label(ui: *const Ui, utf8: []const u8, style: TextStyle) void {
     });
 }
 
+/// Text in the theme's body size that goes on in a new line where its parent's
+/// room ends, and at every `\n`; `utf8` must stay valid until `end`.
+pub fn paragraph(ui: *const Ui, utf8: []const u8) void {
+    zclay.text(utf8, .{ .font_id = Ui.fontId(ui.face), .font_size = ui.theme.font_size, .color = ui.theme.text, .wrap_mode = .words });
+}
+
 /// Text in the theme's body size and `color`, without wrapping.
 pub fn coloredText(ui: *const Ui, utf8: []const u8, size: u16, color: Color) void {
     zclay.text(utf8, .{ .font_id = Ui.fontId(ui.face), .font_size = size, .color = color, .wrap_mode = .none });
