@@ -82,6 +82,17 @@ pub fn takeBuilt(queue: *PipelineQueue, desc: Desc) ?Built {
     return null;
 }
 
+/// Has nothing build `desc` later, for one who is about to; false while it is being built.
+pub fn withdraw(queue: *PipelineQueue, desc: Desc) bool {
+    for (queue.jobs.items) |*job| {
+        if (job.state != .waiting and job.state != .running) continue;
+        if (!std.meta.eql(job.desc, desc)) continue;
+        if (job.state == .running) return false;
+        job.state = .forgotten;
+    }
+    return true;
+}
+
 /// Hands over a pipeline of a forgotten job, to be freed; null when none is left.
 pub fn takeForgotten(queue: *PipelineQueue) ?Built {
     for (queue.jobs.items) |*job| {
@@ -184,6 +195,23 @@ test "what was built is handed over once, to who asks for the same" {
     try std.testing.expectEqual(null, queue.takeBuilt(testDesc(2, .r8_unorm)));
     try std.testing.expectEqual(test_pipeline, queue.takeBuilt(testDesc(1, .r8_unorm)));
     try std.testing.expectEqual(null, queue.takeBuilt(testDesc(1, .r8_unorm)));
+}
+
+test "one wanted at once is waited for while it is being built, and else not built again" {
+    const gpa = std.testing.allocator;
+    var queue: PipelineQueue = .{};
+    defer queue.deinit(gpa);
+    try std.testing.expect(queue.withdraw(testDesc(1, .r8_unorm)));
+    try queue.add(gpa, testDesc(1, .r8_unorm));
+    try queue.add(gpa, testDesc(2, .r8_unorm));
+    const running = queue.take().?;
+    try std.testing.expect(!queue.withdraw(testDesc(1, .r8_unorm)));
+    try std.testing.expect(queue.withdraw(testDesc(2, .r8_unorm)));
+    try std.testing.expectEqual(null, queue.take());
+    queue.finish(running, test_pipeline);
+    try std.testing.expect(queue.withdraw(testDesc(1, .r8_unorm)));
+    try std.testing.expectEqual(test_pipeline, queue.takeBuilt(testDesc(1, .r8_unorm)));
+    try std.testing.expect(queue.progress().isDone());
 }
 
 test "a pipeline is asked for once, even after it was built" {

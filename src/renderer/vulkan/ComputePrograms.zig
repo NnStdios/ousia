@@ -42,7 +42,7 @@ pub fn ComputePrograms(comptime Entry: type, comptime Constants: type) type {
             errdefer for (std.enums.values(Entry)[0..made]) |entry| pipelines.getPtr(entry).deinit(builder.device);
             for (std.enums.values(Entry)) |entry| {
                 const wanted = programs.desc(entry);
-                const built = builder.warm_up.takeBuilt(.{ .compute = wanted });
+                const built = builder.warm_up.takeNow(.{ .compute = wanted });
                 pipelines.set(entry, if (built) |b| b.compute else try .init(builder.gpa, builder.device, builder.cache, wanted));
                 made += 1;
             }

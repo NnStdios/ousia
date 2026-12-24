@@ -108,9 +108,19 @@ pub fn forget(warm_up: *PipelineWarmUp, fragment_spirv: []align(4) const u8) voi
     }
 }
 
+/// Hands over the pipeline built from `desc`, which the caller then owns,
+/// waiting for it if it is being built. Null when the caller is to build it,
+/// which nothing in the background then does too.
+pub fn takeNow(warm_up: *PipelineWarmUp, desc: PipelineQueue.Desc) ?PipelineQueue.Built {
+    warm_up.mutex.lockUncancelable(warm_up.io);
+    defer warm_up.mutex.unlock(warm_up.io);
+    while (!warm_up.queue.withdraw(desc)) warm_up.built.waitUncancelable(warm_up.io, &warm_up.mutex);
+    return warm_up.queue.takeBuilt(desc);
+}
+
 /// Hands over the pipeline built from `desc`, which the caller then owns;
 /// null when it was not built, or was handed over before.
-pub fn takeBuilt(warm_up: *PipelineWarmUp, desc: PipelineQueue.Desc) ?PipelineQueue.Built {
+fn takeBuilt(warm_up: *PipelineWarmUp, desc: PipelineQueue.Desc) ?PipelineQueue.Built {
     warm_up.mutex.lockUncancelable(warm_up.io);
     defer warm_up.mutex.unlock(warm_up.io);
     return warm_up.queue.takeBuilt(desc);

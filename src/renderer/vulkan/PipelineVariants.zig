@@ -156,7 +156,7 @@ pub fn get(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.De
     if (all.find(key)) |pipeline| return pipeline;
     try all.variants.ensureUnusedCapacity(builder.gpa, 1);
     const wanted = filled(builder, key, desc);
-    const pipeline = if (builder.warm_up.takeBuilt(.{ .graphics = wanted })) |built| built.graphics else try Pipeline.init(builder.gpa, builder.device, builder.cache, wanted);
+    const pipeline = if (builder.warm_up.takeNow(.{ .graphics = wanted })) |built| built.graphics else try Pipeline.init(builder.gpa, builder.device, builder.cache, wanted);
     all.variants.appendAssumeCapacity(.{ .key = key, .pipeline = pipeline });
     return pipeline;
 }
