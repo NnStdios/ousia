@@ -323,7 +323,10 @@ bool nearThings(Scene* scene, float3 world)
 }
 
 // `probeLight`, with the moving things the probes do not hold in front.
-public float3 mirroredLight(Scene* scene, float3 world, float3 direction, float roughness, float3 normal, float own, float3 fallback)
+// `face` is that of `drawnFace` on the side of `normal`, needed only if
+// `traces_reflections`: a normal map may mirror toward what is under the real
+// surface, which would show the thing's own back sides as lines on it.
+public float3 mirroredLight(Scene* scene, float3 world, float3 face, float3 direction, float roughness, float3 normal, float own, float3 fallback)
 {
     float3 light = probeLight(scene, world, direction, roughness, normal, own, fallback);
     if (!traces_reflections)
@@ -332,9 +335,6 @@ public float3 mirroredLight(Scene* scene, float3 world, float3 direction, float 
         return light;
     TracedScene* t = scene.traced;
     float sharp = 1.0 - smoothstep(0.5 * t.roughness_max, t.roughness_max, roughness);
-    // A normal map may mirror toward what is under the real surface, which
-    // would show the thing's own back sides as lines on it.
-    float3 face = drawnFace(world, normal);
     if (sharp <= 0.0 || dot(direction, face) <= 0.0 || !nearThings(scene, world))
         return light;
     float3 origin = world + face * ray_offset;

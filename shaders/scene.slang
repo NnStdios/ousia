@@ -724,11 +724,13 @@ float3 restingLight<let detailed : bool>(Scene* scene, Surface surface, inout Re
     through = response.under;
     response.diffuse *= diffuse_share;
     response.diffuse_albedo *= diffuse_share;
+    // Not where the coat is, as derivatives are undefined where neighbouring pixels have none.
+    float3 face = detailed && traces_reflections ? drawnFace(world, surface.coat_normal) : float3(0.0);
     float3 baked = response.diffuse_albedo * diffuse_light + response.specular_albedo * reflected_light;
     float3 emission = surface.emission;
     if (detailed && response.layered)
     {
-        float3 coat_light = surface.coat_weight > 0.0 ? coatReflectedLight(scene, surface, world, v, diffuse_light, reflected_light) : float3(0.0);
+        float3 coat_light = surface.coat_weight > 0.0 ? coatReflectedLight(scene, surface, world, face, v, diffuse_light, reflected_light) : float3(0.0);
         baked = bakedUnderLayers(surface, response, baked, coat_light, diffuse_light);
         float3 layers_through = response.coat_through * (1.0 - response.fuzz_albedo);
         emission *= layers_through;
@@ -739,11 +741,11 @@ float3 restingLight<let detailed : bool>(Scene* scene, Surface surface, inout Re
 
 // The baked light the coat mirrors toward `v`: the reflection probes along
 // its own normal and roughness, the base's `reflected_light` where none
-// covers it, with moving things in front.
-float3 coatReflectedLight(Scene* scene, Surface surface, float3 world, float3 v, float3 diffuse_light, float3 reflected_light)
+// covers it, with moving things in front. `face` as in `mirroredLight`.
+float3 coatReflectedLight(Scene* scene, Surface surface, float3 world, float3 face, float3 v, float3 diffuse_light, float3 reflected_light)
 {
     float3 direction = reflect(-v, surface.coat_normal);
-    return mirroredLight(scene, world, direction, surface.coat_roughness, surface.coat_normal, luminance(diffuse_light), reflected_light);
+    return mirroredLight(scene, world, face, direction, surface.coat_roughness, surface.coat_normal, luminance(diffuse_light), reflected_light);
 }
 
 // `base`, the baked light the base sends toward the viewer, under the coat
@@ -816,7 +818,8 @@ float probeWeight(ReflectionProbe probe, float3 world)
 // things in front.
 public float3 reflectedLight(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 fallback)
 {
-    return mirroredLight(scene, world, reflectionOf(scene, surface, world), surface.roughness, surface.normal, luminance(diffuse_light), fallback);
+    float3 face = traces_reflections ? drawnFace(world, surface.normal) : float3(0.0);
+    return mirroredLight(scene, world, face, reflectionOf(scene, surface, world), surface.roughness, surface.normal, luminance(diffuse_light), fallback);
 }
 
 // The light the reflection probes hold coming toward `world` from along
