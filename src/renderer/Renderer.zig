@@ -83,7 +83,8 @@ shaders: passes.Shaders,
 look: passes.Look = .{},
 
 /// Brings up rendering for `window`. `library`, `window`, and `storage.dir`
-/// must outlive the renderer; `gpa` owns its memory.
+/// must outlive the renderer. `gpa` owns its memory and must be thread-safe,
+/// as shaders compile on other threads.
 pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform.VulkanLibrary, window: *platform.Window) Error!Renderer {
     var renderer: Renderer = .{
         .backend = try Backend.create(gpa, storage, library, window),
