@@ -50,5 +50,6 @@ pub const delayPrecise = c.delayPrecise;
 pub const vk = c.vk;
 pub const getPrefPath = c.getPrefPath;
 pub const free = c.free;
-pub const getClipboardText = c.getClipboardText;
+pub const hasClipboardData = c.hasClipboardData;
+pub const getClipboardData = c.getClipboardData;
 pub const setClipboardText = c.setClipboardText;
