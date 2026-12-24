@@ -114,13 +114,16 @@ float wallDistance(TracedScene* t, float3 origin, float3 direction)
 
 // What the panes of `masks` let through of light crossing them within
 // `distance`. Front faces tint; the way inside is the distances of the faces
-// it leaves by less those it enters by, whatever order they come in.
+// it leaves by less those it enters by, whatever order they come in, and
+// `distance` for what it is still in at its end.
 float3 glassTint(TracedScene* t, float3 origin, float3 direction, float distance, uint masks)
 {
     if ((t.glass_masks & masks) == 0)
         return float3(1.0);
     float3 tint = float3(1.0);
     float3 absorbed = float3(0.0);
+    // What the glass it entered and has not left takes, per metre.
+    float3 still_in = float3(0.0);
     RayDesc ray = { origin, 0.0, direction, distance };
     RayQuery<RAY_FLAG_CULL_OPAQUE> query;
     query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, masks, ray);
@@ -132,9 +135,12 @@ float3 glassTint(TracedScene* t, float3 origin, float3 direction, float distance
         TracedPart* part = &t.parts[thing.first_part + query.CandidateGeometryIndex()];
         bool enters = query.CandidateTriangleFrontFace();
         absorbed += part.absorption * (enters ? -query.CandidateTriangleRayT() : query.CandidateTriangleRayT());
+        still_in += enters ? part.absorption : -part.absorption;
         if (enters || part.tints_from_behind != 0)
             tint *= part.tint;
     }
+    // A ray that starts in glass leaves more than it enters. Rounding must not count over a long way.
+    absorbed += select(still_in > 1e-3, still_in, float3(0.0)) * distance;
     return tint * exp(-max(absorbed, 0.0));
 }
 
