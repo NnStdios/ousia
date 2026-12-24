@@ -116,8 +116,10 @@ static const float damping = 0.6;
 static const float push = 20.0;
 static const float thinning = 6.0;
 static const float outflow = 10.0;
-// Gives back the small curls that moving in steps smooths away.
+// Gives back the small curls that moving in steps smooths away. In cells
+// wider than this, m, it would feed them faster than they slow down.
 static const float confinement = 2.0;
+static const float confined_cell_max = 0.5;
 // How long the fog takes to come back, s.
 static const float closing_seconds = 6.0;
 // The least of the thickest fog that lies there at rest.
@@ -189,7 +191,7 @@ float2 confined(int2 cell)
     if (steepness < 1e-3)
         return float2(0.0);
     float2 toward = slope / steepness;
-    return confinement * step().cell_size * curl(cell) * float2(toward.y, -toward.x);
+    return confinement * min(step().cell_size, confined_cell_max) * curl(cell) * float2(toward.y, -toward.x);
 }
 
 // Fog at rest, before the first step.
