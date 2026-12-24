@@ -248,6 +248,15 @@ pub const Reach = struct {
         .size = std.math.inf(f32),
     };
 
+    /// On no pixel; overlaps nothing.
+    const nowhere: Reach = .{
+        .low = @splat(std.math.inf(f32)),
+        .high = @splat(-std.math.inf(f32)),
+        .near = std.math.inf(f32),
+        .far = -std.math.inf(f32),
+        .size = 0,
+    };
+
     /// About a pixel of a large target, for the edge pixels a triangle touches.
     pub const margin = 2e-3;
 
@@ -300,6 +309,8 @@ pub const Reach = struct {
         const diagonal = transform.transformPoint(box.max).sub(transform.transformPoint(box.min));
         var reach: Reach = .{ .low = @splat(std.math.inf(f32)), .high = @splat(-std.math.inf(f32)), .near = std.math.inf(f32), .far = -std.math.inf(f32), .size = diagonal.length() };
         var behind_camera = false;
+        // Which sides of the view, left, right, bottom, top, and near, every corner is past.
+        var past: [5]bool = @splat(true);
         for (0..8) |corner| {
             const p = transform.transformPoint(.{
                 .x = if (corner & 1 == 0) box.min.x else box.max.x,
@@ -310,6 +321,8 @@ pub const Reach = struct {
             reach.near = @min(reach.near, z);
             reach.far = @max(reach.far, z);
             const clip = view_projection.transformPoint4(p);
+            const edge = clip[3] + margin * @abs(clip[3]);
+            for (&past, [_]bool{ -clip[0] > edge, clip[0] > edge, -clip[1] > edge, clip[1] > edge, clip[3] <= 1e-4 }) |*all, is_past| all.* = all.* and is_past;
             if (clip[3] <= 1e-4) {
                 behind_camera = true;
                 continue;
@@ -319,7 +332,10 @@ pub const Reach = struct {
                 reach.high[axis] = @max(reach.high[axis], clip[axis] / clip[3]);
             }
         }
-        if (behind_camera) {
+        if (std.mem.indexOfScalar(bool, &past, true) != null) {
+            reach.low = nowhere.low;
+            reach.high = nowhere.high;
+        } else if (behind_camera) {
             reach.low = everywhere.low;
             reach.high = everywhere.high;
         }
@@ -643,6 +659,23 @@ fn collectTestAt(list: *const DrawList, view: Mat4, distances: Distances) !std.A
     errdefer items.deinit(testing.allocator);
     try collect(testing.allocator, &items, list, view, view.mul(.perspective(1.5, 1, 0.1)), testFrustum(view), distances);
     return items;
+}
+
+test "models behind the camera or beside it are left out, those it is inside of are not" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    const parts = [_]DrawList.Part{
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .bounds = pane(0, -5, 1) },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .bounds = pane(5, -1, 2) },
+        .{ .first_index = 6, .index_count = 3, .material = &glass, .bounds = pane(0, -1, 2) },
+    };
+    try list.drawMesh(.{ .mesh = undefined, .transform = .identity, .parts = &parts });
+    try list.drawSprite(.{ .position = .{ .x = 0, .y = 0, .z = -5 }, .size = .{ 1, 1 } });
+    var items = try collectTest(&list, looking_along_z);
+    defer items.deinit(testing.allocator);
+
+    try testing.expectEqual(1, items.items.len);
+    try testing.expectEqual(2, items.items[0].part);
 }
 
 test "surfaces and sprites are drawn together, far to near" {
