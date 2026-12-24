@@ -367,10 +367,11 @@ fn readyStorage(pool: *ParticlePool, context: *const Context, allocator: *GpuAll
     };
     try pool.retired.reserve(pool.gpa, 1);
     const offsets: Offsets = .of(capacity);
-    const buffer: GpuBuffer = try .init(context, allocator, offsets.size, .device_local, "particle");
+    var buffer: GpuBuffer = try .init(context, allocator, offsets.size, .device_local, "particle");
     if (pool.storage) |old| {
-        pool.retired.add(old.buffer, submitted);
+        errdefer buffer.deinit(context, allocator);
         try pool.bursts.restartWeather();
+        pool.retired.add(old.buffer, submitted);
     }
     pool.storage = .{ .buffer = buffer, .capacity = capacity, .offsets = offsets };
 }

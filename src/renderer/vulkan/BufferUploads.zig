@@ -100,7 +100,7 @@ pub fn record(uploads: *BufferUploads, context: *const Context, allocator: *GpuA
             .index_input = true,
             .vertex_shader = true,
             .compute_shader = true,
-            .fragment_shader = context.gpu.ray_queries,
+            .fragment_shader = true,
             .acceleration_structure_build_khr = context.gpu.ray_queries,
         },
         .dst_access_mask = .{ .index_read = true, .shader_storage_read = true, .shader_read = context.gpu.ray_queries },
