@@ -32,7 +32,7 @@ const Constants = extern struct {
     source: u32,
     first: u32,
     last: u32,
-    pad: u32 = 0,
+    depth: u32,
     offset: [2]i32,
     size: [2]i32,
 };
@@ -127,6 +127,8 @@ pub const Copy = struct {
     set: vk.DescriptorSet,
     /// The scene's colour among the bindless textures, sampled.
     source: u32,
+    /// Its depth, as `source`; kept in the copy's alpha.
+    depth: u32,
     /// Of level 0.
     extent: vk.Extent2D,
     levels: u32,
@@ -158,6 +160,7 @@ fn dispatch(chain: *const GlassChain, vkd: vk.DeviceProxy, command_buffer: vk.Co
     const tiles = tilesAt(copy.dirty, first);
     const constants: Constants = .{
         .source = source,
+        .depth = copy.depth,
         .first = first,
         .last = @min(first + levels_per_dispatch, copy.levels - 1),
         .offset = .{ tiles.x0 * tile, tiles.y0 * tile },

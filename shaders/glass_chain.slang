@@ -13,7 +13,9 @@ struct ChainConstants
     uint first;
     // The last level written.
     uint last;
-    uint pad;
+    // The scene's depth in `textures`, copied into the alpha of level `first`
+    // with its colour, so each level also holds how far away its light is from.
+    uint depth;
     // Where the groups' tiles start at level `first`: a multiple of `tile`.
     int2 offset;
     // Level 0's size in pixels.
@@ -46,7 +48,7 @@ float4 readFirst(int2 pixel)
     int2 inside = min(pixel, levelSize(chain.first) - 1);
     if (chain.source == 0)
         return levels[chain.first][inside];
-    float4 texel = textures[NonUniformResourceIndex(chain.source)].Load(int3(inside, 0));
+    float4 texel = float4(textures[NonUniformResourceIndex(chain.source)].Load(int3(inside, 0)).rgb, textures[NonUniformResourceIndex(chain.depth)].Load(int3(inside, 0)).r);
     if (all(pixel == inside))
         levels[chain.first][pixel] = texel;
     return texel;

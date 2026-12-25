@@ -260,7 +260,7 @@ fn copyDepth(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, rendering: S
         .region_count = regions.len,
         .p_regions = &regions,
     });
-    use(vkd, command_buffer, set.behind_depth.handle, &set.behind_depth.state, depth_aspect, State.sampled, 1);
+    use(vkd, command_buffer, set.behind_depth.handle, &set.behind_depth.state, depth_aspect, depth_sampled, 1);
 }
 
 /// The copy behind as `GlassChain` writes it and as glass then samples
@@ -276,6 +276,12 @@ const chain_sampled: State = .{
     .access = .{ .shader_sampled_read = true },
     .layout = .general,
 };
+/// The copy of the scene's depth, read by `GlassChain` and by glass.
+const depth_sampled: State = .{
+    .stage = .{ .compute_shader = true, .fragment_shader = true },
+    .access = .{ .shader_sampled_read = true },
+    .layout = .shader_read_only_optimal,
+};
 /// The scene's colour as `GlassChain` copies it.
 const copied_from: State = .{
     .stage = .{ .compute_shader = true },
@@ -284,7 +290,8 @@ const copied_from: State = .{
 };
 
 /// Copies `dirty` of the scene into the copy behind and remakes its
-/// smaller levels there, so rougher glass can read a blurrier one.
+/// smaller levels there, so rougher glass can read a blurrier one. Depth is
+/// the copy's, taken when solids were last drawn.
 fn copyBehind(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, dirty: PixelRect) void {
     const scene = &pass.scene.?;
     const set = scene.set.?;
@@ -295,6 +302,7 @@ fn copyBehind(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandB
         .textures = scene.gpu.textures.set,
         .set = set.chain_set,
         .source = scene.rendering.color.descriptor.?,
+        .depth = Textures.glassDescriptor(set.behind_depth.slot),
         .extent = set.extent,
         .levels = set.behind_levels,
         .dirty = .{ dirty.x0, dirty.y0, dirty.x1, dirty.y1 },
