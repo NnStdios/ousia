@@ -88,6 +88,15 @@ public void startWeatherParticle(inout ParticleState particle, ParticleKind kind
     place(particle, kind, world, anywhere(kind, random));
 }
 
+// Ages one that lies still so that it fades from as much as is seen of it to
+// nothing in `landed_seconds`.
+void ageLanded(inout ParticleState particle, ParticleKind kind, float seconds)
+{
+    float life = particle.age / particle.lifetime;
+    float left = min(min(vanishing, 1.0 - life), vanishing * life / appearing);
+    particle.age = particle.lifetime * (1.0 - left + vanishing * seconds / kind.landed_seconds);
+}
+
 public void stepWeatherParticle(inout ParticleState particle, ParticleKind kind, ParticleWorld world, float seconds)
 {
     if (kind.weather == weather_gone)
@@ -115,6 +124,8 @@ public void stepWeatherParticle(inout ParticleState particle, ParticleKind kind,
         // One that began in the map's solid parts, where none can be seen, would fall into the rooms below.
         if (moved > 0.0 && leavesSolid(world.grids[0], before, path * (1.0 + solid_look_ahead / moved)))
             particle.kind |= particle_hidden;
+        if (kind.landed_seconds > 0.0 && (particle.kind & (particle_resting | particle_landed)) != 0)
+            ageLanded(particle, kind, seconds);
     }
     if (isParticleDead(particle))
     {

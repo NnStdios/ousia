@@ -63,7 +63,8 @@ public struct ParticleKind
     public float3 center;
     public float reach;
     public float3 wind;
-    public uint padding;
+    // How long it lies where it landed, seconds; 0 for the rest of its life.
+    public float landed_seconds;
     // Baked, but for the sky's.
     public float3 light;
     // 1 where anything is baked, suns that cast no shadows included.

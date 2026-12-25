@@ -51,6 +51,9 @@ drag: f32 = 0,
 spin: Range = .exactly(0),
 /// Null flies through everything, which is cheaper.
 collision: ?Collision = null,
+/// How long it lies where it landed, s, fading all the while; 0 for the rest
+/// of its life. Only as `Weather`.
+landed_seconds: f32 = 0,
 /// Whether it must be drawn far to near. While nothing alive needs that, no
 /// particle is sorted, which is most of what very many of them cost; those
 /// that overlap may then swap from frame to frame, so turn it off for small or

@@ -29,7 +29,7 @@ pub const Kind = extern struct {
     center: Vec3 = .zero,
     reach: f32 = 0,
     wind: Vec3 = .zero,
-    padding: u32 = 0,
+    landed_seconds: f32 = 0,
     light: [3]f32 = @splat(0),
     has_light: u32 = 0,
 };

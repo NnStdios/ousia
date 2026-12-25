@@ -273,6 +273,40 @@ test "snow lies still on a lift going up and down, and turns again once born aga
     }
 }
 
+test "snow with a time to lie fades from what is seen of it to nothing in that time, and none pops" {
+    var builder: collision.Builder = .{};
+    defer builder.deinit();
+    try builder.box(v(-20, -1, -20), v(20, 0, 20));
+    var floor = try builder.grid();
+    defer floor.deinit(testing.allocator);
+    const world: World = .{ .grids = &.{.of(&floor)} };
+    var kind = snow;
+    kind.landed_seconds = 0.5;
+    const far = v(-3, 1, 0);
+    for ([_]u32{ 20, 144, 1000 }) |rate| {
+        const seconds = 1 / @as(f32, @floatFromInt(rate));
+        // Just born, half faded in, in full, and already fading out.
+        for ([_]f32{ 0.02, 0.4, 4, 7 }) |age| {
+            var state = collision.particle(v(1, 0.02, 1), v(0, -1, 0));
+            state.lifetime = 8;
+            state.age = age;
+            var before = share(state, kind, far);
+            var lying: f32 = 0;
+            // One that dies is born again elsewhere, at once.
+            while (state.age >= age) : (lying += seconds) {
+                step((&state)[0..1], kind, world, seconds, 1);
+                if (state.kind & resting == 0 and lying > 0.1) break;
+                const now = share(state, kind, far);
+                // At most a smoothstep's steepest, 1.5 of all in the time to lie, and a frame's falling.
+                if (now > 0) try testing.expectApproxEqAbs(before, now, 1.6 * seconds / kind.landed_seconds + 0.03);
+                before = now;
+            }
+            try testing.expect(before < 1.6 * seconds / kind.landed_seconds + 0.03);
+            try testing.expect(lying <= kind.landed_seconds + 0.05 + 2 * seconds);
+        }
+    }
+}
+
 test "weather that stops thins out till none is left after a second and a half, and is gone at once when told so" {
     var states: [500]State = undefined;
     var kind = snow;

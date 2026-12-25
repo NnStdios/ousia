@@ -21,7 +21,8 @@ pub const emitters_max = 16;
 /// `count` is how many are there at once, and `start_radius.max`, over 0,
 /// how far from `center` they are at most, m, having faded away by then.
 /// They fall at `gravity / drag` m/s, and swing sideways if they `spin`;
-/// `speed` is not used. Without `collision` they stay where they land.
+/// `speed` is not used. Without `collision` they stay where they land, for
+/// `landed_seconds`.
 /// Those that blend with `.alpha` are lit by the open sky, others are as
 /// bright as their colours.
 emitters: []const ParticleEmitter = &.{},

@@ -35,7 +35,7 @@ pub const GpuKind = extern struct {
     center: Vec3,
     reach: f32,
     wind: Vec3,
-    padding: u32 = 0,
+    landed_seconds: f32,
     light: [3]f32,
     has_light: u32,
 };
@@ -70,6 +70,7 @@ const Look = struct {
     gravity: f32,
     drag: f32,
     collision: ?ParticleEmitter.Collision,
+    landed_seconds: f32,
     /// Another number for each weather, which shares its kind with nothing; 0 for bursts.
     weather: u32 = 0,
 
@@ -82,6 +83,7 @@ const Look = struct {
             .gravity = emitter.gravity,
             .drag = emitter.drag,
             .collision = emitter.collision,
+            .landed_seconds = emitter.landed_seconds,
         };
     }
 };
@@ -199,6 +201,7 @@ pub fn write(kinds: *ParticleKinds, out: []GpuKind, textures: *const Textures) v
             .center = if (record.weather) |weather| weather.center else .zero,
             .reach = record.reach,
             .wind = if (record.weather) |weather| weather.wind else .zero,
+            .landed_seconds = look.landed_seconds,
             .light = baked_light orelse @splat(0),
             .has_light = @intFromBool(baked_light != null),
         };
