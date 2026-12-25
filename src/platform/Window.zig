@@ -116,6 +116,16 @@ pub fn deinit(window: *Window) void {
     sdl.quit();
 }
 
+/// Lets Ctrl+C in a terminal end the program at once, where until now it asked
+/// the window to close. Call when no more events will be polled, so a slow or
+/// stuck shutdown can still be stopped.
+pub fn stopCatchingInterrupts(_: *Window) void {
+    if (builtin.os.tag != .linux) return;
+    const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.INT, &default, null);
+    std.posix.sigaction(.TERM, &default, null);
+}
+
 /// Handles every queued event without blocking, appending input events
 /// to `out` in arrival order; `gpa` only grows `out`, so none is dropped.
 pub fn pollEvents(window: *Window, out: *std.ArrayList(InputEvent), gpa: std.mem.Allocator) std.mem.Allocator.Error!void {

@@ -198,6 +198,7 @@ pub fn beginFrame(app: *App) std.mem.Allocator.Error!?Frame {
     if (app.window.close_requested or app.quit) {
         log.info(.app, "shutting down", .{});
         app.saveSettings();
+        app.window.stopCatchingInterrupts();
         return null;
     }
     const probe = app.profile.probe();
