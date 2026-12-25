@@ -98,6 +98,23 @@ pub fn set(probes: *ReflectionProbes, gfx: *Renderer, placements: []const Placem
     }
 }
 
+/// Captures every probe again, as `recapture`, at `size` pixels a face from now on.
+pub fn setSize(probes: *ReflectionProbes, gfx: *Renderer, size: u32) Renderer.TextureError!void {
+    if (size != probes.capture.size) {
+        const capture: ReflectionCapture = try .init(gfx, size);
+        probes.capture.deinit(gfx);
+        probes.capture = capture;
+        destroyCubemaps(gfx, probes.sets[1].items);
+        probes.sets[1].clearRetainingCapacity();
+        for (probes.sets[0].items) |*probe| {
+            const cubemap = try probes.capture.createCubemap(gfx);
+            gfx.destroyTexture(probe.cubemap);
+            probe.cubemap = cubemap;
+        }
+    }
+    probes.recapture();
+}
+
 /// Captures every probe again, from the next `captureNext`, drawing none
 /// until each is captured; for a new map.
 pub fn recapture(probes: *ReflectionProbes) void {
@@ -212,7 +229,7 @@ fn makeSecondSet(probes: *ReflectionProbes, gfx: *Renderer) (Renderer.TextureErr
 
 /// The probes to draw, for `DrawList.reflection_probes`: those of the first
 /// bounce captured so far, then the last finished bounce's. Valid until the
-/// next `set`, `recapture`, `setBounces`, `captureNext`, or `deinit`.
+/// next `set`, `setSize`, `recapture`, `setBounces`, `captureNext`, or `deinit`.
 pub fn drawn(probes: *const ReflectionProbes) []const DrawList.ReflectionProbe {
     if (!probes.finished_one) return probes.sets[0].items[0..probes.captured];
     return probes.sets[probes.target ^ 1].items;

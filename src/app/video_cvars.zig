@@ -103,7 +103,7 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
     });
     _ = try cvars.register(.{
         .name = "render_reflection_probe_size",
-        .description = "Pixels along each side of a reflection probe's capture; larger is sharper and takes more memory and loading; applies at the next map",
+        .description = "Pixels along each side of a reflection probe's capture; larger is sharper and takes more memory and loading; applies when they are next captured",
         .flags = .initOne(.client),
         .default = .{ .integer = 128 },
         .min = 16,

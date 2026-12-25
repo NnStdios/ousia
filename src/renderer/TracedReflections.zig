@@ -19,7 +19,7 @@ map: bool = true,
 /// moving things fade out from half of it.
 roughness_max: f32 = 0.3,
 /// How many moving things a reflection may show one in another, 1 to `bounces_limit`.
-bounces: u32 = 1,
+bounces: u32 = 2,
 /// How far away mirrored things are still shown, m; they fade out over its last fifth.
 distance_max: f32 = 100,
 

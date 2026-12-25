@@ -70,12 +70,12 @@ A connection keeps the values it started with. The `net_fake_` cvars test a bad 
 | `render_bloom` | off | Let very bright light glow over what is around it |
 | `render_bloom_strength` | 0.5 | How bright that glow is, 0 to 4 |
 | `render_reflection_probes` | on | Let shiny surfaces mirror the room around them, captured as a map loads; off mirrors only the light falling on them. Read by the game, which captures them (`renderer.ReflectionProbes`) |
-| `render_reflection_probe_size` | 128 | Pixels along each side of a reflection probe's capture (16 to 512); larger is sharper and takes more memory (about 1 MB a probe at 128, 4 MB at 256) and loading; from the next map |
+| `render_reflection_probe_size` | 128 | Pixels along each side of a reflection probe's capture (16 to 512); larger is sharper and takes more memory (about 1 MB a probe at 128, 4 MB at 256) and loading; from the next capture: a new map, or when the game captures them again |
 | `render_reflection_probe_bounces` | 1 | How many times reflection probes are captured as a map loads (1 to 8), each capture seeing the last one's reflections; 2 or more lets shiny things show each other's reflections, keeps a second cubemap per probe, and adds a capture of every probe per bounce. Read by the game (`ReflectionProbes.setBounces`) |
 | `render_ray_traced_reflections` | off | Let shiny surfaces mirror moving meshes, which reflection probes do not hold, and the map, by tracing one ray a pixel; nothing on a GPU without ray tracing. The first time a kind of surface needs it, its shader compiles in the background for some seconds, and it mirrors nothing until that is done |
 | `render_ray_traced_reflections_map` | on | Trace the map itself in reflections too, sharp and in its right place, in surfaces up to half as rough as `render_ray_traced_reflections_roughness_max`; off shows the probes' pictures of it behind what moves |
 | `render_ray_traced_reflections_roughness_max` | 0.3 | Surfaces as rough as this or rougher (0 to 1) mirror only the probes' pictures; moving things fade out from half of it. Those under it, and all with a roughness image, are drawn with the shaders that trace, which cost more even where they mirror nothing |
-| `render_ray_traced_reflections_bounces` | 1 | How many things a reflection may show one in another (1 to 4) |
+| `render_ray_traced_reflections_bounces` | 2 | How many things a reflection may show one in another (1 to 4) |
 | `render_ray_traced_reflections_distance_max` | 100 | How far away mirrored things are still shown, m (1 to 200); they fade out over the last fifth |
 | `render_dynamic_lights_max` | 256 | Most dynamic lights drawn at once (0 to 1024), nearest the camera first |
 | `render_sun_shadows` | on | Draw the shadows of suns that cast them (`Sky.Sun.Use.shadowed`); off lights the map softly by those suns, without shadows, and costs nothing |
