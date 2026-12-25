@@ -113,6 +113,21 @@ pub fn blocked(tree: *const TriangleTree, from: Vec3, to: Vec3) bool {
     return counter.total > 0;
 }
 
+/// As `blocked`, for many lines from one point: tries the triangle that
+/// blocked the last one first, as it often blocks the next too. Start with
+/// `last` null.
+pub fn blockedLike(tree: *const TriangleTree, from: Vec3, to: Vec3, last: *?u32) bool {
+    if (last.*) |index| {
+        const line = to.sub(from);
+        if (hits(tree.triangles[index], from, line, lineMargin(line))) return true;
+    }
+    var counter: Crossings = .{ .stop_at_first = true };
+    tree.cross(from, to, &counter);
+    if (counter.total == 0) return false;
+    last.* = counter.last_triangle;
+    return true;
+}
+
 /// Whether `point` is within a closed solid. A lone surface has no inside, so
 /// it does not count.
 pub fn inside(tree: *const TriangleTree, point: Vec3) bool {
@@ -127,12 +142,19 @@ const Crossings = struct {
     stop_at_first: bool = false,
     closed_only: bool = false,
     total: u32 = 0,
+    /// Index in `triangles` of the last one crossed.
+    last_triangle: u32 = undefined,
 };
+
+/// `end_margin` as a share of `line`.
+fn lineMargin(line: Vec3) f32 {
+    return end_margin / @max(line.length(), end_margin);
+}
 
 fn cross(tree: *const TriangleTree, from: Vec3, to: Vec3, counter: *Crossings) void {
     if (tree.nodes.len == 0) return;
     const line = to.sub(from);
-    const margin = end_margin / @max(line.length(), end_margin);
+    const margin = lineMargin(line);
     var stack: [stack_size]u32 = undefined;
     stack[0] = 0;
     var depth: usize = 1;
@@ -146,10 +168,11 @@ fn cross(tree: *const TriangleTree, from: Vec3, to: Vec3, counter: *Crossings) v
             depth += 2;
             continue;
         }
-        for (tree.triangles[node.first..][0..node.count]) |triangle| {
+        for (tree.triangles[node.first..][0..node.count], node.first..) |triangle, index| {
             if (counter.closed_only and !triangle.closed) continue;
             if (!hits(triangle, from, line, margin)) continue;
             counter.total += 1;
+            counter.last_triangle = @intCast(index);
             if (counter.stop_at_first) return;
         }
     }

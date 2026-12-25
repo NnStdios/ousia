@@ -344,6 +344,8 @@ const TestWorld = struct {
         world.tree = try .init(testing.allocator, world.geometry.world, world.geometry.surfaces);
         errdefer world.tree.deinit();
         world.graph = try .init(testing.allocator, world.geometry.world, &world.tree);
+        errdefer world.graph.deinit();
+        _ = try world.graph.link(testing.allocator, &world.tree, &.init(false));
     }
 
     fn deinit(world: *TestWorld) void {

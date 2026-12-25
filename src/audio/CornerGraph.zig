@@ -1,6 +1,6 @@
 //! The corners sound can bend round in a world, and which of them see each
-//! other. Built once from the geometry, so finding a way round at run time is
-//! a matter of walking it. Corners are the outside edges of solids and the
+//! other. Built once from the geometry, in two steps as the second is slow, so
+//! finding a way round at run time is a matter of walking it. Corners are the outside edges of solids and the
 //! rims of lone surfaces, a point every so often along each.
 
 const std = @import("std");
@@ -49,9 +49,9 @@ edges: []const Edge,
 link_starts: []const u32,
 links: []const Link,
 
-/// Slow for a big map: not for the audio thread. `tree` must be `mesh`'s.
+/// Finds the corners; no two are linked until `link`. `tree` must be `mesh`'s.
 pub fn init(gpa: std.mem.Allocator, mesh: AcousticGeometry.Mesh, tree: *const TriangleTree) std.mem.Allocator.Error!CornerGraph {
-    var graph: CornerGraph = .{ .arena = .init(gpa), .corners = &.{}, .edges = &.{}, .link_starts = &.{}, .links = &.{} };
+    var graph: CornerGraph = .{ .arena = .init(gpa), .corners = &.{}, .edges = &.{}, .link_starts = &.{0}, .links = &.{} };
     errdefer graph.arena.deinit();
     const allocator = graph.arena.allocator();
     var scratch: std.heap.ArenaAllocator = .init(gpa);
@@ -67,7 +67,9 @@ pub fn init(gpa: std.mem.Allocator, mesh: AcousticGeometry.Mesh, tree: *const Tr
     }
     graph.corners = corners.items;
     graph.edges = edges.items;
-    try graph.link(allocator, tree);
+    const starts = try allocator.alloc(u32, corners.items.len + 1);
+    @memset(starts, 0);
+    graph.link_starts = starts;
     return graph;
 }
 
@@ -162,24 +164,128 @@ fn addEdge(allocator: std.mem.Allocator, corners: *std.ArrayList(Corner), edges:
     if (used) try edges.append(allocator, edge);
 }
 
-fn link(graph: *CornerGraph, allocator: std.mem.Allocator, tree: *const TriangleTree) std.mem.Allocator.Error!void {
+/// Links the corners that see each other: seconds of work for a big map, so
+/// it is split over several threads. Returns false, with none linked, soon
+/// after `stop` is set. Nothing else may use the graph meanwhile; `tree` must
+/// be the one it was made with, and `gpa` thread-safe. Not again once it has returned true.
+pub fn link(graph: *CornerGraph, gpa: std.mem.Allocator, tree: *const TriangleTree, stop: *const std.atomic.Value(bool)) std.mem.Allocator.Error!bool {
+    const seen = try gpa.alloc([]const u32, graph.corners.len);
+    @memset(seen, &.{});
+    defer {
+        for (seen) |list| gpa.free(list);
+        gpa.free(seen);
+    }
+    var search: LinkSearch = .{ .gpa = gpa, .corners = graph.corners, .tree = tree, .stop = stop, .seen = seen };
+    search.runOnThreads();
+    if (search.out_of_memory.load(.monotonic)) return error.OutOfMemory;
+    if (stop.load(.monotonic)) return false;
+    try graph.storeLinks(seen);
+    return true;
+}
+
+/// Turns what each corner sees among those after it into `links`, both ways.
+fn storeLinks(graph: *CornerGraph, seen: []const []const u32) std.mem.Allocator.Error!void {
+    const allocator = graph.arena.allocator();
     const starts = try allocator.alloc(u32, graph.corners.len + 1);
-    var links: std.ArrayList(Link) = .empty;
-    for (graph.corners, 0..) |corner, index| {
-        starts[index] = @intCast(links.items.len);
-        for (graph.corners, 0..) |other, other_index| {
-            if (other_index == index) continue;
-            const length = other.position.sub(corner.position).length();
-            if (length > link_length_max) continue;
-            if (!tree.blocked(corner.position, other.position)) try links.append(allocator, .{ .to = @intCast(other_index), .length = length });
+    @memset(starts, 0);
+    for (seen, 0..) |list, from| {
+        starts[from + 1] += @intCast(list.len);
+        for (list) |to| starts[to + 1] += 1;
+    }
+    for (starts[1..], starts[0 .. starts.len - 1]) |*start, before| start.* += before;
+    const links = try allocator.alloc(Link, starts[graph.corners.len]);
+    const filled = try allocator.dupe(u32, starts[0..graph.corners.len]);
+    for (seen, 0..) |list, from| {
+        for (list) |to| {
+            const length = graph.corners[to].position.sub(graph.corners[from].position).length();
+            links[filled[from]] = .{ .to = to, .length = length };
+            links[filled[to]] = .{ .to = @intCast(from), .length = length };
+            filled[from] += 1;
+            filled[to] += 1;
         }
     }
-    starts[graph.corners.len] = @intCast(links.items.len);
     graph.link_starts = starts;
-    graph.links = links.items;
+    graph.links = links;
 }
+
+/// Finds which corners see each other. Each thread takes the next corner nobody has.
+const LinkSearch = struct {
+    gpa: std.mem.Allocator,
+    corners: []const Corner,
+    tree: *const TriangleTree,
+    stop: *const std.atomic.Value(bool),
+    /// Per corner, those after it that it sees, in order. Owned by the caller.
+    seen: [][]const u32,
+    next: std.atomic.Value(usize) = .init(0),
+    out_of_memory: std.atomic.Value(bool) = .init(false),
+
+    const helpers_max = 7;
+
+    /// Uses up to half of the processor's threads, as a game is likely running.
+    fn runOnThreads(search: *LinkSearch) void {
+        var helpers: [helpers_max]std.Thread = undefined;
+        const wanted = @min((std.Thread.getCpuCount() catch 1) / 2 -| 1, helpers_max);
+        var started: usize = 0;
+        while (started < wanted) : (started += 1) {
+            // Fewer threads only take longer.
+            helpers[started] = std.Thread.spawn(.{}, work, .{search}) catch break;
+        }
+        search.work();
+        for (helpers[0..started]) |helper| helper.join();
+    }
+
+    fn work(search: *LinkSearch) void {
+        while (!search.stop.load(.monotonic) and !search.out_of_memory.load(.monotonic)) {
+            const index = search.next.fetchAdd(1, .monotonic);
+            if (index >= search.corners.len) return;
+            search.seen[index] = search.seenAfter(index) catch return search.out_of_memory.store(true, .monotonic);
+        }
+    }
+
+    fn seenAfter(search: *const LinkSearch, index: usize) std.mem.Allocator.Error![]const u32 {
+        var list: std.ArrayList(u32) = .empty;
+        errdefer list.deinit(search.gpa);
+        const position = search.corners[index].position;
+        var last_blocker: ?u32 = null;
+        for (search.corners[index + 1 ..], index + 1..) |other, other_index| {
+            if (other.position.sub(position).length() > link_length_max) continue;
+            if (!search.tree.blockedLike(position, other.position, &last_blocker)) try list.append(search.gpa, @intCast(other_index));
+        }
+        return list.toOwnedSlice(search.gpa);
+    }
+};
 
 /// The corners linked to corner `index`.
 pub fn linksOf(graph: *const CornerGraph, index: u32) []const Link {
     return graph.links[graph.link_starts[index]..graph.link_starts[index + 1]];
+}
+
+const testing = std.testing;
+const test_map = @import("acoustic_test_map");
+
+test "corners are linked both ways when nothing stands between them, and a stopped search links none" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const geometry: *AcousticGeometry = try .create(testing.allocator, try test_map.create(arena.allocator()));
+    defer geometry.destroy();
+    var tree: TriangleTree = try .init(testing.allocator, geometry.world, geometry.surfaces);
+    defer tree.deinit();
+    var graph: CornerGraph = try .init(testing.allocator, geometry.world, &tree);
+    defer graph.deinit();
+
+    try testing.expect(!try graph.link(testing.allocator, &tree, &.init(true)));
+    try testing.expectEqual(0, graph.linksOf(0).len);
+
+    try testing.expect(try graph.link(testing.allocator, &tree, &.init(false)));
+    for (graph.corners, 0..) |corner, index| {
+        var links = graph.linksOf(@intCast(index));
+        for (graph.corners, 0..) |other, other_index| {
+            const length = other.position.sub(corner.position).length();
+            const sees = other_index != index and length <= link_length_max and !tree.blocked(corner.position, other.position);
+            const linked = links.len > 0 and links[0].to == other_index;
+            try testing.expectEqual(sees, linked);
+            if (linked) links = links[1..];
+        }
+        try testing.expectEqual(0, links.len);
+    }
 }

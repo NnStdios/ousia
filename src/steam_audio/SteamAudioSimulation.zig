@@ -222,16 +222,19 @@ batch: phonon.IPLProbeBatch = null,
 /// thread against `settle`.
 doors: []Door,
 tree: TriangleTree,
+/// `linker` has it to itself until `graph_linked`.
 graph: CornerGraph,
-/// `mutex` guards `publish` against `settle`'s `find`.
-routes: Routes,
+/// Links `graph`, which takes too long on a big map to keep sounds waiting.
+linker: ?std.Thread = null,
+graph_linked: std.atomic.Value(bool) = .init(false),
+/// Null until `graph` is linked, and then no covered sound comes the way
+/// round. Made on the thread; `mutex` guards that and `publish` against
+/// `settle`'s `find`.
+paths: ?Paths = null,
 /// Where `routes` last looked from, so standing still costs nothing.
 routes_listener: ?Vec3 = null,
 /// A door has moved since `routes` last looked.
 routes_stale: bool = false,
-/// Working space for `find` on the thread, and for `settle` on the worker.
-candidates: []Routes.Candidate,
-settle_candidates: []Routes.Candidate,
 room_simulator: phonon.IPLSimulator = null,
 room_source: phonon.IPLSource = null,
 /// Where the room was last looked up, so standing still costs nothing.
@@ -282,10 +285,6 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, context: phonon.IPLContext, au
     errdefer tree.deinit();
     var graph: CornerGraph = try .init(gpa, geometry.world, &tree);
     errdefer graph.deinit();
-    const candidates = try gpa.alloc(Routes.Candidate, graph.corners.len);
-    errdefer gpa.free(candidates);
-    const settle_candidates = try gpa.alloc(Routes.Candidate, graph.corners.len);
-    errdefer gpa.free(settle_candidates);
     simulation.* = .{
         .gpa = gpa,
         .io = io,
@@ -296,12 +295,7 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, context: phonon.IPLContext, au
         .doors = doors,
         .tree = tree,
         .graph = graph,
-        .routes = undefined,
-        .candidates = candidates,
-        .settle_candidates = settle_candidates,
     };
-    simulation.routes = try .init(gpa, &simulation.tree, &simulation.graph, doors);
-    errdefer simulation.routes.deinit();
     try simulation.scene.init(gpa, context, geometry);
     errdefer simulation.scene.deinit();
     errdefer simulation.releaseSteamAudio();
@@ -320,20 +314,33 @@ pub fn create(gpa: std.mem.Allocator, io: std.Io, context: phonon.IPLContext, au
         simulation.releaseBake();
     };
     simulation.thread = try std.Thread.spawn(.{}, run, .{simulation});
+    errdefer simulation.joinThreads();
+    // Last, as it changes `graph`, which the cleanup above has a copy of.
+    simulation.linker = try std.Thread.spawn(.{}, linkGraph, .{simulation});
     return simulation;
 }
 
-pub fn destroy(simulation: *SteamAudioSimulation) void {
+fn linkGraph(simulation: *SteamAudioSimulation) void {
+    const linked = simulation.graph.link(simulation.gpa, &simulation.tree, &simulation.quit) catch |err| {
+        return log.warn(.audio, "sounds will not come round corners: {t}", .{err});
+    };
+    if (linked) simulation.graph_linked.store(true, .release);
+}
+
+fn joinThreads(simulation: *SteamAudioSimulation) void {
     simulation.quit.store(true, .monotonic);
+    if (simulation.linker) |linker| linker.join();
     if (simulation.thread) |thread| thread.join();
+}
+
+pub fn destroy(simulation: *SteamAudioSimulation) void {
+    simulation.joinThreads();
     simulation.releaseSteamAudio();
     simulation.scene.deinit();
     const gpa = simulation.gpa;
-    simulation.routes.deinit();
+    if (simulation.paths) |*paths| paths.deinit(gpa);
     simulation.graph.deinit();
     simulation.tree.deinit();
-    gpa.free(simulation.candidates);
-    gpa.free(simulation.settle_candidates);
     gpa.free(simulation.pending_poses);
     gpa.free(simulation.pending_moved);
     gpa.free(simulation.doors);
@@ -468,7 +475,7 @@ pub fn settle(simulation: *SteamAudioSimulation, slot: *Slot) void {
     phonon.iplSimulatorRunDirect(simulation.settler);
     slot.publish(simulation.settler_source);
     var ways: [Routes.ways_max]Routes.Way = undefined;
-    const found = simulation.findWays(slot, simulation.settle_candidates, &ways);
+    const found = if (simulation.paths) |*paths| simulation.findWays(paths, slot, paths.settle_candidates, &ways) else 0;
     slot.publishWays(ways[0..found]);
 }
 
@@ -537,14 +544,16 @@ fn runDirect(simulation: *SteamAudioSimulation) void {
 }
 
 fn followPaths(simulation: *SteamAudioSimulation) void {
-    simulation.updateRoutes();
+    if (simulation.paths == null) simulation.makePaths();
+    const paths = if (simulation.paths) |*made| made else return;
+    simulation.updateRoutes(&paths.routes);
     var found: [slots_max]SlotWays = undefined;
     var count: usize = 0;
     for (&simulation.slots) |*slot| {
         if (!slot.in_use.load(.monotonic)) continue;
         const generation = slot.generation.load(.monotonic);
         found[count] = .{ .slot = slot, .generation = generation };
-        found[count].count = simulation.findWays(slot, simulation.candidates, &found[count].ways);
+        found[count].count = simulation.findWays(paths, slot, paths.candidates, &found[count].ways);
         count += 1;
     }
     std.mem.sort(SlotWays, found[0..count], {}, SlotWays.louderFirst);
@@ -571,29 +580,64 @@ const SlotWays = struct {
     }
 };
 
-fn updateRoutes(simulation: *SteamAudioSimulation) void {
+/// Fills `paths` in, if the graph is ready for it.
+fn makePaths(simulation: *SteamAudioSimulation) void {
+    // Swapped, so a failure is not tried again every run.
+    if (!simulation.graph_linked.swap(false, .acquire)) return;
+    const made = Paths.init(simulation.gpa, &simulation.tree, &simulation.graph, simulation.doors) catch |err| {
+        return log.warn(.audio, "sounds will not come round corners: {t}", .{err});
+    };
+    simulation.mutex.lockUncancelable(simulation.io);
+    defer simulation.mutex.unlock(simulation.io);
+    simulation.paths = made;
+}
+
+/// The ways round, and working space to look them up in.
+const Paths = struct {
+    routes: Routes,
+    /// For the thread.
+    candidates: []Routes.Candidate,
+    /// For `settle`, on the worker.
+    settle_candidates: []Routes.Candidate,
+
+    fn init(gpa: std.mem.Allocator, tree: *const TriangleTree, graph: *const CornerGraph, doors: []const Door) std.mem.Allocator.Error!Paths {
+        var routes: Routes = try .init(gpa, tree, graph, doors);
+        errdefer routes.deinit();
+        const candidates = try gpa.alloc(Routes.Candidate, routes.candidatesLength());
+        errdefer gpa.free(candidates);
+        return .{ .routes = routes, .candidates = candidates, .settle_candidates = try gpa.alloc(Routes.Candidate, candidates.len) };
+    }
+
+    fn deinit(paths: *Paths, gpa: std.mem.Allocator) void {
+        gpa.free(paths.candidates);
+        gpa.free(paths.settle_candidates);
+        paths.routes.deinit();
+    }
+};
+
+fn updateRoutes(simulation: *SteamAudioSimulation, routes: *Routes) void {
     const listener = SteamAudioScene.worldPoint(simulation.listenerPosition());
     if (simulation.routes_listener) |last| {
         if (std.meta.eql(last, listener) and !simulation.routes_stale) return;
     }
     simulation.routes_listener = listener;
     simulation.routes_stale = false;
-    simulation.routes.update(listener);
+    routes.update(listener);
     simulation.mutex.lockUncancelable(simulation.io);
     defer simulation.mutex.unlock(simulation.io);
-    simulation.routes.publish();
+    routes.publish();
 }
 
 /// Fills `ways` with how `slot`'s sound gets round what covers it, gains next
 /// to going straight to the listener, and returns how many there are.
-fn findWays(simulation: *const SteamAudioSimulation, slot: *const Slot, candidates: []Routes.Candidate, ways: *[Routes.ways_max]Routes.Way) usize {
+fn findWays(simulation: *const SteamAudioSimulation, paths: *const Paths, slot: *const Slot, candidates: []Routes.Candidate, ways: *[Routes.ways_max]Routes.Way) usize {
     if (slot.occlusion.load(.monotonic) >= 1 or !simulation.pathing_enabled.load(.monotonic)) return 0;
     const position = SteamAudioScene.worldPoint(slot.steamPosition());
     const emitter: Emitter = .{ .position = .zero, .attenuation = slot.attenuation() };
     const straight_distance = position.sub(SteamAudioScene.worldPoint(simulation.listenerPosition())).length();
     const straight = emitter.gainAt(straight_distance);
     if (straight == 0) return 0;
-    const found = simulation.routes.find(position, candidates, ways);
+    const found = paths.routes.find(position, candidates, ways);
     for (ways[0..found]) |*way| {
         const ratio = emitter.gainAt(@max(way.length, straight_distance)) / straight;
         for (&way.gains) |*gain| gain.* *= ratio;
@@ -800,8 +844,18 @@ const TestWorld = struct {
 
     /// Returns once sounds have had time to look for a way round from where the listener now is.
     fn waitForRoutes(world: *TestWorld) !void {
+        for (0..2000) |_| {
+            if (world.hasPaths()) break;
+            try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        } else return error.Timeout;
         const runs_per_path_turn = path_interval_ns / (std.time.ns_per_s / 240) + 2;
         for (0..runs_per_path_turn) |_| try world.waitForRuns();
+    }
+
+    fn hasPaths(world: *TestWorld) bool {
+        world.simulation.mutex.lockUncancelable(testing.io);
+        defer world.simulation.mutex.unlock(testing.io);
+        return world.simulation.paths != null;
     }
 
     /// Returns once a whole run has started and finished since the call.
