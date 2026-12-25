@@ -134,6 +134,8 @@ ground_fog: GroundFogSim,
 rays: ?ReflectionRays = null,
 /// See `Renderer.setTracedReflections`.
 traced_reflections: TracedReflections = .{},
+/// See `Renderer.setTracedGlass`.
+traced_glass: bool = false,
 /// How far the pipelines of `particles` have come.
 particle_pipelines: enum { not_wanted, compiling, ready } = .not_wanted,
 /// The kinds of targets scenes with suns' shadow maps are drawn into, their
@@ -409,16 +411,16 @@ fn showsParticles(list: *const DrawList, parts: Frame.Parts) bool {
     return list.particles and parts.sprites;
 }
 
-/// Hands what traces rays to the scenes while reflections or lights' shadows
-/// are to be traced, made the first time they are.
+/// Hands what traces rays to the scenes while reflections, lights'
+/// shadows, or glass are to be traced, made the first time they are.
 fn readyRays(recorder: *FrameRecorder, submitted: u64) ReflectionRays.Error!void {
     const gpu = recorder.gpu;
     const settings = recorder.traced_reflections;
     const shades_lights = recorder.light_shadows.settings.enabled and recorder.light_shadows.settings.traced;
-    const asked = settings.on or shades_lights;
+    const asked = settings.on or shades_lights or recorder.traced_glass;
     const wanted = asked and gpu.context.gpu.ray_queries;
     if (asked and !wanted and !recorder.warned_no_rays) {
-        log.info(.render, "this GPU cannot trace rays, so shiny surfaces mirror only reflection probes, and lights' shadows are read from maps (logged once)", .{});
+        log.info(.render, "this GPU cannot trace rays, so shiny surfaces mirror only reflection probes, lights' shadows are read from maps, and glass bends the screen's picture (logged once)", .{});
         recorder.warned_no_rays = true;
     }
     if (wanted and recorder.rays == null) recorder.rays = .init(gpu.gpa, gpu.context);
@@ -426,13 +428,14 @@ fn readyRays(recorder: *FrameRecorder, submitted: u64) ReflectionRays.Error!void
     const rays = if (recorder.rays) |*rays| rays else return;
     rays.settings = settings;
     rays.shades_lights = shades_lights;
+    rays.bends_glass = recorder.traced_glass;
     try rays.begin(gpu.context, gpu.allocator, gpu.meshes, submitted);
     if (wanted and try rays.ready(gpu.builder())) recorder.scenes.rays = rays;
 }
 
 /// See `Renderer.readsBlocker`.
 pub fn readsBlocker(recorder: *const FrameRecorder) bool {
-    return recorder.traced_reflections.on and !recorder.traced_reflections.map and recorder.gpu.context.gpu.ray_queries;
+    return recorder.traced_reflections.on and !recorder.traced_reflections.map and !recorder.traced_glass and recorder.gpu.context.gpu.ray_queries;
 }
 
 /// Makes the sky's pass if a sky is wanted for the first time, and hands it to the scenes.

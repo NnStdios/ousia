@@ -311,6 +311,11 @@ pub fn setTracedReflections(backend: *Backend, reflections: TracedReflections) v
     backend.recorder.traced_reflections = reflections.clamped();
 }
 
+/// Sets whether rays find what is seen through glass; see `Renderer.setTracedGlass`.
+pub fn setTracedGlass(backend: *Backend, on: bool) void {
+    backend.recorder.traced_glass = on;
+}
+
 /// Whether the world's blocker is wanted; see `Renderer.readsBlocker`.
 pub fn readsBlocker(backend: *const Backend) bool {
     return backend.recorder.readsBlocker();

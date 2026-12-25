@@ -56,7 +56,8 @@ public struct TracedScene
     Light* lights;
     // Whether rays find the shadows of lights; the map is always met by those.
     uint shades_lights;
-    uint padding;
+    // Whether they find what is seen through glass; the map is then met by all.
+    uint bends_glass;
 };
 
 // Must match `Mask` there.
@@ -71,27 +72,27 @@ RaytracingAccelerationStructure structureOf(uint2 address)
     return spirv_asm { result:$$RaytracingAccelerationStructure = OpConvertUToAccelerationStructureKHR $address; };
 }
 
-struct RayHit
+public struct RayHit
 {
-    float distance;
-    uint thing;
-    uint part;
-    uint triangle;
-    float2 barycentrics;
-    bool found;
+    public float distance;
+    public uint thing;
+    public uint part;
+    public uint triangle;
+    public float2 barycentrics;
+    public bool found;
 };
 
 // The nearest of what moves and of the map, if it is there to be met. Holes cut
 // out by a material are seen through; `spread` is how fast the ray widens.
-// `crosses_glass` is whether the ray may meet the front of moving glass, even
+// `crosses_glass` is whether the ray may meet the front of the glass of `glass_masks`, even
 // behind the thing: one ray for both, as few pixels need another for the tint.
-RayHit nearestThing(TracedScene* t, float3 origin, float3 direction, float spread, out bool crosses_glass)
+RayHit nearestThing(TracedScene* t, float3 origin, float3 direction, float spread, uint glass_masks, out bool crosses_glass)
 {
     crosses_glass = false;
     RayHit hit = { t.distance_max, 0, 0, 0, float2(0.0), false };
     RayDesc ray = { origin, 0.0, direction, t.distance_max };
     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
-    query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, mask_moving | mask_moving_glass | (t.masks & mask_map), ray);
+    query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, mask_moving | glass_masks | (t.masks & mask_map), ray);
     while (query.Proceed())
     {
         TracedThing* thing = &t.things[query.CandidateInstanceID()];
@@ -244,6 +245,14 @@ struct ShadedHit
     float3 fallback;
 };
 
+// How much of the grid's plane a ray `width` wide along `direction` covers: more
+// along its way, the flatter it meets the surface.
+float2 gridWidth(float width, float3 direction, float3 normal)
+{
+    float facing = max(abs(dot(direction, normal)), 0.02);
+    return width * (1.0 + abs(gridPlane(direction, normal)) * (1.0 / facing - 1.0));
+}
+
 ShadedHit shadeHit(Scene* scene, TracedScene* t, RayHit hit, float3 direction, float spread)
 {
     TracedThing* thing = &t.things[hit.thing];
@@ -314,7 +323,7 @@ ShadedHit shadeHit(Scene* scene, TracedScene* t, RayHit hit, float3 direction, f
     if (sun_shadows_on)
         shaded.light += sunLight<false>(scene, surface, response, shaded.world, v, shaded.geometric_normal, 0);
     if (hasGrid(material))
-        shaded.light *= 1.0 - grid_strength * gridLineAt(gridPlane(shaded.world, n), float2(hit.distance * spread));
+        shaded.light *= 1.0 - grid_strength * gridLineAt(gridPlane(shaded.world, n), gridWidth(hit.distance * spread, direction, n));
     shaded.specular_albedo = response.specular_albedo;
     shaded.mirrored_direction = reflect(direction, n);
     shaded.fallback = is_map ? diffuse : bakedModelLight(thing.data, scene, shaded.mirrored_direction);
@@ -358,7 +367,7 @@ public struct SeenThing
 // The nearest thing no wall hides.
 RayHit visibleThing(TracedScene* t, float3 origin, float3 direction, float spread, out bool crosses_glass)
 {
-    RayHit hit = nearestThing(t, origin, direction, spread, crosses_glass);
+    RayHit hit = nearestThing(t, origin, direction, spread, mask_moving_glass, crosses_glass);
     if (hit.found && (t.masks & mask_map) == 0 && isBlocked(t, origin, direction, hit.distance))
         hit.found = false;
     return hit;
@@ -369,23 +378,39 @@ RayHit visibleThing(TracedScene* t, float3 origin, float3 direction, float sprea
 public SeenThing thingAlong(Scene* scene, float3 origin, float3 direction, float roughness)
 {
     TracedScene* t = scene.traced;
-    SeenThing seen = { float3(0.0), 0.0, t.distance_max, false, false };
-    float spread = max(pixel_spread, roughness * roughness);
+    float spread = spreadOf(roughness);
+    bool crosses_glass;
+    RayHit hit = visibleThing(t, origin, direction, spread, crosses_glass);
+    return thingAt(scene, hit, crosses_glass ? mask_map_glass | mask_moving_glass : mask_map_glass, origin, direction, spread);
+}
+
+// How fast a ray widens by which a surface as rough as `roughness` mirrors, m per m.
+float spreadOf(float roughness)
+{
+    return max(pixel_spread, roughness * roughness);
+}
+
+// What `thingAlong` sees at `hit`, the nearest thing it met, past the glass of `tinting`.
+SeenThing thingAt(Scene* scene, RayHit hit, uint tinting, float3 origin, float3 direction, float spread)
+{
+    TracedScene* t = scene.traced;
+    SeenThing seen = { float3(0.0), 0.0, t.distance_max, (tinting & mask_moving_glass) != 0, false };
     float3 throughput = float3(1.0);
     float3 mirrored = float3(0.0);
     bool goes_on = true;
     for (uint i = 0; i <= t.bounces; i++)
     {
-        RayHit hit = { 0.0, 0, 0, 0, float2(0.0), false };
-        uint tinting = mask_map_glass;
-        if (goes_on && i < t.bounces)
+        if (i > 0)
         {
-            bool crosses_glass;
-            hit = visibleThing(t, origin, direction, spread, crosses_glass);
-            if (crosses_glass)
-                tinting |= mask_moving_glass;
-            if (i == 0)
-                seen.crosses_glass = crosses_glass;
+            hit.found = false;
+            tinting = mask_map_glass;
+            if (goes_on && i < t.bounces)
+            {
+                bool crosses_glass;
+                hit = visibleThing(t, origin, direction, spread, crosses_glass);
+                if (crosses_glass)
+                    tinting |= mask_moving_glass;
+            }
         }
         if (!hit.found)
         {

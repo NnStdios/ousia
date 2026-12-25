@@ -41,6 +41,9 @@ pub const ReflectionRays = @This();
 
 pub const Error = DeformedMeshes.Error || FrameArena.Error;
 
+/// Rougher glass is not followed by rays; must match `traced_roughness_max` in `shaders/glass.slang`.
+const glass_roughness_max: f32 = 0.1;
+
 /// The fewest instances a scene's structure is made for.
 const instances_min = 32;
 
@@ -63,6 +66,8 @@ gpa: std.mem.Allocator,
 settings: TracedReflections = .{},
 /// Whether rays find the shadows of dynamic lights too; see `LightShadows.traced`.
 shades_lights: bool = false,
+/// Whether they find what is seen through glass too; see `Renderer.setTracedGlass`.
+bends_glass: bool = false,
 /// Where scratch memory for each build must start.
 scratch_alignment: u64,
 bottoms: BottomLevels,
@@ -132,13 +137,13 @@ pub fn begin(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllo
 
 /// Whether there is anything to trace for.
 pub fn isWanted(rays: *const ReflectionRays) bool {
-    return rays.settings.on or rays.shades_lights;
+    return rays.settings.on or rays.shades_lights or rays.bends_glass;
 }
 
 /// How rough what is drawn with the shaders that trace may be: with shadows to trace, everything.
 pub fn roughnessMax(rays: *const ReflectionRays) f32 {
     if (rays.shades_lights) return std.math.inf(f32);
-    return if (rays.settings.on) rays.settings.roughness_max else 0;
+    return @max(if (rays.settings.on) rays.settings.roughness_max else 0, if (rays.bends_glass) glass_roughness_max else 0);
 }
 
 /// Gives up all GPU memory.
@@ -191,7 +196,7 @@ pub fn prepareScene(rays: *ReflectionRays, context: *const Context, allocator: *
     rays.masks = .{};
     // Shadows need maps too, for fog, so without those there are none to trace.
     const shades = rays.shades_lights and source.lights.len > 0 and source.casts.len > 0;
-    if (!rays.settings.on and !shades) return 0;
+    if (!rays.settings.on and !shades and !rays.bends_glass) return 0;
     const list = source.list;
     for (list.meshes.items, 0..) |draw, i| {
         const drawable = meshes.get(draw.mesh) orelse continue;
@@ -214,17 +219,18 @@ pub fn prepareScene(rays: *ReflectionRays, context: *const Context, allocator: *
             .joints = source.skinned.jointsOf(skinned),
         });
     }
-    const shown_map = if (shades or rays.settings.map) list.world else null;
+    const shown_map = if (shades or rays.bends_glass or rays.settings.map) list.world else null;
     if (rays.things.items.len == 0 and shown_map == null) return 0;
     if (shown_map) |world| for ([_]bool{ false, true }) |double_sided| {
         try rays.addMap(context, allocator, meshes, textures, source, world, double_sided);
     };
     if (list.world) |world| {
-        if (rays.settings.on and !rays.settings.map) try rays.addBlocker(context, allocator, meshes, world);
+        if (rays.settings.on and !rays.masks.map) try rays.addBlocker(context, allocator, meshes, world);
         try rays.addMapGlass(context, allocator, meshes, textures, world);
     }
 
-    if (rays.instances.items.len == 0) return 0;
+    const has_glass = rays.masks.moving_glass or rays.masks.map_glass;
+    if (rays.instances.items.len == 0 or !(rays.settings.on or shades or has_glass)) return 0;
 
     const instances = try arena.write(std.mem.sliceAsBytes(rays.instances.items));
     const count: u32 = @intCast(rays.instances.items.len);
@@ -241,6 +247,7 @@ pub fn prepareScene(rays: *ReflectionRays, context: *const Context, allocator: *
         .parts = (try arena.write(std.mem.sliceAsBytes(rays.parts.items))).address,
         .lights = (try arena.write(std.mem.sliceAsBytes(rays.lights.items))).address,
         .shades_lights = @intFromBool(shades),
+        .bends_glass = @intFromBool(rays.bends_glass and has_glass),
     };
     return (try arena.write(std.mem.asBytes(&scene))).address;
 }
@@ -254,7 +261,7 @@ fn addThing(rays: *ReflectionRays, context: *const Context, allocator: *GpuAlloc
     const seen_from = traced_things.seenFrom(moving.bounds, rays.settings.distance_max);
     var picked: [traced_things.lights_max]*const DrawList.Light = undefined;
     const lights = traced_things.pickLights(source.lights, moving.bounds, &picked);
-    const is_mirrored = rays.settings.on and source.frustum.intersects(seen_from);
+    const is_mirrored = (rays.settings.on or rays.bends_glass) and source.frustum.intersects(seen_from);
     if (!is_mirrored and !(rays.shades_lights and lights.len > 0)) return;
 
     const whole = [_]DrawList.Part{.{ .first_index = 0, .index_count = drawable.index_count }};
@@ -327,7 +334,7 @@ fn addMap(rays: *ReflectionRays, context: *const Context, allocator: *GpuAllocat
         try rays.addPart(textures, range, surface.material, .of(surface, textures));
     }
     if (rays.ranges.items.len == 0) return;
-    rays.masks.map = rays.settings.map;
+    rays.masks.map = rays.settings.map or rays.bends_glass;
     const structure = try rays.bottoms.get(context, allocator, world.mesh, drawable, rays.ranges.items);
     try rays.instances.append(rays.gpa, traced_things.instanceOf(.identity, structure, @intCast(rays.things.items.len), .{ .map = true }, double_sided));
     var picked: [traced_things.map_lights_max]*const DrawList.Light = undefined;
@@ -362,13 +369,14 @@ fn addMapGlass(rays: *ReflectionRays, context: *const Context, allocator: *GpuAl
     const structure = try rays.bottoms.get(context, allocator, world.mesh, drawable, rays.ranges.items);
     try rays.instances.append(rays.gpa, traced_things.instanceOf(.identity, structure, @intCast(rays.things.items.len), .{ .map_glass = true }, false));
     try rays.things.append(rays.gpa, .{
-        // No hit is shaded on it.
+        // No hit is shaded on it, so it has no lights.
         .draw = 0,
         .vertices = drawable.vertices,
         .indices = drawable.vertices + drawable.index_offset,
         .first_part = @intCast(first_part),
         .first_light = 0,
         .light_count = 0,
+        .is_map = 1,
     });
 }
 

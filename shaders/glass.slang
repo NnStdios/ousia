@@ -370,6 +370,19 @@ Traced trace(Scene* scene, Glass glass, Peel peel, Ray ray, float view_inside, f
     return traced;
 }
 
+// `trace` with `rough` of the effort given up: 0 none, 1 all that may be.
+Traced traceAt(Scene* scene, Glass glass, Peel peel, Ray ray, float view_inside, float ior, float glass_depth, Projected straight, float rough)
+{
+    if (rough <= 0.0)
+        return trace(scene, glass, peel, ray, view_inside, ior, glass_depth, straight, fullEffort());
+    Traced coarse = trace(scene, glass, peel, ray, view_inside, ior, glass_depth, straight, roughEffort());
+    if (rough >= 1.0)
+        return coarse;
+    Traced full = trace(scene, glass, peel, ray, view_inside, ior, glass_depth, straight, fullEffort());
+    Traced blend = { blendRay(full.ray, coarse.ray, rough), blendBehind(full.behind, coarse.behind, rough) };
+    return blend;
+}
+
 // The light the copy shows at `behind`, where `ray` out of the glass meets it,
 // blurred over `spread` metres for each it goes, inside the glass too.
 // Near the screen's edges it is read nearer `straight`, unbent, which is
@@ -444,6 +457,109 @@ float3 smoothLevel(Glass glass, float2 pixel, float level)
         return textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, pixel * glass.inverse_size, 0.0).rgb;
     float2 texel_size = 1.0 / levelSize(glass, level);
     return cubicRead(glass.behind, pixel / exp2(level) * texel_size, texel_size, level);
+}
+
+// Glass rougher than this is blurred too much for rays to help, which are sharp.
+static const float traced_roughness_max = 0.1;
+// How often a traced ray may be thrown back inside the glass.
+static const uint traced_bounces_max = 6;
+// How far into the glass, m, a ray that left it starts, to meet what the glass stands on.
+static const float traced_overlap = 0.002;
+// The most a ray that left it widens, m per m: rays part without end where faces meet.
+static const float traced_spread_max = 0.03;
+// How far apart what a ray met and what the screen shows there may be to be
+// the same, as a share of their distance, and at least in metres.
+static const float same_share = 0.01;
+static const float same_min = 0.02;
+
+// `throughInside` with rays against the glass's own faces, from any side of it.
+Ray tracedInside(Scene* scene, Ray ray, float ior)
+{
+    for (uint bounce = 0; bounce <= traced_bounces_max; bounce++)
+    {
+        float travelled;
+        float3 exit_normal;
+        // Glass without a far side has no inside.
+        if (!glassExit(scene, ray.origin, ray.direction, travelled, exit_normal))
+            break;
+        ray.inside += travelled;
+        ray.origin += ray.direction * travelled;
+        float3 out_direction = refract(ray.direction, -exit_normal, ior);
+        if (dot(out_direction, out_direction) > 0.0)
+        {
+            ray.direction = normalize(out_direction);
+            ray.exit_transmittance = 1.0 - schlickExit(ior, dot(ray.direction, exit_normal));
+            return ray;
+        }
+        ray.direction = reflect(ray.direction, -exit_normal);
+    }
+    ray.exit_transmittance = 1.0;
+    return ray;
+}
+
+// How much `value` differs from one pixel to the next.
+float widest(float3 value)
+{
+    return max(length(ddx(value)), length(ddy(value)));
+}
+
+// What a ray out of the glass meets.
+struct TracedBehind
+{
+    Behind behind;
+    // Its light where the screen does not show it.
+    float3 light;
+    // How much the screen shows it, 0 to 1.
+    float shown;
+};
+
+// Whether the glass the screen shows before what a ray from `origin` met, at
+// `p`, is the glass the ray crosses on its way there, or neither has any.
+bool sameGlassShown(Scene* scene, Glass glass, Peel peel, float3 origin, float3 direction, float distance, Projected p, bool may_cross)
+{
+    // Glass of other groups is in the copy too, but in no layer of this one.
+    bool may_show = !inRect(glass, p.pixel);
+    if (!may_show && peel.farther != 0)
+    {
+        float layer = depthImageAt(peel.farther, p.pixel);
+        may_show = layer < no_layer && storedToDepth(glass, layer) > p.depth;
+    }
+    if (!may_cross && !may_show)
+        return true;
+    float3 met = origin + direction * distance;
+    uint crossed = may_cross ? glassNear(scene, met, -direction, distance - 2.0 * traced_overlap) : no_glass;
+    if (!may_show)
+        return crossed == no_glass;
+    float3 to_eye = scene.camera.xyz - met;
+    float eye_distance = length(to_eye);
+    return crossed == glassNear(scene, met, to_eye / eye_distance, eye_distance);
+}
+
+// `parting` is how far apart the rays of pixels side by side leave the glass, m,
+// in x, and how much their directions differ, in y.
+TracedBehind tracedBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float2 parting, Projected straight)
+{
+    float3 origin = ray.origin - ray.direction * traced_overlap;
+    bool crosses_glass;
+    RayHit hit = solidBehind(scene, origin, ray.direction, crosses_glass);
+    Projected p = project(scene, glass, origin + ray.direction * hit.distance);
+    TracedBehind traced = { { straight.pixel, hit.distance }, float3(0.0), 0.0 };
+    if (p.in_front && onScreen(glass, p.pixel))
+    {
+        traced.behind.pixel = p.pixel;
+        float there = storedToDepth(glass, depthImageAt(glass.behind_depth, p.pixel));
+        float distance = p.near_depth_product / max(p.depth, 1e-7);
+        float shown_distance = p.near_depth_product / max(there, 1e-7);
+        float apart = abs(distance - shown_distance) / max(distance * same_share, same_min);
+        // Past the reach of rays there is only the sky.
+        traced.shown = hit.found ? saturate(2.0 - apart) : (there <= 0.0 ? 1.0 : 0.0);
+        if (traced.shown > 0.0 && !sameGlassShown(scene, glass, peel, origin, ray.direction, hit.distance, p, crosses_glass))
+            traced.shown = 0.0;
+        traced.shown *= awayFromEdges(glass, p.pixel);
+    }
+    if (traced.shown < 1.0)
+        traced.light = scene.brightness * lightBehind(scene, hit, crosses_glass, origin, ray.direction, min(parting.x / max(hit.distance, traced_overlap) + parting.y, traced_spread_max));
+    return traced;
 }
 
 // Beer-Lambert: `color` after `depth` metres, through `distance` of the glass.
@@ -521,21 +637,32 @@ float3 seenThrough(Scene* scene, Glass glass, Peel peel, GroundFogSeen fog, floa
     float spread = 2.0 * square(roughness) * (1.0 - 1.0 / ior);
     Projected straight = project(scene, glass, world);
     float inside = bends ? view_inside : 0.0;
-    Traced traced;
-    if (rough <= 0.0)
-        traced = trace(scene, glass, peel, ray, inside, ior, glass_depth, straight, fullEffort());
-    else if (rough >= 1.0)
-        traced = trace(scene, glass, peel, ray, inside, ior, glass_depth, straight, roughEffort());
-    else
+    Traced traced = { ray, { straight.pixel, 0.0 } };
+    // How much of the light behind is a ray's, not the screen's.
+    float by_ray = 0.0;
+    float3 ray_light = float3(0.0);
+    bool by_rays = false;
+    // By itself, so that shaders without rays hold none of it.
+    if (traces_reflections)
     {
-        Traced full = trace(scene, glass, peel, ray, inside, ior, glass_depth, straight, fullEffort());
-        Traced coarse = trace(scene, glass, peel, ray, inside, ior, glass_depth, straight, roughEffort());
-        traced.ray = blendRay(full.ray, coarse.ray, rough);
-        traced.behind = blendBehind(full.behind, coarse.behind, rough);
+        by_rays = bends && roughness < traced_roughness_max && bendsGlassByRays(scene);
+        if (by_rays)
+            traced.ray = tracedInside(scene, ray, ior);
+        float2 parting = float2(widest(traced.ray.origin), widest(traced.ray.direction));
+        if (by_rays)
+        {
+            TracedBehind found = tracedBehind(scene, glass, peel, traced.ray, parting, straight);
+            traced.behind = found.behind;
+            by_ray = 1.0 - found.shown;
+            ray_light = fog.passed * found.light;
+        }
     }
+    if (!by_rays)
+        traced = traceAt(scene, glass, peel, ray, inside, ior, glass_depth, straight, rough);
     ray = traced.ray;
     Behind behind = traced.behind;
-    float3 sharp = behindRead(scene, glass, fog, straight.pixel, ray, behind, spread);
+    float3 sharp = by_ray < 1.0 ? behindRead(scene, glass, fog, straight.pixel, ray, behind, spread) : float3(0.0);
+    sharp = lerp(sharp, ray_light, by_ray);
     if (thin)
         return ray.exit_transmittance * color * sharp;
     if (depth <= 0.0)

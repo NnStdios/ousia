@@ -116,6 +116,7 @@ Anisotropy, diffuse roughness, tinted specular, a coat, fuzz, or thin film, and 
 
 - Glass drawn earlier is in the screen copy that glass behind it reads, but not in its depth, so a ray bent behind a neighbouring glass shows that glass instead of what is behind it, as patches of colour near a sphere's rim.
 - A ray bent off screen, or past everything to the sky, reads the reflection probe. Outside a map, where there is none, it is flat gray, as in the upper half of rough spheres.
+- Traced glass (`render_ray_traced_glass`) has neither of the last two, up to a roughness of 0.1: rays find what the screen does not show. What only rays see lacks particles and ground fog, and other glass there tints without bending.
 - Murky glass blurs what is behind it and lightens with the light scattered forward, by OpenPBR's medium; Cycles keeps what is behind it sharp and darkens instead.
 - Traced reflections (`render_ray_traced_reflections`) tint what is seen through glass by its transmission colour, weight, depth, and opacity alone: images on them, scatter, and what its faces reflect are left out. Traced light shadows (`render_ray_traced_light_shadows`) colour light the same way.
 

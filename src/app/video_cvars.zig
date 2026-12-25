@@ -191,6 +191,7 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
         .size = @intCast(cvars.integer("render_light_shadow_size")),
         .filter = @intCast(cvars.integer("render_light_shadow_filter")),
     });
+    gfx.setTracedGlass(cvars.boolean("render_ray_traced_glass"));
     gfx.setTracedReflections(.{
         .on = cvars.boolean("render_ray_traced_reflections"),
         .map = cvars.boolean("render_ray_traced_reflections_map"),
@@ -245,6 +246,12 @@ fn registerGroundFog(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
 
 fn registerTracedReflections(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
     const defaults: renderer.TracedReflections = .{};
+    _ = try cvars.register(.{
+        .name = "render_ray_traced_glass",
+        .description = "On graphics cards with ray tracing, follow light through clear glass with rays, so that blocks, balls, and prisms are right from every side; slower. Off bends the picture on the screen, which breaks where that does not show what is behind",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = false },
+    });
     _ = try cvars.register(.{
         .name = "render_ray_traced_reflections",
         .description = "Let shiny surfaces mirror what moves, such as players and doors, and the map, on graphics cards with ray tracing; off mirrors only the room, as reflection probes captured it",

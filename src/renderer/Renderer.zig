@@ -314,6 +314,16 @@ pub fn setTracedReflections(renderer: *Renderer, reflections: TracedReflections)
     renderer.backend.setTracedReflections(reflections);
 }
 
+/// Sets whether clear glass that bends light is followed by rays, on a GPU
+/// that can trace them: through its own faces from every side, to what is
+/// behind it, on the screen or not. Off unless asked for; then, and for glass
+/// frosted by a roughness over 0.1, the picture on the screen is bent.
+/// Applies from the next frame. With it, reflections show the map
+/// whatever `TracedReflections.map` says.
+pub fn setTracedGlass(renderer: *Renderer, on: bool) void {
+    renderer.backend.setTracedGlass(on);
+}
+
 /// Whether `DrawList.World.blocker` is read: surfaces mirror moving things by
 /// `setTracedReflections` but not the map, and the GPU can trace rays.
 pub fn readsBlocker(renderer: *const Renderer) bool {

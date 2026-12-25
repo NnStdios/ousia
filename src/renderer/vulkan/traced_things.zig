@@ -46,7 +46,8 @@ pub const TracedScene = extern struct {
     lights: vk.DeviceAddress,
     /// 1 when rays find the shadows of lights.
     shades_lights: u32,
-    padding: u32 = 0,
+    /// 1 when they find what is seen through glass.
+    bends_glass: u32,
 };
 
 /// What an instance's custom index names. Must match `TracedThing` in

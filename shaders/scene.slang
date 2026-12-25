@@ -8,6 +8,7 @@
 module scene;
 
 __include reflection_rays;
+__include glass_rays;
 __include subsurface_light;
 __include back_faces;
 
