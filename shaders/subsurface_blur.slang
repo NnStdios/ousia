@@ -47,7 +47,8 @@ struct Gathered
 // bins; rows are evened out later.
 Gathered gathered(int2 pixel, int2 way, float aside)
 {
-    float4 own = textures[blur.light].Load(int3(pixel, 0));
+    // Pixels shaded only for their neighbours' derivatives may lie outside, over whatever memory held.
+    float4 own = any(pixel < blur.area.xy) || any(pixel >= blur.area.zw) ? float4(0.0) : textures[blur.light].Load(int3(pixel, 0));
     float z = own.a;
     Gathered result = { own.rgb, z, 0.0 };
     if (z == 0.0)
@@ -119,6 +120,8 @@ float4 fragmentDown(float4 position : SV_Position) : SV_Target
     float3 even = down.light + ddx_fine(down.light) * toward.x;
     even += ddy_fine(even) * toward.y;
     bool one_surface = abs(ddx_fine(down.z)) + abs(ddy_fine(down.z)) < same_surface_step * down.z;
+    if (down.z == 0.0)
+        return float4(0.0);
     float3 light = lerp(down.light, even, one_surface ? down.sparse : 0.0);
     return float4(light * textures[blur.tint].Load(int3(pixel, 0)).rgb, 1.0);
 }
