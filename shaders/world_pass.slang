@@ -61,14 +61,27 @@ public WorldVertex worldVertex(uint vertex_index)
     return output;
 }
 
+// The lightmap image in `slot`. Up close, where its texels cover many pixels,
+// it is read smoothly, so that shadows' edges have no steps.
+float3 lightmapRead(uint slot, float2 uv)
+{
+    Texture2D image = textures[NonUniformResourceIndex(slot)];
+    float2 size;
+    image.GetDimensions(size.x, size.y);
+    float2 texels = fwidth(uv) * size;
+    float smooth = saturate(2.0 - 2.0 * max(texels.x, texels.y));
+    float3 plain = smooth < 1.0 ? image.SampleLevel(clamp_sampler, uv, 0.0).rgb : float3(0.0);
+    return smooth > 0.0 ? lerp(plain, cubicRead(slot, uv, 1.0 / size, 0.0), smooth) : plain;
+}
+
 void worldLight(WorldVertex v, Surface surface, out float3 light, out float3 reflected)
 {
     light = draw.lightmap == 0
         ? sceneLight(draw.scene, surface.normal)
-        : textures[NonUniformResourceIndex(draw.lightmap)].Sample(clamp_sampler, v.lightmap_uv).rgb;
+        : lightmapRead(draw.lightmap, v.lightmap_uv);
     if (draw.sky_lightmaps != 0)
     {
-        float3 color = textures[NonUniformResourceIndex(draw.sky_lightmaps & 0xffff)].Sample(clamp_sampler, v.lightmap_uv).rgb;
+        float3 color = lightmapRead(draw.sky_lightmaps & 0xffff, v.lightmap_uv);
         float3 direction = textures[NonUniformResourceIndex(draw.sky_lightmaps >> 16)].Sample(clamp_sampler, v.lightmap_uv).rgb * 2.0 - 1.0;
         light += skyResponse(draw.scene, color, direction);
     }

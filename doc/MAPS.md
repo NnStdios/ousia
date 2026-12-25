@@ -158,7 +158,7 @@ All optional. Add them under **Scene Properties > Custom Properties > New**, the
 | `sky_ground_color` | Float Array, 3, subtype Linear Color | `0.3 0.3 0.3` | Colour of the ground below the live sky's horizon, which also lights the sky from below. |
 | `lighting` | String | `bake` | Where the lightmap comes from: `bake` (built in), `external` (another baker, below), or `none` (no lightmap; the game uses a fixed sun and sky). |
 | `lightmap_image` | String | | For `external`: the baked image, a path beside the `.glb`. |
-| `lightmap_texel_size` | Float | 0.25 | World size of one lightmap texel, m. Smaller is sharper and takes longer to bake. |
+| `lightmap_texel_size` | Float | 0.25 | World size of one lightmap texel, m. Smaller is sharper and takes longer to bake. Up close it is read smoothly, so texels show as softer shadows, never as steps. |
 | `lightmap_bounces` | Integer | 2 | Times light bounces between surfaces; 0 is direct light and sky only. |
 | `light_probe_spacing` | Float | 1.5 | Distance between light probes, m. Smaller follows shadows on players more closely and takes longer to bake. |
 | `sound_bake` | String | `bake` | `bake` works out how the map's rooms ring; `none` leaves the map with no reverb. |

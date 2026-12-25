@@ -216,6 +216,28 @@ static const uint tangent_image = 13;
 public Texture2D textures[];
 [[vk::binding(1, 0)]]
 public SamplerState clamp_sampler;
+
+// `level` of the image in `slot` through a cubic B-spline, in four bilinear
+// reads, so that its pixels do not show however large they are drawn.
+public float3 cubicRead(uint slot, float2 uv, float2 texel_size, float level)
+{
+    Texture2D image = textures[NonUniformResourceIndex(slot)];
+    float2 texel = uv / texel_size - 0.5;
+    float2 corner = floor(texel);
+    float2 f = texel - corner;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+    float2 w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
+    float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    float2 w3 = f3 / 6.0;
+    float2 low = w0 + w1;
+    float2 high = 1.0 - low;
+    // Between each two texels, where the bilinear read weighs them as wanted.
+    float2 low_uv = (corner - 0.5 + w1 / low) * texel_size;
+    float2 high_uv = (corner + 1.5 + w3 / high) * texel_size;
+    return low.y * (low.x * image.SampleLevel(clamp_sampler, low_uv, level).rgb + high.x * image.SampleLevel(clamp_sampler, float2(high_uv.x, low_uv.y), level).rgb)
+        + high.y * (low.x * image.SampleLevel(clamp_sampler, float2(low_uv.x, high_uv.y), level).rgb + high.x * image.SampleLevel(clamp_sampler, high_uv, level).rgb);
+}
 [[vk::binding(2, 0)]]
 public SamplerState material_samplers[9];
 [[vk::binding(4, 0)]]

@@ -397,30 +397,14 @@ float3 smoothBehind(Glass glass, float2 pixel, float level)
     return lerp(smoothLevel(glass, pixel, below), smoothLevel(glass, pixel, min(below + 1.0, glass.behind_last_level)), level - below);
 }
 
-// One level of the copy through a cubic B-spline, in four bilinear reads: read
-// bilinearly, a small level shows its square pixels. The first level is
-// sharp, and stays so.
+// One level of the copy, smooth between its pixels, as a small level read
+// plainly shows them as squares. The first level is sharp, and stays so.
 float3 smoothLevel(Glass glass, float2 pixel, float level)
 {
-    Texture2D copy = textures[NonUniformResourceIndex(glass.behind)];
+    float2 uv = pixel * glass.inverse_size;
     if (level < 1.0)
-        return copy.SampleLevel(clamp_sampler, pixel * glass.inverse_size, 0.0).rgb;
-    float2 texel_size = exp2(level) * glass.inverse_size;
-    float2 texel = pixel * glass.inverse_size / texel_size - 0.5;
-    float2 corner = floor(texel);
-    float2 f = texel - corner;
-    float2 f2 = f * f;
-    float2 f3 = f2 * f;
-    float2 w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
-    float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
-    float2 w3 = f3 / 6.0;
-    float2 low = w0 + w1;
-    float2 high = 1.0 - low;
-    // Between each two texels, where the bilinear read weighs them as wanted.
-    float2 low_uv = (corner - 0.5 + w1 / low) * texel_size;
-    float2 high_uv = (corner + 1.5 + w3 / high) * texel_size;
-    return low.y * (low.x * copy.SampleLevel(clamp_sampler, low_uv, level).rgb + high.x * copy.SampleLevel(clamp_sampler, float2(high_uv.x, low_uv.y), level).rgb)
-        + high.y * (low.x * copy.SampleLevel(clamp_sampler, float2(low_uv.x, high_uv.y), level).rgb + high.x * copy.SampleLevel(clamp_sampler, high_uv, level).rgb);
+        return textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, uv, 0.0).rgb;
+    return cubicRead(glass.behind, uv, exp2(level) * glass.inverse_size, level);
 }
 
 // Beer-Lambert: `color` after `depth` metres, through `distance` of the glass.
