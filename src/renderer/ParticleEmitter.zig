@@ -51,3 +51,8 @@ drag: f32 = 0,
 spin: Range = .exactly(0),
 /// Null flies through everything, which is cheaper.
 collision: ?Collision = null,
+/// Whether it must be drawn far to near. While nothing alive needs that, no
+/// particle is sorted, which is most of what very many of them cost; those
+/// that overlap may then swap from frame to frame, so turn it off for small or
+/// sparse ones. Additive ones look the same in any order and never need it.
+sorted: bool = true,

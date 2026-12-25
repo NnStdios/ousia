@@ -144,6 +144,14 @@ pub fn countMax(bursts: *const ParticleBursts) u32 {
     return count;
 }
 
+/// Whether any particle that may be alive must be drawn far to near.
+pub fn needOrder(bursts: *const ParticleBursts) bool {
+    for ([_][]const Played{ bursts.living.items, bursts.pending.items }) |list| {
+        for (list) |played| if (played.burst.emitter.sorted and played.burst.emitter.blend != .additive) return true;
+    }
+    return false;
+}
+
 fn collides(played: Played) bool {
     return played.burst.emitter.collision != null or played.stopped_at != null;
 }
@@ -411,6 +419,25 @@ test "clouds of particles that collide reach as far up and sideways as they coul
     try testing.expect(!bursts.meet(.{ .x = 15, .y = 0, .z = 0 }, 4, 5));
     try testing.expect(bursts.meet(.{ .x = 15, .y = 0, .z = 0 }, 5, 5));
     try testing.expectApproxEqAbs(20.72, bursts.clouds(&boxes)[1].max.y, 1e-3);
+}
+
+test "one kind that needs an order has all of them sorted, for as long as it may live" {
+    var bursts: ParticleBursts = .init(testing.allocator);
+    defer bursts.deinit();
+    var sparks = testBurst(.exactly(9));
+    sparks.emitter.blend = .additive;
+    try bursts.play(sparks, 0);
+    var dust = testBurst(.exactly(9));
+    dust.emitter.sorted = false;
+    try bursts.play(dust, 1);
+    try testing.expect(!bursts.needOrder());
+    try bursts.play(testBurst(.exactly(1)), 2);
+    try testing.expect(bursts.needOrder());
+    bursts.recorded();
+    try testing.expect(bursts.needOrder());
+    bursts.step(2);
+    bursts.recorded();
+    try testing.expect(!bursts.needOrder());
 }
 
 test "bursts past the most boxes join the nearest" {

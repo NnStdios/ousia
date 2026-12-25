@@ -18,6 +18,7 @@ const GpuBuffer = @import("GpuBuffer.zig");
 const GpuTimers = @import("GpuTimers.zig");
 const ParticleCollisions = @import("ParticleCollisions.zig");
 const ParticleKinds = @import("ParticleKinds.zig");
+const ParticleSort = @import("ParticleSort.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const RetiredBuffers = @import("Retired.zig").Retired(GpuBuffer);
@@ -37,7 +38,8 @@ pub const ParticlePool = @This();
 pub const Error = ComputePipeline.Error || GpuBuffer.Error || FrameArena.Error;
 
 /// The most particles alive at once, whatever `Renderer.setParticlesMax` asks for.
-pub const particles_limit = 1 << 20;
+/// Set by the build option of the same name.
+pub const particles_limit = @import("build_options").particles_limit;
 /// How many are allowed unless `Renderer.setParticlesMax` changes it.
 pub const particles_max_default = 16384;
 /// The fewest slots a pool is made with.
@@ -45,6 +47,10 @@ const capacity_min = 16384;
 /// Particles a group of a pass over many takes. Must match
 /// `particle_group_size` in `shaders/particle_model.slang`.
 const group_size = 64;
+/// The most groups Vulkan promises a dispatch may have.
+const groups_max = 65535;
+/// The slots of the largest pool, whole blocks of the sort.
+const capacity_max = @max(capacity_min, std.mem.alignForward(u32, particles_limit, ParticleSort.block_keys));
 
 /// Must match `ParticleState` in `shaders/particle_model.slang`.
 const State = extern struct {
@@ -139,7 +145,7 @@ const Offsets = struct {
 
 const Storage = struct {
     buffer: GpuBuffer,
-    /// Slots, a power of two.
+    /// Slots, whole blocks of the sort.
     capacity: u32,
     offsets: Offsets,
     /// Whether it must be emptied before it is used.
@@ -175,6 +181,8 @@ pub const Living = struct {
     capacity: u32,
     /// No more are alive than this.
     count_max: u32,
+    /// Whether they are to be drawn far to near; see `ParticleEmitter.sorted`.
+    is_sorted: bool,
 };
 
 /// The weather going on.
@@ -349,6 +357,7 @@ pub fn living(pool: *const ParticlePool) ?Living {
         .groups_offset = storage.offsets.alive_groups,
         .capacity = storage.capacity,
         .count_max = @min(pool.bursts.countMax(), storage.capacity),
+        .is_sorted = pool.bursts.needOrder(),
     };
 }
 
@@ -377,7 +386,8 @@ fn readyStorage(pool: *ParticlePool, context: *const Context, allocator: *GpuAll
 }
 
 fn capacityFor(alive_max: u32) u32 {
-    return std.math.ceilPowerOfTwoAssert(u32, std.math.clamp(alive_max, capacity_min, particles_limit));
+    const wanted = std.math.clamp(alive_max, capacity_min, capacity_max);
+    return @min(std.math.ceilPowerOfTwoAssert(u32, wanted), capacity_max);
 }
 
 /// Writes what waits in `bursts` into `out`; how many particles it asks for.
@@ -488,17 +498,19 @@ pub fn recordCounts(pool: *ParticlePool, vkd: vk.DeviceProxy, command_buffer: vk
 
 comptime {
     std.debug.assert(@sizeOf(State) == 48 and @sizeOf(GpuBurst) == 96 and @sizeOf(Counters) == 48);
+    std.debug.assert(capacity_max <= ParticleSort.keys_max and capacity_max / group_size <= groups_max);
     std.debug.assert(@offsetOf(GpuBurst, "lifetime") == 32 and @offsetOf(Constants, "burst_count") == 72);
 }
 
 const testing = std.testing;
 
-test "a pool has a power of two of slots, enough and within bounds" {
+test "a pool has slots enough, within bounds, and in whole blocks of the sort" {
     try testing.expectEqual(capacity_min, capacityFor(1));
     try testing.expectEqual(16384, capacityFor(16384));
     try testing.expectEqual(32768, capacityFor(16385));
-    try testing.expectEqual(particles_limit, capacityFor(1_000_000));
-    try testing.expectEqual(particles_limit, capacityFor(std.math.maxInt(u32)));
+    try testing.expectEqual(capacity_max, capacityFor(std.math.maxInt(u32)));
+    try testing.expect(capacityFor(particles_limit) >= particles_limit);
+    for ([_]u32{ 1, 100_000, particles_limit, std.math.maxInt(u32) }) |alive_max| try testing.expectEqual(0, capacityFor(alive_max) % ParticleSort.block_keys);
 }
 
 test "bursts line up behind each other, however many particles they ask for" {

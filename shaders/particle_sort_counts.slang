@@ -5,7 +5,7 @@
 public static const uint sort_block_keys = 512;
 public static const uint sort_digits = 32;
 // Offsets a group sums.
-public static const uint sort_sum_offsets = 512;
+public static const uint sort_sum_offsets = 2048;
 // Neighbours a group of `check` compares.
 public static const uint sort_check_keys = 64;
 

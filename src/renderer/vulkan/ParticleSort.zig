@@ -24,10 +24,14 @@ pub const Error = ComputePipeline.Error || GpuBuffer.Error;
 
 /// The most `small` sorts. Must match it in `shaders/particle_sort.slang`.
 const small_max = 1024;
-/// Must match `sort_block_keys`, `sort_digits`, and `threads` there.
-const block_keys = 512;
+/// Must match `sort_block_keys`, `sort_digits`, `sort_sum_offsets`, and
+/// `threads` there.
+pub const block_keys = 512;
 const digits = 32;
+const sum_offsets = 2048;
 const sum_groups_max = 128;
+/// The most keys it can sort: one group adds up the sums of every other.
+pub const keys_max = sum_groups_max * sum_offsets / digits * block_keys;
 const digit_bits = std.math.log2_int(u32, digits);
 /// Of a key's lowest bits, which are its depth. Must match
 /// `depth_key_bits` in `shaders/particle_model.slang`.
@@ -84,14 +88,20 @@ const Offsets = struct {
 
 /// How some keys are sorted.
 pub const Plan = struct {
-    /// Radix passes; 0 sorts them in one dispatch.
-    passes: u32,
+    /// Whether one dispatch sorts them all, in place of radix passes.
+    is_small: bool = false,
+    /// Radix passes; none if there is nothing to sort by.
+    passes: u32 = 0,
+    /// The lowest bit that is sorted by.
+    first_bit: u32 = 0,
 
-    /// For at most `count_max` keys with `gaps` different upper parts.
-    pub fn of(count_max: u32, gaps: u32) Plan {
-        if (count_max <= small_max) return .{ .passes = 0 };
-        const bits = depth_bits + std.math.log2_int_ceil(u32, gaps);
-        return .{ .passes = std.math.divCeil(u32, bits, digit_bits) catch unreachable };
+    /// For at most `count_max` keys with `gaps` different upper parts, whose
+    /// lower parts, their depths, matter only if `by_depth`.
+    pub fn of(count_max: u32, gaps: u32, by_depth: bool) Plan {
+        const first_bit: u32 = if (by_depth) 0 else depth_bits;
+        const bits = depth_bits - first_bit + std.math.log2_int_ceil(u32, gaps);
+        if (count_max <= small_max) return .{ .is_small = bits > 0, .first_bit = first_bit };
+        return .{ .passes = std.math.divCeil(u32, bits, digit_bits) catch unreachable, .first_bit = first_bit }; // not by zero
     }
 
     /// Which of two buffers pass `pass` reads, so that the last writes the first.
@@ -119,7 +129,7 @@ pub fn warmUp(sort: *const ParticleSort, warm_up: *PipelineWarmUp) std.mem.Alloc
 /// block's; `retired` needs room for a buffer. The counts must be made 0
 /// (`recordClear`) when this returns true.
 pub fn ready(sort: *ParticleSort, context: *const Context, allocator: *GpuAllocator, builder: PipelineVariants.Builder, capacity: u32, retired: *RetiredBuffers, submitted: u64) Error!bool {
-    std.debug.assert(capacity % block_keys == 0 and capacity <= sum_groups_max * block_keys * block_keys / digits);
+    std.debug.assert(capacity % block_keys == 0 and capacity <= keys_max);
     try sort.programs.ready(builder);
     if (sort.capacity >= capacity) return false;
     const buffer: GpuBuffer = try .init(context, allocator, Offsets.of(capacity).size, .device_local, "particle sort");
@@ -175,7 +185,7 @@ pub fn record(sort: *const ParticleSort, vkd: vk.DeviceProxy, command_buffer: vk
     };
     const block_dispatch = offsets.counts + @offsetOf(Counts, "block_dispatch");
     const sum_dispatch = offsets.counts + @offsetOf(Counts, "sum_dispatch");
-    if (plan.passes == 0) sort.programs.dispatch(vkd, command_buffer, .small, &constants, 1);
+    if (plan.is_small) sort.programs.dispatch(vkd, command_buffer, .small, &constants, 1);
     for (0..plan.passes) |i| {
         const pass: u32 = @intCast(i);
         const source = plan.source(pass);
@@ -183,7 +193,7 @@ pub fn record(sort: *const ParticleSort, vkd: vk.DeviceProxy, command_buffer: vk
         constants.keys_out = keys[1 - source];
         constants.values_in = values[source];
         constants.values_out = values[1 - source];
-        constants.shift = pass * digit_bits;
+        constants.shift = plan.first_bit + pass * digit_bits;
         if (pass > 0) barrier.betweenComputes(vkd, command_buffer);
         sort.programs.dispatchIndirect(vkd, command_buffer, .count, &constants, buffer.handle, block_dispatch);
         barrier.betweenComputes(vkd, command_buffer);
@@ -198,8 +208,17 @@ pub fn record(sort: *const ParticleSort, vkd: vk.DeviceProxy, command_buffer: vk
     if (is_checked) {
         barrier.betweenComputes(vkd, command_buffer);
         constants.keys_in = keys[0];
+        constants.shift = plan.first_bit;
         sort.programs.dispatchIndirect(vkd, command_buffer, .check, &constants, buffer.handle, offsets.counts + @offsetOf(Counts, "check_dispatch"));
     }
+}
+
+test "without depths only the gaps are sorted by, and one gap not at all" {
+    try std.testing.expectEqual(Plan{ .first_bit = depth_bits }, Plan.of(1024, 1, false));
+    try std.testing.expectEqual(Plan{ .first_bit = depth_bits }, Plan.of(1025, 1, false));
+    try std.testing.expectEqual(Plan{ .first_bit = depth_bits, .is_small = true }, Plan.of(1024, 2, false));
+    try std.testing.expectEqual(Plan{ .first_bit = depth_bits, .passes = 1 }, Plan.of(1025, 32, false));
+    try std.testing.expectEqual(Plan{ .first_bit = depth_bits, .passes = 2 }, Plan.of(1025, 33, false));
 }
 
 comptime {
@@ -207,11 +226,11 @@ comptime {
 }
 
 test "a sort takes a pass for every five bits, and ends where it is wanted" {
-    try std.testing.expectEqual(0, Plan.of(1024, 1024).passes);
-    try std.testing.expectEqual(4, Plan.of(1025, 1).passes);
-    try std.testing.expectEqual(5, Plan.of(1025, 2).passes);
-    try std.testing.expectEqual(5, Plan.of(1025, 32).passes);
-    try std.testing.expectEqual(6, Plan.of(1025, 33).passes);
+    try std.testing.expectEqual(Plan{ .is_small = true }, Plan.of(1024, 1024, true));
+    try std.testing.expectEqual(4, Plan.of(1025, 1, true).passes);
+    try std.testing.expectEqual(5, Plan.of(1025, 2, true).passes);
+    try std.testing.expectEqual(5, Plan.of(1025, 32, true).passes);
+    try std.testing.expectEqual(6, Plan.of(1025, 33, true).passes);
     for ([_]u32{ 4, 5, 6 }) |passes| {
         const plan: Plan = .{ .passes = passes };
         try std.testing.expectEqual(0, 1 - plan.source(passes - 1));

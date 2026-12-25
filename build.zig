@@ -44,6 +44,8 @@ const Wiring = struct {
     modules: []const ?*Build.Module,
     /// The Vulkan registry to use instead of the pinned one.
     vk_registry: ?Build.LazyPath,
+    /// The most particles the renderer lets live at once.
+    particles_limit: u32,
 
     /// Unoptimized, the UI's C libraries cost most of a debug frame and the audio ones eat
     /// into the audio thread's deadline; ReleaseSafe keeps their checks.
@@ -74,6 +76,12 @@ pub fn contentTools(project: *Build, engine: *Build.Dependency) ContentTools {
     return .{ .project = project, .engine = engine.builder };
 }
 
+/// `particles_limit` unless a build sets it. It costs nothing by itself: room
+/// is made for as many as `Renderer.setParticlesMax` asks for.
+const particles_limit_default = 4_000_000;
+/// The most the particle passes can take; `ParticlePool` checks it.
+const particles_limit_max = 4_000_000;
+
 /// Declares the engine's layers as modules, and when this is the project being
 /// built, their tests. A game names the layers it imports in `layers`; the
 /// rest are left out, and the packages only they use are never fetched.
@@ -86,6 +94,8 @@ pub fn build(b: *Build) Error!void {
         "vk_registry",
         "Vulkan registry (vk.xml) to generate bindings from (default: the pinned Vulkan-Headers)",
     );
+    const particles_limit = b.option(u32, "particles_limit", b.fmt("Most particles a game may let live at once, 1 to {d} (default: {d})", .{ particles_limit_max, particles_limit_default })) orelse particles_limit_default;
+    if (particles_limit == 0 or particles_limit > particles_limit_max) std.process.fatal("particles_limit must be 1 to {d}", .{particles_limit_max});
     const needed = neededLayers(wanted);
 
     var modules: [layers.len]?*Build.Module = @splat(null);
@@ -98,7 +108,7 @@ pub fn build(b: *Build) Error!void {
         });
         for (spec.below) |name| module.*.?.addImport(name, modules[layerIndex(name).?].?);
     }
-    const wiring: Wiring = .{ .b = b, .target = target, .optimize = optimize, .modules = &modules, .vk_registry = vk_registry };
+    const wiring: Wiring = .{ .b = b, .target = target, .optimize = optimize, .modules = &modules, .vk_registry = vk_registry, .particles_limit = particles_limit };
     // Every layer is asked for before giving up, so missing packages are fetched together.
     var result: Error!void = {};
     for (layers, modules) |spec, module| {
@@ -208,6 +218,9 @@ fn wireRenderer(wiring: Wiring, renderer: *Build.Module) Error!void {
     const content: ContentTools = .{ .project = b, .engine = b };
     renderer.addImport("shaders", content.addShaders(&shader_sources));
     renderer.addImport("openpbr_data", try openPbrData(b));
+    const options = b.addOptions();
+    options.addOption(u32, "particles_limit", wiring.particles_limit);
+    renderer.addOptions("build_options", options);
 }
 
 /// The sources of the tables `renderer/openpbr_tables.zig` parses, from Adobe's OpenPBR reference.

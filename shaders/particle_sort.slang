@@ -103,7 +103,7 @@ void sum(uint3 group : SV_GroupID, uint local : SV_GroupIndex)
         sort.sums[group.x] = scanned[local];
 }
 
-// One group, so at most `threads` groups of `sum`, or 2^20 keys.
+// One group, so at most `threads` groups of `sum`, or 2^22 keys.
 [shader("compute")]
 [numthreads(threads, 1, 1)]
 void accumulate(uint local : SV_GroupIndex)
@@ -201,11 +201,11 @@ void small(uint local : SV_GroupIndex)
     }
 }
 
-// Counts neighbours in the wrong order, for debug builds.
+// Counts neighbours in the wrong order by the bits from `shift` up, for debug builds.
 [shader("compute")]
 [numthreads(sort_check_keys, 1, 1)]
 void check(uint3 thread : SV_DispatchThreadID)
 {
-    if (thread.x + 1 < sort.counts.count && sort.keys_in[thread.x] > sort.keys_in[thread.x + 1])
+    if (thread.x + 1 < sort.counts.count && (sort.keys_in[thread.x] >> sort.shift) > (sort.keys_in[thread.x + 1] >> sort.shift))
         InterlockedAdd(sort.counters.misordered, 1);
 }

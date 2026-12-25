@@ -290,7 +290,7 @@ pub fn record(view: *ParticleView, vkd: vk.DeviceProxy, command_buffer: vk.Comma
     if (view.needs_clear) view.recordClear(vkd, command_buffer);
     for (view.scenes.items, view.orders.items[0..view.scenes.items.len]) |scene, order| {
         const visible = order.buffer.address + Order.visible_offset;
-        const plan: ParticleSort.Plan = .of(living.count_max, scene.gapCount());
+        const plan: ParticleSort.Plan = .of(living.count_max, scene.gapCount(), living.is_sorted);
         const input = view.sort.input(plan, visible);
         const constants: Constants = .{
             .particles = living.particles,
