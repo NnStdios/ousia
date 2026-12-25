@@ -25,6 +25,11 @@ struct Params
 static const int reads_max = 4;
 // How much farther than a surface the panel still shows, so it can lie on one.
 static const float depth_slack = 1.002;
+// A surface up to this far behind the panel, m, is what it lies on; the light
+// on it is gone from the panel at twice as far.
+static const float surface_near = 0.05;
+// How much of the light on that surface is added: all would drown the picture in strong light.
+static const float surface_share = 0.5;
 
 [shader("fragment")]
 float4 fragmentMain(FullscreenInput input) : SV_Target
@@ -44,7 +49,8 @@ float4 fragmentMain(FullscreenInput input) : SV_Target
     float2 down = ddy(at);
     float2 inside = saturate((0.5 - abs(at - 0.5)) / max(abs(across) + abs(down), 1e-6) + 0.5);
     float coverage = inside.x * inside.y;
-    if (!(depth > 0.0) || !(coverage > 0.0) || depth > readDepth(1, screen_uv) * depth_slack)
+    float scene_depth = readDepth(1, screen_uv);
+    if (!(depth > 0.0) || !(coverage > 0.0) || depth > scene_depth * depth_slack)
         discard;
 
     float2 picture_size = readSize(0);
@@ -62,5 +68,8 @@ float4 fragmentMain(FullscreenInput input) : SV_Target
         }
     }
     color *= coverage * params.opacity / float(reads.x * reads.y);
-    return float4(color.rgb * params.brightness, color.a);
+    // A screen glows, and mirrors light besides: what falls on the surface it lies on is added to it.
+    float behind = (scene_depth - depth) * abs(dot(normalize(normal), ray));
+    float hides = lerp(1.0 - surface_share, 1.0, saturate(behind / surface_near - 1.0));
+    return float4(color.rgb * params.brightness, color.a * hides);
 }

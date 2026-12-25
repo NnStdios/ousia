@@ -346,7 +346,8 @@ pub const Light = struct {
 };
 
 /// Part of a picture on a flat rectangle standing in the 3D scene, as a sign or a
-/// screen; seen from its front only. See `panels`.
+/// screen; seen from its front only. It glows by itself, and on a surface up to
+/// 5 cm behind it, the light on that surface is added. See `panels`.
 pub const Panel = struct {
     /// What it shows of `PanelPicture`, in its pixels.
     part: Rect,
