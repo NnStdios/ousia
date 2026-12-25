@@ -22,6 +22,7 @@ const cone_max = std.math.degreesToRadians(60);
 /// What is nearer to a light than this share of its range casts no shadow,
 /// as the lamp around it, between these, m. Nearer makes depths
 /// coarser, and farther lets a torch held against a wall shine through it.
+/// Must match `tracedShadow` in `shaders/reflection_rays.slang`.
 const near_share = 0.02;
 const near_min = 0.05;
 const near_max = 0.12;

@@ -68,7 +68,9 @@ public struct Light
     public float spot_offset;
     // 1 more than its index in `Scene.light_shadows`; 0 shines through everything.
     public uint shadow;
-    uint3 padding;
+    // How much of it shines where `shadow` is read.
+    public float map_share;
+    uint2 padding;
 };
 
 // Must match `DynamicLights.ClusterRange`.
@@ -679,12 +681,18 @@ float3 lightFrom<let detailed : bool>(Scene* scene, Light light, Surface surface
     return received * shadowOf(scene, light, world, face, direction, filter) * reflectLight<detailed>(surface, response, v, direction, cosine);
 }
 
-// How much of `light`, the unit `direction` toward it, is not stopped before `world`; see `lightVisibility`.
-public float shadowOf(Scene* scene, Light light, float3 world, float3 face, float3 direction, uint filter)
+// How much of `light`, the unit `direction` toward it, is not stopped before
+// `world`, from its maps as `lightVisibility` or, if asked for, by a ray.
+public float3 shadowOf(Scene* scene, Light light, float3 world, float3 face, float3 direction, uint filter)
 {
+    if (traces_reflections)
+    {
+        if (scene.has_traced != 0 && scene.traced.shades_lights != 0)
+            return tracedShadow(scene.traced, light, world, face, direction);
+    }
     if (light.shadow == 0)
-        return 1.0;
-    return lightVisibility(&scene.light_shadows[light.shadow - 1], world, face, direction, filter, scene.moving_light_shadows != 0);
+        return float3(light.map_share);
+    return float3(light.map_share * lightVisibility(&scene.light_shadows[light.shadow - 1], world, face, direction, filter, scene.moving_light_shadows != 0));
 }
 
 // Whether `world` is in the range of `light`, the unit `direction` toward it, and how far it is, squared.
@@ -945,11 +953,25 @@ public bool hasGrid(Material material)
     return (material.bits & bit_grid) != 0;
 }
 
+// How much darker the 1 m grid lines are on materials with it.
+public static const float grid_strength = 0.18;
+
 // 1 where a 1 m grid line crosses the surface, antialiased to about a pixel.
 public float gridLine(float3 world, float3 normal)
 {
+    float2 uv = gridPlane(world, normal);
+    return gridLineAt(uv, fwidth(uv));
+}
+
+// Where on the grid of the plane it faces most `world` is.
+float2 gridPlane(float3 world, float3 normal)
+{
     float3 a = abs(normal);
-    float2 uv = a.y >= a.x && a.y >= a.z ? world.xz : (a.x >= a.z ? world.zy : world.xy);
-    float2 distance = abs(frac(uv - 0.5) - 0.5) / max(fwidth(uv), 1e-5);
+    return a.y >= a.x && a.y >= a.z ? world.xz : (a.x >= a.z ? world.zy : world.xy);
+}
+
+float gridLineAt(float2 uv, float2 width)
+{
+    float2 distance = abs(frac(uv - 0.5) - 0.5) / max(width, 1e-5);
     return 1.0 - saturate(min(distance.x, distance.y));
 }

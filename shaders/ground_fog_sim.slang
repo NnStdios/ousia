@@ -399,7 +399,9 @@ void gatherLight(uint3 thread : SV_DispatchThreadID)
         if (!reaches(light, world, direction, distance_sq))
             continue;
         // Fog has no face of its own, so it faces the light.
-        float visibility = light.shadow == 0 ? 1.0 : lightVisibility(&step().light_shadows[light.shadow - 1], world, direction, direction, step().light_shadow_filter, false);
+        float visibility = light.map_share;
+        if (light.shadow != 0)
+            visibility *= lightVisibility(&step().light_shadows[light.shadow - 1], world, direction, direction, step().light_shadow_filter, false);
         sum += scattered * visibility * receivedLight(light, direction, max(distance_sq, 0.25 * size * size), 1.0);
     }
     for (uint s = 0; step().has_suns != 0 && s < step().sky.sun_count; s++)

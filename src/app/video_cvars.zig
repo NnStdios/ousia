@@ -187,11 +187,13 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
     gfx.setLightShadows(.{
         .enabled = cvars.boolean("render_light_shadows"),
         .count = @intCast(cvars.integer("render_light_shadows_max")),
+        .traced = cvars.boolean("render_ray_traced_light_shadows"),
         .size = @intCast(cvars.integer("render_light_shadow_size")),
         .filter = @intCast(cvars.integer("render_light_shadow_filter")),
     });
     gfx.setTracedReflections(.{
         .on = cvars.boolean("render_ray_traced_reflections"),
+        .map = cvars.boolean("render_ray_traced_reflections_map"),
         .roughness_max = @floatCast(cvars.get("render_ray_traced_reflections_roughness_max").?.value.floating),
         .bounces = @intCast(cvars.integer("render_ray_traced_reflections_bounces")),
         .distance_max = @floatCast(cvars.get("render_ray_traced_reflections_distance_max").?.value.floating),
@@ -245,13 +247,19 @@ fn registerTracedReflections(cvars: *core.CvarRegistry) core.CvarRegistry.Error!
     const defaults: renderer.TracedReflections = .{};
     _ = try cvars.register(.{
         .name = "render_ray_traced_reflections",
-        .description = "Let shiny surfaces mirror what moves, such as players and doors, on graphics cards with ray tracing; off mirrors only the room, as reflection probes captured it",
+        .description = "Let shiny surfaces mirror what moves, such as players and doors, and the map, on graphics cards with ray tracing; off mirrors only the room, as reflection probes captured it",
         .flags = .initOne(.client),
         .default = .{ .boolean = defaults.on },
     });
     _ = try cvars.register(.{
+        .name = "render_ray_traced_reflections_map",
+        .description = "Trace the map itself in reflections too, sharp and in its right place; off shows reflection probes' pictures of it behind what moves",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = defaults.map },
+    });
+    _ = try cvars.register(.{
         .name = "render_ray_traced_reflections_roughness_max",
-        .description = "Surfaces as rough as this or rougher mirror only the room; what moves fades out from half of it",
+        .description = "Surfaces as rough as this or rougher mirror only reflection probes; the rest fades out from half of it",
         .flags = .initOne(.client),
         .default = .{ .floating = defaults.roughness_max },
         .min = 0,
@@ -259,7 +267,7 @@ fn registerTracedReflections(cvars: *core.CvarRegistry) core.CvarRegistry.Error!
     });
     _ = try cvars.register(.{
         .name = "render_ray_traced_reflections_bounces",
-        .description = "How many moving things a reflection may show one in another; more is slower where shiny things mirror each other",
+        .description = "How many things a reflection may show one in another; more is slower where shiny things mirror each other",
         .flags = .initOne(.client),
         .default = .{ .integer = defaults.bounces },
         .min = 1,
@@ -318,6 +326,12 @@ fn registerLightShadows(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void 
         .default = .{ .integer = defaults.count },
         .min = 1,
         .max = renderer.LightShadows.count_max,
+    });
+    _ = try cvars.register(.{
+        .name = "render_ray_traced_light_shadows",
+        .description = "On graphics cards with ray tracing, trace the shadows of lights on surfaces: sharp everywhere, for every light, and coloured by glass; slower, and fog still reads shadow maps",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = defaults.traced },
     });
     _ = try cvars.register(.{
         .name = "render_light_shadow_size",

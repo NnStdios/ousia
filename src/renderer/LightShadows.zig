@@ -23,6 +23,11 @@ size: u32 = 512,
 /// How soft edges are: 0 to `filter_max` compare 1, 4, 9, or 16 places,
 /// blending over 2, 4, 6, or 8 pixels of the shadow map.
 filter: u32 = 1,
+/// On a GPU that has ray tracing, trace a ray from each lit pixel to each
+/// light instead of reading the maps: sharp at any distance, for every light
+/// and not only `count`, and coloured by glass on the way. Fog still reads the
+/// maps, and so do surfaces while their shaders compile the first time.
+traced: bool = false,
 
 /// With every value in its range.
 pub fn clamped(shadows: LightShadows) LightShadows {
@@ -31,5 +36,6 @@ pub fn clamped(shadows: LightShadows) LightShadows {
         .count = @min(shadows.count, count_max),
         .size = @min(@max(shadows.size, size_min), size_max),
         .filter = @min(shadows.filter, filter_max),
+        .traced = shadows.traced,
     };
 }

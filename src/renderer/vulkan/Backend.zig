@@ -311,9 +311,9 @@ pub fn setTracedReflections(backend: *Backend, reflections: TracedReflections) v
     backend.recorder.traced_reflections = reflections.clamped();
 }
 
-/// Whether shiny surfaces mirror moving things; see `Renderer.tracesReflections`.
-pub fn tracesReflections(backend: *const Backend) bool {
-    return backend.recorder.tracesReflections();
+/// Whether the world's blocker is wanted; see `Renderer.readsBlocker`.
+pub fn readsBlocker(backend: *const Backend) bool {
+    return backend.recorder.readsBlocker();
 }
 
 /// Plays particles; see `Renderer.playParticles`.

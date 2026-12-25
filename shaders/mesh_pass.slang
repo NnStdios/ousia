@@ -35,9 +35,6 @@ public struct MeshVertex
     public float2 uv : TEXCOORD0;
 };
 
-// How much darker the 1 m grid lines are on materials with it.
-static const float grid_strength = 0.18;
-
 public MeshVertex meshVertex(uint vertex_index)
 {
     Vertex v = draw.vertices[vertex_index];

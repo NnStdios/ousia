@@ -20,6 +20,8 @@ pub const Range = struct {
     pub const Surface = enum {
         /// Ends a ray.
         solid,
+        /// Ends a ray but where its material cuts holes, which the ray's shader looks up.
+        cut_out,
         /// Tints a ray, which goes on.
         glass,
     };
@@ -102,6 +104,7 @@ fn describe(builds: *TriangleBuilds, triangles: Triangles) std.mem.Allocator.Err
             } },
             .flags = switch (range.kind) {
                 .solid => .{ .opaque_khr = true },
+                .cut_out => .{},
                 // Or a pane may tint a ray twice.
                 .glass => .{ .no_duplicate_any_hit_invocation_khr = true },
             },

@@ -1,4 +1,5 @@
-// Reflections of moving things, traced with ray queries against `TracedScene`.
+// Reflections of moving things, and of the map if asked for, traced with ray
+// queries against `TracedScene`.
 // Only modules exporting `traces_reflections` as true hold any of it, as a GPU
 // without ray queries cannot load the rest.
 
@@ -12,14 +13,18 @@ public struct TracedPart
 {
     Material material;
     uint first_index;
-    // Glass only: whether back faces tint too, what one face lets through,
-    // and what the inside takes per metre.
-    uint tints_from_behind;
+    uint bits;
+    // Glass only: what one face lets through, and what the inside takes per metre.
     float3 tint;
-    float padding2;
+    // The map's only, as `DrawConstants` in world_pass.slang has them.
+    uint lightmap;
     float3 absorption;
-    float padding3;
+    uint sky_lightmaps;
 };
+
+// Must match `TracedPart.Bits` there.
+static const uint part_is_glass = 1;
+static const uint part_tints_from_behind = 2;
 
 // Must match `TracedThing` there. Read it through a pointer, never a copy.
 public struct TracedThing
@@ -30,7 +35,8 @@ public struct TracedThing
     uint first_part;
     uint first_light;
     uint light_count;
-    uint padding;
+    // 1 for the map, which is in world space and has no `data`.
+    uint is_map;
 };
 
 // Must match `TracedScene` there.
@@ -40,13 +46,17 @@ public struct TracedScene
     uint2 structure;
     float distance_max;
     float roughness_max;
+    // 0 mirrors nothing.
     uint bounces;
-    // Which glass masks have anything in them.
-    uint glass_masks;
+    // Which masks have anything in them for reflections, but for `mask_moving` and `mask_blocker`.
+    uint masks;
     TracedThing* things;
     TracedPart* parts;
     // Unlike `Scene.lights`, those off the screen too.
     Light* lights;
+    // Whether rays find the shadows of lights; the map is always met by those.
+    uint shades_lights;
+    uint padding;
 };
 
 // Must match `Mask` there.
@@ -54,6 +64,7 @@ static const uint mask_moving = 1;
 static const uint mask_blocker = 2;
 static const uint mask_moving_glass = 4;
 static const uint mask_map_glass = 8;
+static const uint mask_map = 16;
 
 RaytracingAccelerationStructure structureOf(uint2 address)
 {
@@ -70,18 +81,27 @@ struct RayHit
     bool found;
 };
 
+// The nearest of what moves and of the map, if it is there to be met. Holes cut
+// out by a material are seen through; `spread` is how fast the ray widens.
 // `crosses_glass` is whether the ray may meet the front of moving glass, even
 // behind the thing: one ray for both, as few pixels need another for the tint.
-RayHit nearestThing(TracedScene* t, float3 origin, float3 direction, out bool crosses_glass)
+RayHit nearestThing(TracedScene* t, float3 origin, float3 direction, float spread, out bool crosses_glass)
 {
     crosses_glass = false;
     RayHit hit = { t.distance_max, 0, 0, 0, float2(0.0), false };
     RayDesc ray = { origin, 0.0, direction, t.distance_max };
     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
-    query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, mask_moving | mask_moving_glass, ray);
-    // Stops only at glass, which is left uncommitted.
+    query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, mask_moving | mask_moving_glass | (t.masks & mask_map), ray);
     while (query.Proceed())
-        crosses_glass = true;
+    {
+        TracedThing* thing = &t.things[query.CandidateInstanceID()];
+        TracedPart* part = &t.parts[thing.first_part + query.CandidateGeometryIndex()];
+        // Glass is left uncommitted, so that the ray goes on.
+        if ((part.bits & part_is_glass) != 0)
+            crosses_glass = true;
+        else if (!isCutOut(thing, part, query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateTriangleRayT() * spread))
+            query.CommitNonOpaqueTriangleHit();
+    }
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         return hit;
     hit.distance = query.CommittedRayT();
@@ -93,6 +113,34 @@ RayHit nearestThing(TracedScene* t, float3 origin, float3 direction, out bool cr
     return hit;
 }
 
+// Whether the material of `part` leaves a hole where a ray `width` metres wide meets it.
+bool isCutOut(TracedThing* thing, TracedPart* part, uint triangle, float2 barycentrics, float width)
+{
+    uint first = part.first_index + triangle * 3;
+    Vertex a = thing.vertices[thing.indices[first]];
+    Vertex b = thing.vertices[thing.indices[first + 1]];
+    Vertex c = thing.vertices[thing.indices[first + 2]];
+    float3 w = float3(1.0 - barycentrics.x - barycentrics.y, barycentrics);
+    Material material = part.material;
+    float opacity = unpackHalfFloats(material.base_color).a * dot(w, float3(unpackColor(a.color).a, unpackColor(b.color).a, unpackColor(c.color).a));
+    uint slot = imageSlot(material, opacity_image);
+    if (slot != 0)
+    {
+        // Not by how a moving thing is scaled, which is near enough for a hole.
+        float footprint = width * uvPerMetre(a, b, c, length(cross(b.position - a.position, c.position - a.position)));
+        opacity *= sampleHit(slot, a.uv * w.x + b.uv * w.y + c.uv * w.z, footprint)[(material.bits >> opacity_channel) & 3];
+    }
+    return saturate(opacity) < alphaCutoff(material);
+}
+
+// How much of an image a metre of a triangle crosses, `twice_area` in square metres.
+float uvPerMetre(Vertex a, Vertex b, Vertex c, float twice_area)
+{
+    float2 e1 = b.uv - a.uv;
+    float2 e2 = c.uv - a.uv;
+    return sqrt(abs(e1.x * e2.y - e1.y * e2.x) / max(twice_area, 1e-12));
+}
+
 bool isBlocked(TracedScene* t, float3 origin, float3 direction, float distance)
 {
     RayDesc ray = { origin, 0.0, direction, distance };
@@ -102,7 +150,7 @@ bool isBlocked(TracedScene* t, float3 origin, float3 direction, float distance)
     return query.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
-// How far the nearest wall is, or the ray's reach.
+// How far the nearest wall is, or the ray's reach. Not with the map there to be met.
 float wallDistance(TracedScene* t, float3 origin, float3 direction)
 {
     RayDesc ray = { origin, 0.0, direction, t.distance_max };
@@ -118,7 +166,7 @@ float wallDistance(TracedScene* t, float3 origin, float3 direction)
 // `distance` for what it is still in at its end.
 float3 glassTint(TracedScene* t, float3 origin, float3 direction, float distance, uint masks)
 {
-    if ((t.glass_masks & masks) == 0)
+    if ((t.masks & masks) == 0)
         return float3(1.0);
     float3 tint = float3(1.0);
     float3 absorbed = float3(0.0);
@@ -133,10 +181,13 @@ float3 glassTint(TracedScene* t, float3 origin, float3 direction, float distance
             continue;
         TracedThing* thing = &t.things[query.CandidateInstanceID()];
         TracedPart* part = &t.parts[thing.first_part + query.CandidateGeometryIndex()];
+        // Moving things with glass may have cut-out parts too.
+        if ((part.bits & part_is_glass) == 0)
+            continue;
         bool enters = query.CandidateTriangleFrontFace();
         absorbed += part.absorption * (enters ? -query.CandidateTriangleRayT() : query.CandidateTriangleRayT());
         still_in += enters ? part.absorption : -part.absorption;
-        if (enters || part.tints_from_behind != 0)
+        if (enters || (part.bits & part_tints_from_behind) != 0)
             tint *= part.tint;
     }
     // A ray that starts in glass leaves more than it enters. Rounding must not count over a long way.
@@ -154,6 +205,32 @@ float4 sampleHit(uint slot, float2 uv, float footprint)
     return image.SampleLevel(material_samplers[NonUniformResourceIndex(slot >> 12)], uv, level);
 }
 
+// How much of `light`, the unit `direction` toward it, reaches `world`: 0
+// behind anything solid, else coloured by the glass on the way. `face` is the
+// surface's normal without a normal map.
+float3 tracedShadow(TracedScene* t, Light light, float3 world, float3 face, float3 direction)
+{
+    // Its own fitting casts none. Must match `LightShadowFace.of`.
+    float near = clamp(light.range * 0.02, 0.05, 0.12);
+    float distance = length(light.position - world) - near;
+    if (distance <= 0.0)
+        return float3(1.0);
+    float3 origin = world + face * (dot(face, direction) < 0.0 ? -ray_offset : ray_offset);
+    RayDesc ray = { origin, 0.0, direction, distance };
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
+    query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, mask_moving | mask_map, ray);
+    while (query.Proceed())
+    {
+        TracedThing* thing = &t.things[query.CandidateInstanceID()];
+        TracedPart* part = &t.parts[thing.first_part + query.CandidateGeometryIndex()];
+        if ((part.bits & part_is_glass) == 0 && !isCutOut(thing, part, query.CandidatePrimitiveIndex(), query.CandidateTriangleBarycentrics(), query.CandidateTriangleRayT() * pixel_spread))
+            query.CommitNonOpaqueTriangleHit();
+    }
+    if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        return float3(0.0);
+    return glassTint(t, origin, direction, distance, mask_moving_glass | mask_map_glass);
+}
+
 struct ShadedHit
 {
     float3 light;
@@ -162,6 +239,9 @@ struct ShadedHit
     float3 geometric_normal;
     Surface surface;
     float own;
+    float3 mirrored_direction;
+    // The baked light it mirrors where no probe reaches.
+    float3 fallback;
 };
 
 ShadedHit shadeHit(Scene* scene, TracedScene* t, RayHit hit, float3 direction, float spread)
@@ -173,17 +253,15 @@ ShadedHit shadeHit(Scene* scene, TracedScene* t, RayHit hit, float3 direction, f
     Vertex b = thing.vertices[thing.indices[first + 1]];
     Vertex c = thing.vertices[thing.indices[first + 2]];
     float3 w = float3(1.0 - hit.barycentrics.x - hit.barycentrics.y, hit.barycentrics);
-    float4x4 model = thing.data.model;
+    bool is_map = thing.is_map != 0;
+    float4x4 model = is_map ? identity : thing.data.model;
     float3 position = a.position * w.x + b.position * w.y + c.position * w.z;
     float3 edge_b = mul(float4(b.position - a.position, 0.0), model).xyz;
     float3 edge_c = mul(float4(c.position - a.position, 0.0), model).xyz;
     // As long as twice the triangle's area, so taken after the model's scale.
     float3 cross_world = cross(edge_b, edge_c);
     float2 uv = a.uv * w.x + b.uv * w.y + c.uv * w.z;
-    float2 e1 = b.uv - a.uv;
-    float2 e2 = c.uv - a.uv;
-    float uv_per_metre = sqrt(abs(e1.x * e2.y - e1.y * e2.x) / max(length(cross_world), 1e-12));
-    float footprint = hit.distance * spread * uv_per_metre;
+    float footprint = hit.distance * spread * uvPerMetre(a, b, c, length(cross_world));
 
     Material material = part.material;
     float4 values = unpackHalfFloats(material.surface);
@@ -227,15 +305,37 @@ ShadedHit shadeHit(Scene* scene, TracedScene* t, RayHit hit, float3 direction, f
     float3 g = normalize(cross_world);
     shaded.geometric_normal = dot(g, v) < 0.0 ? -g : g;
     Response response = respond<false>(surface, v, scene.layer_tables);
-    float3 diffuse = bakedModelLight(thing.data, scene, n);
+    float2 lightmap_uv = a.lightmap_uv * w.x + b.lightmap_uv * w.y + c.lightmap_uv * w.z;
+    float3 diffuse = is_map ? bakedMapLight(scene, part, lightmap_uv, n) : bakedModelLight(thing.data, scene, n);
     shaded.own = luminance(diffuse);
     shaded.light = surface.emission + response.diffuse_albedo * diffuse;
     for (uint i = 0; i < thing.light_count; i++)
         shaded.light += lightFrom<false>(scene, t.lights[thing.first_light + i], surface, response, shaded.world, v, shaded.geometric_normal, 0);
     if (sun_shadows_on)
         shaded.light += sunLight<false>(scene, surface, response, shaded.world, v, shaded.geometric_normal, 0);
+    if (hasGrid(material))
+        shaded.light *= 1.0 - grid_strength * gridLineAt(gridPlane(shaded.world, n), float2(hit.distance * spread));
     shaded.specular_albedo = response.specular_albedo;
+    shaded.mirrored_direction = reflect(direction, n);
+    shaded.fallback = is_map ? diffuse : bakedModelLight(thing.data, scene, shaded.mirrored_direction);
     return shaded;
+}
+
+static const float4x4 identity = float4x4(1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0);
+
+// As `worldLight` in world_pass.slang lights the map without what moves.
+float3 bakedMapLight(Scene* scene, TracedPart* part, float2 uv, float3 n)
+{
+    if (part.lightmap == 0)
+        return sceneLight(scene, n);
+    float3 light = textures[NonUniformResourceIndex(part.lightmap)].SampleLevel(clamp_sampler, uv, 0.0).rgb;
+    if (part.sky_lightmaps != 0)
+    {
+        float3 color = textures[NonUniformResourceIndex(part.sky_lightmaps & 0xffff)].SampleLevel(clamp_sampler, uv, 0.0).rgb;
+        float3 direction = textures[NonUniformResourceIndex(part.sky_lightmaps >> 16)].SampleLevel(clamp_sampler, uv, 0.0).rgb * 2.0 - 1.0;
+        light += skyResponse(scene, color, direction);
+    }
+    return light;
 }
 
 // How far off a surface rays start, m, so they do not hit it again.
@@ -252,22 +352,25 @@ public struct SeenThing
     public float distance;
     // Whether moving glass may be on the way, or behind the thing.
     public bool crosses_glass;
+    public bool is_map;
 };
 
-// The nearest moving thing no wall hides.
-RayHit visibleThing(TracedScene* t, float3 origin, float3 direction, out bool crosses_glass)
+// The nearest thing no wall hides.
+RayHit visibleThing(TracedScene* t, float3 origin, float3 direction, float spread, out bool crosses_glass)
 {
-    RayHit hit = nearestThing(t, origin, direction, crosses_glass);
-    if (hit.found && isBlocked(t, origin, direction, hit.distance))
+    RayHit hit = nearestThing(t, origin, direction, spread, crosses_glass);
+    if (hit.found && (t.masks & mask_map) == 0 && isBlocked(t, origin, direction, hit.distance))
         hit.found = false;
     return hit;
 }
 
-// The moving thing seen from `origin` along `direction`: coverage 0 when there is none.
-public SeenThing thingAlong(Scene* scene, float3 origin, float3 direction)
+// The thing seen from `origin` along `direction`, in a surface as rough as
+// `roughness`: coverage 0 when there is none.
+public SeenThing thingAlong(Scene* scene, float3 origin, float3 direction, float roughness)
 {
     TracedScene* t = scene.traced;
-    SeenThing seen = { float3(0.0), 0.0, t.distance_max, false };
+    SeenThing seen = { float3(0.0), 0.0, t.distance_max, false, false };
+    float spread = max(pixel_spread, roughness * roughness);
     float3 throughput = float3(1.0);
     float3 mirrored = float3(0.0);
     bool goes_on = true;
@@ -278,7 +381,7 @@ public SeenThing thingAlong(Scene* scene, float3 origin, float3 direction)
         if (goes_on && i < t.bounces)
         {
             bool crosses_glass;
-            hit = visibleThing(t, origin, direction, crosses_glass);
+            hit = visibleThing(t, origin, direction, spread, crosses_glass);
             if (crosses_glass)
                 tinting |= mask_moving_glass;
             if (i == 0)
@@ -292,17 +395,18 @@ public SeenThing thingAlong(Scene* scene, float3 origin, float3 direction)
         if (i == 0)
         {
             seen.distance = hit.distance;
+            seen.is_map = t.things[hit.thing].is_map != 0;
             seen.coverage = saturate((1.0 - hit.distance / t.distance_max) * reach_fade);
         }
         throughput *= glassTint(t, origin, direction, hit.distance, tinting);
-        ShadedHit shaded = shadeHit(scene, t, hit, direction, pixel_spread);
+        ShadedHit shaded = shadeHit(scene, t, hit, direction, spread);
         seen.light += throughput * shaded.light;
         throughput *= shaded.specular_albedo;
         origin = shaded.world + shaded.geometric_normal * ray_offset;
-        direction = reflect(direction, shaded.surface.normal);
+        direction = shaded.mirrored_direction;
+        spread = max(spread, shaded.surface.roughness * shaded.surface.roughness);
         goes_on = shaded.surface.roughness < t.roughness_max && dot(direction, shaded.geometric_normal) > 0.0;
-        float3 fallback = bakedModelLight(t.things[hit.thing].data, scene, direction);
-        mirrored = probeLight(scene, shaded.world, direction, shaded.surface.roughness, shaded.surface.normal, shaded.own, fallback);
+        mirrored = probeLight(scene, shaded.world, direction, shaded.surface.roughness, shaded.surface.normal, shaded.own, shaded.fallback);
     }
     return seen;
 }
@@ -323,6 +427,10 @@ bool nearThings(Scene* scene, float3 world, float3 normal)
     return remaining > 1e-3;
 }
 
+// Where the map in reflections turns back into the probes', as shares of `roughness_max`.
+static const float map_fade_start = 0.25;
+static const float map_fade_end = 0.5;
+
 // `probeLight`, with the moving things the probes do not hold in front.
 // `face` is that of `drawnFace` on the side of `normal`, needed only if
 // `traces_reflections`: a normal map may mirror toward what is under the real
@@ -335,13 +443,19 @@ public float3 mirroredLight(Scene* scene, float3 world, float3 face, float3 dire
     if (scene.has_traced == 0)
         return light;
     TracedScene* t = scene.traced;
+    if (t.bounces == 0)
+        return light;
     float sharp = 1.0 - smoothstep(0.5 * t.roughness_max, t.roughness_max, roughness);
-    if (sharp <= 0.0 || dot(direction, face) <= 0.0 || !nearThings(scene, world, normal))
+    bool meets_map = (t.masks & mask_map) != 0;
+    if (sharp <= 0.0 || dot(direction, face) <= 0.0 || !(meets_map || nearThings(scene, world, normal)))
         return light;
     float3 origin = world + face * ray_offset;
-    SeenThing seen = thingAlong(scene, origin, direction);
+    SeenThing seen = thingAlong(scene, origin, direction, roughness);
     // The probe holds the map's own glass already.
     if (seen.crosses_glass)
-        light *= lerp(float3(1.0), glassTint(t, origin, direction, wallDistance(t, origin, direction), mask_moving_glass), sharp);
+        light *= lerp(float3(1.0), glassTint(t, origin, direction, meets_map ? seen.distance : wallDistance(t, origin, direction), mask_moving_glass), sharp);
+    // A ray shows the map as if in a mirror, where the probe blurs it as the surface does.
+    if (seen.is_map)
+        sharp *= 1.0 - smoothstep(map_fade_start * t.roughness_max, map_fade_end * t.roughness_max, roughness);
     return lerp(light, seen.light, seen.coverage * sharp);
 }

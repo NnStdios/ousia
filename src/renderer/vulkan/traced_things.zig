@@ -6,6 +6,7 @@ const core = @import("core");
 const vk = @import("vulkan");
 const MaterialConstants = @import("MaterialConstants.zig").MaterialConstants;
 const GpuProbe = @import("ReflectionProbeList.zig").GpuProbe;
+const LightmapSlots = @import("WorldPass.zig").LightmapSlots;
 const Range = @import("TriangleBuilds.zig").Range;
 const DrawList = @import("../DrawList.zig");
 const DynamicLights = @import("../DynamicLights.zig");
@@ -26,7 +27,9 @@ pub const Mask = packed struct(u8) {
     moving_glass: bool = false,
     /// The map's surfaces that let light through.
     map_glass: bool = false,
-    padding: u4 = 0,
+    /// The rest of the map, which reflections show; then no blocker is needed.
+    map: bool = false,
+    padding: u3 = 0,
 };
 
 /// Must match `TracedScene` in `shaders/reflection_rays.slang`.
@@ -34,12 +37,16 @@ pub const TracedScene = extern struct {
     structure: vk.DeviceAddress,
     distance_max: f32,
     roughness_max: f32,
+    /// 0 mirrors nothing.
     bounces: u32,
-    /// The glass there is any of, a `Mask`.
-    glass_masks: u32,
+    /// The glass and map there is any of for reflections, a `Mask`.
+    masks: u32,
     things: vk.DeviceAddress,
     parts: vk.DeviceAddress,
     lights: vk.DeviceAddress,
+    /// 1 when rays find the shadows of lights.
+    shades_lights: u32,
+    padding: u32 = 0,
 };
 
 /// What an instance's custom index names. Must match `TracedThing` in
@@ -54,28 +61,53 @@ pub const TracedThing = extern struct {
     /// Of the `DynamicLights.GpuLight`s reaching it.
     first_light: u32,
     light_count: u32,
-    padding: u32 = 0,
+    /// 1 for the map, which has no `draw`.
+    is_map: u32 = 0,
 };
 
 /// Must match `TracedPart` in `shaders/reflection_rays.slang`.
 pub const TracedPart = extern struct {
     material: MaterialConstants,
     first_index: u32,
-    glass: Glass = .none,
+    bits: Bits,
+    /// Of its `Glass`, as is `absorption`.
+    tint: [3]f32,
+    /// See `WorldPass.LightmapSlots`, for both; 0 for all but the map.
+    lightmap: u32,
+    absorption: [3]f32,
+    sky_lightmaps: u32,
+
+    /// Must match `part_is_glass` and the rest there.
+    pub const Bits = packed struct(u32) {
+        is_glass: bool = false,
+        tints_from_behind: bool = false,
+        padding: u30 = 0,
+    };
+
+    /// `range` of a mesh, of `material`, whose constants are `constants`.
+    pub fn of(range: Range, material: *const Material, constants: MaterialConstants, lightmaps: LightmapSlots) TracedPart {
+        const glass: Glass = .of(material);
+        return .{
+            .material = constants,
+            .first_index = range.first_index,
+            .bits = .{ .is_glass = range.kind == .glass, .tints_from_behind = glass.tints_from_behind },
+            .tint = glass.tint,
+            .lightmap = lightmaps.lightmap,
+            .absorption = glass.absorption,
+            .sky_lightmaps = lightmaps.sky_lightmaps,
+        };
+    }
 };
 
 /// What light crossing glass loses: images on its colour and weight, its
-/// murk, and what its faces reflect are left out. Must match the end of
-/// `TracedPart` there.
-pub const Glass = extern struct {
-    /// 1 for a sheet that shows both its sides, whose back faces tint as well.
-    tints_from_behind: u32 = 0,
+/// murk, and what its faces reflect are left out.
+pub const Glass = struct {
+    /// For a sheet that shows both its sides, whose back faces tint as well.
+    tints_from_behind: bool = false,
     /// What one front face lets through.
     tint: [3]f32,
-    padding: f32 = 0,
     /// What the inside takes, per metre.
     absorption: [3]f32 = @splat(0),
-    padding_2: f32 = 0,
 
     pub const none: Glass = .{ .tint = @splat(1) };
 
@@ -87,7 +119,7 @@ pub const Glass = extern struct {
         const color = transmission.color.value;
         const depth = transmission.depth.value;
         var glass: Glass = .none;
-        glass.tints_from_behind = @intFromBool(material.thin_walled and material.double_sided);
+        glass.tints_from_behind = material.thin_walled and material.double_sided;
         const colors_inside = depth > 0 and !material.thin_walled;
         for (&glass.tint, &glass.absorption, color) |*tint, *absorption, c| {
             tint.* = 1 - opacity + passed * if (colors_inside) 1 else c;
@@ -102,12 +134,15 @@ pub const Glass = extern struct {
 
 /// How rays meet triangles of `material` at `first_index..first_index +
 /// index_count` of a mesh of `mesh_index_count` indices: null for those
-/// outside it, and for those only blended by opacity. Holes cut by an alpha
-/// cutoff are left out of account.
+/// outside it, and for those only blended by opacity.
 pub fn rangeOf(first_index: u32, index_count: u32, material: *const Material, mesh_index_count: u32) ?Range {
     if (index_count == 0 or @as(u64, first_index) + index_count > mesh_index_count) return null;
     if (material.isTransparent() and !material.letsLightThrough()) return null;
-    return .{ .first_index = first_index, .index_count = index_count, .kind = if (material.letsLightThrough()) .glass else .solid };
+    return .{
+        .first_index = first_index,
+        .index_count = index_count,
+        .kind = if (material.letsLightThrough()) .glass else if (material.alpha_cutoff > 0) .cut_out else .solid,
+    };
 }
 
 /// `box` with all that a ray reaching `distance` could see it from.
@@ -129,20 +164,22 @@ pub fn countFor(probes: []GpuProbe, seen_from: Aabb) void {
     }
 }
 
-/// The most lights a hit is lit by.
+/// The most lights a hit on a moving thing is lit by.
 pub const lights_max = 8;
+/// The most a hit on the map is lit by, all of it sharing them.
+pub const map_lights_max = 32;
 
 /// The nearest of `lights` to the middle of `box` that reach it, at most
 /// `picked.len`, in `picked`, however they stand to the camera.
-pub fn pickLights(lights: []const DrawList.Light, box: Aabb, picked: *[lights_max]*const DrawList.Light) []*const DrawList.Light {
+pub fn pickLights(lights: []const DrawList.Light, box: Aabb, picked: []*const DrawList.Light) []*const DrawList.Light {
     const center = box.min.add(box.max).scale(0.5);
     var count: usize = 0;
     for (lights) |*light| {
         if (!seenFrom(box, light.range).contains(light.position)) continue;
         var at = count;
         while (at > 0 and distanceSquared(picked[at - 1].position, center) > distanceSquared(light.position, center)) at -= 1;
-        if (at == lights_max) continue;
-        count = @min(count + 1, lights_max);
+        if (at == picked.len) continue;
+        count = @min(count + 1, picked.len);
         var i = count - 1;
         while (i > at) : (i -= 1) picked[i] = picked[i - 1];
         picked[at] = light;
@@ -193,10 +230,9 @@ pub fn fitsScratch(size: u64, needed: u64) bool {
 }
 
 comptime {
-    std.debug.assert(@sizeOf(TracedScene) == 48 and @offsetOf(TracedScene, "things") == 24);
+    std.debug.assert(@sizeOf(TracedScene) == 56 and @offsetOf(TracedScene, "things") == 24);
     std.debug.assert(@sizeOf(TracedThing) == 40 and @offsetOf(TracedThing, "first_part") == 24);
-    std.debug.assert(@sizeOf(TracedPart) == 112 and @offsetOf(TracedPart, "glass") == 76);
-    std.debug.assert(@offsetOf(Glass, "tint") == 4 and @offsetOf(Glass, "absorption") == 20);
+    std.debug.assert(@sizeOf(TracedPart) == 112 and @offsetOf(TracedPart, "bits") == 76 and @offsetOf(TracedPart, "lightmap") == 92 and @offsetOf(TracedPart, "sky_lightmaps") == 108);
 }
 
 test "masks are the bits the shader asks for" {
@@ -204,6 +240,7 @@ test "masks are the bits the shader asks for" {
     try std.testing.expectEqual(2, @as(u8, @bitCast(Mask{ .blocker = true })));
     try std.testing.expectEqual(4, @as(u8, @bitCast(Mask{ .moving_glass = true })));
     try std.testing.expectEqual(8, @as(u8, @bitCast(Mask{ .map_glass = true })));
+    try std.testing.expectEqual(16, @as(u8, @bitCast(Mask{ .map = true })));
 }
 
 test "an instance is placed where its transform moves the mesh" {
@@ -224,10 +261,10 @@ test "an instance names its thing and what it is, and shows its back only if dou
     try std.testing.expectEqual(0, instanceOf(.identity, 0, 0, .{}, false).instance_shader_binding_table_record_offset_and_flags.flags);
 }
 
-test "rays meet solid, masked, and glass parts inside the mesh, not those only blended" {
+test "rays meet solid, cut-out, and glass parts inside the mesh, not those only blended" {
     const solid: Range = .{ .first_index = 3, .index_count = 6 };
     try std.testing.expectEqual(solid, rangeOf(3, 6, &.{}, 9).?);
-    try std.testing.expectEqual(solid, rangeOf(3, 6, &.{ .alpha_cutoff = 0.5 }, 9).?);
+    try std.testing.expectEqual(.cut_out, rangeOf(3, 6, &.{ .alpha_cutoff = 0.5 }, 9).?.kind);
     try std.testing.expectEqual(.glass, rangeOf(0, 9, &.{ .transmission = .{} }, 9).?.kind);
     try std.testing.expectEqual(.glass, rangeOf(0, 9, &.{ .blend = true, .transmission = .{} }, 9).?.kind);
     try std.testing.expectEqual(null, rangeOf(6, 6, &.{}, 9));
@@ -262,9 +299,9 @@ test "thin glass tints at its faces, thick glass by the way inside" {
 }
 
 test "only a sheet showing both sides tints from behind" {
-    try std.testing.expectEqual(1, Glass.of(&.{ .transmission = .{}, .thin_walled = true, .double_sided = true }).tints_from_behind);
-    try std.testing.expectEqual(0, Glass.of(&.{ .transmission = .{}, .double_sided = true }).tints_from_behind);
-    try std.testing.expectEqual(0, Glass.of(&.{ .transmission = .{}, .thin_walled = true }).tints_from_behind);
+    try std.testing.expect(Glass.of(&.{ .transmission = .{}, .thin_walled = true, .double_sided = true }).tints_from_behind);
+    try std.testing.expect(!Glass.of(&.{ .transmission = .{}, .double_sided = true }).tints_from_behind);
+    try std.testing.expect(!Glass.of(&.{ .transmission = .{}, .thin_walled = true }).tints_from_behind);
 }
 
 test "a thing counts for the probes whose boxes rays could see it from" {

@@ -276,8 +276,8 @@ void addDynamicLight(Scene* scene, Receiver receiver, inout SplitLight split)
         float3 arriving = receivedLight(light, direction, distance_sq, 1.0);
         if (all(arriving <= 0.0) || all(receiver.takes(direction, cosine) <= 0.0))
             continue;
-        float visibility = shadowOf(scene, light, receiver.world + face * receiver.bend.height, face, direction, scene.light_shadow_filter);
-        if (visibility > 0.0)
+        float3 visibility = shadowOf(scene, light, receiver.world + face * receiver.bend.height, face, direction, scene.light_shadow_filter);
+        if (any(visibility > 0.0))
             receiver.add(split, arriving * visibility, direction, cosine);
     }
 }

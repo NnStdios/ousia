@@ -128,6 +128,9 @@ pub fn prepare(pass: *LightShadowPass, context: *const Context, allocator: *GpuA
     const count = pass.settings.count;
     const fingerprint = if (from.list.world) |world| ShadowDraws.fingerprintOf(world) else 0;
     try pass.plan.update(lights, from.camera, fingerprint, count);
+    if (pass.settings.traced) for (pass.plan.casts.items) |*cast| {
+        cast.traced = true;
+    };
 
     var shadows: [LightShadows.count_max]GpuShadow = undefined;
     var views: [LightShadows.count_max * faces_max]ShadowDraws.View = undefined;

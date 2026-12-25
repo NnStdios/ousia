@@ -224,6 +224,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .draws = draws,
         .skinned = skinned,
         .frustum = frustum,
+        .eye = eyeOf(camera.view),
         .probes = passes.reflection_probes.probes.items,
         .lights = if (passes.dynamic_lights_max == 0) &.{} else list.lights.items,
         .casts = light_shadows.casts,
@@ -251,6 +252,11 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .projection = .fromPerspective(projection),
     });
     return @intCast(passes.scenes.items.len - 1);
+}
+
+fn eyeOf(view: Mat4) core.math.Vec3 {
+    const at = scene_constants.cameraPosition(view);
+    return .{ .x = at[0], .y = at[1], .z = at[2] };
 }
 
 fn scatteringOf(passes: *ScenePasses, list: *const DrawList) Scattering {
@@ -519,7 +525,7 @@ const SubsurfaceNeeds = struct { world: PipelineVariants.SubsurfaceNeed, meshes:
 /// All of them even for a scene without some, so the first sprite of a match
 /// does not wait for its pipeline, but those for subsurfaces.
 fn pipelinesFor(passes: *ScenePasses, builder: PipelineVariants.Builder, key: PipelineVariants.Key, lit_key: PipelineVariants.Key, subsurface: SubsurfaceNeeds) PipelineVariants.Error!Pipelines {
-    const roughness_max = if (passes.rays) |rays| rays.settings.roughness_max else 0;
+    const roughness_max = if (passes.rays) |rays| rays.roughnessMax() else 0;
     return .{
         .world = try passes.world_pass.pipelinesFor(builder, lit_key, roughness_max, subsurface.world),
         .mesh = try passes.mesh_pass.pipelinesFor(builder, lit_key, roughness_max, subsurface.meshes),

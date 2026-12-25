@@ -442,6 +442,7 @@ fn nearestLights(out: *[lights_max]DynamicLights.GpuLight, lights: []const DrawL
     var count: usize = 0;
     for (lights, 0..) |light, i| {
         const cast: DynamicLights.Cast = .of(casts, i);
+        // Fog reads only the maps.
         if (cast.share <= 0) continue;
         const away = GroundFogSteps.distance(.{ .min = light.position, .max = light.position }, box);
         if (!(away < light.range)) continue;

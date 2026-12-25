@@ -43,9 +43,6 @@ public struct WorldVertex
     public float2 lightmap_uv : TEXCOORD1;
 };
 
-// How much darker the 1 m grid lines are on materials with it.
-static const float grid_strength = 0.18;
-
 public WorldVertex worldVertex(uint vertex_index)
 {
     Vertex v = draw.vertices[vertex_index];

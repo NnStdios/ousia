@@ -263,8 +263,8 @@ pub const World = struct {
     /// Must stay alive until the list is drawn.
     surfaces: []const Surface,
     /// A mesh in world space hiding moving things from surfaces that mirror
-    /// them (`Renderer.setTracedReflections`), such as the map's collision;
-    /// null hides nothing, so they show through walls.
+    /// them (`Renderer.setTracedReflections`) but not the map, such as the
+    /// map's collision; null hides nothing, so they show through walls.
     blocker: ?Mesh = null,
 
     /// Triangles of `mesh` drawn with one material.

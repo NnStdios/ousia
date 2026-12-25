@@ -353,20 +353,17 @@ fn recordSurface(pass: *WorldPass, r: *Recording, pipeline: Pipeline, surface: *
         if (r.bound == null) r.vkd.cmdBindDescriptorSets(r.command_buffer, .graphics, pipeline.layout, 0, &.{r.textures.set}, null);
         r.bound = pipeline.handle;
     }
-    const lightmap = if (surface.lightmap == null) 0 else r.textures.descriptorIndex(surface.lightmap) orelse lightmap: {
-        warnOnce(&pass.warned_stale_lightmap, "a world surface used a destroyed lightmap; lighting it with the fixed light (logged once)");
-        break :lightmap 0;
-    };
+    const lightmaps: LightmapSlots = .of(surface, r.textures);
+    if (lightmaps.stale) warnOnce(&pass.warned_stale_lightmap, "a world surface used a destroyed lightmap; lighting it without it (logged once)");
     var stale = false;
-    const sky_lightmaps = skyLightmapSlots(r.textures, surface.sky_lightmap, &stale);
     const constants: DrawConstants = .{
         .material = .init(surface.material, r.textures, &stale),
         .vertices = r.mesh.vertices,
         .scene = r.scene,
         .shader_data = try r.surfaces.data(surface.material, &stale),
         .sections = try r.surfaces.sections(surface.material, &stale),
-        .lightmap = lightmap,
-        .sky_lightmaps = sky_lightmaps,
+        .lightmap = lightmaps.lightmap,
+        .sky_lightmaps = lightmaps.sky_lightmaps,
     };
     if (stale) warnOnce(&pass.warned_stale_texture, "a world surface used a destroyed texture; drawing without it (logged once)");
     r.vkd.cmdSetCullMode(r.command_buffer, r.cull orelse MaterialConstants.cullMode(surface.material));
@@ -374,20 +371,31 @@ fn recordSurface(pass: *WorldPass, r: *Recording, pipeline: Pipeline, surface: *
     r.vkd.cmdDrawIndexed(r.command_buffer, surface.index_count, 1, surface.first_index, 0, 0);
 }
 
-/// `sky_lightmap`'s slots packed as `DrawConstants.sky_lightmaps`; 0, and
-/// `stale` set, when either image was destroyed.
-fn skyLightmapSlots(textures: *const Textures, sky_lightmap: ?DrawList.World.SkyLightmap, stale: *bool) u32 {
-    const images = sky_lightmap orelse return 0;
-    const color = textures.descriptorIndex(images.color) orelse {
-        stale.* = true;
-        return 0;
-    };
-    const direction = textures.descriptorIndex(images.direction) orelse {
-        stale.* = true;
-        return 0;
-    };
-    return color | direction << 16;
-}
+/// Where shaders find the baked light of a surface, as `DrawConstants` has it.
+pub const LightmapSlots = struct {
+    lightmap: u32 = 0,
+    sky_lightmaps: u32 = 0,
+    /// Whether an image was destroyed, and is left out.
+    stale: bool = false,
+
+    pub fn of(surface: *const DrawList.World.Surface, textures: *const Textures) LightmapSlots {
+        var slots: LightmapSlots = .{};
+        if (surface.lightmap) |image| slots.lightmap = slots.slotOf(image, textures);
+        if (surface.sky_lightmap) |images| {
+            const color = slots.slotOf(images.color, textures);
+            const direction = slots.slotOf(images.direction, textures);
+            if (color != 0 and direction != 0) slots.sky_lightmaps = color | direction << 16;
+        }
+        return slots;
+    }
+
+    fn slotOf(slots: *LightmapSlots, image: Texture, textures: *const Textures) u32 {
+        return textures.descriptorIndex(image) orelse {
+            slots.stale = true;
+            return 0;
+        };
+    }
+};
 
 /// The fragment stage reads the scene's dynamic lights.
 const push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true, .fragment = true };

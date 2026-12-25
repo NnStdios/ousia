@@ -47,15 +47,24 @@ pub const GpuLight = extern struct {
     spot_offset: f32,
     /// See `Cast.shadow`.
     shadow: u32 = 0,
-    padding: [3]u32 = @splat(0),
+    /// How much of it shines where its shadow is read from maps.
+    map_share: f32 = 1,
+    padding: [2]u32 = @splat(0),
 };
 
 /// How a light shines given its shadows; see `LightShadowPlan`.
 pub const Cast = struct {
     /// 1 more than its index among the scene's light shadows; 0 casts none.
     shadow: u32 = 0,
-    /// How much of it shines, 0 to 1.
+    /// How much of it shines where its shadow is read from maps, 0 to 1.
     share: f32 = 1,
+    /// Whether rays find its shadow on surfaces, so that all of it shines there.
+    traced: bool = false,
+
+    /// Whether none of it shines anywhere.
+    pub fn isDark(cast: Cast) bool {
+        return cast.share <= 0 and !cast.traced;
+    }
 
     /// That of light `index`, where `casts` is empty when all just shine.
     pub fn of(casts: []const Cast, index: usize) Cast {
@@ -142,7 +151,7 @@ pub fn build(dynamic: *DynamicLights, lights: []const DrawList.Light, casts: []c
 
     for (lights, 0..) |*light, i| {
         const cast: Cast = .of(casts, i);
-        if (cast.share <= 0) continue;
+        if (cast.isDark()) continue;
         const center = view.transformPoint(light.position);
         if (center.z + light.range <= 0) continue;
         try dynamic.candidates.append(dynamic.gpa, .{ .light = light, .cast = cast, .center = center, .distance = @max(center.length() - light.range, 0) });
@@ -271,7 +280,7 @@ const min_depth = 1e-3;
 /// `light` as shaders read it, shining as `cast` says.
 pub fn gpuLight(light: DrawList.Light, cast: Cast) GpuLight {
     const color = light.color;
-    const scale = cast.share * light.intensity / std.math.pi;
+    const scale = light.intensity / std.math.pi;
     const spot: [2]f32, const direction: Vec3 = if (light.spot) |spot| spot: {
         const cos_outer = @cos(spot.cone_outer);
         const cos_inner = @cos(spot.cone_inner);
@@ -286,6 +295,7 @@ pub fn gpuLight(light: DrawList.Light, cast: Cast) GpuLight {
         .direction = .{ direction.x, direction.y, direction.z },
         .spot_offset = spot[1],
         .shadow = cast.shadow,
+        .map_share = cast.share,
     };
 }
 
