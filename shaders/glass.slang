@@ -542,19 +542,29 @@ TracedBehind tracedBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float2 
     float3 origin = ray.origin - ray.direction * traced_overlap;
     bool crosses_glass;
     RayHit hit = solidBehind(scene, origin, ray.direction, crosses_glass);
-    Projected p = project(scene, glass, origin + ray.direction * hit.distance);
-    TracedBehind traced = { { straight.pixel, hit.distance }, float3(0.0), 0.0 };
+    // Frosted glass is looked for on the screen itself, which shows it with all that is blurred in it.
+    float frost_distance = crosses_glass ? frostBefore(scene, origin, ray.direction, hit.distance) : no_frost;
+    bool frosted = frost_distance < no_frost;
+    float met = min(hit.distance, frost_distance);
+    Projected p = project(scene, glass, origin + ray.direction * met);
+    TracedBehind traced = { { straight.pixel, met }, float3(0.0), 0.0 };
     if (p.in_front && onScreen(glass, p.pixel))
     {
         traced.behind.pixel = p.pixel;
-        float there = storedToDepth(glass, depthImageAt(glass.behind_depth, p.pixel));
+        float there = frosted ? behindDepthAt(glass, peel, p.pixel) : storedToDepth(glass, depthImageAt(glass.behind_depth, p.pixel));
         float distance = p.near_depth_product / max(p.depth, 1e-7);
         float shown_distance = p.near_depth_product / max(there, 1e-7);
         float apart = abs(distance - shown_distance) / max(distance * same_share, same_min);
         // Past the reach of rays there is only the sky.
-        traced.shown = hit.found ? saturate(2.0 - apart) : (there <= 0.0 ? 1.0 : 0.0);
-        if (traced.shown > 0.0 && !sameGlassShown(scene, glass, peel, origin, ray.direction, hit.distance, p, crosses_glass))
-            traced.shown = 0.0;
+        traced.shown = hit.found || frosted ? saturate(2.0 - apart) : (there <= 0.0 ? 1.0 : 0.0);
+        if (traced.shown > 0.0)
+        {
+            bool same = frosted
+                ? glassNear(scene, origin + ray.direction * (met - traced_overlap), -ray.direction, met - 3.0 * traced_overlap) == no_glass
+                : sameGlassShown(scene, glass, peel, origin, ray.direction, hit.distance, p, crosses_glass);
+            if (!same)
+                traced.shown = 0.0;
+        }
         traced.shown *= awayFromEdges(glass, p.pixel);
     }
     if (traced.shown < 1.0)
@@ -725,10 +735,9 @@ float3 wavelengthRgb(float wavelength)
 }
 
 // Glass at `world`, lit by `diffuse_light` and `reflected_light`, with what
-// is behind it seen through. Premultiplied by its opacity.
+// is behind it seen through. Premultiplied by its opacity. `peelOut` comes before any light is worked out.
 public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, Surface surface, float3 world, float4 position, float2 uv, float3 diffuse_light, float3 reflected_light)
 {
-    peelOut(sections, position);
     float weight = saturate(sectionValue(sections, sections.transmission.w, weight_image, weight_channel, uv));
     float3 color = sections.transmission.rgb;
     uint color_slot = sectionImage(sections, color_image);
@@ -842,7 +851,6 @@ public struct TintedGlass
 // the front. Nothing is bent or blurred.
 public TintedGlass glassTinted<let detailed : bool>(Scene* scene, Sections* sections, Surface surface, float3 world, float4 position, float2 uv, float3 diffuse_light, float3 reflected_light)
 {
-    peelOut(sections, position);
     float weight = saturate(sectionValue(sections, sections.transmission.w, weight_image, weight_channel, uv));
     float3 color = sections.transmission.rgb;
     uint color_slot = sectionImage(sections, color_image);

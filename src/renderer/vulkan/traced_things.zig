@@ -82,7 +82,8 @@ pub const TracedPart = extern struct {
     pub const Bits = packed struct(u32) {
         is_glass: bool = false,
         tints_from_behind: bool = false,
-        padding: u30 = 0,
+        is_frosted: bool = false,
+        padding: u29 = 0,
     };
 
     /// `range` of a mesh, of `material`, whose constants are `constants`.
@@ -91,7 +92,7 @@ pub const TracedPart = extern struct {
         return .{
             .material = constants,
             .first_index = range.first_index,
-            .bits = .{ .is_glass = range.kind == .glass, .tints_from_behind = glass.tints_from_behind },
+            .bits = .{ .is_glass = range.kind == .glass, .tints_from_behind = glass.tints_from_behind, .is_frosted = range.kind == .glass and material.specular_roughness.value >= glass_roughness_max },
             .tint = glass.tint,
             .lightmap = lightmaps.lightmap,
             .absorption = glass.absorption,
@@ -100,8 +101,12 @@ pub const TracedPart = extern struct {
     }
 };
 
-/// What light crossing glass loses: images on its colour and weight, its
-/// murk, and what its faces reflect are left out.
+/// Glass as rough as this is frosted: rays, which see only sharp things, stop
+/// at it. Must match `traced_roughness_max` in `shaders/glass.slang`.
+pub const glass_roughness_max: f32 = 0.1;
+
+/// What light crossing glass loses: images on its colour and weight, what its
+/// murk shows of the light in front, and what its faces reflect are left out.
 pub const Glass = struct {
     /// For a sheet that shows both its sides, whose back faces tint as well.
     tints_from_behind: bool = false,
@@ -126,7 +131,21 @@ pub const Glass = struct {
             tint.* = 1 - opacity + passed * if (colors_inside) 1 else c;
             if (colors_inside) absorption.* = -@log(@max(c, color_min)) / depth;
         }
+        if (colors_inside) glass.keepScattered(transmission, depth);
         return glass;
+    }
+
+    /// Gives back what light scattered on in murky glass still brings: only
+    /// what turns back is lost. As `tintOf` there does, for a short way.
+    fn keepScattered(glass: *Glass, transmission: Material.Transmission, depth: f32) void {
+        const turned_back = std.math.clamp(0.5 * (1 - transmission.scatter_anisotropy.value), 0, 1);
+        var scattering: [3]f32 = undefined;
+        var lowest: f32 = 0;
+        for (&scattering, glass.absorption, transmission.scatter.value) |*s, extinction, scatter| {
+            s.* = @max(scatter, 0) / depth;
+            lowest = @min(lowest, extinction - s.*);
+        }
+        for (&glass.absorption, scattering) |*absorption, s| absorption.* = @max(absorption.* + turned_back * s - s - lowest, 0);
     }
 
     /// As `mediumOf` there, so that the logarithm is finite.
@@ -297,6 +316,22 @@ test "thin glass tints at its faces, thick glass by the way inside" {
     var frosted = red;
     frosted.weight = .of(0.5);
     try expectNear(.{ 0.5, 0.125, 0 }, Glass.of(&.{ .transmission = frosted }).tint);
+}
+
+test "murky glass loses only the light it turns back" {
+    const color: [3]f32 = .{ 0.6, 0.45, 0.3 };
+    var murky: Material.Transmission = .{ .color = .{ .value = color }, .depth = .of(0.05), .scatter = .gray(0.5) };
+    const even: Glass = .of(&.{ .transmission = murky });
+    murky.scatter_anisotropy = .of(1);
+    const onward: Glass = .of(&.{ .transmission = murky });
+    for (color, even.absorption, onward.absorption) |c, with_turned_back, with_none| {
+        const extinction = -@log(c) / 0.05;
+        try std.testing.expectApproxEqAbs(extinction - 5, with_turned_back, 1e-3);
+        try std.testing.expectApproxEqAbs(extinction - 10, with_none, 1e-3);
+    }
+    // More scattered than is lost: none is made up.
+    murky.scatter = .gray(4);
+    for (Glass.of(&.{ .transmission = murky }).absorption) |absorption| try std.testing.expect(absorption >= 0);
 }
 
 test "only a sheet showing both sides tints from behind" {

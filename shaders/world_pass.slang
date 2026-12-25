@@ -159,12 +159,14 @@ TintedGlass worldGlassTintedColor(WorldVertex v, Surface surface)
 // For materials letting light through; see `Material.letsLightThrough`.
 public float4 worldGlass(WorldVertex v, bool front_face)
 {
+    peelOut(draw.sections, v.position);
     return worldGlassColor(v, readBlendedSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
 // As `worldGlass`, with no copy of what is behind; see `glassTinted`.
 public TintedGlass worldGlassTinted(WorldVertex v, bool front_face)
 {
+    peelOut(draw.sections, v.position);
     return worldGlassTintedColor(v, readBlendedSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
@@ -246,11 +248,13 @@ public float4 shadedWorldBlended<S : ISurfaceShader, let detailed : bool>(WorldV
 
 public float4 shadedWorldGlass<S : ISurfaceShader>(WorldVertex v, bool front_face)
 {
+    peelOut(draw.sections, v.position);
     return worldGlassColor(v, S.surface(worldInput(v, front_face)));
 }
 
 public TintedGlass shadedWorldGlassTinted<S : ISurfaceShader>(WorldVertex v, bool front_face)
 {
+    peelOut(draw.sections, v.position);
     return worldGlassTintedColor(v, S.surface(worldInput(v, front_face)));
 }
 

@@ -127,12 +127,14 @@ TintedGlass meshGlassTintedColor(MeshVertex v, Surface surface)
 // For materials letting light through; see `Material.letsLightThrough`.
 public float4 meshGlass(MeshVertex v, bool front_face)
 {
+    peelOut(draw.sections, v.position);
     return meshGlassColor(v, readBlendedSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
 // As `meshGlass`, with no copy of what is behind; see `glassTinted`.
 public TintedGlass meshGlassTinted(MeshVertex v, bool front_face)
 {
+    peelOut(draw.sections, v.position);
     return meshGlassTintedColor(v, readBlendedSurface<true>(draw.material, draw.sections, v.uv, v.color, v.normal, v.tangent, front_face));
 }
 
@@ -201,11 +203,13 @@ public float4 shadedMeshBlended<S : ISurfaceShader, let detailed : bool>(ShadedM
 
 public float4 shadedMeshGlass<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)
 {
+    peelOut(draw.sections, v.base.position);
     return meshGlassColor(v.base, S.surface(meshInput(v, front_face)));
 }
 
 public TintedGlass shadedMeshGlassTinted<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)
 {
+    peelOut(draw.sections, v.base.position);
     return meshGlassTintedColor(v.base, S.surface(meshInput(v, front_face)));
 }
 

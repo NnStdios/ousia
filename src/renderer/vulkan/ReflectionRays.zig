@@ -41,9 +41,6 @@ pub const ReflectionRays = @This();
 
 pub const Error = DeformedMeshes.Error || FrameArena.Error;
 
-/// Rougher glass is not followed by rays; must match `traced_roughness_max` in `shaders/glass.slang`.
-const glass_roughness_max: f32 = 0.1;
-
 /// The fewest instances a scene's structure is made for.
 const instances_min = 32;
 
@@ -143,7 +140,7 @@ pub fn isWanted(rays: *const ReflectionRays) bool {
 /// How rough what is drawn with the shaders that trace may be: with shadows to trace, everything.
 pub fn roughnessMax(rays: *const ReflectionRays) f32 {
     if (rays.shades_lights) return std.math.inf(f32);
-    return @max(if (rays.settings.on) rays.settings.roughness_max else 0, if (rays.bends_glass) glass_roughness_max else 0);
+    return @max(if (rays.settings.on) rays.settings.roughness_max else 0, if (rays.bends_glass) traced_things.glass_roughness_max else 0);
 }
 
 /// Gives up all GPU memory.
