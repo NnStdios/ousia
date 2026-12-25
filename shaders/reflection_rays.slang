@@ -307,14 +307,15 @@ public SeenThing thingAlong(Scene* scene, float3 origin, float3 direction)
     return seen;
 }
 
-// Whether a probe `world` is in, or no probe covering it, leaves a thing it could mirror.
-bool nearThings(Scene* scene, float3 world)
+// Whether a probe that a surface at `world` facing `normal` is in, or no probe
+// covering it, leaves a thing it could mirror.
+bool nearThings(Scene* scene, float3 world, float3 normal)
 {
     float remaining = 1.0;
     for (uint i = 0; i < scene.reflection_probe_count && remaining > 1e-3; i++)
     {
         ReflectionProbe probe = scene.reflection_probes[i];
-        float weight = probeWeight(probe, world) * remaining;
+        float weight = probeWeight(probe, world, normal) * remaining;
         if (weight > 0.0 && probe.moving_count != 0)
             return true;
         remaining -= weight;
@@ -335,7 +336,7 @@ public float3 mirroredLight(Scene* scene, float3 world, float3 face, float3 dire
         return light;
     TracedScene* t = scene.traced;
     float sharp = 1.0 - smoothstep(0.5 * t.roughness_max, t.roughness_max, roughness);
-    if (sharp <= 0.0 || dot(direction, face) <= 0.0 || !nearThings(scene, world))
+    if (sharp <= 0.0 || dot(direction, face) <= 0.0 || !nearThings(scene, world, normal))
         return light;
     float3 origin = world + face * ray_offset;
     SeenThing seen = thingAlong(scene, origin, direction);

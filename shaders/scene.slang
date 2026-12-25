@@ -824,10 +824,20 @@ float3 boxProjected(ReflectionProbe probe, float3 world, float3 r)
     return world + r * t - probe.position;
 }
 
-// 0 outside the probe's box, rising to 1 its blend distance inside.
-float probeWeight(ReflectionProbe probe, float3 world)
+// How far outside a probe's box what hangs on its walls may be, in metres.
+static const float probe_wall_slack = 0.1;
+
+// 0 outside the probe's box, rising to 1 its blend distance inside. A surface
+// facing `normal` may be right at the box's side behind it, as a mirror is on
+// its room's wall: what it shows is all in the box.
+float probeWeight(ReflectionProbe probe, float3 world, float3 normal)
 {
-    float3 inside = min(world - probe.box_min, probe.box_max - world);
+    float3 above_min = world - probe.box_min;
+    float3 below_max = probe.box_max - world;
+    if (any(min(above_min, below_max) < -probe_wall_slack))
+        return 0.0;
+    float reach = probe.blend_distance + probe_wall_slack;
+    float3 inside = min(above_min + max(normal, 0.0) * reach, below_max + max(-normal, 0.0) * reach);
     float depth = min(min(inside.x, inside.y), inside.z);
     if (depth <= 0.0)
         return 0.0;
@@ -856,7 +866,7 @@ public float3 probeLight(Scene* scene, float3 world, float3 direction, float rou
     for (uint i = 0; i < scene.reflection_probe_count && remaining > 1e-3; i++)
     {
         ReflectionProbe probe = scene.reflection_probes[i];
-        float weight = probeWeight(probe, world) * remaining;
+        float weight = probeWeight(probe, world, normal) * remaining;
         if (weight <= 0.0)
             continue;
         float level = roughness * probe.last_level;
