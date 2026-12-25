@@ -80,6 +80,10 @@ A connection keeps the values it started with. The `net_fake_` cvars test a bad 
 | `render_sun_shadows` | on | Draw the shadows of suns that cast them (`Sky.Sun.Use.shadowed`); off lights the map softly by those suns, without shadows, and costs nothing |
 | `render_sun_shadow_size` | 2048 | Pixels along each side of a sun's shadow maps (1024 to 4096); larger is sharper, and twice as large takes four times the memory: at 2048, 32 MiB a sun on a small map and up to 64 on a large one |
 | `render_sun_shadow_filter` | 2 | How soft the edges of suns' shadows are: 0 the sharpest and cheapest, 3 the softest; a number of shadow map pixels, so farther shadows are softer |
+| `render_light_shadows` | on | Let walls and things stop the light of lamps, torches, and flashes; off is cheaper, and they shine through everything |
+| `render_light_shadows_max` | 8 | Lights that cast shadows at once (1 to 32), the nearest for their range first; past it lights fade out, so none shines through walls. Memory is set aside for all of them: at 8, 48 MiB |
+| `render_light_shadow_size` | 512 | Pixels along each side of a light's shadow maps (128 to 2048); larger is sharper, and twice as large takes four times the memory |
+| `render_light_shadow_filter` | 1 | How soft the edges of lights' shadows are: 0 the sharpest and cheapest, 3 the softest |
 | `render_glass_refraction` | on | Let glass bend and blur what is behind it, from a copy of the screen made before each piece; off only tints what is behind (dual-source blending, no copies, no back faces), the cheapest with much glass in view |
 | `render_glass_spectrum_samples` | 8 | Colours light through dispersive glass is split into (1 to 32); more is a smoother rainbow and costs about that many reads of what is behind; 1 splits none |
 | `render_relief_shadows` | on | Let the relief of materials that ask for it (`relief_shadows`, `doc/MODELS.md`) shade them as live lights and the sky's sun move; off draws them as any other and costs nothing. The first time one is seen, its shader compiles in the background, and it is drawn without until then |

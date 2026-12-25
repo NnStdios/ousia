@@ -45,6 +45,22 @@ pub const GpuLight = extern struct {
     /// Unit length, the way a spot light shines.
     direction: [3]f32,
     spot_offset: f32,
+    /// See `Cast.shadow`.
+    shadow: u32 = 0,
+    padding: [3]u32 = @splat(0),
+};
+
+/// How a light shines given its shadows; see `LightShadowPlan`.
+pub const Cast = struct {
+    /// 1 more than its index among the scene's light shadows; 0 casts none.
+    shadow: u32 = 0,
+    /// How much of it shines, 0 to 1.
+    share: f32 = 1,
+
+    /// That of light `index`, where `casts` is empty when all just shine.
+    pub fn of(casts: []const Cast, index: usize) Cast {
+        return if (casts.len == 0) .{} else casts[index];
+    }
 };
 
 /// The cluster's lights are `indices[offset..][0..count]`. Must match
@@ -79,6 +95,7 @@ rects: std.ArrayList(Rect) = .empty,
 /// A light in view space, before the cap.
 const Candidate = struct {
     light: *const DrawList.Light,
+    cast: Cast,
     center: Vec3,
     /// Distance from the camera to the light's sphere, 0 inside it.
     distance: f32,
@@ -114,18 +131,21 @@ pub fn deinit(dynamic: *DynamicLights) void {
 
 /// Picks up to `max` (at most `lights_max`) of `lights` that may be seen
 /// from `view` (world to view space), nearest the camera first, and
-/// assigns them to clusters. Replaces the previous frame's results.
-pub fn build(dynamic: *DynamicLights, lights: []const DrawList.Light, view: Mat4, projection: Projection, max: u32) std.mem.Allocator.Error!void {
+/// assigns them to clusters. `casts` has one for each, or is empty when all
+/// just shine. Replaces the previous frame's results.
+pub fn build(dynamic: *DynamicLights, lights: []const DrawList.Light, casts: []const Cast, view: Mat4, projection: Projection, max: u32) std.mem.Allocator.Error!void {
     dynamic.lights.clearRetainingCapacity();
     dynamic.indices.clearRetainingCapacity();
     dynamic.candidates.clearRetainingCapacity();
     dynamic.rects.clearRetainingCapacity();
     @memset(dynamic.clusters, .{});
 
-    for (lights) |*light| {
+    for (lights, 0..) |*light, i| {
+        const cast: Cast = .of(casts, i);
+        if (cast.share <= 0) continue;
         const center = view.transformPoint(light.position);
         if (center.z + light.range <= 0) continue;
-        try dynamic.candidates.append(dynamic.gpa, .{ .light = light, .center = center, .distance = @max(center.length() - light.range, 0) });
+        try dynamic.candidates.append(dynamic.gpa, .{ .light = light, .cast = cast, .center = center, .distance = @max(center.length() - light.range, 0) });
     }
     const kept = @min(dynamic.candidates.items.len, max, lights_max);
     if (kept < dynamic.candidates.items.len) {
@@ -134,7 +154,7 @@ pub fn build(dynamic: *DynamicLights, lights: []const DrawList.Light, view: Mat4
     for (dynamic.candidates.items[0..kept]) |candidate| {
         const before = dynamic.rects.items.len;
         try dynamic.addRects(@intCast(dynamic.lights.items.len), candidate.center, candidate.light.range, projection);
-        if (dynamic.rects.items.len > before) try dynamic.lights.append(dynamic.gpa, gpuLight(candidate.light.*));
+        if (dynamic.rects.items.len > before) try dynamic.lights.append(dynamic.gpa, gpuLight(candidate.light.*, candidate.cast));
     }
     try dynamic.fillClusters();
 }
@@ -248,10 +268,10 @@ fn tileRange(low: f32, high: f32, z0: f32, z1: f32, scale: f32, count: u32) ?[2]
 /// Depth below which a box counts as touching the camera, m.
 const min_depth = 1e-3;
 
-/// `light` as shaders read it.
-pub fn gpuLight(light: DrawList.Light) GpuLight {
+/// `light` as shaders read it, shining as `cast` says.
+pub fn gpuLight(light: DrawList.Light, cast: Cast) GpuLight {
     const color = light.color;
-    const scale = light.intensity / std.math.pi;
+    const scale = cast.share * light.intensity / std.math.pi;
     const spot: [2]f32, const direction: Vec3 = if (light.spot) |spot| spot: {
         const cos_outer = @cos(spot.cone_outer);
         const cos_inner = @cos(spot.cone_inner);
@@ -265,11 +285,12 @@ pub fn gpuLight(light: DrawList.Light) GpuLight {
         .spot_scale = spot[0],
         .direction = .{ direction.x, direction.y, direction.z },
         .spot_offset = spot[1],
+        .shadow = cast.shadow,
     };
 }
 
 comptime {
-    std.debug.assert(@sizeOf(GpuLight) == 48 and @offsetOf(GpuLight, "color") == 16 and @offsetOf(GpuLight, "direction") == 32);
+    std.debug.assert(@sizeOf(GpuLight) == 64 and @offsetOf(GpuLight, "color") == 16 and @offsetOf(GpuLight, "direction") == 32);
 }
 
 const testing = std.testing;
@@ -311,7 +332,7 @@ test "every point a light reaches finds the light in its cluster" {
     for (&lights) |*light| {
         light.* = pointLight(random.float(f32) * 60 - 30, random.float(f32) * 20 - 10, random.float(f32) * 80 - 10, 0.5 + random.float(f32) * 8);
     }
-    try dynamic.build(&lights, .identity, test_projection, lights_max);
+    try dynamic.build(&lights, &.{}, .identity, test_projection, lights_max);
     for (lights, 0..) |light, i| {
         const index = for (dynamic.lights.items, 0..) |gpu, j| {
             if (gpu.position[0] == light.position.x and gpu.position[2] == light.position.z) break j;
@@ -335,7 +356,7 @@ test "lights behind the camera or off screen are not drawn" {
     var dynamic: DynamicLights = try .init(testing.allocator);
     defer dynamic.deinit();
     const lights = [_]DrawList.Light{ pointLight(0, 0, -5, 2), pointLight(100, 0, 5, 2), pointLight(0, 0, 5, 2) };
-    try dynamic.build(&lights, .identity, test_projection, lights_max);
+    try dynamic.build(&lights, &.{}, .identity, test_projection, lights_max);
     try testing.expectEqual(1, dynamic.lights.items.len);
     try testing.expectEqual(5, dynamic.lights.items[0].position[2]);
 }
@@ -344,11 +365,11 @@ test "over the cap, the lights nearest the camera are kept" {
     var dynamic: DynamicLights = try .init(testing.allocator);
     defer dynamic.deinit();
     const lights = [_]DrawList.Light{ pointLight(0, 0, 40, 1), pointLight(0, 0, 10, 1), pointLight(0, 0, 30, 1), pointLight(0, 0, 20, 1) };
-    try dynamic.build(&lights, .identity, test_projection, 2);
+    try dynamic.build(&lights, &.{}, .identity, test_projection, 2);
     try testing.expectEqual(2, dynamic.lights.items.len);
     try testing.expectEqual(10, dynamic.lights.items[0].position[2]);
     try testing.expectEqual(20, dynamic.lights.items[1].position[2]);
-    try dynamic.build(&lights, .identity, test_projection, 0);
+    try dynamic.build(&lights, &.{}, .identity, test_projection, 0);
     try testing.expectEqual(0, dynamic.lights.items.len);
     try testing.expectEqual(0, dynamic.indices.items.len);
 }
@@ -356,7 +377,7 @@ test "over the cap, the lights nearest the camera are kept" {
 test "a small light far ahead stays in the clusters around it" {
     var dynamic: DynamicLights = try .init(testing.allocator);
     defer dynamic.deinit();
-    try dynamic.build(&.{pointLight(0, 0, 50, 1)}, .identity, test_projection, lights_max);
+    try dynamic.build(&.{pointLight(0, 0, 50, 1)}, &.{}, .identity, test_projection, lights_max);
     try testing.expect(clusterHolds(&dynamic, clusterOf(.{ .x = 0, .y = 0, .z = 50 }, test_projection), 0));
     try testing.expect(!clusterHolds(&dynamic, clusterOf(.{ .x = 0, .y = 0, .z = 10 }, test_projection), 0));
     try testing.expect(!clusterHolds(&dynamic, clusterOf(.{ .x = 40, .y = 0, .z = 50 }, test_projection), 0));
@@ -370,7 +391,7 @@ test "a spot light's cone maps onto the shader's falloff" {
         .range = 5,
         .spot = .{ .direction = .{ .x = 0, .y = -1, .z = 0 }, .cone_inner = 0.2, .cone_outer = 0.4 },
     };
-    const gpu = gpuLight(light);
+    const gpu = gpuLight(light, .{});
     try testing.expectEqual([3]f32{ 1, 1, 1 }, gpu.color);
     const factor = struct {
         fn at(g: GpuLight, angle: f32) f32 {
@@ -380,5 +401,5 @@ test "a spot light's cone maps onto the shader's falloff" {
     try testing.expectApproxEqAbs(1, factor(gpu, 0.1), 1e-5);
     try testing.expectApproxEqAbs(1, factor(gpu, 0.2), 1e-4);
     try testing.expectApproxEqAbs(0, factor(gpu, 0.4), 1e-4);
-    try testing.expectEqual(1, factor(gpuLight(pointLight(0, 0, 0, 1)), 2.5));
+    try testing.expectEqual(1, factor(gpuLight(pointLight(0, 0, 0, 1), .{}), 2.5));
 }

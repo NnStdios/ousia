@@ -231,7 +231,7 @@ ShadedHit shadeHit(Scene* scene, TracedScene* t, RayHit hit, float3 direction, f
     shaded.own = luminance(diffuse);
     shaded.light = surface.emission + response.diffuse_albedo * diffuse;
     for (uint i = 0; i < thing.light_count; i++)
-        shaded.light += lightFrom<false>(t.lights[thing.first_light + i], surface, response, shaded.world, v);
+        shaded.light += lightFrom<false>(scene, t.lights[thing.first_light + i], surface, response, shaded.world, v, shaded.geometric_normal, 0);
     if (sun_shadows_on)
         shaded.light += sunLight<false>(scene, surface, response, shaded.world, v, shaded.geometric_normal, 0);
     shaded.specular_albedo = response.specular_albedo;

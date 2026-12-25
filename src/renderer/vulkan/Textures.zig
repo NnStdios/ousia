@@ -5,7 +5,7 @@
 //! Cubemaps sit in an array of their own at the same slots, so a slot is
 //! either a 2D texture or a cube, and shaders know which they want.
 //! After the textures come the slots of frame targets (`Targets`).
-//! Suns' shadow maps (`SunShadowPass`) have an array and a comparing sampler of their own.
+//! Shadow maps (`ShadowImages`) have an array and a comparing sampler of their own.
 //! Beside the array sit samplers: one clamping for 2D, one clamping that
 //! magnifies to sharp squares, for pixel art, and one with anisotropic
 //! filtering for each way materials wrap their images.
@@ -104,9 +104,9 @@ const cubes_binding = 4;
 const shadow_maps_binding = 5;
 /// The comparing sampler's binding in the set; must match `shaders/sun_shadows.slang`.
 const shadow_sampler_binding = 6;
-/// How many shadow maps can have a descriptor: each sun's static and moving
-/// ones, several frames' worth, as a new size leaves old ones behind for a while.
-pub const shadow_maps_max = 4 * 2 * Sky.shadowed_suns_max;
+/// How many shadow maps can have a descriptor: the static and moving ones of
+/// each sun and of all dynamic lights, several frames' worth, as a new size leaves old ones behind for a while.
+pub const shadow_maps_max = 4 * 2 * (Sky.shadowed_suns_max + 1);
 /// The most anisotropic filtering used; GPUs cap it at 16 anyway.
 const anisotropy_max = 16;
 

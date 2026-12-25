@@ -141,6 +141,7 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
     try registerGroundFog(cvars);
     try registerGlassDetail(cvars);
     try registerSunShadows(cvars);
+    try registerLightShadows(cvars);
     try registerTracedReflections(cvars);
     _ = try cvars.register(.{
         .name = "render_transparent_layers_max",
@@ -182,6 +183,12 @@ pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *re
         .enabled = cvars.boolean("render_sun_shadows"),
         .size = @intCast(cvars.integer("render_sun_shadow_size")),
         .filter = @intCast(cvars.integer("render_sun_shadow_filter")),
+    });
+    gfx.setLightShadows(.{
+        .enabled = cvars.boolean("render_light_shadows"),
+        .count = @intCast(cvars.integer("render_light_shadows_max")),
+        .size = @intCast(cvars.integer("render_light_shadow_size")),
+        .filter = @intCast(cvars.integer("render_light_shadow_filter")),
     });
     gfx.setTracedReflections(.{
         .on = cvars.boolean("render_ray_traced_reflections"),
@@ -292,6 +299,42 @@ fn registerSunShadows(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
         .default = .{ .integer = defaults.filter },
         .min = 0,
         .max = renderer.SunShadows.filter_max,
+        .choices = &.{ "sharp", "slightly soft", "soft", "very soft" },
+    });
+}
+
+fn registerLightShadows(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
+    const defaults: renderer.LightShadows = .{};
+    _ = try cvars.register(.{
+        .name = "render_light_shadows",
+        .description = "Let walls and things stop the light of lamps, torches, and flashes; off is cheaper, and they shine through everything",
+        .flags = .initOne(.client),
+        .default = .{ .boolean = defaults.enabled },
+    });
+    _ = try cvars.register(.{
+        .name = "render_light_shadows_max",
+        .description = "Lights that cast shadows at once, the nearest first; past it lights fade out, so none shines through walls",
+        .flags = .initOne(.client),
+        .default = .{ .integer = defaults.count },
+        .min = 1,
+        .max = renderer.LightShadows.count_max,
+    });
+    _ = try cvars.register(.{
+        .name = "render_light_shadow_size",
+        .description = "Pixels along each side of a light's shadow maps; larger is sharper, and twice as large takes four times the memory",
+        .flags = .initOne(.client),
+        .default = .{ .integer = defaults.size },
+        .min = 128,
+        .max = renderer.LightShadows.size_max,
+        .step = 128,
+    });
+    _ = try cvars.register(.{
+        .name = "render_light_shadow_filter",
+        .description = "How soft the edges of lights' shadows are: 0 the sharpest and cheapest, 3 the softest",
+        .flags = .initOne(.client),
+        .default = .{ .integer = defaults.filter },
+        .min = 0,
+        .max = renderer.LightShadows.filter_max,
         .choices = &.{ "sharp", "slightly soft", "soft", "very soft" },
     });
 }

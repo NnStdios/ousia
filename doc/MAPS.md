@@ -128,7 +128,7 @@ Add lights as usual in Blender (**Add > Light**): **Point**, **Spot**, and **Sun
 
 #### Dynamic lights
 
-Lights are baked by default: free in the game, with soft shadows and bounced light, but fixed. To have the game draw a **Point** or **Spot** light live each frame instead, give the light object the checkbox `dynamic` (**Object Properties > Custom Properties**, as for meshes below). A dynamic light is left out of the lightmap; it lights the world and players with the same colour, power, and cone, but casts no shadows yet, so it shines through walls, and it adds no bounced light. Without a Custom Distance it fades out where it gets too faint to see. Suns cannot be dynamic yet. Use them sparingly for now, for lights meant to change later.
+Lights are baked by default: free in the game, with soft shadows and bounced light, but fixed. To have the game draw a **Point** or **Spot** light live each frame instead, give the light object the checkbox `dynamic` (**Object Properties > Custom Properties**, as for meshes below). A dynamic light is left out of the lightmap; it lights the world and players with the same colour, power, and cone, with shadows of the map and of what moves (`render_light_shadows`), but it adds no bounced light. The nearest 8 are drawn at once (`render_light_shadows_max`), and others fade out. Without a Custom Distance it fades out where it gets too faint to see. Suns cannot be dynamic yet. Use them for lights that change, and sparingly: each costs more than any number of baked ones.
 
 #### Light probes
 

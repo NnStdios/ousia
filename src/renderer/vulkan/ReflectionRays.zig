@@ -147,6 +147,8 @@ pub const Source = struct {
     probes: []GpuProbe,
     /// What may light its things, seen by the camera or not.
     lights: []const DrawList.Light,
+    /// How each of them shines; see `LightShadowPass.ForScene`.
+    casts: []const DynamicLights.Cast,
 };
 
 /// Something that moves, as a pass draws it.
@@ -258,7 +260,10 @@ fn addThing(rays: *ReflectionRays, context: *const Context, allocator: *GpuAlloc
         .first_light = @intCast(rays.lights.items.len),
         .light_count = @intCast(lights.len),
     });
-    for (lights) |light| try rays.lights.append(rays.gpa, DynamicLights.gpuLight(light.*));
+    for (lights) |light| {
+        const index = (@intFromPtr(light) - @intFromPtr(source.lights.ptr)) / @sizeOf(DrawList.Light);
+        try rays.lights.append(rays.gpa, DynamicLights.gpuLight(light.*, .of(source.casts, index)));
+    }
 }
 
 fn addPart(rays: *ReflectionRays, textures: *const Textures, range: TriangleBuilds.Range, material: *const Material) std.mem.Allocator.Error!void {

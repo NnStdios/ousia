@@ -30,6 +30,7 @@ const Weather = @import("Weather.zig");
 const Shader = @import("Shader.zig");
 const Sky = @import("Sky.zig");
 const SubsurfaceScattering = @import("SubsurfaceScattering.zig");
+const LightShadows = @import("LightShadows.zig");
 const SunShadows = @import("SunShadows.zig");
 const TracedReflections = @import("TracedReflections.zig");
 const Texture = @import("Texture.zig");
@@ -286,6 +287,12 @@ pub fn setSky(renderer: *Renderer, sky: ?Sky) void {
 /// shadow maps anew. From the next frame, but see `drawsSunShadows`.
 pub fn setSunShadows(renderer: *Renderer, shadows: SunShadows) void {
     renderer.backend.setSunShadows(shadows);
+}
+
+/// Sets how the shadows of dynamic lights are drawn. Cheap to call every
+/// frame; a new size or count makes the shadow maps anew.
+pub fn setLightShadows(renderer: *Renderer, shadows: LightShadows) void {
+    renderer.backend.setLightShadows(shadows);
 }
 
 /// Whether the last frame drawn had the shadows of the sky's suns. The first

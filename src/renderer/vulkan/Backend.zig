@@ -34,6 +34,7 @@ const Shader = @import("../Shader.zig");
 const Texture = @import("../Texture.zig");
 const Sky = @import("../Sky.zig");
 const SubsurfaceScattering = @import("../SubsurfaceScattering.zig");
+const LightShadows = @import("../LightShadows.zig");
 const SunShadows = @import("../SunShadows.zig");
 const TracedReflections = @import("../TracedReflections.zig");
 const Mesh = @import("../Mesh.zig");
@@ -293,6 +294,11 @@ pub fn setSky(backend: *Backend, sky: ?Sky) void {
 /// Sets how suns' shadows are drawn; see `Renderer.setSunShadows`.
 pub fn setSunShadows(backend: *Backend, shadows: SunShadows) void {
     backend.recorder.sun_shadows.settings = shadows.clamped();
+}
+
+/// Sets how dynamic lights' shadows are drawn; see `Renderer.setLightShadows`.
+pub fn setLightShadows(backend: *Backend, shadows: LightShadows) void {
+    backend.recorder.light_shadows.settings = shadows.clamped();
 }
 
 /// Whether suns cast shadows in the last frame drawn; see `Renderer.drawsSunShadows`.

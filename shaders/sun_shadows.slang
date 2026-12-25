@@ -57,9 +57,9 @@ SamplerComparisonState shadow_sampler;
 // How far along its face a point is moved off it, in pixels, and how much
 // nearer the sun it is taken to be, in pixels times the slope, against
 // surfaces shading themselves.
-static const float normal_offset = 1.5;
-static const float slope_bias = 1.0;
-static const float slope_max = 2.0;
+public static const float normal_offset = 1.5;
+public static const float slope_bias = 1.0;
+public static const float slope_max = 2.0;
 
 // Where to compare along one axis, in pixels from the nearest pixel corner's
 // lower pixel, and how much each counts: a tent over 2 to 8 pixels, each
@@ -122,8 +122,8 @@ float tentFiltered<let count : int>(uint map, uint layer, float2 uv, float depth
 }
 
 // The share of the filter around `uv` in layer `layer` of `map` that holds
-// nothing nearer the sun than `depth`.
-float filtered(uint map, uint layer, float2 uv, float depth, float pixel_uv, uint filter)
+// nothing nearer the light than `depth`.
+public float filtered(uint map, uint layer, float2 uv, float depth, float pixel_uv, uint filter)
 {
     switch (filter)
     {

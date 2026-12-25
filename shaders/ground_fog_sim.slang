@@ -68,6 +68,10 @@ struct GroundFogStep
     SkyLight* sky;
     // One per shadow slot.
     SunShadow* suns;
+    // For `Light.shadow`.
+    LightShadow* light_shadows;
+    uint light_shadow_filter;
+    uint padding;
 };
 
 struct GroundFogSimConstants
@@ -392,8 +396,11 @@ void gatherLight(uint3 thread : SV_DispatchThreadID)
         float3 direction;
         float distance_sq;
         // No nearer than the cell is wide, or a light passing its middle would make all of it flash.
-        if (reaches(light, world, direction, distance_sq))
-            sum += scattered * receivedLight(light, direction, max(distance_sq, 0.25 * size * size), 1.0);
+        if (!reaches(light, world, direction, distance_sq))
+            continue;
+        // Fog has no face of its own, so it faces the light.
+        float visibility = light.shadow == 0 ? 1.0 : lightVisibility(&step().light_shadows[light.shadow - 1], world, direction, direction, step().light_shadow_filter, false);
+        sum += scattered * visibility * receivedLight(light, direction, max(distance_sq, 0.25 * size * size), 1.0);
     }
     for (uint s = 0; step().has_suns != 0 && s < step().sky.sun_count; s++)
     {

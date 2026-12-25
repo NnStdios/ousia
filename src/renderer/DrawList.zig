@@ -323,7 +323,7 @@ pub const ReflectionProbe = struct {
 };
 
 /// A light drawn live each frame, added to the baked light of everything
-/// within `range`. It casts no shadows yet, so it shines through walls.
+/// within `range`. Casts shadows as `Renderer.setLightShadows` says.
 pub const Light = struct {
     position: Vec3,
     /// Linear RGB.

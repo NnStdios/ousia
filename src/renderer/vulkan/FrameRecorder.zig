@@ -37,6 +37,9 @@ const frame_plan = @import("../frame_plan.zig");
 const scaling = @import("../scaling.zig");
 
 const SkyPass = @import("SkyPass.zig");
+const LightShadowPass = @import("LightShadowPass.zig");
+const ShadowDraws = @import("ShadowDraws.zig");
+const ShadowImages = @import("ShadowImages.zig");
 const SunShadowPass = @import("SunShadowPass.zig");
 const scene_constants = @import("scene_constants.zig");
 const Sky = @import("../Sky.zig");
@@ -118,6 +121,12 @@ shaders: Shaders,
 /// Made with the first frame drawn under a sky.
 sky: ?SkyPass = null,
 sun_shadows: SunShadowPass,
+light_shadows: LightShadowPass,
+/// The maps of both, and what draws into them.
+shadow_images: ShadowImages,
+shadow_draws: ShadowDraws,
+/// What of the frame's shadow source may move.
+shadow_casters: std.ArrayList(ShadowDraws.Boxed) = .empty,
 particles: ParticlePool,
 particle_view: ParticleView,
 ground_fog: GroundFogSim,
@@ -160,6 +169,7 @@ warned_no_rays: bool = false,
 pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
     var scenes: ScenePasses = try .init(gpu.gpa, gpu.layer_tables);
     errdefer scenes.deinit(gpu.context, gpu.allocator, gpu.builder());
+    const shadow_images: ShadowImages = .init(gpu.gpa, gpu.context);
     return .{
         .gpu = gpu,
         .plan = .init(gpu.gpa),
@@ -168,7 +178,10 @@ pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
         .batcher = .init(gpu.gpa),
         .scenes = scenes,
         .glass = .init(gpu.gpa),
-        .sun_shadows = .init(gpu.gpa, gpu.context),
+        .sun_shadows = .init(gpu.gpa),
+        .light_shadows = .init(gpu.gpa),
+        .shadow_images = shadow_images,
+        .shadow_draws = .{ .format = shadow_images.format },
         .particles = .init(gpu.gpa),
         .particle_view = .init(gpu.gpa),
         .ground_fog = .init(gpu.gpa),
@@ -184,7 +197,11 @@ pub fn deinit(recorder: *FrameRecorder) void {
     recorder.shaders.deinit(builder);
     recorder.scenes.deinit(gpu.context, gpu.allocator, builder);
     if (recorder.sky) |*sky| sky.deinit(gpu.context, gpu.allocator, builder);
-    recorder.sun_shadows.deinit(gpu.context, gpu.allocator, builder);
+    recorder.sun_shadows.deinit(gpu.context, gpu.allocator, &recorder.shadow_images);
+    recorder.light_shadows.deinit(gpu.context, gpu.allocator, &recorder.shadow_images);
+    recorder.shadow_images.deinit(gpu.context, gpu.allocator);
+    recorder.shadow_draws.deinit(builder);
+    recorder.shadow_casters.deinit(gpu.gpa);
     recorder.shadowed_keys.deinit(gpu.gpa);
     recorder.particles.deinit(gpu.context, gpu.allocator);
     recorder.particle_view.deinit(gpu.context, gpu.allocator);
@@ -222,6 +239,7 @@ pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.Vi
                 .scene => |work| {
                     if (showsParticles(work.list, work.parts)) try recorder.warmUpParticles(key, warm_up);
                     try recorder.scenes.warmUp(builder, &recorder.shaders, key, warm_up);
+                    if (work.light == .all) try recorder.shadow_draws.warmUp(builder, warm_up);
                     if (recorder.isShadowed(key)) try recorder.warmUpShadowed(key, warm_up);
                 },
                 .quads => try recorder.quad_pass.warmUp(builder, &recorder.shaders, QuadPass.pipelineKey(key.color_format, key.depth_format), warm_up),
@@ -251,11 +269,10 @@ fn isShadowed(recorder: *const FrameRecorder, key: PipelineVariants.Key) bool {
     return false;
 }
 
-/// Adds what draws suns' shadow maps, and scenes reading them into targets like `key`, to `warm_up`.
+/// Adds what draws scenes reading suns' shadow maps into targets like `key`, to `warm_up`.
 fn warmUpShadowed(recorder: *FrameRecorder, key: PipelineVariants.Key, warm_up: *PipelineWarmUp) std.mem.Allocator.Error!void {
     const builder = recorder.gpu.builder();
     try recorder.scenes.warmUpLit(builder, &recorder.shaders, key.litBySuns(true), warm_up);
-    try recorder.sun_shadows.warmUp(builder, warm_up);
 }
 
 /// Whether `frame` can draw suns' shadows without waiting for pipelines. The
@@ -289,6 +306,7 @@ pub fn begin(recorder: *FrameRecorder, slot: usize, submitted: u64, screen_forma
     recorder.submitted = submitted;
     recorder.slot = slot;
     recorder.particles.collect(recorder.gpu.context, recorder.gpu.allocator, slot, submitted);
+    recorder.shadow_images.collect(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.ground_fog.collect(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.scenes.ground_fog_pass.targets.freeUnused(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.scenes.subsurface.targets.freeUnused(recorder.gpu.context, recorder.gpu.allocator, submitted);
@@ -324,8 +342,13 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
     try recorder.readySky();
     try recorder.prepareParticles(frame);
     const sky = if (recorder.sky) |*sky| sky.wanted else null;
-    try recorder.sun_shadows.prepare(gpu.context, gpu.allocator, gpu.textures, gpu.meshes, &recorder.arena, sky, recorder.shadowSource(frame), submitted);
+    const source = recorder.shadowSource(frame);
+    if (source) |from| try ShadowDraws.findCasters(gpu.gpa, &recorder.shadow_casters, from.list, gpu.meshes);
+    const moving = recorder.shadow_casters.items;
+    try recorder.sun_shadows.prepare(gpu.context, gpu.allocator, &recorder.shadow_images, gpu.textures, &recorder.arena, moving, sky, source, submitted);
     recorder.scenes.sun_shadows = &recorder.sun_shadows;
+    try recorder.light_shadows.prepare(gpu.context, gpu.allocator, &recorder.shadow_images, gpu.textures, &recorder.arena, moving, if (recorder.scenes.dynamic_lights_max == 0) null else source, submitted);
+    recorder.scenes.light_shadows = &recorder.light_shadows;
     try recorder.ground_fog.prepare(gpu.context, gpu.allocator, gpu.builder(), gpu.textures, &recorder.arena, recorder.fogAround(frame));
     recorder.scenes.ground_fog = &recorder.ground_fog;
     try recorder.readyRays(submitted);
@@ -430,16 +453,16 @@ fn readySky(recorder: *FrameRecorder) SkyPass.Error!void {
     }
 }
 
-/// The scene the suns' shadow maps are drawn around: the first with all its
+/// The scene the shadow maps are drawn for and around: the first with all its
 /// light and a world, else the first.
-fn shadowSource(recorder: *const FrameRecorder, frame: *const Frame) ?SunShadowPass.Source {
-    var first: ?SunShadowPass.Source = null;
+fn shadowSource(recorder: *const FrameRecorder, frame: *const Frame) ?ShadowDraws.Source {
+    var first: ?ShadowDraws.Source = null;
     for (frame.passes.items, 0..) |*pass, i| {
         if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
         const work = pass.work.scene;
         const camera = work.camera orelse work.list.camera orelse continue;
         const eye = scene_constants.cameraPosition(camera.view);
-        const source: SunShadowPass.Source = .{ .list = work.list, .camera = .{ .x = eye[0], .y = eye[1], .z = eye[2] } };
+        const source: ShadowDraws.Source = .{ .list = work.list, .camera = .{ .x = eye[0], .y = eye[1], .z = eye[2] } };
         if (work.light == .all and work.parts.world and work.list.world != null) return source;
         if (first == null) first = source;
     }
@@ -457,6 +480,7 @@ fn fogAround(recorder: *const FrameRecorder, frame: *const Frame) ?GroundFogSim.
             .list = work.list,
             .sky = if (recorder.scenes.sky) |sky| sky.lightAddress() else 0,
             .suns = recorder.sun_shadows.forScene(work.list, work.light),
+            .light_shadows = recorder.light_shadows.forScene(work.list, work.light),
             .dynamic_lights_max = recorder.scenes.dynamic_lights_max,
         };
     }
@@ -465,6 +489,17 @@ fn fogAround(recorder: *const FrameRecorder, frame: *const Frame) ?GroundFogSim.
 
 fn showsGroundFog(list: *const DrawList, light: Frame.SceneLight, parts: Frame.Parts) bool {
     return list.ground_fog and light == .all and parts.world;
+}
+
+/// Draws the shadow maps the frame's scenes read.
+fn recordShadows(recorder: *FrameRecorder, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, timers: *GpuTimers) Error!void {
+    if (!recorder.sun_shadows.hasShadows() and recorder.light_shadows.source == null) return;
+    const list = (recorder.sun_shadows.source orelse recorder.light_shadows.source.?).list;
+    const scene = recorder.scenes.find(list) orelse return;
+    const gpu = recorder.gpu;
+    var drawing = try recorder.shadow_draws.begin(vkd, command_buffer, gpu.builder(), gpu.textures, gpu.meshes, list, scene.draws, scene.skinned);
+    recorder.sun_shadows.record(&drawing, timers);
+    recorder.light_shadows.record(&drawing, timers);
 }
 
 /// Records the prepared frame, leaving `window` ready to present.
@@ -476,11 +511,7 @@ pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame:
         sky.update(vkd, command_buffer, recorder.gpu.textures);
         timers.mark(vkd, command_buffer, "sky", "");
     }
-    if (recorder.sun_shadows.source) |source| {
-        if (recorder.scenes.find(source.list)) |scene| {
-            try recorder.sun_shadows.record(vkd, command_buffer, recorder.gpu.builder(), recorder.gpu.textures, recorder.gpu.meshes, scene.draws, scene.skinned, timers);
-        }
-    }
+    try recorder.recordShadows(vkd, command_buffer, timers);
     recorder.ground_fog.record(vkd, command_buffer, recorder.gpu.textures, timers);
     if (recorder.scenes.rays) |rays| try rays.record(vkd, command_buffer, timers);
     recorder.particles.record(vkd, command_buffer, timers);

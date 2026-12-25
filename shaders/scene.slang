@@ -13,7 +13,7 @@ __include back_faces;
 
 __exported import openpbr;
 __exported import material_sections;
-__exported import sun_shadows;
+__exported import light_shadows;
 
 // Must match `Mesh.Vertex` in src/renderer/Mesh.zig.
 public struct Vertex
@@ -66,6 +66,9 @@ public struct Light
     public float spot_scale;
     public float3 direction;
     public float spot_offset;
+    // 1 more than its index in `Scene.light_shadows`; 0 shines through everything.
+    public uint shadow;
+    uint3 padding;
 };
 
 // Must match `DynamicLights.ClusterRange`.
@@ -165,6 +168,12 @@ public struct Scene
     // How many 4-byte words after this the ground fogs are; 0 without. Only
     // what blends reads it, by `groundFogBefore`.
     public uint ground_fogs;
+    // For `Light.shadow`.
+    public LightShadow* light_shadows;
+    // See `lightVisibility`.
+    public uint light_shadow_filter;
+    // 1 when the moving things in the lights' shadow maps are this scene's.
+    public uint moving_light_shadows;
 };
 
 // Must match `MaterialConstants` in src/renderer/vulkan/MaterialConstants.zig,
@@ -637,20 +646,22 @@ void readUncommonImages(Material material, float2 uv, inout ImageCache cache, in
     surface.specular_color = readColor(material, surface.specular_color, specular_color_image, uv);
 }
 
-// The light of the scene's dynamic lights that `surface` at `world` sends toward the camera.
-float3 dynamicLight<let detailed : bool>(Scene* scene, Surface surface, Response response, float3 world, float3 v)
+// The light of the scene's dynamic lights that `surface` at `world` sends
+// toward the camera. `face` is its normal without a normal map.
+float3 dynamicLight<let detailed : bool>(Scene* scene, Surface surface, Response response, float3 world, float3 v, float3 face)
 {
     float3 view = mul(float4(world, 1.0), scene.view).xyz;
     ClusterRange range = scene.clusters[clusterOf(scene, view)];
     float3 sum = float3(0.0);
     for (uint i = 0; i < range.count; i++)
-        sum += lightFrom<detailed>(scene.lights[scene.light_indices[range.offset + i]], surface, response, world, v);
+        sum += lightFrom<detailed>(scene, scene.lights[scene.light_indices[range.offset + i]], surface, response, world, v, face, scene.light_shadow_filter);
     return sum;
 }
 
 // The light of `light` that `surface` at `world` sends along `v`, with the
-// same falloff and cone as baked lights.
-float3 lightFrom<let detailed : bool>(Light light, Surface surface, Response response, float3 world, float3 v)
+// same falloff and cone as baked lights. `face` is its normal without a
+// normal map, and `filter` that of `lightVisibility`.
+float3 lightFrom<let detailed : bool>(Scene* scene, Light light, Surface surface, Response response, float3 world, float3 v, float3 face, uint filter)
 {
     float3 direction;
     float distance_sq;
@@ -662,7 +673,18 @@ float3 lightFrom<let detailed : bool>(Light light, Surface surface, Response res
     float visibility = pastRelief(surface, direction);
     if (visibility <= 0.0)
         return float3(0.0);
-    return visibility * receivedLight(light, direction, distance_sq, cosine) * reflectLight<detailed>(surface, response, v, direction, cosine);
+    float3 received = visibility * receivedLight(light, direction, distance_sq, cosine);
+    if (all(received <= 0.0))
+        return float3(0.0);
+    return received * shadowOf(scene, light, world, face, direction, filter) * reflectLight<detailed>(surface, response, v, direction, cosine);
+}
+
+// How much of `light`, the unit `direction` toward it, is not stopped before `world`; see `lightVisibility`.
+public float shadowOf(Scene* scene, Light light, float3 world, float3 face, float3 direction, uint filter)
+{
+    if (light.shadow == 0)
+        return 1.0;
+    return lightVisibility(&scene.light_shadows[light.shadow - 1], world, face, direction, filter, scene.moving_light_shadows != 0);
 }
 
 // Whether `world` is in the range of `light`, the unit `direction` toward it, and how far it is, squared.
@@ -733,10 +755,11 @@ public float3 shadeScattering<let detailed : bool>(Scene* scene, Surface surface
 {
     float3 v = normalize(scene.camera.xyz - world);
     Response response = respond<detailed>(surface, v, scene.layer_tables);
+    float3 face = drawnFace(world, surface.normal);
     float3 resting = restingLight<detailed>(scene, surface, response, world, v, diffuse_light, reflected_light, diffuse_share, through);
-    float3 live = dynamicLight<detailed>(scene, surface, response, world, v);
+    float3 live = dynamicLight<detailed>(scene, surface, response, world, v, face);
     if (sun_shadows_on)
-        live += sunLight<detailed>(scene, surface, response, world, v, drawnFace(world, surface.normal), scene.sun_shadow_filter);
+        live += sunLight<detailed>(scene, surface, response, world, v, face, scene.sun_shadow_filter);
     return (resting + live) * scene.brightness;
 }
 

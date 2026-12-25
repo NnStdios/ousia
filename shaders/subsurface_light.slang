@@ -264,6 +264,7 @@ void addDynamicLight(Scene* scene, Receiver receiver, inout SplitLight split)
 {
     float3 view = mul(float4(receiver.world, 1.0), scene.view).xyz;
     ClusterRange range = scene.clusters[clusterOf(scene, view)];
+    float3 face = drawnFace(receiver.world, receiver.surface.normal);
     for (uint i = 0; i < range.count; i++)
     {
         Light light = scene.lights[scene.light_indices[range.offset + i]];
@@ -272,7 +273,12 @@ void addDynamicLight(Scene* scene, Receiver receiver, inout SplitLight split)
         if (!reaches(light, receiver.world, direction, distance_sq))
             continue;
         float cosine = dot(receiver.surface.normal, direction);
-        receiver.add(split, receivedLight(light, direction, distance_sq, 1.0), direction, cosine);
+        float3 arriving = receivedLight(light, direction, distance_sq, 1.0);
+        if (all(arriving <= 0.0) || all(receiver.takes(direction, cosine) <= 0.0))
+            continue;
+        float visibility = shadowOf(scene, light, receiver.world + face * receiver.bend.height, face, direction, scene.light_shadow_filter);
+        if (visibility > 0.0)
+            receiver.add(split, arriving * visibility, direction, cosine);
     }
 }
 
@@ -309,7 +315,7 @@ float3 liveLightBehind(Scene* scene, Surface surface, FarSide far)
             continue;
         float cosine = dot(far.normal, direction);
         if (cosine > 0.0)
-            sum += receivedLight(light, direction, distance_sq, cosine) * intoCoat(surface, direction);
+            sum += receivedLight(light, direction, distance_sq, cosine) * shadowOf(scene, light, far.world, far.face, direction, scene.light_shadow_filter) * intoCoat(surface, direction);
     }
     if (!sun_shadows_on)
         return sum;

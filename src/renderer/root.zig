@@ -40,6 +40,8 @@ pub const GlassDetail = @import("GlassDetail.zig");
 pub const Sky = @import("Sky.zig");
 /// How the shadows of a sky's suns are drawn; see `Renderer.setSunShadows`.
 pub const SunShadows = @import("SunShadows.zig");
+/// How the shadows of dynamic lights are drawn; see `Renderer.setLightShadows`.
+pub const LightShadows = @import("LightShadows.zig");
 /// How surfaces scattering light inside are drawn; see `Renderer.setSubsurfaceScattering`.
 pub const SubsurfaceScattering = @import("SubsurfaceScattering.zig");
 /// How shiny surfaces mirror moving things; see `Renderer.setTracedReflections`.
@@ -105,6 +107,8 @@ test {
     _ = @import("vulkan/SkyPass.zig");
     _ = @import("vulkan/spirv.zig");
     _ = @import("vulkan/SunShadowPass.zig");
+    _ = @import("vulkan/ShadowDraws.zig");
+    _ = @import("vulkan/LightShadowPass.zig");
     _ = @import("Sky.zig");
     _ = @import("sky_image.zig");
     _ = @import("vulkan/scene_constants.zig");
@@ -139,6 +143,8 @@ test {
     _ = &Frustum;
     _ = @import("DynamicLights.zig");
     _ = @import("SunShadowLevels.zig");
+    _ = @import("LightShadowFace.zig");
+    _ = @import("LightShadowPlan.zig");
     _ = @import("MeshBounds.zig");
     _ = @import("noise_image.zig");
     _ = @import("vulkan/Shaders.zig");

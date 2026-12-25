@@ -36,6 +36,7 @@ const SkinnedPass = @import("SkinnedPass.zig");
 const SkyPass = @import("SkyPass.zig");
 const SpritePass = @import("SpritePass.zig");
 const SubsurfacePass = @import("SubsurfacePass.zig");
+const LightShadowPass = @import("LightShadowPass.zig");
 const SunShadowPass = @import("SunShadowPass.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
@@ -162,6 +163,8 @@ scenes: std.ArrayList(Scene) = .empty,
 sky: ?*SkyPass = null,
 /// The frame's shadows of the sky's suns; null for none.
 sun_shadows: ?*const SunShadowPass = null,
+/// The frame's shadows of dynamic lights; null for none.
+light_shadows: ?*const LightShadowPass = null,
 /// Orders the frame's particles; null when none are shown.
 particle_view: ?*ParticleView = null,
 /// Traces what the frame's shiny surfaces mirror; null traces nothing.
@@ -208,7 +211,8 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
     const frustum: Frustum = .fromViewProjection(view_projection);
     const dynamic = light == .all;
     const reflected = light != .baked;
-    try passes.dynamic_lights.build(if (dynamic) list.lights.items else &.{}, camera.view, .fromPerspective(projection), passes.dynamic_lights_max);
+    const light_shadows: LightShadowPass.ForScene = if (passes.light_shadows) |shadows| shadows.forScene(list, light) else .{};
+    try passes.dynamic_lights.build(if (dynamic) list.lights.items else &.{}, light_shadows.casts, camera.view, .fromPerspective(projection), passes.dynamic_lights_max);
     try passes.reflection_probes.build(if (reflected) list.reflection_probes else &.{}, textures, frustum);
     const clouds: []const core.math.Aabb = if (passes.particle_view) |view| (if (list.particles) view.cloudsNow() else &.{}) else &.{};
     const transparent = try passes.transparent_pass.prepare(passes.gpa, list, clouds, camera.view, view_projection, frustum, DynamicLights.Projection.fromPerspective(projection).scale_y);
@@ -222,6 +226,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .frustum = frustum,
         .probes = passes.reflection_probes.probes.items,
         .lights = if (passes.dynamic_lights_max == 0) &.{} else list.lights.items,
+        .casts = light_shadows.casts,
     }, submitted) else 0) else 0;
     const ground_fog = if (passes.ground_fog) |sim| (if (list.ground_fog and light == .all) try passes.ground_fog_pass.prepare(arena, sim, frustum, brightness) else null) else null;
     const fogs: []const u8 = if (ground_fog) |*fog| (if (passes.ground_fog_pass.draws) std.mem.asBytes(&fog.constants) else &.{}) else &.{};
@@ -235,7 +240,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .has_traced = traced != 0,
         .fogs_blended = fogs.len != 0,
         .scattering = passes.scatteringOf(list),
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, traced, fogs, brightness, @floatCast(list.time_seconds)),
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, light_shadows, traced, fogs, brightness, @floatCast(list.time_seconds)),
         .draws = draws,
         .skinned = skinned,
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),

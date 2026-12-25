@@ -17,6 +17,7 @@ const GpuTimers = @import("GpuTimers.zig");
 const GroundFogImages = @import("GroundFogImages.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const Retired = @import("Retired.zig").Retired;
+const LightShadowPass = @import("LightShadowPass.zig");
 const SunShadowPass = @import("SunShadowPass.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
@@ -105,6 +106,10 @@ const Step = extern struct {
     lights: vk.DeviceAddress,
     sky: vk.DeviceAddress,
     suns: vk.DeviceAddress,
+    /// See `LightShadowPass.ForScene`.
+    light_shadows: vk.DeviceAddress,
+    light_shadow_filter: u32,
+    padding: u32 = 0,
 };
 
 const Constants = extern struct { step: vk.DeviceAddress };
@@ -143,6 +148,7 @@ pub const Around = struct {
     /// `SkyPass.lightAddress`; 0 without a sky.
     sky: vk.DeviceAddress,
     suns: SunShadowPass.ForScene,
+    light_shadows: LightShadowPass.ForScene,
     /// See `Renderer.setDynamicLightsMax`.
     dynamic_lights_max: u32,
 };
@@ -373,6 +379,8 @@ fn writeStep(sim: *const GroundFogSim, arena: *FrameArena, fog: *const Fog, arou
         .lights = lights.address,
         .sky = around.sky,
         .suns = around.suns.address,
+        .light_shadows = around.light_shadows.address,
+        .light_shadow_filter = around.light_shadows.filter,
     };
     return (try arena.write(std.mem.asBytes(&written))).address;
 }
@@ -425,14 +433,16 @@ const Lights = struct { address: vk.DeviceAddress, count: u32 };
 fn writeLights(arena: *FrameArena, fog: *const Fog, around: Around) Error!Lights {
     var nearest: [lights_max]DynamicLights.GpuLight = undefined;
     const lights = if (around.dynamic_lights_max == 0) &.{} else around.list.lights.items;
-    const found = nearestLights(&nearest, lights, fog.fog.bounds());
+    const found = nearestLights(&nearest, lights, around.light_shadows.casts, fog.fog.bounds());
     return .{ .address = (try arena.write(std.mem.sliceAsBytes(found))).address, .count = @intCast(found.len) };
 }
 
-fn nearestLights(out: *[lights_max]DynamicLights.GpuLight, lights: []const DrawList.Light, box: Aabb) []const DynamicLights.GpuLight {
+fn nearestLights(out: *[lights_max]DynamicLights.GpuLight, lights: []const DrawList.Light, casts: []const DynamicLights.Cast, box: Aabb) []const DynamicLights.GpuLight {
     var distances: [lights_max]f32 = undefined;
     var count: usize = 0;
-    for (lights) |light| {
+    for (lights, 0..) |light, i| {
+        const cast: DynamicLights.Cast = .of(casts, i);
+        if (cast.share <= 0) continue;
         const away = GroundFogSteps.distance(.{ .min = light.position, .max = light.position }, box);
         if (!(away < light.range)) continue;
         var index = count;
@@ -441,7 +451,7 @@ fn nearestLights(out: *[lights_max]DynamicLights.GpuLight, lights: []const DrawL
             if (away >= distances[index]) continue;
         } else count += 1;
         distances[index] = away;
-        out[index] = DynamicLights.gpuLight(light);
+        out[index] = DynamicLights.gpuLight(light, cast);
     }
     return out[0..count];
 }
@@ -539,7 +549,7 @@ fn groups(cells: u32, group_cells: u32) u32 {
 
 comptime {
     std.debug.assert(@sizeOf(Stirring) == 40 and @sizeOf(BakedLight) == 48);
-    std.debug.assert(@offsetOf(Step, "cells") == 48 and @offsetOf(Step, "stirrers") == 88 and @sizeOf(Step) == 136);
+    std.debug.assert(@offsetOf(Step, "cells") == 48 and @offsetOf(Step, "stirrers") == 88 and @sizeOf(Step) == 152);
 }
 
 const testing = std.testing;
@@ -611,7 +621,7 @@ test "of many lights the nearest to the fog are kept, and none that do not reach
     };
     lights[lights.len - 1].range = 0.01;
     var out: [lights_max]DynamicLights.GpuLight = undefined;
-    const found = nearestLights(&out, &lights, testFog().fog.bounds());
+    const found = nearestLights(&out, &lights, &.{}, testFog().fog.bounds());
     try testing.expectEqual(lights_max, found.len);
     for (found) |light| {
         try testing.expectEqual(100, light.range);
