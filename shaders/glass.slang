@@ -1,12 +1,14 @@
 // Glass: surfaces letting light through (OpenPBR transmission). Light from
 // behind is read from a copy of the scene made just before the glass was
-// drawn: the view ray bends in at the front, is marched inside against the
-// glass's own back faces, bends out (or reflects back in, up to
-// `internal_bounces_max` times), and is marched on against the scene's depth.
-// Where that ray leaves the screen or reaches something hidden in front of
+// drawn: the view ray bends in at the front, goes on inside to one of the
+// glass's flat sides, or without those is marched against its back faces on
+// screen, bends out (or reflects back in, a few times), and is marched on
+// against the scene's depth.
+// Where that ray leaves the screen or reaches something hidden or in front of
 // the glass, the reflection probes stand in, and near the screen's edges
 // the two fade into each other. Rough glass reads a blurrier
-// level of the copy, as wide as its spread on screen. Dispersive glass
+// level of the copy, as wide as its spread on screen, from which what is
+// before the glass is left out (`GlassChain.Cover`). Dispersive glass
 // follows the ray at several wavelengths, each bent by its own index, and
 // adds them up into colour. Light scattered inside a murky glass is seen as
 // a wider blur of what is behind, or of the light in front for what turns back.
@@ -194,6 +196,53 @@ struct Ray
     float exit_transmittance;
 };
 
+// Takes `ray`, inside the glass, on by `travelled` to the face with outward
+// normal `normal`, and bends it out there or throws it back in; whether it got out.
+bool leaveBy(inout Ray ray, float travelled, float3 normal, float ior)
+{
+    ray.inside += travelled;
+    ray.origin += ray.direction * travelled;
+    float3 out_direction = refract(ray.direction, -normal, ior);
+    if (dot(out_direction, out_direction) > 0.0)
+    {
+        ray.direction = normalize(out_direction);
+        ray.exit_transmittance = 1.0 - schlickExit(ior, dot(ray.direction, normal));
+        return true;
+    }
+    ray.direction = reflect(ray.direction, -normal);
+    return false;
+}
+
+// `throughInside` for glass whose flat sides are known: exact, whether the screen shows them or not.
+Ray throughFlatSides(Sections* sections, Ray ray, float ior)
+{
+    for (uint bounce = 0; bounce <= exact_bounces_max; bounce++)
+    {
+        float travelled = no_side;
+        float3 normal = ray.direction;
+        for (uint i = 0; i < sections.flat_side_count; i++)
+        {
+            float4 side = sections.flat_sides[i];
+            float toward = dot(side.xyz, ray.direction);
+            if (toward <= 1e-6)
+                continue;
+            float away = max((side.w - dot(side.xyz, ray.origin)) / toward, 0.0);
+            if (away >= travelled)
+                continue;
+            travelled = away;
+            normal = side.xyz;
+        }
+        if (travelled >= no_side || leaveBy(ray, travelled, normal, ior))
+            return ray;
+    }
+    return ray;
+}
+
+// Farther than any side.
+static const float no_side = 1e30;
+// How often a ray followed exactly may be thrown back inside the glass.
+static const uint exact_bounces_max = 6;
+
 // Marches `ray` inside the glass to its back faces, bending it out there or
 // reflecting it back in.
 Ray throughInside(Scene* scene, Glass glass, Ray ray, float ior, float reach, Effort effort)
@@ -277,20 +326,22 @@ float givenUp(Scene* scene, Glass glass, float3 world, uint step)
 }
 
 
-// Where a ray out of the glass meets the scene in the copy, or, if it
-// meets nothing there, where it was last seen on screen.
+// Where a ray out of the glass meets the scene in the copy.
 struct Behind
 {
     float2 pixel;
     // How far the ray went to it, in metres.
     float travelled;
+    // Whether the copy shows what the ray meets, from 0, when it left the
+    // screen or went behind something, to 1.
+    float shown;
 };
 
 // Marches `ray` once out of the glass at `straight`, the glass's own pixel,
 // over the scene behind it.
 Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_depth, Projected straight, Effort effort)
 {
-    Behind seen = { straight.pixel, 0.0 };
+    Behind seen = { straight.pixel, 0.0, 0.0 };
     float step = behind_step_first;
     float travelled = 0.0;
     for (uint i = 0; i < effort.behind_steps; i++)
@@ -298,9 +349,13 @@ Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_de
         travelled += step;
         Projected p = project(scene, glass, ray.origin + ray.direction * travelled);
         if (!p.in_front || !onScreen(glass, p.pixel))
+        {
+            seen.shown = 0.0;
             return seen;
+        }
         seen.pixel = p.pixel;
         seen.travelled = travelled;
+        seen.shown = 1.0;
         float scene_depth = behindDepthAt(glass, peel, p.pixel);
         if (p.depth <= scene_depth)
         {
@@ -309,6 +364,7 @@ Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_de
             float point_distance = p.near_depth_product / max(p.depth, 1e-7);
             if (point_distance - scene_distance > hit_thickness + step)
             {
+                seen.shown = 0.0;
                 step *= effort.behind_step_growth;
                 continue;
             }
@@ -325,13 +381,21 @@ Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_de
             }
             Projected hit = project(scene, glass, ray.origin + ray.direction * high);
             float hit_depth = behindDepthAt(glass, peel, hit.pixel);
+            // At an outline the scene there is far nearer than the ray, which went on behind it.
+            float past = hit.near_depth_product / max(hit.depth, 1e-7) - hit.near_depth_product / max(hit_depth, 1e-7);
+            if (past > same_min + 2.0 * (high - low))
+            {
+                seen.shown = 0.0;
+                step *= effort.behind_step_growth;
+                continue;
+            }
             // What the copy shows there is in front of the glass, hiding what is behind it.
             if (hit_depth > glass_depth)
             {
-                Behind unbent = { straight.pixel, 0.0 };
+                Behind unbent = { straight.pixel, 0.0, 0.0 };
                 return unbent;
             }
-            Behind found = { hit.pixel, high };
+            Behind found = { hit.pixel, high, 1.0 };
             return found;
         }
         step *= effort.behind_step_growth;
@@ -342,7 +406,7 @@ Behind marchBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float glass_de
 // `full` turned into `rough` by `amount`.
 Behind blendBehind(Behind full, Behind rough, float amount)
 {
-    Behind result = { lerp(full.pixel, rough.pixel, amount), lerp(full.travelled, rough.travelled, amount) };
+    Behind result = { lerp(full.pixel, rough.pixel, amount), lerp(full.travelled, rough.travelled, amount), lerp(full.shown, rough.shown, amount) };
     return result;
 }
 
@@ -360,6 +424,7 @@ struct Traced
     Behind behind;
 };
 
+// `view_inside` is how far the view ray goes inside unbent; 0 for `ray` already out.
 Traced trace(Scene* scene, Glass glass, Peel peel, Ray ray, float view_inside, float ior, float glass_depth, Projected straight, Effort effort)
 {
     Traced traced;
@@ -383,22 +448,45 @@ Traced traceAt(Scene* scene, Glass glass, Peel peel, Ray ray, float view_inside,
     return blend;
 }
 
-// The light the copy shows at `behind`, where `ray` out of the glass meets it,
-// blurred over `spread` metres for each it goes, inside the glass too.
-// Near the screen's edges it is read nearer `straight`, unbent, which is
-// always on screen: off it, nothing the copy holds is right, and the probes
-// match the scene too poorly to stand in. Less the light of `fog`, which is
+// Where the copy is read for `behind`, which a ray turned by `bend` from the
+// view meets, and in z how much what it shows there is right. A ray hardly
+// bent that meets nothing on screen, or only near its edges, is read nearer
+// `straight`, unbent, which is always on screen and hardly wrong; one bent far
+// would show the wrong piece of the scene there, so nothing is right.
+float3 readAt(Glass glass, float2 straight, Behind behind, float bend)
+{
+    float right = behind.shown * awayFromEdges(glass, behind.pixel);
+    float far = smoothstep(bend_small, bend_large, bend);
+    return float3(lerp(straight, behind.pixel, lerp(right, 1.0, far)), lerp(1.0, right, far));
+}
+
+// How far apart the view's unit vector and the bent ray's are for `readAt` to
+// start, and to have given up, reading unbent.
+static const float bend_small = 0.05;
+static const float bend_large = 0.3;
+
+// The light the probes hold for `ray` out of glass of `roughness`, softened,
+// as their picture of the scene is a coarse one. As the copy has it, less the
+// light of `fog` before the glass.
+float3 probedBehind(Scene* scene, GroundFogSeen fog, Ray ray, float roughness)
+{
+    float3 light = probeLight(scene, ray.origin, ray.direction, max(roughness, probed_roughness_min), ray.direction, -1.0, sceneLight(scene, ray.direction));
+    return fog.passed * scene.brightness * light;
+}
+
+static const float probed_roughness_min = 0.15;
+
+// The light the copy shows at `pixel`, where `ray` out of the glass meets it,
+// blurred over `spread` metres for each it goes, inside the glass too, and
+// over `squeezed` pixels at least. Less the light of `fog`, which is
 // before the glass, so that the glass does not tint it; bent to where less
 // of it is, nothing is left.
-float3 behindRead(Scene* scene, Glass glass, GroundFogSeen fog, float2 straight, Ray ray, Behind behind, float spread)
+float3 behindRead(Scene* scene, Glass glass, GroundFogSeen fog, float2 pixel, Ray ray, float squeezed, float spread)
 {
-    float2 pixel = lerp(straight, behind.pixel, awayFromEdges(glass, behind.pixel));
     float pixels = spread > 0.0 ? blurredPixels(scene, glass, pixel, ray, spread) : 0.0;
-    // Where the glass squeezes much of the scene into few pixels, each takes in all of its share.
-    float squeezed = min(max(length(ddx(behind.pixel)), length(ddy(behind.pixel))), squeezed_pixels_max);
     float level = clamp(log2(max(max(pixels, squeezed), 1.0)), 0.0, glass.behind_last_level);
     // Only frosted glass shows a level large enough for its pixels to be seen.
-    float3 light = pixels > 1.0 ? smoothBehind(glass, pixel, level) : textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, pixel * glass.inverse_size, level).rgb;
+    float3 light = shownBehind(glass, pixel, level, pixels > 1.0);
     return max(light - fog.light, 0.0);
 }
 
@@ -426,13 +514,29 @@ float blurredPixels(Scene* scene, Glass glass, float2 pixel, Ray ray, float spre
 static const float blur_guess_pixels = 32.0;
 static const uint blur_guesses = 3;
 
-// The scene's depth as stored around `pixel`, `level` levels down the copy.
+// The scene's depth as stored around `pixel`, `level` levels down the copy,
+// of what the copy does not leave out.
 float storedAround(Glass glass, float2 pixel, float level)
 {
     float below = floor(level);
     float above = min(below + 1.0, glass.behind_last_level);
     Texture2D copy = textures[NonUniformResourceIndex(glass.behind)];
-    return lerp(copy.SampleLevel(clamp_sampler, pixel / exp2(below) / levelSize(glass, below), below).a, copy.SampleLevel(clamp_sampler, pixel / exp2(above) / levelSize(glass, above), above).a, level - below);
+    float2 below_uv = pixel / exp2(below) / levelSize(glass, below);
+    float2 above_uv = pixel / exp2(above) / levelSize(glass, above);
+    float stored = lerp(copy.SampleLevel(clamp_sampler, below_uv, below).a, copy.SampleLevel(clamp_sampler, above_uv, above).a, level - below);
+    if (glass.coverage == 0)
+        return stored;
+    float left = lerp(plainCoverage(glass, below_uv, below), plainCoverage(glass, above_uv, above), level - below);
+    return stored / max(left, coverage_min);
+}
+
+// The least of the copy taken to be there, not to divide by nothing.
+static const float coverage_min = 1e-4;
+
+// How much of whole level `level` of the copy is left in it at `uv`.
+float plainCoverage(Glass glass, float2 uv, float level)
+{
+    return level < 1.0 ? 1.0 : textures[NonUniformResourceIndex(glass.coverage)].SampleLevel(clamp_sampler, uv, level - 1.0).r;
 }
 
 // Of level `level` of the copy, in its pixels. Halves are rounded down, so
@@ -442,27 +546,52 @@ float2 levelSize(Glass glass, float level)
     return max(floor(round(1.0 / glass.inverse_size) / exp2(level)), 1.0);
 }
 
-// The copy at `pixel` of its first level, `level` levels down.
-float3 smoothBehind(Glass glass, float2 pixel, float level)
+// The light of the copy at `pixel` of its first level, `level` levels down,
+// `smooth` between its pixels or not. Where little there is not left out, it
+// is taken from farther round too.
+float3 shownBehind(Glass glass, float2 pixel, float level, bool smooth)
 {
-    float below = floor(level);
-    return lerp(smoothLevel(glass, pixel, below), smoothLevel(glass, pixel, min(below + 1.0, glass.behind_last_level)), level - below);
+    float4 shown = copyAt(glass, pixel, level, smooth);
+    if (glass.coverage == 0)
+        return shown.rgb;
+    for (uint i = 0; i < wider_reads_max && shown.a < coverage_enough && level < glass.behind_last_level; i++)
+    {
+        level = min(level + 1.0, glass.behind_last_level);
+        shown += (1.0 - shown.a / coverage_enough) * copyAt(glass, pixel, level, smooth);
+    }
+    return shown.rgb / max(shown.a, coverage_min);
 }
 
-// One level of the copy, smooth between its pixels, as a small level read
-// plainly shows them as squares. The first level is sharp, and stays so.
-float3 smoothLevel(Glass glass, float2 pixel, float level)
+// How much of the copy has to be left where it is read for that to do, and
+// how many levels farther down it is looked for.
+static const float coverage_enough = 0.15;
+static const uint wider_reads_max = 4;
+
+// The copy at `pixel`, `level` levels down, its colour times how much of it is left, which is in w.
+float4 copyAt(Glass glass, float2 pixel, float level, bool smooth)
+{
+    float below = floor(level);
+    float above = min(below + 1.0, glass.behind_last_level);
+    if (smooth)
+        return lerp(smoothLevel(glass, pixel, below), smoothLevel(glass, pixel, above), level - below);
+    float2 uv = pixel * glass.inverse_size;
+    float3 light = textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, uv, level).rgb;
+    return float4(light, glass.coverage != 0 ? lerp(plainCoverage(glass, uv, below), plainCoverage(glass, uv, above), level - below) : 1.0);
+}
+
+// One level of the copy as `copyAt` has it, smooth between its pixels, as a small
+// level read plainly shows them as squares. The first level is sharp, and stays so.
+float4 smoothLevel(Glass glass, float2 pixel, float level)
 {
     if (level < 1.0)
-        return textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, pixel * glass.inverse_size, 0.0).rgb;
+        return float4(textures[NonUniformResourceIndex(glass.behind)].SampleLevel(clamp_sampler, pixel * glass.inverse_size, 0.0).rgb, 1.0);
     float2 texel_size = 1.0 / levelSize(glass, level);
-    return cubicRead(glass.behind, pixel / exp2(level) * texel_size, texel_size, level);
+    float2 uv = pixel / exp2(level) * texel_size;
+    return float4(cubicRead(glass.behind, uv, texel_size, level), glass.coverage != 0 ? cubicRead(glass.coverage, uv, texel_size, level - 1.0).r : 1.0);
 }
 
 // Glass rougher than this is blurred too much for rays to help, which are sharp.
 static const float traced_roughness_max = 0.1;
-// How often a traced ray may be thrown back inside the glass.
-static const uint traced_bounces_max = 6;
 // How far into the glass, m, a ray that left it starts, to meet what the glass stands on.
 static const float traced_overlap = 0.002;
 // The most a ray that left it widens, m per m: rays part without end where faces meet.
@@ -475,25 +604,14 @@ static const float same_min = 0.02;
 // `throughInside` with rays against the glass's own faces, from any side of it.
 Ray tracedInside(Scene* scene, Ray ray, float ior)
 {
-    for (uint bounce = 0; bounce <= traced_bounces_max; bounce++)
+    for (uint bounce = 0; bounce <= exact_bounces_max; bounce++)
     {
         float travelled;
         float3 exit_normal;
         // Glass without a far side has no inside.
-        if (!glassExit(scene, ray.origin, ray.direction, travelled, exit_normal))
-            break;
-        ray.inside += travelled;
-        ray.origin += ray.direction * travelled;
-        float3 out_direction = refract(ray.direction, -exit_normal, ior);
-        if (dot(out_direction, out_direction) > 0.0)
-        {
-            ray.direction = normalize(out_direction);
-            ray.exit_transmittance = 1.0 - schlickExit(ior, dot(ray.direction, exit_normal));
+        if (!glassExit(scene, ray.origin, ray.direction, travelled, exit_normal) || leaveBy(ray, travelled, exit_normal, ior))
             return ray;
-        }
-        ray.direction = reflect(ray.direction, -exit_normal);
     }
-    ray.exit_transmittance = 1.0;
     return ray;
 }
 
@@ -513,12 +631,17 @@ struct TracedBehind
     float shown;
 };
 
+// A ray turned less than this from the view, as through a pane, crosses the
+// glass the screen shows it behind. The cosine of 0.02 radians.
+static const float unbent_cosine = 0.9998;
+
 // Whether the glass the screen shows before what a ray from `origin` met, at
 // `p`, is the glass the ray crosses on its way there, or neither has any.
 bool sameGlassShown(Scene* scene, Glass glass, Peel peel, float3 origin, float3 direction, float distance, Projected p, bool may_cross)
 {
-    // Glass of other groups is in the copy too, but in no layer of this one.
-    bool may_show = !inRect(glass, p.pixel);
+    // Glass of other groups is in the copy too, but in no layer of this one,
+    // and glass drawn by itself has no layers at all.
+    bool may_show = !inRect(glass, p.pixel) || peel.layer == 0;
     if (!may_show && peel.farther != 0)
     {
         float layer = depthImageAt(peel.farther, p.pixel);
@@ -527,6 +650,8 @@ bool sameGlassShown(Scene* scene, Glass glass, Peel peel, float3 origin, float3 
     if (!may_cross && !may_show)
         return true;
     float3 met = origin + direction * distance;
+    if (dot(normalize(met - scene.camera.xyz), direction) > unbent_cosine)
+        return true;
     uint crossed = may_cross ? glassNear(scene, met, -direction, distance - 2.0 * traced_overlap) : no_glass;
     if (!may_show)
         return crossed == no_glass;
@@ -567,7 +692,7 @@ float4 behindFrost(Scene* scene, Glass glass, float3 at, float3 direction, float
     }
     // What is before the frosted glass hides what is behind it.
     float shown = saturate(travelled / same_min) * saturate(forward / frost_forward_min - 1.0) * awayFromEdges(glass, pixel);
-    return float4(smoothBehind(glass, pixel, level), shown);
+    return float4(shownBehind(glass, pixel, level, true), shown);
 }
 
 // `parting` is how far apart the rays of pixels side by side leave the glass, m,
@@ -585,7 +710,7 @@ TracedBehind tracedBehind(Scene* scene, Glass glass, Peel peel, GroundFogSeen fo
     bool frosted = frost.distance < no_frost;
     float met = min(hit.distance, frost.distance);
     Projected p = project(scene, glass, origin + ray.direction * met);
-    TracedBehind traced = { { straight.pixel, met }, float3(0.0), 0.0 };
+    TracedBehind traced = { { straight.pixel, met, 1.0 }, float3(0.0), 0.0 };
     if (p.in_front && onScreen(glass, p.pixel))
     {
         traced.behind.pixel = p.pixel;
@@ -688,7 +813,7 @@ float scatterSpread(float g)
 // `front_light`. Includes leaving by the back face, not entering by the front.
 // `rough` is how much of the full traces inside and behind are given up for rough ones.
 // What `fog` before the glass lets through of it, without that fog's own light.
-float3 seenThrough(Scene* scene, Glass glass, Peel peel, GroundFogSeen fog, float3 world, float3 view, float3 normal, float view_inside, float glass_depth, float ior, bool thin, float3 color, float depth, Medium medium, float roughness, float3 front_light, float rough)
+float3 seenThrough(Scene* scene, Sections* sections, Glass glass, GroundFogSeen fog, float3 world, float3 view, float3 normal, float view_inside, float glass_depth, float ior, bool thin, float3 color, float depth, Medium medium, float roughness, float3 front_light, float rough)
 {
     Ray ray = { world, view, 0.0, 1.0 };
     float3 bent = refract(view, normal, 1.0 / ior);
@@ -698,32 +823,45 @@ float3 seenThrough(Scene* scene, Glass glass, Peel peel, GroundFogSeen fog, floa
     float spread = 2.0 * square(roughness) * (1.0 - 1.0 / ior);
     Projected straight = project(scene, glass, world);
     float inside = bends ? view_inside : 0.0;
-    Traced traced = { ray, { straight.pixel, 0.0 } };
-    // How much of the light behind is a ray's, not the screen's.
-    float by_ray = 0.0;
-    float3 ray_light = float3(0.0);
+    Traced traced = { ray, { straight.pixel, 0.0, 1.0 } };
+    // Its sides say exactly where the ray leaves; only then does it need no march.
+    bool flat_sided = bends && sections.flat_side_count > 0;
+    if (flat_sided)
+    {
+        ray = throughFlatSides(sections, ray, ior);
+        inside = 0.0;
+    }
+    // Where the copy is read, and in z how much that is right; else `other_light` is.
+    float3 read = float3(straight.pixel, 1.0);
+    float3 other_light = float3(0.0);
     bool by_rays = false;
     // By itself, so that shaders without rays hold none of it.
     if (traces_reflections)
     {
         by_rays = bends && roughness < traced_roughness_max && bendsGlassByRays(scene);
         if (by_rays)
-            traced.ray = tracedInside(scene, ray, ior);
+            traced.ray = flat_sided ? ray : tracedInside(scene, ray, ior);
         float2 parting = float2(widest(traced.ray.origin), widest(traced.ray.direction));
         if (by_rays)
         {
-            TracedBehind found = tracedBehind(scene, glass, peel, fog, traced.ray, parting, straight);
+            TracedBehind found = tracedBehind(scene, glass, sections.peel, fog, traced.ray, parting, straight);
             traced.behind = found.behind;
-            by_ray = 1.0 - found.shown;
-            ray_light = found.light;
+            read = float3(lerp(straight.pixel, found.behind.pixel, awayFromEdges(glass, found.behind.pixel)), found.shown);
+            other_light = found.light;
         }
     }
     if (!by_rays)
-        traced = traceAt(scene, glass, peel, ray, inside, ior, glass_depth, straight, rough);
+    {
+        traced = traceAt(scene, glass, sections.peel, ray, inside, ior, glass_depth, straight, rough);
+        read = readAt(glass, straight.pixel, traced.behind, distance(traced.ray.direction, view));
+        if (read.z < 1.0)
+            other_light = probedBehind(scene, fog, traced.ray, roughness);
+    }
     ray = traced.ray;
-    Behind behind = traced.behind;
-    float3 sharp = by_ray < 1.0 ? behindRead(scene, glass, fog, straight.pixel, ray, behind, spread) : float3(0.0);
-    sharp = lerp(sharp, ray_light, by_ray);
+    // Where the glass squeezes much of the scene into few pixels, each takes in all of its share.
+    float squeezed = min(max(length(ddx(traced.behind.pixel)), length(ddy(traced.behind.pixel))), squeezed_pixels_max);
+    float3 sharp = read.z > 0.0 ? behindRead(scene, glass, fog, read.xy, ray, squeezed, spread) : float3(0.0);
+    sharp = lerp(other_light, sharp, read.z);
     if (thin)
         return ray.exit_transmittance * color * sharp;
     if (depth <= 0.0)
@@ -734,7 +872,7 @@ float3 seenThrough(Scene* scene, Glass glass, Peel peel, GroundFogSeen fog, floa
     {
         float g = medium.anisotropy;
         float wide = max(spread, scatterSpread(g));
-        float3 diffused = behindRead(scene, glass, fog, straight.pixel, ray, behind, wide);
+        float3 diffused = lerp(other_light, behindRead(scene, glass, fog, read.xy, ray, squeezed, wide), by_rays ? 1.0 : read.z);
         float back = backScattered(g);
         light += crossing.scattered * ((1.0 - back) * diffused + back * fog.passed * front_light);
     }
@@ -820,7 +958,7 @@ public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, 
     float3 seen = float3(0.0);
     if (tinted < 1.0 && !disperses)
     {
-        seen = seenThrough(scene, glass, sections.peel, fog, world, view, surface.normal, view_inside, glass_depth, ior, thin, color, depth, medium, surface.roughness, front_light, rough);
+        seen = seenThrough(scene, sections, glass, fog, world, view, surface.normal, view_inside, glass_depth, ior, thin, color, depth, medium, surface.roughness, front_light, rough);
     }
     else if (tinted < 1.0)
     {
@@ -832,7 +970,7 @@ public float4 glassColor<let detailed : bool>(Scene* scene, Sections* sections, 
             float wavelength = sampledWavelength(i, glass.spectrum_samples);
             float3 rgb = wavelengthRgb(wavelength);
             float bent_ior = max(iorAt(ior, effective_abbe, wavelength), 1.0);
-            sum += rgb * seenThrough(scene, glass, sections.peel, fog, world, view, surface.normal, view_inside, glass_depth, bent_ior, thin, color, depth, medium, surface.roughness, front_light, rough);
+            sum += rgb * seenThrough(scene, sections, glass, fog, world, view, surface.normal, view_inside, glass_depth, bent_ior, thin, color, depth, medium, surface.roughness, front_light, rough);
             weights += rgb;
         }
         // Each colour divided by its weights' sum, so white light stays white.

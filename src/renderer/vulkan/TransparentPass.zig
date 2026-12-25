@@ -13,6 +13,8 @@
 const std = @import("std");
 const vk = @import("vulkan");
 const depth = @import("depth.zig");
+const GlassChain = @import("GlassChain.zig");
+const glass_cover = @import("glass_cover.zig");
 const GlassPass = @import("GlassPass.zig");
 const GlassTargets = @import("GlassTargets.zig");
 const GlassDetail = @import("../GlassDetail.zig");
@@ -24,6 +26,7 @@ const material_sections = @import("MaterialSections.zig");
 const Meshes = @import("Meshes.zig");
 const ParticlePass = @import("ParticlePass.zig");
 const PixelRect = @import("PixelRect.zig");
+const Mesh = @import("../Mesh.zig");
 const MeshParts = @import("MeshParts.zig");
 const MeshPass = @import("MeshPass.zig");
 const particle_order = @import("particle_order.zig");
@@ -300,17 +303,21 @@ const Drawing = struct {
         const r = d.r;
         const rect = itemRect(r, item);
         var surfaces = r.surfaces;
+        var sides: [Mesh.flat_sides_max]DrawList.FlatSide = undefined;
+        surfaces.flat_sides = flatSidesOf(r, item, &sides);
         const bends = d.bends and item.bends;
         if (materialOf(r.list, item).letsLightThrough() and bends) {
             try r.glass.pause(r.vkd, r.command_buffer);
-            r.glass.refresh(r.vkd, r.command_buffer);
-            r.glass.beginBack(r.vkd, r.command_buffer, &.{rect});
-            surfaces.peel = .{ .scene = r.glass.sceneDepthSlot() };
-            try d.surface(surfaces, item, .glass_back);
-            r.glass.endBack(r.vkd, r.command_buffer);
+            r.glass.refresh(r.vkd, r.command_buffer, coverOf(r, item));
+            if (surfaces.flat_sides.len == 0) {
+                r.glass.beginBack(r.vkd, r.command_buffer, &.{rect});
+                surfaces.peel = .{ .scene = r.glass.sceneDepthSlot() };
+                try d.surface(surfaces, item, .glass_back);
+                r.glass.endBack(r.vkd, r.command_buffer);
+            }
             r.glass.proceed(r.vkd, r.command_buffer);
             d.state = .{};
-            surfaces.glass = r.glass.frame(item.layer, depth.layerViewport(r.viewport, item.layer), rect, item.far);
+            surfaces.glass = r.glass.frame(item.layer, depth.layerViewport(r.viewport, item.layer), rect, item.nearest);
         } else {
             surfaces.glass = .{};
         }
@@ -408,7 +415,7 @@ const Drawing = struct {
             if (glass_reads) try r.glass.pause(r.vkd, r.command_buffer);
         }
         if (glass_reads) {
-            r.glass.refresh(r.vkd, r.command_buffer);
+            r.glass.refresh(r.vkd, r.command_buffer, d.sharedCover(batched, layer, start));
             r.glass.beginBack(r.vkd, r.command_buffer, rects);
             d.state = .{};
             for (batched) |member| {
@@ -429,6 +436,24 @@ const Drawing = struct {
         }
     }
 
+    /// What the copy read by layer `layer` of the groups in `batched`, of items
+    /// from `start` on, leaves out: all that is nearer than them, if some of
+    /// their glass blurs.
+    fn sharedCover(d: *const Drawing, batched: []const Member, layer: u32, start: usize) ?GlassChain.Cover {
+        var nearest = std.math.inf(f32);
+        var blurs = false;
+        for (d.items[start..]) |item| {
+            if (item.kind == .sprite) continue;
+            const read = for (batched) |member| {
+                if (item.group == member.id and member.has(layer) and d.reads(member.group)) break true;
+            } else false;
+            if (!read) continue;
+            nearest = @min(nearest, item.nearest);
+            blurs = blurs or glass_cover.blurs(materialOf(d.r.list, item));
+        }
+        return if (blurs) glass_cover.nearerThan(nearest, seenBy(d.r, d.items[start].layer)) else null;
+    }
+
     /// Draws `side` of the surfaces of group `id` from item `first` on, kept
     /// to `peel` and reading `glass`, only those letting light through when `only_glass`.
     fn members(d: *Drawing, id: u32, first: usize, side: MeshParts.Side, peel: Peel, glass: material_sections.Glass, only_glass: bool) Error!void {
@@ -437,7 +462,10 @@ const Drawing = struct {
         surfaces.glass = glass;
         for (d.items[first..]) |item| {
             if (item.group != id or item.kind == .sprite or !isDrawn(item, d.r.parts)) continue;
-            if (only_glass and !materialOf(d.r.list, item).letsLightThrough()) continue;
+            var sides: [Mesh.flat_sides_max]DrawList.FlatSide = undefined;
+            surfaces.flat_sides = flatSidesOf(d.r, item, &sides);
+            // Glass whose sides are known needs no picture of its back faces.
+            if (only_glass and (!materialOf(d.r.list, item).letsLightThrough() or surfaces.flat_sides.len > 0)) continue;
             surfaces.glass = if (side == .front_tinted) .{} else glass;
             surfaces.glass.box = boxOf(d.r, item);
             surfaces.glass.piece_size = item.size;
@@ -458,7 +486,7 @@ const Drawing = struct {
                 const glass_reads = d.reads(the_group);
                 if (glass_reads) {
                     try r.glass.pause(r.vkd, r.command_buffer);
-                    r.glass.refresh(r.vkd, r.command_buffer);
+                    r.glass.refresh(r.vkd, r.command_buffer, null);
                     r.glass.beginBack(r.vkd, r.command_buffer, &.{rect});
                     d.state = .{};
                     try d.members(id, first, .glass_back, .{ .scene = r.glass.sceneDepthSlot() }, .{}, true);
@@ -552,6 +580,39 @@ fn materialOf(list: *const DrawList, item: Item) *const DrawList.Material {
         .mesh => list.meshes.items[item.index].parts.?[item.part].material,
         .skinned => list.skinned.items[item.index].draw.parts.?[item.part].material,
         .sprite => unreachable, // sprites have no material
+    };
+}
+
+/// The flat sides of surface `item` in the world, in `buffer`; none for what
+/// is not glass, or may be bent out of the shape it was loaded in.
+fn flatSidesOf(r: Recording, item: Item, buffer: *[Mesh.flat_sides_max]DrawList.FlatSide) []const DrawList.FlatSide {
+    if (!materialOf(r.list, item).letsLightThrough()) return &.{};
+    return switch (item.kind) {
+        .world => r.list.world.?.surfaces[item.index].flat_sides,
+        .mesh => {
+            const draw = r.list.meshes.items[item.index];
+            return material_sections.placedSides(draw.parts.?[item.part].flat_sides, draw.transform, buffer);
+        },
+        .skinned => &.{},
+        .sprite => unreachable, // sprites are not glass
+    };
+}
+
+/// What the copy glass `item` reads leaves out: what is before it, if it blurs; null if it does not, or may be bent out of its box.
+fn coverOf(r: Recording, item: Item) ?GlassChain.Cover {
+    if (item.kind == .skinned or !glass_cover.blurs(materialOf(r.list, item))) return null;
+    const placed = placedBounds(r, item) orelse return null;
+    const box: material_sections.Box = .ofOriented(placed.oriented orelse .ofAabb(placed.box), placed.transform);
+    return glass_cover.of(box, seenBy(r, item.layer));
+}
+
+/// How things of `layer` are seen.
+fn seenBy(r: Recording, layer: DrawList.Layer) glass_cover.Seen {
+    return .{
+        .view = r.view,
+        .view_projection = r.view_projection,
+        .viewport = depth.layerViewport(r.viewport, layer),
+        .range = depth.layerRange(layer),
     };
 }
 

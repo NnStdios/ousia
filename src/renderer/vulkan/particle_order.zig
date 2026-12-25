@@ -58,7 +58,10 @@ pub fn appendBoundaries(
             groups[item.group].first == i and batchOverlapsAny(groups, item.group, reaches)
         else
             item.kind != .sprite and overlapsAny(transparent_order.reachOf(list, item, view, view_projection), reaches);
-        if (is_boundary) try boundaries.append(gpa, .{ .item = @intCast(i), .depth = item.depth });
+        if (!is_boundary) continue;
+        // Of surfaces a plane parts, the first drawn may have the nearer middle.
+        const last = if (boundaries.items.len > start) boundaries.getLast().depth else item.depth;
+        try boundaries.append(gpa, .{ .item = @intCast(i), .depth = @min(item.depth, last) });
     }
     const found = boundaries.items.len - start;
     if (found > boundaries_max) boundaries.replaceRangeAssumeCapacity(start, found - boundaries_max, &.{});

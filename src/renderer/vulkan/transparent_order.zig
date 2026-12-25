@@ -1,6 +1,7 @@
 //! The order transparent things are drawn in: blended world surfaces, mesh
 //! and skinned parts, and sprites in one list, far to near, so each is
-//! drawn over everything behind it. Things that one such order cannot get
+//! drawn over everything behind it. Of surfaces as far away as each other that
+//! a plane parts, the one past it is drawn first (`parting`). Things that one such order cannot get
 //! right everywhere (concave surfaces, surfaces crossing each other, and
 //! sprites and particles crossing them) are put in groups, whose layers are
 //! peeled one at a time so they are in order per pixel. Where each particle
@@ -12,6 +13,7 @@ const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
 const Material = @import("../Material.zig");
 const GlassDetail = @import("../GlassDetail.zig");
+const parting = @import("parting.zig");
 
 const Aabb = core.math.Aabb;
 const Mat4 = core.math.Mat4;
@@ -36,7 +38,8 @@ pub const Item = struct {
     group: u32 = no_group,
     /// Across its box, its diagonal, m; infinite without one.
     size: f32 = std.math.inf(f32),
-    /// View depth of its farthest point, m; infinite without a box.
+    /// View depth of its nearest and farthest points, m; endless without a box.
+    nearest: f32 = -std.math.inf(f32),
     far: f32 = std.math.inf(f32),
     /// How far its nearest point may look, in apparent metres (`GlassDetail.apparent`).
     near: f32 = 0,
@@ -92,6 +95,7 @@ pub fn collect(gpa: std.mem.Allocator, items: *std.ArrayList(Item), list: *const
         if (!reach.isOnScreen()) continue;
         var placed = item;
         placed.size = reach.size;
+        placed.nearest = reach.near;
         placed.far = reach.far;
         placed.near = GlassDetail.apparent(reach.near, distances.projection_scale, reach.size);
         placed.bends = distances.detailOf(list, item).refraction.amount(placed.near) < 1;
@@ -177,6 +181,13 @@ pub const Scratch = struct {
     group_reaches: std.ArrayList(Reach) = .empty,
     /// Of each cloud of particles on screen.
     clouds: std.ArrayList(Reach) = .empty,
+    /// Which of each two things is drawn first, a row per thing in the order
+    /// they came in; empty for too many to compare.
+    relations: std.ArrayList(Relation) = .empty,
+    /// Of each thing, its row in `relations`.
+    rows: std.ArrayList(u32) = .empty,
+    /// Of each group, at its root, its first thing.
+    firsts: std.ArrayList(u32) = .empty,
 
     pub fn deinit(scratch: *Scratch, gpa: std.mem.Allocator) void {
         scratch.reaches.deinit(gpa);
@@ -186,6 +197,16 @@ pub const Scratch = struct {
         scratch.layers.deinit(gpa);
         scratch.group_reaches.deinit(gpa);
         scratch.clouds.deinit(gpa);
+        scratch.relations.deinit(gpa);
+        scratch.rows.deinit(gpa);
+        scratch.firsts.deinit(gpa);
+    }
+
+    /// How things `a` and `b` have to be drawn.
+    fn relation(scratch: *const Scratch, a: usize, b: usize) Relation {
+        const count = scratch.rows.items.len;
+        if (scratch.relations.items.len == 0) return if (scratch.reaches.items[a].overlaps(scratch.reaches.items[b])) .together else .any;
+        return scratch.relations.items[scratch.rows.items[a] * count + scratch.rows.items[b]];
     }
 
     fn root(scratch: *Scratch, index: u32) u32 {
@@ -201,9 +222,31 @@ pub const Scratch = struct {
     /// Joins `other`'s group to `into`'s, both roots.
     fn join(scratch: *Scratch, into: u32, other: u32) void {
         scratch.parents.items[other] = into;
+        scratch.firsts.items[into] = @min(scratch.firsts.items[into], scratch.firsts.items[other]);
         scratch.joined.items[into] = scratch.joined.items[into].merged(scratch.joined.items[other]);
     }
 };
+
+/// How two things have to be drawn to look right.
+const Relation = enum(u8) {
+    /// They share no pixel.
+    any,
+    first_before,
+    second_before,
+    /// Neither is behind the other everywhere, as far as is known.
+    together,
+
+    fn swapped(relation: Relation) Relation {
+        return switch (relation) {
+            .first_before => .second_before,
+            .second_before => .first_before,
+            .any, .together => relation,
+        };
+    }
+};
+
+/// More things than this are only told apart by how far away they are.
+const related_max = 256;
 
 /// What a group holds, gathered at its root.
 const Counts = struct {
@@ -372,10 +415,16 @@ pub fn group(
     try scratch.parents.resize(gpa, items.len);
     try scratch.counts.resize(gpa, items.len);
     try scratch.layers.resize(gpa, items.len);
-    for (items, scratch.reaches.items, scratch.parents.items, 0..) |item, *reach, *parent, i| {
+    try scratch.rows.resize(gpa, items.len);
+    try scratch.firsts.resize(gpa, items.len);
+    for (items, scratch.reaches.items, scratch.parents.items, scratch.rows.items, scratch.firsts.items, 0..) |item, *reach, *parent, *row, *first, i| {
         reach.* = reachOf(list, item, view, view_projection);
         parent.* = @intCast(i);
+        row.* = @intCast(i);
+        first.* = @intCast(i);
     }
+    try relate(gpa, items, scratch, list, view);
+    partInOrder(items, scratch);
     @memcpy(scratch.joined.items, scratch.reaches.items);
     for (items, scratch.layers.items) |item, *layers| layers.* = if (item.kind == .sprite) 0 else layersOf(list, item, layers_max);
     scratch.clouds.clearRetainingCapacity();
@@ -515,7 +564,78 @@ fn mostStacked(items: []const Item, scratch: *Scratch, root: u32) u32 {
     return most;
 }
 
-/// Joins surfaces whose groups overlap until none do.
+/// Fills `scratch.relations` for `items`, whose reaches are known.
+fn relate(gpa: std.mem.Allocator, items: []const Item, scratch: *Scratch, list: *const DrawList, view: Mat4) std.mem.Allocator.Error!void {
+    scratch.relations.clearRetainingCapacity();
+    if (items.len > related_max) return;
+    const eye = (view.invert() orelse return).transformPoint(.zero);
+    const relations = try scratch.relations.addManyAsSlice(gpa, items.len * items.len);
+    @memset(relations, .any);
+    for (0..items.len) |a| {
+        for (a + 1..items.len) |b| {
+            const relation = relationOf(items, scratch, list, eye, a, b);
+            relations[a * items.len + b] = relation;
+            relations[b * items.len + a] = relation.swapped();
+        }
+    }
+}
+
+/// How `items[a]` and `items[b]`, `a` before `b`, have to be drawn seen from `eye`.
+fn relationOf(items: []const Item, scratch: *const Scratch, list: *const DrawList, eye: Vec3, a: usize, b: usize) Relation {
+    if (items[a].layer != items[b].layer) return .first_before;
+    const reach_a = scratch.reaches.items[a];
+    const reach_b = scratch.reaches.items[b];
+    if (!reach_a.overlapsOnScreen(reach_b)) return .any;
+    // Far to near already, and sprites are ordered among themselves by their middles.
+    if (reach_a.near > reach_b.far or (items[a].kind == .sprite and items[b].kind == .sprite)) return .first_before;
+    if (reach_b.near > reach_a.far) return .second_before;
+    if (items[a].kind == .sprite or items[b].kind == .sprite) return .together;
+    const box_a = boxOf(list, items[a]) orelse return .together;
+    const box_b = boxOf(list, items[b]) orelse return .together;
+    return switch (parting.behind(box_a, box_b, eye) orelse return .together) {
+        .first => .first_before,
+        .second => .second_before,
+    };
+}
+
+/// The tightest box surface `item` has, in the world; null without one, and
+/// for a skinned one, which may be bent out of it.
+fn boxOf(list: *const DrawList, item: Item) ?DrawList.OrientedBox {
+    switch (item.kind) {
+        .world => {
+            const surface = list.world.?.surfaces[item.index];
+            return surface.oriented_bounds orelse .ofAabb(surface.bounds);
+        },
+        .mesh => {
+            const draw = list.meshes.items[item.index];
+            const own = draw.parts.?[item.part];
+            const box = own.oriented_bounds orelse DrawList.OrientedBox.ofAabb(own.bounds orelse return null);
+            return parting.placed(box, draw.transform);
+        },
+        .skinned => return null,
+        .sprite => unreachable, // sprites are not surfaces
+    }
+}
+
+/// Moves each of `items` that has to be drawn before one ahead of it to right
+/// before that one, with its reach and row. Of things each behind the next
+/// all round, one stays where it is, for `joinSurfaces` to find.
+fn partInOrder(items: []Item, scratch: *Scratch) void {
+    if (scratch.relations.items.len == 0) return;
+    for (0..items.len) |i| {
+        var next = i;
+        for (0..items.len) |_| {
+            next = for (i..items.len) |other| {
+                if (other != next and scratch.relation(other, next) == .first_before) break other;
+            } else break;
+        } else next = i;
+        std.mem.rotate(Item, items[i .. next + 1], next - i);
+        std.mem.rotate(Reach, scratch.reaches.items[i .. next + 1], next - i);
+        std.mem.rotate(u32, scratch.rows.items[i .. next + 1], next - i);
+    }
+}
+
+/// Joins the groups of surfaces that drawing one group after the other does not get right.
 fn joinSurfaces(items: []const Item, scratch: *Scratch) void {
     var joined_any = true;
     while (joined_any) {
@@ -526,7 +646,10 @@ fn joinSurfaces(items: []const Item, scratch: *Scratch) void {
                 if (b.kind == .sprite or a.layer != b.layer) continue;
                 const root_a = scratch.root(@intCast(i));
                 const root_b = scratch.root(@intCast(j));
-                if (root_a == root_b or !scratch.joined.items[root_a].overlaps(scratch.joined.items[root_b])) continue;
+                if (root_a == root_b) continue;
+                const drawn: Relation = if (scratch.firsts.items[root_a] < scratch.firsts.items[root_b]) .first_before else .second_before;
+                const wanted = scratch.relation(i, j);
+                if (wanted == .any or wanted == drawn) continue;
                 scratch.join(root_a, root_b);
                 joined_any = true;
             }
@@ -881,6 +1004,26 @@ test "a second scene's groups are numbered from 0" {
         for (items.items) |item| try testing.expectEqual(0, item.group);
     }
     try testing.expectEqual(2, groups.items.len);
+}
+
+test "of panes as far away as each other that a plane parts, the one past it is drawn first, each alone" {
+    var list: DrawList = .init(testing.allocator);
+    defer list.deinit();
+    // A long pane running away to the right, its middle nearer than the block before it.
+    const long: DrawList.OrientedBox = .{ .center = .{ .x = 0, .y = 0, .z = 4 }, .half_axes = .{ .{ .x = 2, .y = 0, .z = 2 }, .{ .x = 0, .y = 1, .z = 0 }, .{ .x = -0.01, .y = 0, .z = 0.01 } } };
+    const block: Aabb = .{ .min = .{ .x = 0.8, .y = -0.2, .z = 4.1 }, .max = .{ .x = 1.1, .y = 0.2, .z = 4.4 } };
+    const parts = [_]DrawList.Part{
+        .{ .first_index = 0, .index_count = 3, .material = &glass, .front_layers = 1, .bounds = block },
+        .{ .first_index = 3, .index_count = 3, .material = &glass, .front_layers = 1, .bounds = .{ .min = .{ .x = -2, .y = -1, .z = 2 }, .max = .{ .x = 2, .y = 1, .z = 6 } }, .oriented_bounds = long },
+    };
+    try list.drawMesh(.{ .mesh = undefined, .parts = &parts });
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(testing.allocator);
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(testing.allocator);
+    try groupTest(&list, &items, &groups, 4);
+    try testing.expectEqual(0, groups.items.len);
+    try testing.expectEqual(1, items.items[0].part);
 }
 
 test "panes apart on screen, or one wholly behind the other, are drawn alone" {

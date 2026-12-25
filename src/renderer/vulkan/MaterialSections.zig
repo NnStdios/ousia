@@ -8,11 +8,13 @@ const ImageSlot = @import("MaterialConstants.zig").ImageSlot;
 const Textures = @import("Textures.zig");
 const Material = @import("../Material.zig");
 const GlassDetail = @import("../GlassDetail.zig");
+const Mesh = @import("../Mesh.zig");
 const core = @import("core");
 
 const Aabb = core.math.Aabb;
 const Mat4 = core.math.Mat4;
-const OrientedBox = @import("../DrawList.zig").OrientedBox;
+const DrawList = @import("../DrawList.zig");
+const OrientedBox = DrawList.OrientedBox;
 
 /// Must match `Sections` in `shaders/material_sections.slang`. Plain data.
 pub const MaterialSections = extern struct {
@@ -31,7 +33,10 @@ pub const MaterialSections = extern struct {
     subsurface: Subsurface,
     /// The images of `Material.horizons_even` and `Material.horizons_odd`.
     relief: [2]ImageSlot,
-    padding: [3]u32 = @splat(0),
+    /// How many `flat_sides` there are.
+    flat_side_count: u32 = 0,
+    /// The `DrawList.FlatSide`s of glass, in the world; 0 for none.
+    flat_sides: u64 = 0,
 
     /// `material`'s sections, seen through `glass` and kept to `peel`, giving
     /// up parts with distance as `detail` and the material's own override say.
@@ -269,7 +274,9 @@ pub const Glass = extern struct {
     piece_size: f32 = 0,
     /// Past this view depth, m, glass over `rect` was drawn before this.
     far: f32 = 0,
-    padding: u32 = 0,
+    /// Descriptor slot of how much of each smaller level of `behind` is left
+    /// in it (`GlassChain.Cover`); 0 when all of it is.
+    coverage: u32 = 0,
     /// What the glass is in, for glass tinting what is behind it with no
     /// copy: how far a view ray crosses it stands in for its back faces.
     box: Box = .{},
@@ -307,6 +314,17 @@ pub const Detail = extern struct {
         return result;
     }
 };
+
+/// `sides` of a mesh placed by `transform`, in `buffer`.
+pub fn placedSides(sides: []const DrawList.FlatSide, transform: Mat4, buffer: *[Mesh.flat_sides_max]DrawList.FlatSide) []const DrawList.FlatSide {
+    const placed = buffer[0..sides.len];
+    for (placed, sides) |*to, from| {
+        const normal: core.math.Vec3 = .{ .x = from[0], .y = from[1], .z = from[2] };
+        const turned = transform.transformDir(normal).normalized();
+        to.* = .{ turned.x, turned.y, turned.z, turned.dot(transform.transformPoint(normal.scale(from[3]))) };
+    }
+    return placed;
+}
 
 /// A box in the world, turned any way. Must match `Glass` in `shaders/material_sections.slang`.
 pub const Box = extern struct {
@@ -354,7 +372,7 @@ comptime {
     std.debug.assert(@offsetOf(MaterialSections, "peel") == 240 and @offsetOf(MaterialSections, "layers") == 256);
     std.debug.assert(@offsetOf(Layers, "coat_turn") == 64 and @offsetOf(Layers, "images") == 80 and @sizeOf(Layers) == 112);
     std.debug.assert(@offsetOf(MaterialSections, "subsurface") == 368 and @offsetOf(Subsurface, "images") == 48 and @sizeOf(Subsurface) == 64);
-    std.debug.assert(@offsetOf(MaterialSections, "relief") == 432 and @sizeOf(MaterialSections) == 448);
+    std.debug.assert(@offsetOf(MaterialSections, "relief") == 432 and @offsetOf(MaterialSections, "flat_sides") == 440 and @sizeOf(MaterialSections) == 448);
 }
 
 test "a placed box's axes reach its faces, turned and scaled with it" {

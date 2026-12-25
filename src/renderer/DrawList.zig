@@ -173,6 +173,10 @@ pub const OrientedBox = struct {
     }
 };
 
+/// A flat side of a closed convex piece, as `Mesh.indexedFlatSides` finds
+/// them: its unit normal outward in x, y, z, and how far along it the side is.
+pub const FlatSide = [4]f32;
+
 /// Triangles of a mesh drawn with one material.
 pub const Part = struct {
     /// The mesh's indices `first_index..first_index + index_count`, a whole
@@ -193,6 +197,10 @@ pub const Part = struct {
     /// glass that only tints what is behind it measures how far a view
     /// crosses it with this, or with `bounds` when null.
     oriented_bounds: ?OrientedBox = null,
+    /// Every side of the part when it is closed, convex, and has few
+    /// (`Mesh.indexedFlatSides`), so that glass follows light inside it
+    /// exactly; none has it go by what the screen shows. Read when the list is drawn.
+    flat_sides: []const FlatSide = &.{},
 };
 
 /// Where a mesh sits in the 3D scene's depth.
@@ -281,6 +289,8 @@ pub const World = struct {
         front_layers: u8 = 0,
         /// As `Part.oriented_bounds`.
         oriented_bounds: ?OrientedBox = null,
+        /// As `Part.flat_sides`.
+        flat_sides: []const FlatSide = &.{},
         /// The light reaching the surface (linear, HDR), sampled with the
         /// mesh's `lightmap_uv`; null lights it with the open sky, or a
         /// fixed sun and sky without one.

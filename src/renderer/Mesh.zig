@@ -10,6 +10,7 @@ const Vec2 = math.Vec2;
 const Vec3 = math.Vec3;
 const Aabb = math.Aabb;
 const OrientedBox = @import("DrawList.zig").OrientedBox;
+const FlatSide = @import("DrawList.zig").FlatSide;
 
 /// Create with `Renderer.createMesh`, free with `Renderer.destroyMesh`.
 pub const Mesh = @This();
@@ -238,6 +239,47 @@ pub fn indexedOrientedBounds(vertices: anytype, indices: []const u32) ?OrientedB
     return best;
 }
 
+/// The most sides `indexedFlatSides` finds: enough for blocks and prisms with
+/// cut edges, and few enough to try every one for each ray.
+pub const flat_sides_max = 16;
+
+/// The sides of the triangles `indices` names, in `buffer`, when they close
+/// a convex body with at most `flat_sides_max` of them, as
+/// `DrawList.Part.flat_sides` takes them; none otherwise. Arguments as
+/// `indexedBounds` takes them.
+pub fn indexedFlatSides(vertices: anytype, indices: []const u32, buffer: *[flat_sides_max]FlatSide) []const FlatSide {
+    const box = indexedBounds(vertices, indices) orelse return &.{};
+    const tolerance = 1e-4 * box.max.sub(box.min).length();
+    var count: usize = 0;
+    // Of a closed body the triangles' areas, each along its normal, cancel out.
+    var open: Vec3 = .zero;
+    var whole_area: f32 = 0;
+    var i: usize = 0;
+    while (i + 3 <= indices.len) : (i += 3) {
+        const a = vertices[indices[i]].position;
+        const out = vertices[indices[i + 1]].position.sub(a).cross(vertices[indices[i + 2]].position.sub(a));
+        const area = out.length();
+        if (area <= 1e-12) continue;
+        open = open.add(out);
+        whole_area += area;
+        const normal = out.scale(1 / area);
+        const offset = a.dot(normal);
+        for (buffer[0..count]) |side| {
+            const same = normal.sub(.{ .x = side[0], .y = side[1], .z = side[2] }).length() < flat_side_turn_max and @abs(offset - side[3]) < tolerance;
+            if (same) break;
+        } else {
+            if (count == flat_sides_max) return &.{};
+            buffer[count] = .{ normal.x, normal.y, normal.z, offset };
+            count += 1;
+        }
+    }
+    if (count < 4 or open.length() > 1e-3 * whole_area or !indexedConvex(vertices, indices)) return &.{};
+    return buffer[0..count];
+}
+
+/// How far apart, in radians, the normals of one flat side's triangles may be from rounding.
+const flat_side_turn_max = 1e-3;
+
 /// The box with unit `axes` holding the vertices `indices` names.
 fn fitBox(vertices: anytype, indices: []const u32, axes: [3]Vec3) OrientedBox {
     var low: [3]f32 = @splat(std.math.inf(f32));
@@ -385,7 +427,7 @@ test "a closed box and a flat pane are convex, a bowl is not" {
     try std.testing.expect(!indexedConvex(&corners, inside[0..12]));
 }
 
-test "front layers: one for a box, its inside, or a pane; two for panes in a row, two or three for a torus" {
+test "front layers: one for a box, its inside, or a pane; two for panes in a row, two or three for a torus; flat sides only of the box" {
     const at = struct {
         fn vertex(x: f32, y: f32, z: f32) Vertex {
             return .{ .position = .{ .x = x, .y = y, .z = z }, .color = .{ 255, 255, 255, 255 }, .normal = .{ .x = 0, .y = 1, .z = 0 } };
@@ -400,6 +442,13 @@ test "front layers: one for a box, its inside, or a pane; two for panes in a row
     var inside: [box.len]u32 = undefined;
     for (0..box.len / 3) |t| inside[t * 3 ..][0..3].* = .{ box[t * 3], box[t * 3 + 2], box[t * 3 + 1] };
     try std.testing.expectEqual(1, indexedFrontLayers(&corners, &inside));
+    var buffer: [flat_sides_max]FlatSide = undefined;
+    const sides = indexedFlatSides(&corners, &box, &buffer);
+    try std.testing.expectEqual(6, sides.len);
+    for (sides) |side| try std.testing.expectApproxEqAbs(1, side[3], 1e-5);
+    // Turned inward, or with a side missing, it holds nothing in.
+    try std.testing.expectEqual(0, indexedFlatSides(&corners, &inside, &buffer).len);
+    try std.testing.expectEqual(0, indexedFlatSides(&corners, box[0..30], &buffer).len);
     // The box's -z face and a copy of its +z face turned to face -z too.
     const in_a_row = [_]u32{ 0, 2, 1, 1, 2, 3, 4, 6, 5, 5, 6, 7 };
     try std.testing.expectEqual(2, indexedFrontLayers(&corners, &in_a_row));
@@ -424,6 +473,7 @@ test "front layers: one for a box, its inside, or a pane; two for panes in a row
     // A smooth torus is entered twice at most; its facets fold near its outline, so a line may enter a third time.
     const torus_layers = indexedFrontLayers(&ring, &torus);
     try std.testing.expect(torus_layers == 2 or torus_layers == 3);
+    try std.testing.expectEqual(0, indexedFlatSides(&ring, &torus, &buffer).len);
 }
 
 test "pieces apart are grouped into runs, and seams and -0 do not split one" {

@@ -44,6 +44,8 @@ const Scene = struct {
     /// What was drawn since the copy behind was last brought up to date.
     dirty: PixelRect,
     depth_copied: bool = false,
+    /// What the copy's smaller levels leave out.
+    cover: ?GlassChain.Cover = null,
 };
 
 /// How many wavelengths dispersive glass is followed at unless changed
@@ -123,8 +125,14 @@ pub fn pause(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBu
 }
 
 /// Brings the copy behind up to date with what was drawn since; paused only.
-pub fn refresh(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer) void {
+/// Its smaller levels leave out what `cover` says, for the glass drawn next
+/// alone, as other glass may show it; null leaves nothing out.
+pub fn refresh(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, cover: ?GlassChain.Cover) void {
     const scene = &pass.scene.?;
+    if (!std.meta.eql(cover, scene.cover)) {
+        scene.cover = cover;
+        scene.dirty = .whole(scene.rendering.extent);
+    }
     const dirty = scene.dirty.clamped(scene.rendering.extent);
     if (!dirty.isEmpty()) pass.copyBehind(vkd, command_buffer, dirty);
     scene.dirty = .empty;
@@ -233,6 +241,7 @@ pub fn frame(pass: *const GlassPass, layer: DrawList.Layer, viewport: vk.Viewpor
         .depth_scale = range.max - range.min,
         .behind = Textures.glassDescriptor(set.behind.slot),
         .behind_depth = Textures.glassDescriptor(set.behind_depth.slot),
+        .coverage = if (scene.cover != null) Textures.glassDescriptor(set.coverage.slot) else 0,
         .back = Textures.glassDescriptor(set.back.slot),
         .behind_last_level = @floatFromInt(set.behind_levels - 1),
         .rect = .{ @floatFromInt(rect.x0), @floatFromInt(rect.y0), @floatFromInt(rect.x1), @floatFromInt(rect.y1) },
@@ -299,6 +308,8 @@ fn copyBehind(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandB
     const color_aspect: vk.ImageAspectFlags = .{ .color = true };
     use(vkd, command_buffer, scene.rendering.color.image, scene.rendering.color.state, color_aspect, copied_from, 1);
     use(vkd, command_buffer, set.behind.handle, &set.behind.state, color_aspect, chain_writes, set.behind_levels);
+    const coverage_levels = set.behind_levels - 1;
+    if (scene.cover != null and coverage_levels > 0) use(vkd, command_buffer, set.coverage.handle, &set.coverage.state, color_aspect, chain_writes, coverage_levels);
     pass.chain.?.record(vkd, command_buffer, .{
         .textures = scene.gpu.textures.set,
         .set = set.chain_set,
@@ -307,6 +318,8 @@ fn copyBehind(pass: *GlassPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandB
         .extent = set.extent,
         .levels = set.behind_levels,
         .dirty = .{ dirty.x0, dirty.y0, dirty.x1, dirty.y1 },
+        .cover = scene.cover,
     });
     use(vkd, command_buffer, set.behind.handle, &set.behind.state, color_aspect, chain_sampled, set.behind_levels);
+    if (scene.cover != null and coverage_levels > 0) use(vkd, command_buffer, set.coverage.handle, &set.coverage.state, color_aspect, chain_sampled, coverage_levels);
 }

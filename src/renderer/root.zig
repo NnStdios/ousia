@@ -150,6 +150,8 @@ test {
     _ = @import("vulkan/Shaders.zig");
     _ = @import("vulkan/MeshParts.zig");
     _ = @import("vulkan/TransparentPass.zig");
+    _ = @import("vulkan/glass_cover.zig");
+    _ = @import("vulkan/parting.zig");
     _ = @import("vulkan/transparent_order.zig");
     _ = @import("vulkan/GlassPass.zig");
     _ = @import("SubsurfaceScattering.zig");

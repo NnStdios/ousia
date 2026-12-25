@@ -44,8 +44,11 @@ pub fn layerViewport(viewport: vk.Viewport, layer: DrawList.Layer) vk.Viewport {
     return narrowed;
 }
 
+/// The stored depths a layer's normalised ones, 0 to 1, become.
+pub const Range = struct { min: f32, max: f32 };
+
 /// The share of the depth range `layerViewport` gives `layer`.
-pub fn layerRange(layer: DrawList.Layer) struct { min: f32, max: f32 } {
+pub fn layerRange(layer: DrawList.Layer) Range {
     const full: vk.Viewport = .{ .x = 0, .y = 0, .width = 1, .height = 1, .min_depth = 0, .max_depth = 1 };
     const narrowed = layerViewport(full, layer);
     return .{ .min = narrowed.min_depth, .max = narrowed.max_depth };

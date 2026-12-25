@@ -24,7 +24,8 @@ public struct Glass
     public float piece_size;
     // Past this view depth, m, glass over `rect` was drawn before this.
     public float far;
-    uint padding1;
+    // Slot of how much of each smaller level of `behind` is left in it, from its second on; 0 for all.
+    public uint coverage;
     // For glass tinting what is behind it: the box it is in, as its middle and
     // the way from there to each face's middle. All zero for no box.
     public float4 box_center;
@@ -67,9 +68,9 @@ public struct Sections
     public Subsurface subsurface;
     // The horizons' images, even in the low 16 bits and odd in the high; see `Relief`.
     public uint relief;
-    uint padding1;
-    uint padding2;
-    uint padding3;
+    // The flat sides of a closed convex piece of glass, in the world: outward normal, and how far along it.
+    public uint flat_side_count;
+    public float4* flat_sides;
 };
 
 // Must match `Bits` in src/renderer/vulkan/MaterialSections.zig.

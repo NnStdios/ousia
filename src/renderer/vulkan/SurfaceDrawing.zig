@@ -12,6 +12,7 @@ const MeshParts = @import("MeshParts.zig");
 const Shaders = @import("Shaders.zig");
 const SubsurfacePass = @import("SubsurfacePass.zig");
 const Textures = @import("Textures.zig");
+const DrawList = @import("../DrawList.zig");
 const Material = @import("../Material.zig");
 const GlassDetail = @import("../GlassDetail.zig");
 const SurfaceShader = @import("../SurfaceShader.zig");
@@ -38,6 +39,8 @@ textures: *const Textures,
 key: PipelineVariants.Key,
 /// What glass reads of the frame; see `material_sections.Glass`.
 glass: material_sections.Glass = .{},
+/// The flat sides of the piece of glass being drawn, in the world; see `DrawList.Part.flat_sides`.
+flat_sides: []const DrawList.FlatSide = &.{},
 /// Which fragments transparent draws keep; see `material_sections.Peel`.
 peel: material_sections.Peel = .{},
 /// What glass gives up with distance, before each material's own override.
@@ -99,7 +102,11 @@ pub fn data(drawing: SurfaceDrawing, material: *const Material, stale: *bool) Er
 /// frame; 0 for one without. A destroyed image sets `stale`, for the caller to log once.
 pub fn sections(drawing: SurfaceDrawing, material: *const Material, stale: *bool) Error!vk.DeviceAddress {
     if (!material_sections.MaterialSections.has(material, drawing.key.relief_shadows)) return 0;
-    const written: material_sections.MaterialSections = .init(material, drawing.textures, drawing.glass, drawing.peel, drawing.detail, stale);
+    var written: material_sections.MaterialSections = .init(material, drawing.textures, drawing.glass, drawing.peel, drawing.detail, stale);
+    if (drawing.flat_sides.len > 0) {
+        written.flat_side_count = @intCast(drawing.flat_sides.len);
+        written.flat_sides = (try drawing.arena.write(std.mem.sliceAsBytes(drawing.flat_sides))).address;
+    }
     return (try drawing.arena.write(std.mem.asBytes(&written))).address;
 }
 
