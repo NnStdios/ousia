@@ -110,12 +110,20 @@ PathEnd freePath()
 }
 
 // Whether the path from `from` along `path` goes through `triangle` from its
-// front, sooner than `share`, which it then sets, `end` with it.
-bool crossTriangle(CollisionTriangle triangle, float3 from, float3 path, inout float share, inout PathEnd end)
+// front, or `either_side`, sooner than `share`, which it then sets, `end` with it.
+bool crossTriangle(CollisionTriangle triangle, float3 from, float3 path, bool either_side, inout float share, inout PathEnd end)
 {
     float3 normal = triangle.normal();
     float height = dot(normal, from - triangle.corner);
     float approach = -dot(normal, path);
+    if (either_side && approach < 0.0)
+    {
+        height = -height;
+        approach = -approach;
+        // One held by the surface leaves it.
+        if (height <= skin)
+            return false;
+    }
     if (approach <= 0.0 || height >= approach || height < -skin)
         return false;
     float crossing = max(height, 0.0) / approach;
@@ -133,8 +141,9 @@ bool crossTriangle(CollisionTriangle triangle, float3 from, float3 path, inout f
     return true;
 }
 
-// Where the path from `from` along `path` first meets a triangle of `grid`.
-public PathEnd traceGrid(CollisionGrid grid, float3 from, float3 path)
+// Where the path from `from` along `path` first meets a triangle of `grid`
+// from its front, or from `either_side`.
+public PathEnd traceGrid(CollisionGrid grid, float3 from, float3 path, bool either_side = false)
 {
     PathEnd end = freePath();
     if (grid.counts.x == 0)
@@ -170,7 +179,7 @@ public PathEnd traceGrid(CollisionGrid grid, float3 from, float3 path)
             continue;
         }
         for (uint j = 0; j < found.count; j++)
-            crossTriangle(grid.triangles[grid.references[found.first + j]], from, path, nearest, end);
+            crossTriangle(grid.triangles[grid.references[found.first + j]], from, path, either_side, nearest, end);
         float3 leaves = (float3(cell + max(step, int3(0))) - start) * per_cell;
         share = min(leaves.x, min(leaves.y, leaves.z));
         // Whatever the later cells hold is farther.
@@ -373,11 +382,21 @@ public void stepCollidingParticle(inout ParticleState particle, ParticleKind kin
     }
 }
 
+// Whether the path from `from` along `path` comes out of the solid parts of
+// `map`, as from above a ceiling into the room below.
+public bool leavesSolid(CollisionGrid map, float3 from, float3 path)
+{
+    PathEnd end = traceGrid(map, from, path, true);
+    return end.hit && dot(end.normal, path) > 0.0;
+}
+
 // Parts of a long path looked into one after the other by `isCovered`.
 static const uint cover_paths_max = 16;
 
 // Whether something is between `position` and the open sky, back along
-// `velocity`, or straight up if that does not fall.
+// `velocity`, or straight up if that does not fall. Maps leave out what nobody
+// sees, such as the top of a ceiling with solid above it, so surfaces cover
+// from behind too.
 public bool isCovered(ParticleWorld world, float3 position, float3 velocity)
 {
     CollisionGrid map = world.grids[0];
@@ -400,7 +419,7 @@ public bool isCovered(ParticleWorld world, float3 position, float3 velocity)
     }
     for (uint i = 0; i < cover_paths_max; i++)
     {
-        PathEnd end = traceGrid(map, from, path);
+        PathEnd end = traceGrid(map, from, path, true);
         if (end.hit)
             return true;
         if (end.share >= 1.0)

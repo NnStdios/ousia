@@ -141,6 +141,35 @@ test "nothing shows in a shed but what the wind blows in at its open sides" {
     }
 }
 
+test "no weather gets into a room hollowed out of solid, whose ceiling has no top" {
+    var builder: collision.Builder = .{};
+    defer builder.deinit();
+    try builder.room(v(1, 0, -9), v(9, 7, 9), .open);
+    try builder.room(v(-9, 0, -9), v(0, 3, 9), .ceiling);
+    var grid = try builder.grid();
+    defer grid.deinit(testing.allocator);
+    const world: World = .{ .grids = &.{collision.Grid.of(&grid)} };
+    var states: [6000]State = undefined;
+    for ([_]Vec3{ .zero, v(0.8, 0, 0.3), v(-0.6, 0, 0.2) }) |wind| {
+        var kind = snow;
+        kind.wind = wind;
+        kind.center = v(0, 1.6, 0);
+        start(&states, kind, world);
+        var outdoors: usize = 0;
+        for (0..60) |_| {
+            step(&states, kind, world, 0.05, 4);
+            for (states) |state| {
+                if (state.kind & hidden != 0) continue;
+                const at = vec(state.position);
+                if (at.y < 0 or at.y > 3) continue;
+                if (at.x > 1 and at.x < 9) outdoors += 1;
+                try testing.expect(at.x <= -9 or at.x >= 0 or @abs(at.z) >= 9);
+            }
+        }
+        try testing.expect(outdoors > 60 * states.len / 20);
+    }
+}
+
 test "no weather is born under a lift, which is not in the map" {
     var builder: collision.Builder = .{};
     defer builder.deinit();

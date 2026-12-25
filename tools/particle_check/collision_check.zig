@@ -103,14 +103,30 @@ pub const Builder = struct {
 
     /// Solid from `low` to `high`.
     pub fn box(builder: *Builder, low: Vec3, high: Vec3) !void {
+        const first = try builder.corners(low, high);
+        for (box_sides ++ box_top) |face| try builder.triangles.append(gpa, .{ first + face[0], first + face[1], first + face[2] });
+    }
+
+    /// Air from `low` to `high` in solid that has no other surface, as maps of brushes are.
+    pub fn room(builder: *Builder, low: Vec3, high: Vec3, top: enum { ceiling, open }) !void {
+        const first = try builder.corners(low, high);
+        for (box_sides) |face| try builder.triangles.append(gpa, .{ first + face[0], first + face[2], first + face[1] });
+        if (top == .ceiling) for (box_top) |face| try builder.triangles.append(gpa, .{ first + face[0], first + face[2], first + face[1] });
+    }
+
+    /// Of a box, facing out: all but the top, and the top.
+    const box_sides = [_][3]u32{ .{ 0, 2, 1 }, .{ 1, 2, 3 }, .{ 4, 5, 6 }, .{ 5, 7, 6 }, .{ 0, 4, 2 }, .{ 2, 4, 6 }, .{ 1, 3, 5 }, .{ 3, 7, 5 }, .{ 0, 1, 4 }, .{ 1, 5, 4 } };
+    const box_top = [_][3]u32{ .{ 2, 6, 3 }, .{ 3, 6, 7 } };
+
+    /// The number of the first of the eight added.
+    fn corners(builder: *Builder, low: Vec3, high: Vec3) !u32 {
         const first: u32 = @intCast(builder.vertices.items.len);
         for (0..8) |i| try builder.vertices.append(gpa, .{
             .x = if (i & 1 == 0) low.x else high.x,
             .y = if (i & 2 == 0) low.y else high.y,
             .z = if (i & 4 == 0) low.z else high.z,
         });
-        const faces = [_][3]u32{ .{ 0, 2, 1 }, .{ 1, 2, 3 }, .{ 4, 5, 6 }, .{ 5, 7, 6 }, .{ 0, 4, 2 }, .{ 2, 4, 6 }, .{ 1, 3, 5 }, .{ 3, 7, 5 }, .{ 0, 1, 4 }, .{ 1, 5, 4 }, .{ 2, 6, 3 }, .{ 3, 6, 7 } };
-        for (faces) |face| try builder.triangles.append(gpa, .{ first + face[0], first + face[1], first + face[2] });
+        return first;
     }
 
     fn triangle(builder: *Builder, a: Vec3, b: Vec3, c: Vec3) !void {

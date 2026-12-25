@@ -25,6 +25,11 @@ static const float reach_above = 0.6;
 // How fast those that turn swing sideways, of the speed they fall at.
 static const float swing = 0.35;
 
+// How far ahead of a particle a surface it comes out of is looked for, metres:
+// so far over the `skin` in which surfaces hold particles that it is also found
+// by one moving nearly along it.
+static const float solid_look_ahead = 0.2;
+
 // Parts of a life in which one appears and vanishes.
 static const float appearing = 0.12;
 static const float vanishing = 0.25;
@@ -103,7 +108,13 @@ public void stepWeatherParticle(inout ParticleState particle, ParticleKind kind,
         float3 air = kind.wind;
         if (particle.spin != 0.0)
             air += swing * fallSpeed(kind) * float3(cos(particle.rotation), 0.0, sin(particle.rotation));
+        float3 before = particle.position;
         stepCollidingParticle(particle, kind, world, seconds, air);
+        float3 path = particle.position - before;
+        float moved = length(path);
+        // One that began in the map's solid parts, where none can be seen, would fall into the rooms below.
+        if (moved > 0.0 && leavesSolid(world.grids[0], before, path * (1.0 + solid_look_ahead / moved)))
+            particle.kind |= particle_hidden;
     }
     if (isParticleDead(particle))
     {
