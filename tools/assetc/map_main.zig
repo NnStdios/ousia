@@ -5,6 +5,7 @@ const core = @import("core");
 const acoustics = @import("acoustics.zig");
 const acoustics_bake = @import("acoustics_bake.zig");
 const lighting = @import("lighting.zig");
+const RayScene = @import("RayScene.zig");
 const map_import = @import("map_import.zig");
 const model_output = @import("model_output.zig");
 const program = @import("program.zig");
@@ -41,7 +42,7 @@ fn writeMap(arena: std.mem.Allocator, io: std.Io, input: [:0]const u8, output_fo
     try inputs.appendSlice(arena, try acoustics.apply(arena, io, &imported.map, input_folder, diagnostics));
 
     const lightmap_path = try std.fmt.allocPrint(arena, "{s}/lightmap.ktx2", .{name});
-    const lit = try lighting.apply(arena, &imported.map, imported.lighting, imported.has_lightmap_uvs, try materialColors(arena, textures), input_folder, lightmap_path, diagnostics);
+    const lit = try lighting.apply(arena, &imported.map, imported.lighting, imported.has_lightmap_uvs, try materialLooks(arena, textures), input_folder, lightmap_path, diagnostics);
     try inputs.appendSlice(arena, lit.inputs);
     if (lit.ktx2) |ktx2| try folder.writeFile(io, .{ .sub_path = lightmap_path, .data = ktx2 });
     if (lit.sky_color_ktx2) |color| {
@@ -60,16 +61,32 @@ fn writeMap(arena: std.mem.Allocator, io: std.Io, input: [:0]const u8, output_fo
     if (dep_file) |path| try model_output.writeDepFile(arena, io, path, output_folder, map_file, input, inputs.items);
 }
 
-/// Per material, its linear colour: its base colour times its texture's average.
-fn materialColors(arena: std.mem.Allocator, textures: model_output.Textures) ![]const [3]f32 {
-    const colors = try arena.alloc([3]f32, textures.set.materials.len);
-    for (colors, textures.set.materials) |*rgb, material| {
-        rgb.* = material.base_color.value;
-        for (rgb) |*channel| channel.* *= material.base_weight.value;
+/// Per material, how the bakers' rays see it: its base colour times its
+/// texture's average, and how much of it is there.
+fn materialLooks(arena: std.mem.Allocator, textures: model_output.Textures) ![]const RayScene.Look {
+    const looks = try arena.alloc(RayScene.Look, textures.set.materials.len);
+    for (looks, textures.set.materials) |*look, material| {
+        look.* = .{ .color = material.base_color.value, .cover = coverOf(material, textures), .double_sided = material.double_sided != 0 };
+        for (&look.color) |*channel| channel.* *= material.base_weight.value;
         if (material.base_color.texture == core.material_format.none) continue;
-        for (rgb, textures.colors[material.base_color.texture]) |*channel, a| channel.* *= a;
+        for (&look.color, textures.colors[material.base_color.texture]) |*channel, a| channel.* *= a;
     }
-    return colors;
+    return looks;
+}
+
+/// The share of `material` that is drawn, or how opaque it is on average.
+fn coverOf(material: core.material_format.Material, textures: model_output.Textures) f32 {
+    if (material.alpha_mode == .@"opaque") return 1;
+    const opacity = material.geometry_opacity;
+    // Opacity in a channel other than alpha is taken for none.
+    const textured = opacity.texture != core.material_format.none and opacity.channel == .a;
+    var cover: f32 = 0;
+    for (0..256) |byte| {
+        const share: f32 = if (textured) textures.alphas[opacity.texture][byte] else @floatFromInt(@intFromBool(byte == 255));
+        const alpha = opacity.value * @as(f32, @floatFromInt(byte)) / 255;
+        cover += share * if (material.alpha_mode == .mask) @as(f32, @floatFromInt(@intFromBool(alpha >= material.alpha_cutoff))) else alpha;
+    }
+    return std.math.clamp(cover, 0, 1);
 }
 
 test {

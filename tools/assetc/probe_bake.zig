@@ -199,12 +199,12 @@ fn trace(input: Input, params: Params, point: Vec3, random: std.Random) struct {
     for (0..rays) |_| {
         const direction = sampling.sphereDirection(random);
         var arriving: [9]f32 = @splat(0);
-        if (scene.bvh.intersect(point, direction, RayScene.far)) |hit| {
-            if (direction.dot(scene.face_normals[hit.triangle]) > 0) {
+        if (scene.trace(point, direction, RayScene.far, random)) |hit| {
+            if (hit.from_inside) {
                 back_faces += 1;
                 continue;
             }
-            const surface = scene.surfaceAt(hit.triangle, point.add(direction.scale(hit.t)));
+            const surface = scene.surfaceAt(hit.triangle, point.add(direction.scale(hit.distance)));
             if (input.lightmap) |lightmap| {
                 const incoming = sampleImage(lightmap, surface.uv);
                 for (arriving[0..3], surface.color, incoming) |*out, c, l| out.* = c * l;

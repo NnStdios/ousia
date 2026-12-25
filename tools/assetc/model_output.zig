@@ -56,18 +56,20 @@ pub fn writeTextures(
         try diagnostics.print("material '{s}': it has no relief to shadow itself, as its normal map is flat\n", .{set.string(asked.name)});
     }
     const colors = try arena.alloc([3]f32, plan.recipes.len);
-    for (plan.recipes, plan.set.textures, colors) |recipe, texture, *average| {
+    const alphas = try arena.alloc([256]f32, plan.recipes.len);
+    for (plan.recipes, plan.set.textures, colors, alphas) |recipe, texture, *average, *shares| {
         const decoded = try scratch.alloc(?texture_import.Pixels, images.images.len);
         @memset(decoded, null);
         var buffer: [4]u32 = undefined;
         for (recipe.images(&buffer)) |image| decoded[image] = try decode(scratch, images.images[image], input_folder, diagnostics);
         const pixels = try recipe.make(scratch, decoded);
         average.* = pixels.averageColor();
+        shares.* = pixels.alphaShares();
         const data = try texture_import.convert(scratch, pixels.rgba, pixels.width, pixels.height, .{ .color_space = recipe.color_space });
         try folder.writeFile(io, .{ .sub_path = plan.set.string(texture.path), .data = data });
         _ = scratch_state.reset(.retain_capacity);
     }
-    return .{ .set = plan.set, .colors = colors };
+    return .{ .set = plan.set, .colors = colors, .alphas = alphas };
 }
 
 /// A file's materials and the textures written for them.
@@ -75,6 +77,8 @@ pub const Textures = struct {
     set: format.Set,
     /// Per texture, its average colour.
     colors: []const [3]f32,
+    /// Per texture, the share of its pixels with each alpha.
+    alphas: []const [256]f32,
 };
 
 /// Replaces the sections of `file`, a `Model` or `Map`, with `set`'s.

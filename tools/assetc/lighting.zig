@@ -81,7 +81,7 @@ pub const Error = error{
 /// it, replacing its vertices with lightmap-UV'd ones and pointing every surface at `lightmap_path`
 /// (relative to the map file's folder), with a live sky's images beside it
 /// (`skyPaths`), and its sky. `has_lightmap_uvs` says every
-/// render vertex carries authored lightmap UVs; `material_colors` holds
+/// render vertex carries authored lightmap UVs; `looks` holds
 /// each material's linear colour for bounced light. Slices of `map` must
 /// come from `allocator`; so does the result.
 pub fn apply(
@@ -89,7 +89,7 @@ pub fn apply(
     map: *Map,
     settings: Settings,
     has_lightmap_uvs: bool,
-    material_colors: []const Rgb,
+    looks: []const RayScene.Look,
     input_folder: []const u8,
     lightmap_path: []const u8,
     diagnostics: *std.Io.Writer,
@@ -121,7 +121,7 @@ pub fn apply(
             break :atlas null;
         },
     };
-    var rays: RayScene = try .init(allocator, map, material_colors, if (live_sky) @splat(0) else settings.sky_color);
+    var rays: RayScene = try .init(allocator, map, looks, if (live_sky) @splat(0) else settings.sky_color);
     defer rays.deinit(allocator);
     var baked: lightmap_bake.Result = if (atlas) |a|
         try lightmap_bake.bake(allocator, .{ .rays = &rays, .atlas = a, .live_sky = live_sky }, settings.bake)
@@ -235,8 +235,8 @@ fn placeReflectionProbes(allocator: std.mem.Allocator, map: *Map, rays: *const R
     for (positions, map.vertices) |*p, v| p.* = v.position;
     const placed = try reflection_probe_place.place(allocator, .{
         .positions = positions,
-        .triangles = rays.triangles,
-        .bvh = &rays.bvh,
+        .triangles = rays.solid.triangles,
+        .bvh = &rays.solid.bvh,
         .placed = map.reflection_probes,
     }, params);
     defer allocator.free(placed);

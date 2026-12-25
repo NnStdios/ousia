@@ -1,4 +1,4 @@
-//! A map as the bakers' rays see it: its triangles in a BVH, the colour of
+//! A map as the bakers' rays see it: its triangles in BVHs, the colour of
 //! each spot on them, and how much of each baked light reaches a point.
 //! Shared by the lightmap and light probe bakers. Read-only once built, so
 //! any number of threads may trace it at once.
@@ -34,10 +34,17 @@ pub const far = 1e5;
 map: *const Map,
 /// Linear light from the sky, where rays leave the map.
 sky_color: Rgb,
-bvh: Bvh,
-/// Per triangle, as `Bvh` numbers them.
+/// The triangles nothing passes through.
+solid: Part,
+/// Those with holes, such as fences; each lets some rays through.
+sheer: ?Part,
 triangles: [][3]u32,
+/// Per triangle, as those below.
 triangle_colors: []Rgb,
+/// The share of rays each stops, 1 for solid ones.
+covers: []f32,
+/// Whether each is a sheet to be seen from both sides, not a wall's outside.
+two_sided: []bool,
 /// Per vertex, its colour as linear RGB.
 vertex_colors: []Rgb,
 /// Per triangle, unit length, the side it is seen from.
@@ -45,18 +52,57 @@ face_normals: []Vec3,
 
 pub const Error = error{ OutOfMemory, TooManyTriangles };
 
-/// Builds the scene of `map`'s render mesh; `material_colors` holds each
-/// material's linear colour averaged over its texture.
-pub fn init(allocator: std.mem.Allocator, map: *const Map, material_colors: []const Rgb, sky_color: Rgb) Error!RayScene {
+/// A material as rays see it.
+pub const Look = struct {
+    /// Linear, averaged over its texture.
+    color: Rgb = @splat(1),
+    /// The share of it that is there: less than 1 with holes.
+    cover: f32 = 1,
+    double_sided: bool = false,
+};
+
+/// Some of the scene's triangles in a tree of their own.
+pub const Part = struct {
+    bvh: Bvh,
+    triangles: [][3]u32,
+    /// Per triangle, its number in the scene.
+    numbers: []u32,
+
+    fn init(allocator: std.mem.Allocator, positions: []const Vec3, all: []const [3]u32, numbers: []u32) Error!Part {
+        const triangles = try allocator.alloc([3]u32, numbers.len);
+        errdefer allocator.free(triangles);
+        for (triangles, numbers) |*triangle, number| triangle.* = all[number];
+        return .{ .bvh = try .init(allocator, positions, triangles), .triangles = triangles, .numbers = numbers };
+    }
+
+    fn deinit(part: *Part, allocator: std.mem.Allocator) void {
+        part.bvh.deinit(allocator);
+        allocator.free(part.triangles);
+        allocator.free(part.numbers);
+    }
+};
+
+/// Builds the scene of `map`'s render mesh, its materials looking as `looks`.
+pub fn init(allocator: std.mem.Allocator, map: *const Map, looks: []const Look, sky_color: Rgb) Error!RayScene {
     const triangles = try allocator.dupe([3]u32, std.mem.bytesAsSlice([3]u32, std.mem.sliceAsBytes(map.indices)));
     errdefer allocator.free(triangles);
     const triangle_colors = try allocator.alloc(Rgb, triangles.len);
     errdefer allocator.free(triangle_colors);
     @memset(triangle_colors, @splat(1));
+    const covers = try allocator.alloc(f32, triangles.len);
+    errdefer allocator.free(covers);
+    @memset(covers, 1);
+    const two_sided = try allocator.alloc(bool, triangles.len);
+    errdefer allocator.free(two_sided);
+    @memset(two_sided, false);
     for (map.surfaces) |surface| {
         if (surface.material == format.none) continue;
+        const look = looks[surface.material];
         const first = surface.first_index / 3;
-        @memset(triangle_colors[first..][0 .. surface.index_count / 3], material_colors[surface.material]);
+        const count = surface.index_count / 3;
+        @memset(triangle_colors[first..][0..count], look.color);
+        @memset(covers[first..][0..count], look.cover);
+        @memset(two_sided[first..][0..count], look.double_sided or look.cover < 1);
     }
     const vertex_colors = try allocator.alloc(Rgb, map.vertices.len);
     errdefer allocator.free(vertex_colors);
@@ -69,24 +115,85 @@ pub fn init(allocator: std.mem.Allocator, map: *const Map, material_colors: []co
     defer allocator.free(positions);
     for (positions, map.vertices) |*p, v| p.* = v.position;
     for (face_normals, triangles) |*n, t| n.* = faceNormal(positions[t[0]], positions[t[1]], positions[t[2]]);
-    const bvh: Bvh = try .init(allocator, positions, triangles);
+    var solid = try partOf(allocator, positions, triangles, covers, .solid);
+    errdefer solid.deinit(allocator);
+    const has_sheer = std.mem.indexOfNone(f32, covers, &.{1}) != null;
+    const sheer: ?Part = if (has_sheer) try partOf(allocator, positions, triangles, covers, .sheer) else null;
     return .{
         .map = map,
         .sky_color = sky_color,
-        .bvh = bvh,
+        .solid = solid,
+        .sheer = sheer,
         .triangles = triangles,
         .triangle_colors = triangle_colors,
+        .covers = covers,
+        .two_sided = two_sided,
         .vertex_colors = vertex_colors,
         .face_normals = face_normals,
     };
 }
 
 pub fn deinit(scene: *RayScene, allocator: std.mem.Allocator) void {
-    scene.bvh.deinit(allocator);
+    scene.solid.deinit(allocator);
+    if (scene.sheer) |*sheer| sheer.deinit(allocator);
     allocator.free(scene.triangles);
     allocator.free(scene.triangle_colors);
+    allocator.free(scene.covers);
+    allocator.free(scene.two_sided);
     allocator.free(scene.vertex_colors);
     allocator.free(scene.face_normals);
+}
+
+fn partOf(allocator: std.mem.Allocator, positions: []const Vec3, triangles: []const [3]u32, covers: []const f32, kind: enum { solid, sheer }) Error!Part {
+    var numbers: std.ArrayList(u32) = .empty;
+    errdefer numbers.deinit(allocator);
+    for (covers, 0..) |cover, i| {
+        const number = std.math.cast(u32, i) orelse return error.TooManyTriangles;
+        if ((cover < 1) == (kind == .sheer)) try numbers.append(allocator, number);
+    }
+    const owned = try numbers.toOwnedSlice(allocator);
+    errdefer allocator.free(owned);
+    return .init(allocator, positions, triangles, owned);
+}
+
+/// What a ray meets first.
+pub const Hit = struct {
+    /// Distance along the ray, m.
+    distance: f32,
+    triangle: u32,
+    /// Whether it met the back of a wall, so it started inside one.
+    from_inside: bool,
+};
+
+/// How far past a sheet a ray that it let through goes on from, m.
+const past_sheet = 1e-4;
+
+/// What the ray from `origin` along `direction`, unit length, meets before
+/// `distance_max`; `random` decides whether a sheet with holes stops it.
+pub fn trace(scene: *const RayScene, origin: Vec3, direction: Vec3, distance_max: f32, random: std.Random) ?Hit {
+    const solid = scene.solid.bvh.intersect(origin, direction, distance_max);
+    if (scene.nearestSheet(origin, direction, if (solid) |hit| hit.t else distance_max, random)) |sheet| return sheet;
+    const hit = solid orelse return null;
+    const triangle = scene.solid.numbers[hit.triangle];
+    return .{ .distance = hit.t, .triangle = triangle, .from_inside = !scene.two_sided[triangle] and direction.dot(scene.face_normals[triangle]) > 0 };
+}
+
+/// As `trace`, but only whether anything stops the ray.
+pub fn blocked(scene: *const RayScene, origin: Vec3, direction: Vec3, distance_max: f32, random: std.Random) bool {
+    return scene.solid.bvh.occluded(origin, direction, distance_max) or scene.nearestSheet(origin, direction, distance_max, random) != null;
+}
+
+/// The first sheet with holes to stop the ray.
+fn nearestSheet(scene: *const RayScene, origin: Vec3, direction: Vec3, distance_max: f32, random: std.Random) ?Hit {
+    const sheer = scene.sheer orelse return null;
+    var start: f32 = 0;
+    while (start < distance_max) {
+        const hit = sheer.bvh.intersect(origin.add(direction.scale(start)), direction, distance_max - start) orelse return null;
+        const triangle = sheer.numbers[hit.triangle];
+        if (random.float(f32) < scene.covers[triangle]) return .{ .distance = start + hit.t, .triangle = triangle, .from_inside = false };
+        start += hit.t + past_sheet;
+    }
+    return null;
 }
 
 /// A spot on a triangle: its linear colour and lightmap UV.
@@ -176,11 +283,11 @@ fn visibility(scene: *const RayScene, shadows: Shadows, origin: Vec3, random: st
                     unblocked += 1;
                     continue;
                 }
-                if (!scene.bvh.occluded(origin, to.scale(1 / distance), distance)) unblocked += 1;
+                if (!scene.blocked(origin, to.scale(1 / distance), distance, random)) unblocked += 1;
             },
             .sun => |s| {
                 const direction = sampling.randomInCone(random, s.towards, s.half_angle);
-                if (!scene.bvh.occluded(origin, direction, far)) unblocked += 1;
+                if (!scene.blocked(origin, direction, far, random)) unblocked += 1;
             },
         }
     }

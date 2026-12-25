@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const core = @import("core");
+const BrightSpots = @import("BrightSpots.zig");
 const RayScene = @import("RayScene.zig");
 const lightmap_uv = @import("lightmap_uv.zig");
 const sampling = @import("sampling.zig");
@@ -37,8 +38,11 @@ pub const Params = struct {
     /// Rays per texel per bounce gathering sky and bounced light; fewer is
     /// noisier.
     gather_rays: u16 = 256,
-    /// Shadow rays per texel per light; 1 gives hard shadows.
-    shadow_rays: u16 = 16,
+    /// Of the gathering rays, as many again for each this many aim at the
+    /// brightest spots, which the others rarely find.
+    aimed_ray_divisor: u16 = 4,
+    /// Shadow rays per texel per light, spread over the texel; 1 gives hard shadows.
+    shadow_rays: u16 = 32,
     /// Radius of point and spot lights for soft shadows, m.
     light_radius: f32 = 0.1,
     /// Angular diameter of directional lights for soft shadows, degrees
@@ -149,19 +153,21 @@ pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params) Error!Re
         .sky_total = &sky_total,
         .inside = inside,
     };
-    try job.run(.direct);
+    try job.run(allocator, .direct);
     try dilate(3, allocator, &direct, scene.covered, input.atlas, params.dilation_steps);
     @memcpy(previous.texels, direct.texels);
     for (0..@max(params.bounces, 1)) |bounce| {
         job.bounce = @intCast(bounce);
-        try job.run(.gather);
+        try job.run(allocator, .gather);
         if (bounce == 0) {
             for (scene.samples, inside) |sample, is_inside| if (is_inside) scene.covered.unset(sample.texel);
         }
         try dilate(3, allocator, &total, scene.covered, input.atlas, params.dilation_steps);
+        try fillInside(3, allocator, &total, scene, inside);
         @memcpy(previous.texels, total.texels);
         if (input.live_sky) {
             try dilate(6, allocator, &sky_total, scene.covered, input.atlas, params.dilation_steps);
+            try fillInside(6, allocator, &sky_total, scene, inside);
             @memcpy(sky_previous.texels, sky_total.texels);
         }
     }
@@ -239,13 +245,16 @@ pub fn sampleTexels(texels: []const [4]f32, width: u32, height: u32, uv: Vec2) [
 }
 
 /// One spot on the world a texel's centre falls on.
-const Sample = struct {
+pub const Sample = struct {
     texel: u32,
+    triangle: u32,
     position: Vec3,
     /// Interpolated from the vertices, unit length.
     normal: Vec3,
     /// The triangle's own normal, unit length; rays start off this side.
     face_normal: Vec3,
+    /// How far the next texel is along the lightmap's u and v, m.
+    across: [2]Vec3,
 };
 
 /// Where each texel lies on the map, and the rays to trace from there.
@@ -337,21 +346,28 @@ const Job = struct {
     /// Samples a thread takes at a time.
     const chunk = 256;
 
-    fn run(job: *Job, pass: Pass) Error!void {
+    fn run(job: *Job, allocator: std.mem.Allocator, pass: Pass) Error!void {
         job.pass = pass;
         job.next.store(0, .monotonic);
         const thread_count = std.Thread.getCpuCount() catch 1;
         var threads: [256]std.Thread = undefined;
         const spawned = @min(thread_count, threads.len) - 1;
+        var bright: BrightSpots = if (pass == .gather) try .init(allocator, job.scene.input.rays, job.scene.samples, job.previous.texels) else .{};
+        defer bright.deinit(allocator);
+        const aims = try allocator.alloc(BrightSpots.Aim, spawned + 1);
+        defer allocator.free(aims);
+        var readied: usize = 0;
+        defer for (aims[0..readied]) |*aim| aim.deinit(allocator);
+        while (readied < aims.len) : (readied += 1) aims[readied] = try .init(allocator, &bright);
         var started: usize = 0;
         defer for (threads[0..started]) |thread| thread.join();
         while (started < spawned) : (started += 1) {
-            threads[started] = try std.Thread.spawn(.{}, work, .{job});
+            threads[started] = try std.Thread.spawn(.{}, work, .{ job, &aims[started] });
         }
-        work(job);
+        work(job, &aims[spawned]);
     }
 
-    fn work(job: *Job) void {
+    fn work(job: *Job, aim: *BrightSpots.Aim) void {
         const samples = job.scene.samples;
         while (true) {
             const first = job.next.fetchAdd(chunk, .monotonic);
@@ -361,15 +377,15 @@ const Job = struct {
                 const random = prng.random();
                 switch (job.pass) {
                     .direct => job.direct.texels[sample.texel] = directLight(job.scene, job.params, sample, random),
-                    .gather => job.gatherSample(i, sample, random),
+                    .gather => job.gatherSample(aim, i, sample, random),
                 }
             }
         }
     }
 
-    fn gatherSample(job: *Job, index: usize, sample: Sample, random: std.Random) void {
+    fn gatherSample(job: *Job, aim: *BrightSpots.Aim, index: usize, sample: Sample, random: std.Random) void {
         if (job.inside[index]) return;
-        const gathered = gather(job.scene, job.params, job.previous.*, job.sky_previous.*, sample, job.bounce, random);
+        const gathered = gather(job.scene, job.params, job.previous.*, job.sky_previous.*, aim, sample, job.bounce, random);
         const direct = job.direct.texels[sample.texel];
         if (gathered.inside) {
             job.inside[index] = true;
@@ -388,21 +404,85 @@ fn seed(sample: usize, pass: Job.Pass, bounce: u8) u64 {
 /// a white surface there gives off this much.
 fn directLight(scene: *const Scene, params: Params, sample: Sample, random: std.Random) Rgb {
     var light: Rgb = @splat(0);
-    const origin = sample.position.add(sample.face_normal.scale(params.surface_offset));
+    var shadows = params.shadows();
+    shadows.rays = 1;
+    var origins: Origins = .init(scene, params, sample, random);
     for (scene.input.rays.map.lights) |l| {
         if (l.mode != .baked) continue;
-        const arrival = scene.input.rays.lightArrival(params.shadows(), l, origin, sample.normal, random) orelse continue;
-        const irradiance = arrival.irradiance * sample.normal.dot(arrival.direction);
-        for (&light, l.color) |*out, c| out.* += c * irradiance / std.math.pi;
+        var irradiance: f32 = 0;
+        var reached: usize = 0;
+        var traced: usize = 0;
+        while (traced < origins.count) {
+            const arrival = scene.input.rays.lightArrival(shadows, l, origins.at(traced), sample.normal, random);
+            traced += 1;
+            if (arrival) |a| if (a.irradiance > 0) {
+                irradiance += a.irradiance * sample.normal.dot(a.direction);
+                reached += 1;
+            };
+            // Most texels are wholly in the light or out of it.
+            if (traced == agreeing_rays and (reached == 0 or reached == traced)) break;
+        }
+        for (&light, l.color) |*out, c| out.* += c * irradiance / (std.math.pi * @as(f32, @floatFromInt(traced)));
     }
     return light;
+}
+
+/// Once this many shadow rays from a texel agree, no more are traced.
+const agreeing_rays = 8;
+
+/// Where a texel's shadow rays start, spread evenly over it, each worked out
+/// when first asked for.
+const Origins = struct {
+    scene: *const Scene,
+    sample: Sample,
+    middle: Vec3,
+    turn: Vec2,
+    random: std.Random,
+    /// Shadow rays per light.
+    count: usize,
+    known: usize = 0,
+    points: [points_max]Vec3 = undefined,
+
+    /// With more rays than this, they start over from the first.
+    const points_max = 64;
+
+    fn init(scene: *const Scene, params: Params, sample: Sample, random: std.Random) Origins {
+        return .{
+            .scene = scene,
+            .sample = sample,
+            .middle = sample.position.add(sample.face_normal.scale(params.surface_offset)),
+            .turn = .{ .x = random.float(f32), .y = random.float(f32) },
+            .random = random,
+            .count = @max(params.shadow_rays, 1),
+        };
+    }
+
+    fn at(origins: *Origins, index: usize) Vec3 {
+        if (origins.count == 1) return origins.middle;
+        const i = index % points_max;
+        while (origins.known <= i) : (origins.known += 1) {
+            const point = evenPoint(@intCast(origins.known), origins.turn);
+            origins.points[origins.known] = spotInTexel(origins.scene, origins.sample, origins.middle, point, origins.random);
+        }
+        return origins.points[i];
+    }
+};
+
+/// The spot at `at`, 0 to 1 each way, of the texel around `middle`, or
+/// `middle` where the texel reaches into a wall there.
+fn spotInTexel(scene: *const Scene, sample: Sample, middle: Vec3, at: Vec2, random: std.Random) Vec3 {
+    const offset = sample.across[0].scale(at.x - 0.5).add(sample.across[1].scale(at.y - 0.5));
+    const distance = offset.length();
+    if (distance < 1e-5) return middle;
+    if (scene.input.rays.blocked(middle, offset.scale(1 / distance), distance, random)) return middle;
+    return middle.add(offset);
 }
 
 /// Light from the sky and from `previous` on the surfaces rays hit, as it
 /// reaches `sample` (divided by pi like `directLight`), with a live sky its
 /// answer to the sky from rays that leave the map and from `sky_previous`
 /// on surfaces, and whether the sample lies inside geometry.
-fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: SkyLayer, sample: Sample, bounce: u8, random: std.Random) struct { light: Rgb, sky: SkyMoment, inside: bool } {
+fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: SkyLayer, aim: *BrightSpots.Aim, sample: Sample, bounce: u8, random: std.Random) struct { light: Rgb, sky: SkyMoment, inside: bool } {
     const scene_rays = scene.input.rays;
     const live_sky = scene.input.live_sky;
     const origin = sample.position.add(sample.face_normal.scale(params.surface_offset));
@@ -410,24 +490,27 @@ fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: Sk
     var sum: Rgb = @splat(0);
     var sky: SkyMoment = @splat(0);
     var back_faces: u32 = 0;
+    aim.turnTo(origin, sample.normal, rays, if (params.bounces == 0) 0 else rays / @max(params.aimed_ray_divisor, 1));
     const turn: Vec2 = .{ .x = random.float(f32), .y = random.float(f32) };
     for (0..rays) |i| {
         const at = evenPoint(@intCast(i), turn);
         const direction = sampling.cosineDirection(at.x, at.y, sample.normal);
         if (direction.dot(sample.face_normal) <= 0) continue;
-        const hit = scene_rays.bvh.intersect(origin, direction, RayScene.far) orelse {
+        const hit = scene_rays.trace(origin, direction, RayScene.far, random) orelse {
             for (&sum, scene_rays.sky_color) |*s, sky_color| s.* += sky_color;
             if (live_sky) addSkyMoment(&sky, .{ 1, 1, 1, direction.x, direction.y, direction.z });
             continue;
         };
-        if (direction.dot(scene_rays.face_normals[hit.triangle]) > 0) {
+        if (hit.from_inside) {
             back_faces += 1;
             continue;
         }
         if (params.bounces == 0) continue;
-        const point = origin.add(direction.scale(hit.t));
+        const point = origin.add(direction.scale(hit.distance));
         const surface = scene_rays.surfaceAt(hit.triangle, point);
-        const incoming = previous.sample(scene.input.atlas, surface.uv);
+        // Unfiltered, as `BrightSpots` takes a texel to be one light all over.
+        const texel = texelAt(scene.input.atlas, surface.uv);
+        const incoming = aim.less(texel, direction, hit.distance, previous.texels[texel]);
         for (&sum, surface.color, incoming) |*s, c, l| s.* += c * l;
         if (live_sky) addSkyMoment(&sky, bouncedSkyMoment(surface.color, sky_previous.sample(scene.input.atlas, surface.uv)));
     }
@@ -435,7 +518,15 @@ fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: Sk
     const inside = bounce == 0 and @as(f32, @floatFromInt(back_faces)) > params.inside_share_max * count;
     for (&sky) |*m| m.* /= count;
     // Cosine-weighted rays: the average is already the irradiance over pi.
-    return .{ .light = .{ sum[0] / count, sum[1] / count, sum[2] / count }, .sky = sky, .inside = inside };
+    var light = aim.gather(scene_rays, sample.face_normal, random);
+    for (&light, sum) |*out, s| out.* = @max(0, out.* + s / count);
+    return .{ .light = light, .sky = sky, .inside = inside };
+}
+
+fn texelAt(atlas: lightmap_uv.Atlas, uv: Vec2) u32 {
+    const x = texelIndex(uv.x * @as(f32, @floatFromInt(atlas.width)), atlas.width);
+    const y = texelIndex(uv.y * @as(f32, @floatFromInt(atlas.height)), atlas.height);
+    return @intCast(y * atlas.width + x);
 }
 
 /// Point `index` of a sequence that covers the unit square evenly however
@@ -459,12 +550,13 @@ fn rasterize(allocator: std.mem.Allocator, map: *const Map, triangles: []const [
     var samples: std.ArrayList(Sample) = .empty;
     errdefer samples.deinit(allocator);
     const size: Vec2 = .{ .x = @floatFromInt(atlas.width), .y = @floatFromInt(atlas.height) };
-    for (triangles, face_normals) |triangle, face_normal| {
+    for (triangles, face_normals, 0..) |triangle, face_normal, number| {
         var corners: [3]Vec2 = undefined;
         for (&corners, triangle) |*c, index| {
             const uv = map.vertices[index].lightmap_uv;
             c.* = .{ .x = uv.x * size.x, .y = uv.y * size.y };
         }
+        const across = texelSteps(map, triangle, corners);
         const min_x = texelIndex(@min(corners[0].x, corners[1].x, corners[2].x), atlas.width);
         const max_x = texelIndex(@max(corners[0].x, corners[1].x, corners[2].x), atlas.width);
         const min_y = texelIndex(@min(corners[0].y, corners[1].y, corners[2].y), atlas.height);
@@ -483,7 +575,7 @@ fn rasterize(allocator: std.mem.Allocator, map: *const Map, triangles: []const [
                     normal = normal.add(map.vertices[index].normal.scale(weight));
                 }
                 const shading = if (normal.lengthSq() > 1e-12) normal.normalized() else face_normal;
-                try samples.append(allocator, .{ .texel = @intCast(texel), .position = position, .normal = shading, .face_normal = face_normal });
+                try samples.append(allocator, .{ .texel = @intCast(texel), .triangle = @intCast(number), .position = position, .normal = shading, .face_normal = face_normal, .across = across });
             }
         }
     }
@@ -493,6 +585,22 @@ fn rasterize(allocator: std.mem.Allocator, map: *const Map, triangles: []const [
         }
     }.lessThan);
     return samples.toOwnedSlice(allocator);
+}
+
+/// How far on the map one texel along u and along v is, on a triangle with
+/// its corners at these texels.
+fn texelSteps(map: *const Map, triangle: [3]u32, corners: [3]Vec2) [2]Vec3 {
+    const b = corners[1].sub(corners[0]);
+    const c = corners[2].sub(corners[0]);
+    const area = b.x * c.y - c.x * b.y;
+    if (@abs(area) < 1e-12) return @splat(.zero);
+    const origin = map.vertices[triangle[0]].position;
+    const to_b = map.vertices[triangle[1]].position.sub(origin);
+    const to_c = map.vertices[triangle[2]].position.sub(origin);
+    return .{
+        to_b.scale(c.y / area).sub(to_c.scale(b.y / area)),
+        to_c.scale(b.x / area).sub(to_b.scale(c.x / area)),
+    };
 }
 
 fn texelIndex(coordinate: f32, size: u32) usize {
@@ -538,6 +646,49 @@ fn dilate(comptime channels: usize, allocator: std.mem.Allocator, layer: *LayerO
             }
         }
         filled.setUnion(next);
+    }
+}
+
+/// Fills the samples inside geometry that `dilate` did not reach, from their
+/// neighbours inward, so that none is left black where it shows after all.
+fn fillInside(comptime channels: usize, allocator: std.mem.Allocator, layer: *LayerOf(channels), scene: Scene, inside: []const bool) error{OutOfMemory}!void {
+    var known = try scene.covered.clone(allocator);
+    defer known.deinit(allocator);
+    var left: std.ArrayList(u32) = .empty;
+    defer left.deinit(allocator);
+    for (scene.samples, inside) |sample, is_inside| {
+        if (is_inside) try left.append(allocator, sample.texel);
+    }
+    const width: usize = scene.input.atlas.width;
+    while (left.items.len > 0) {
+        var kept: usize = 0;
+        for (left.items) |texel| {
+            const x = texel % width;
+            var sum: [channels]f32 = @splat(0);
+            var count: f32 = 0;
+            const neighbours = [4]?usize{
+                if (x > 0) texel - 1 else null,
+                if (x + 1 < width) texel + 1 else null,
+                if (texel >= width) texel - width else null,
+                if (texel + width < layer.texels.len) texel + width else null,
+            };
+            for (neighbours) |neighbour| {
+                const at = neighbour orelse continue;
+                if (!known.isSet(at)) continue;
+                for (&sum, layer.texels[at]) |*s, v| s.* += v;
+                count += 1;
+            }
+            if (count == 0) {
+                left.items[kept] = texel;
+                kept += 1;
+                continue;
+            }
+            for (&sum) |*v| v.* /= count;
+            layer.texels[texel] = sum;
+            known.set(texel);
+        }
+        if (kept == left.items.len) return;
+        left.shrinkRetainingCapacity(kept);
     }
 }
 
@@ -604,15 +755,15 @@ fn triangleSlice(charted: lightmap_uv.Charted) []const [3]u32 {
     return std.mem.bytesAsSlice([3]u32, std.mem.sliceAsBytes(charted.indices));
 }
 
-fn testBake(allocator: std.mem.Allocator, map: *const Map, atlas: lightmap_uv.Atlas, material_colors: []const Rgb, sky_color: Rgb, params: Params) !Image {
-    var rays: RayScene = try .init(allocator, map, material_colors, sky_color);
+fn testBake(allocator: std.mem.Allocator, map: *const Map, atlas: lightmap_uv.Atlas, looks: []const RayScene.Look, sky_color: Rgb, params: Params) !Image {
+    var rays: RayScene = try .init(allocator, map, looks, sky_color);
     defer rays.deinit(allocator);
     const result = try bake(allocator, .{ .rays = &rays, .atlas = atlas }, params);
     return result.light;
 }
 
-fn testSkyBake(allocator: std.mem.Allocator, map: *const Map, atlas: lightmap_uv.Atlas, material_colors: []const Rgb, params: Params) !Result {
-    var rays: RayScene = try .init(allocator, map, material_colors, @splat(0));
+fn testSkyBake(allocator: std.mem.Allocator, map: *const Map, atlas: lightmap_uv.Atlas, looks: []const RayScene.Look, params: Params) !Result {
+    var rays: RayScene = try .init(allocator, map, looks, @splat(0));
     defer rays.deinit(allocator);
     return bake(allocator, .{ .rays = &rays, .atlas = atlas, .live_sky = true }, params);
 }
@@ -649,8 +800,8 @@ test "a floor under a red ceiling sees less sky, tinted red by the bounce" {
         .indices = charted.indices,
         .surfaces = &.{ .{ .first_index = 0, .index_count = 6, .material = 0 }, .{ .first_index = 6, .index_count = 6, .material = 1 } },
     };
-    const colors = [_]Rgb{ .{ 1, 1, 1 }, .{ 1, 0, 0 } };
-    var result = try testSkyBake(allocator, &map, charted.atlas, &colors, .{ .bounces = 2, .shadow_rays = 1 });
+    const looks = [_]RayScene.Look{ .{}, .{ .color = .{ 1, 0, 0 } } };
+    var result = try testSkyBake(allocator, &map, charted.atlas, &looks, .{ .bounces = 2, .shadow_rays = 1 });
     defer result.deinit(allocator);
     const sky = result.sky.?;
     var covered: std.bit_set.Dynamic = try .initEmpty(allocator, sky.color.len);
@@ -734,10 +885,10 @@ test "bounced light takes the colour of the surface it bounces off" {
         .surfaces = &.{ .{ .first_index = 0, .index_count = 6, .material = 0 }, .{ .first_index = 6, .index_count = 6, .material = 1 } },
         .lights = &.{.{ .kind = .point, .position = .{ .x = 0, .y = 0.5, .z = 0 }, .intensity = 1 }},
     };
-    const colors = [_]Rgb{ .{ 1, 1, 1 }, .{ 1, 0, 0 } };
-    var image = try testBake(allocator, &map, charted.atlas, &colors, @splat(0), .{ .bounces = 1, .shadow_rays = 1, .light_radius = 0 });
+    const looks = [_]RayScene.Look{ .{}, .{ .color = .{ 1, 0, 0 } } };
+    var image = try testBake(allocator, &map, charted.atlas, &looks, @splat(0), .{ .bounces = 1, .shadow_rays = 1, .light_radius = 0 });
     defer image.deinit(allocator);
-    var direct_only = try testBake(allocator, &map, charted.atlas, &colors, @splat(0), .{ .bounces = 0, .shadow_rays = 1, .light_radius = 0 });
+    var direct_only = try testBake(allocator, &map, charted.atlas, &looks, @splat(0), .{ .bounces = 0, .shadow_rays = 1, .light_radius = 0 });
     defer direct_only.deinit(allocator);
     var covered: std.bit_set.Dynamic = try .initEmpty(allocator, image.texels.len);
     defer covered.deinit(allocator);
@@ -762,16 +913,16 @@ test "a few gather rays come close to what very many give" {
         .surfaces = &.{.{ .first_index = 0, .index_count = 12, .material = 0 }},
         .lights = &.{.{ .kind = .point, .position = .{ .x = 0.4, .y = 0.5, .z = 0 }, .intensity = 1 }},
     };
-    const colors = [_]Rgb{.{ 0.8, 0.8, 0.8 }};
+    const looks = [_]RayScene.Look{.{ .color = .{ 0.8, 0.8, 0.8 } }};
     var params: Params = .{ .bounces = 1, .shadow_rays = 1, .light_radius = 0, .gather_rays = 32768 };
-    var exact = try testBake(allocator, &map, charted.atlas, &colors, @splat(0), params);
+    var exact = try testBake(allocator, &map, charted.atlas, &looks, @splat(0), params);
     defer exact.deinit(allocator);
     params.bounces = 0;
-    var direct = try testBake(allocator, &map, charted.atlas, &colors, @splat(0), params);
+    var direct = try testBake(allocator, &map, charted.atlas, &looks, @splat(0), params);
     defer direct.deinit(allocator);
     params.bounces = 1;
     params.gather_rays = 64;
-    var image = try testBake(allocator, &map, charted.atlas, &colors, @splat(0), params);
+    var image = try testBake(allocator, &map, charted.atlas, &looks, @splat(0), params);
     defer image.deinit(allocator);
 
     var error_squares: f32 = 0;
@@ -782,4 +933,83 @@ test "a few gather rays come close to what very many give" {
     }
     const share = @sqrt(error_squares / bounced_squares);
     try testing.expect(share < 0.1);
+}
+
+test "a lamp's bright spot on a ceiling leaves no dots on the floor" {
+    const allocator = testing.allocator;
+    var charted = try testScene(allocator, 4, &.{ 0, 2 });
+    defer charted.deinit(allocator);
+    // Close under the ceiling, so nearly all of its light is on a texel or two.
+    const map: Map = .{
+        .vertices = charted.vertices,
+        .indices = charted.indices,
+        .surfaces = &.{.{ .first_index = 0, .index_count = 12, .material = 0 }},
+        .lights = &.{.{ .kind = .point, .position = .{ .x = 0.3, .y = 1.95, .z = 0.2 }, .intensity = 1 }},
+    };
+    const looks = [_]RayScene.Look{.{ .color = .{ 0.8, 0.8, 0.8 } }};
+    var params: Params = .{ .bounces = 1, .shadow_rays = 1, .light_radius = 0, .gather_rays = 32768, .aimed_ray_divisor = std.math.maxInt(u16) };
+    var exact = try testBake(allocator, &map, charted.atlas, &looks, @splat(0), params);
+    defer exact.deinit(allocator);
+    params.gather_rays = 256;
+    var unaimed = try testBake(allocator, &map, charted.atlas, &looks, @splat(0), params);
+    defer unaimed.deinit(allocator);
+    params.aimed_ray_divisor = 4;
+    var aimed = try testBake(allocator, &map, charted.atlas, &looks, @splat(0), params);
+    defer aimed.deinit(allocator);
+
+    var covered: std.bit_set.Dynamic = try .initEmpty(allocator, exact.texels.len);
+    defer covered.deinit(allocator);
+    const normals = [_]Vec3{ .{ .x = 0, .y = 1, .z = 0 }, .{ .x = 0, .y = 1, .z = 0 } };
+    const floor = try rasterize(allocator, &map, triangleSlice(charted)[0..2], &normals, charted.atlas, &covered);
+    defer allocator.free(floor);
+    var sums: [3]f32 = @splat(0);
+    var worst: [2]f32 = @splat(0);
+    for (floor) |sample| {
+        const want = exact.texels[sample.texel][0];
+        for (&worst, [_]Image{ unaimed, aimed }) |*w, image| w.* = @max(w.*, @abs(image.texels[sample.texel][0] - want) / want);
+        for (&sums, [_]Image{ exact, unaimed, aimed }) |*sum, image| sum.* += image.texels[sample.texel][0];
+    }
+    try testing.expectApproxEqRel(sums[0], sums[2], 0.01);
+    try testing.expect(worst[1] < 0.1);
+    try testing.expect(worst[1] < worst[0] / 3);
+}
+
+test "a floor under a sheet with holes gets the light the holes let through" {
+    const allocator = testing.allocator;
+    // The sheet faces down at the floor, so the light above meets its back.
+    var charted = try testScene(allocator, 1, &.{ 0, 0.1 });
+    defer charted.deinit(allocator);
+    const map: Map = .{
+        .vertices = charted.vertices,
+        .indices = charted.indices,
+        .surfaces = &.{ .{ .first_index = 0, .index_count = 6, .material = 0 }, .{ .first_index = 6, .index_count = 6, .material = 1 } },
+        .lights = &.{.{ .kind = .directional, .direction = .{ .x = 0, .y = -1, .z = 0 }, .intensity = std.math.pi }},
+    };
+    const looks = [_]RayScene.Look{ .{}, .{ .color = @splat(0), .cover = 0.25 } };
+    var image = try testBake(allocator, &map, charted.atlas, &looks, @splat(0), .{ .bounces = 1, .shadow_rays = 4096 });
+    defer image.deinit(allocator);
+    // The dimmest, as the texels at the edge reach out past the sheet.
+    const range = try coveredRange(allocator, charted, image, triangleSlice(charted)[0..2]);
+    try testing.expectApproxEqAbs(0.75, range[1], 0.03);
+}
+
+test "samples inside geometry are filled from those outside it, however many" {
+    const allocator = testing.allocator;
+    var charted = try testScene(allocator, 4, &.{0});
+    defer charted.deinit(allocator);
+    const map: Map = .{ .vertices = charted.vertices, .indices = charted.indices };
+    var rays: RayScene = try .init(allocator, &map, &.{}, @splat(0));
+    defer rays.deinit(allocator);
+    var scene: Scene = try .init(allocator, .{ .rays = &rays, .atlas = charted.atlas });
+    defer scene.deinit(allocator);
+    var layer: Layer = try .init(allocator, @as(usize, charted.atlas.width) * charted.atlas.height);
+    defer layer.deinit(allocator);
+    const inside = try allocator.alloc(bool, scene.samples.len);
+    defer allocator.free(inside);
+    for (inside, scene.samples, 0..) |*is_inside, sample, i| {
+        is_inside.* = i != 0;
+        if (is_inside.*) scene.covered.unset(sample.texel) else layer.texels[sample.texel] = @splat(2);
+    }
+    try fillInside(3, allocator, &layer, scene, inside);
+    for (scene.samples) |sample| try testing.expectApproxEqAbs(2, layer.texels[sample.texel][0], 1e-5);
 }

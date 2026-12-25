@@ -57,6 +57,17 @@ pub const Pixels = struct {
         const count: f64 = @floatFromInt(@max(pixels.rgba.len / 4, 1));
         return .{ @floatCast(sum[0] / count), @floatCast(sum[1] / count), @floatCast(sum[2] / count) };
     }
+
+    /// The share of its pixels with each alpha.
+    pub fn alphaShares(pixels: Pixels) [256]f32 {
+        var counts: [256]u32 = @splat(0);
+        var i: usize = 3;
+        while (i < pixels.rgba.len) : (i += 4) counts[pixels.rgba[i]] += 1;
+        const count: f32 = @floatFromInt(@max(pixels.rgba.len / 4, 1));
+        var shares: [256]f32 = undefined;
+        for (&shares, counts) |*share, c| share.* = @as(f32, @floatFromInt(c)) / count;
+        return shares;
+    }
 };
 
 /// Decodes the PNG or JPEG at `path`. Messages go to `diagnostics`. The
