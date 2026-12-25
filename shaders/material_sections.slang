@@ -22,8 +22,9 @@ public struct Glass
     // Across the piece drawn, its box's diagonal, in metres; 0 keeps its
     // every `GlassDetail` part at any distance.
     public float piece_size;
+    // Past this view depth, m, glass over `rect` was drawn before this.
+    public float far;
     uint padding1;
-    uint padding2;
     // For glass tinting what is behind it: the box it is in, as its middle and
     // the way from there to each face's middle. All zero for no box.
     public float4 box_center;

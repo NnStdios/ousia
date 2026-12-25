@@ -267,7 +267,9 @@ pub const Glass = extern struct {
     /// Across the piece drawn, its box's diagonal, in metres, which
     /// `GlassDetail`'s distances are for; 0 keeps its every part at any distance.
     piece_size: f32 = 0,
-    padding: [2]u32 = @splat(0),
+    /// Past this view depth, m, glass over `rect` was drawn before this.
+    far: f32 = 0,
+    padding: u32 = 0,
     /// What the glass is in, for glass tinting what is behind it with no
     /// copy: how far a view ray crosses it stands in for its back faces.
     box: Box = .{},

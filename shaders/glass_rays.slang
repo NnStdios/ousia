@@ -78,12 +78,13 @@ public uint glassNear(Scene* scene, float3 point, float3 direction, float distan
     return t.things[query.CommittedInstanceID()].first_part + query.CommittedGeometryIndex();
 }
 
-// How far the first frosted glass on the way to what `solidBehind` met is, or `no_frost`.
-public float frostBefore(Scene* scene, float3 origin, float3 direction, float distance)
+// The first frosted glass on the way to what `solidBehind` met, its distance
+// `no_frost` if there is none, and what the glass on the way lets through.
+public Frost frostBefore(Scene* scene, float3 origin, float3 direction, float distance, out float3 tint)
 {
     Frost frost;
-    glassTint(scene.traced, origin, direction, distance, mask_moving_glass | mask_map_glass, frost);
-    return frost.distance;
+    tint = glassTint(scene.traced, origin, direction, distance, mask_moving_glass | mask_map_glass, frost);
+    return frost;
 }
 
 // The light of `hit`, from `solidBehind`, or of what is past everything, for a

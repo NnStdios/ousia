@@ -310,7 +310,7 @@ const Drawing = struct {
             r.glass.endBack(r.vkd, r.command_buffer);
             r.glass.proceed(r.vkd, r.command_buffer);
             d.state = .{};
-            surfaces.glass = r.glass.frame(item.layer, depth.layerViewport(r.viewport, item.layer), rect);
+            surfaces.glass = r.glass.frame(item.layer, depth.layerViewport(r.viewport, item.layer), rect, item.far);
         } else {
             surfaces.glass = .{};
         }
@@ -422,7 +422,7 @@ const Drawing = struct {
             if (!member.has(layer)) continue;
             const layer_of = d.items[member.group.first].layer;
             const member_reads = d.reads(member.group);
-            const glass: material_sections.Glass = if (member_reads) r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), member.rect) else .{};
+            const glass: material_sections.Glass = if (member_reads) r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), member.rect, member.group.reach.far) else .{};
             try d.members(member.id, start, frontSide(member_reads), .{ .farther = member.farther, .layer = nearer }, glass, false);
             r.glass.drew(member.rect);
             member.farther = nearer;
@@ -467,7 +467,7 @@ const Drawing = struct {
                     d.state = .{};
                 }
                 const layer_of = d.items[first].layer;
-                const glass: material_sections.Glass = if (glass_reads) r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), rect) else .{};
+                const glass: material_sections.Glass = if (glass_reads) r.glass.frame(layer_of, depth.layerViewport(r.viewport, layer_of), rect, the_group.reach.far) else .{};
                 try d.members(id, first, frontSide(glass_reads), .{ .farther = farther }, glass, false);
             },
         }

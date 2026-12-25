@@ -36,6 +36,8 @@ pub const Item = struct {
     group: u32 = no_group,
     /// Across its box, its diagonal, m; infinite without one.
     size: f32 = std.math.inf(f32),
+    /// View depth of its farthest point, m; infinite without a box.
+    far: f32 = std.math.inf(f32),
     /// How far its nearest point may look, in apparent metres (`GlassDetail.apparent`).
     near: f32 = 0,
     /// Whether, as glass, it still bends what is behind it at `near`, or only tints it.
@@ -90,6 +92,7 @@ pub fn collect(gpa: std.mem.Allocator, items: *std.ArrayList(Item), list: *const
         if (!reach.isOnScreen()) continue;
         var placed = item;
         placed.size = reach.size;
+        placed.far = reach.far;
         placed.near = GlassDetail.apparent(reach.near, distances.projection_scale, reach.size);
         placed.bends = distances.detailOf(list, item).refraction.amount(placed.near) < 1;
         items.items[kept] = placed;

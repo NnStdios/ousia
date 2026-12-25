@@ -220,8 +220,8 @@ fn clear(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, attachments: []c
 /// Rects cleared by one command.
 const clear_rects_max = 8;
 
-/// What glass in `layer`, covering `rect`, reads of the frame, drawn into `viewport`.
-pub fn frame(pass: *const GlassPass, layer: DrawList.Layer, viewport: vk.Viewport, rect: PixelRect) MaterialSections.Glass {
+/// What glass in `layer`, covering `rect` up to view depth `far`, reads of the frame, drawn into `viewport`.
+pub fn frame(pass: *const GlassPass, layer: DrawList.Layer, viewport: vk.Viewport, rect: PixelRect, far: f32) MaterialSections.Glass {
     const scene = pass.scene orelse return .{};
     const set = scene.set orelse return .{};
     const extent = scene.rendering.extent;
@@ -237,6 +237,7 @@ pub fn frame(pass: *const GlassPass, layer: DrawList.Layer, viewport: vk.Viewpor
         .behind_last_level = @floatFromInt(set.behind_levels - 1),
         .rect = .{ @floatFromInt(rect.x0), @floatFromInt(rect.y0), @floatFromInt(rect.x1), @floatFromInt(rect.y1) },
         .spectrum_samples = pass.spectrum_samples,
+        .far = far,
     };
 }
 

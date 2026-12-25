@@ -507,7 +507,7 @@ float widest(float3 value)
 struct TracedBehind
 {
     Behind behind;
-    // Its light where the screen does not show it.
+    // Its light where the screen does not show it, less what `fog` before the glass keeps.
     float3 light;
     // How much the screen shows it, 0 to 1.
     float shown;
@@ -535,24 +535,65 @@ bool sameGlassShown(Scene* scene, Glass glass, Peel peel, float3 origin, float3 
     return crossed == glassNear(scene, met, to_eye / eye_distance, eye_distance);
 }
 
+// Where `behindFrost` first looks, m behind the frosted glass, and how often it looks again.
+static const float frost_guess = 2.0;
+static const uint frost_guesses = 5;
+// A ray going less than this forward for each metre finds nothing on the screen.
+static const float frost_forward_min = 0.1;
+
+// The light a ray along `direction` gathers behind frosted glass it met at
+// `at`, blurred over `spread` metres a metre, from the copy, which need not
+// hold that glass itself. In w how much the screen shows it, 0 to 1. Like
+// `blurredPixels` it goes by the blurred depth, or outlines would show.
+float4 behindFrost(Scene* scene, Glass glass, float3 at, float3 direction, float spread)
+{
+    float glass_distance = mul(float4(at, 1.0), scene.view).z;
+    float forward = mul(float4(direction, 0.0), scene.view).z;
+    if (forward <= frost_forward_min)
+        return float4(0.0);
+    float travelled = frost_guess;
+    float level = 0.0;
+    float2 pixel = float2(0.0);
+    for (uint i = 0; i < frost_guesses; i++)
+    {
+        Projected p = project(scene, glass, at + direction * travelled);
+        if (!p.in_front || !onScreen(glass, p.pixel))
+            return float4(0.0);
+        pixel = p.pixel;
+        float pixels = spread * travelled * scene.projection_scale.y * 0.5 * abs(glass.viewport.w) / max(glass_distance + forward * travelled, 1e-4);
+        level = clamp(log2(max(pixels, 1.0)), 0.0, glass.behind_last_level);
+        float shown_distance = p.near_depth_product / max(storedToDepth(glass, storedAround(glass, pixel, level)), 1e-6);
+        travelled = max(shown_distance - glass_distance, 0.0) / forward;
+    }
+    // What is before the frosted glass hides what is behind it.
+    float shown = saturate(travelled / same_min) * saturate(forward / frost_forward_min - 1.0) * awayFromEdges(glass, pixel);
+    return float4(smoothBehind(glass, pixel, level), shown);
+}
+
 // `parting` is how far apart the rays of pixels side by side leave the glass, m,
 // in x, and how much their directions differ, in y.
-TracedBehind tracedBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float2 parting, Projected straight)
+TracedBehind tracedBehind(Scene* scene, Glass glass, Peel peel, GroundFogSeen fog, Ray ray, float2 parting, Projected straight)
 {
     float3 origin = ray.origin - ray.direction * traced_overlap;
     bool crosses_glass;
     RayHit hit = solidBehind(scene, origin, ray.direction, crosses_glass);
     // Frosted glass is looked for on the screen itself, which shows it with all that is blurred in it.
-    float frost_distance = crosses_glass ? frostBefore(scene, origin, ray.direction, hit.distance) : no_frost;
-    bool frosted = frost_distance < no_frost;
-    float met = min(hit.distance, frost_distance);
+    Frost frost = { no_frost, 0.0 };
+    float3 tint = float3(1.0);
+    if (crosses_glass)
+        frost = frostBefore(scene, origin, ray.direction, hit.distance, tint);
+    bool frosted = frost.distance < no_frost;
+    float met = min(hit.distance, frost.distance);
     Projected p = project(scene, glass, origin + ray.direction * met);
     TracedBehind traced = { { straight.pixel, met }, float3(0.0), 0.0 };
     if (p.in_front && onScreen(glass, p.pixel))
     {
         traced.behind.pixel = p.pixel;
-        float there = frosted ? behindDepthAt(glass, peel, p.pixel) : storedToDepth(glass, depthImageAt(glass.behind_depth, p.pixel));
         float distance = p.near_depth_product / max(p.depth, 1e-7);
+        // Glass drawn before this is in the copy, but in no depth: it shows unless something solid hides it.
+        bool drawn_before = frosted && distance > glass.far && inRect(glass, p.pixel);
+        float solid = storedToDepth(glass, depthImageAt(glass.behind_depth, p.pixel));
+        float there = !frosted ? solid : drawn_before ? max(solid, p.depth) : behindDepthAt(glass, peel, p.pixel);
         float shown_distance = p.near_depth_product / max(there, 1e-7);
         float apart = abs(distance - shown_distance) / max(distance * same_share, same_min);
         // Past the reach of rays there is only the sky.
@@ -567,8 +608,18 @@ TracedBehind tracedBehind(Scene* scene, Glass glass, Peel peel, Ray ray, float2 
         }
         traced.shown *= awayFromEdges(glass, p.pixel);
     }
-    if (traced.shown < 1.0)
-        traced.light = scene.brightness * lightBehind(scene, hit, crosses_glass, origin, ray.direction, min(parting.x / max(hit.distance, traced_overlap) + parting.y, traced_spread_max));
+    if (traced.shown >= 1.0)
+        return traced;
+    if (frosted)
+    {
+        float4 copied = behindFrost(scene, glass, origin + ray.direction * met, ray.direction, square(frost.roughness));
+        float3 probed = float3(0.0);
+        if (copied.w < 1.0)
+            probed = fog.passed * scene.brightness * lightThroughFrost(scene, frost, origin, ray.direction);
+        traced.light = tint * lerp(probed, max(copied.rgb - fog.light, 0.0), copied.w);
+    }
+    else
+        traced.light = fog.passed * scene.brightness * lightBehind(scene, hit, crosses_glass, origin, ray.direction, min(parting.x / max(hit.distance, traced_overlap) + parting.y, traced_spread_max));
     return traced;
 }
 
@@ -661,10 +712,10 @@ float3 seenThrough(Scene* scene, Glass glass, Peel peel, GroundFogSeen fog, floa
         float2 parting = float2(widest(traced.ray.origin), widest(traced.ray.direction));
         if (by_rays)
         {
-            TracedBehind found = tracedBehind(scene, glass, peel, traced.ray, parting, straight);
+            TracedBehind found = tracedBehind(scene, glass, peel, fog, traced.ray, parting, straight);
             traced.behind = found.behind;
             by_ray = 1.0 - found.shown;
-            ray_light = fog.passed * found.light;
+            ray_light = found.light;
         }
     }
     if (!by_rays)
