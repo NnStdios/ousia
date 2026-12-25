@@ -8,6 +8,7 @@ const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const zpool = @import("zpool");
+const slot_pool = @import("slot_pool.zig");
 const Context = @import("Context.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const FrameSync = @import("FrameSync.zig");
@@ -59,7 +60,7 @@ dying_count: u32 = 0,
 
 /// An empty store; `gpa` owns the slots and the meshes' bounds.
 pub fn init(gpa: std.mem.Allocator) Error!Meshes {
-    const slots = Slots.initMaxCapacity(gpa) catch return failed("reserving mesh slots", error.OutOfMemory);
+    const slots = slot_pool.init(Slots, gpa) catch return failed("reserving mesh slots", error.OutOfMemory);
     return .{ .gpa = gpa, .slots = slots, .uploads = .init(gpa) };
 }
 

@@ -17,6 +17,7 @@ const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const zpool = @import("zpool");
+const slot_pool = @import("slot_pool.zig");
 const Context = @import("Context.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const FrameSync = @import("FrameSync.zig");
@@ -137,7 +138,7 @@ noise: ?Texture = null,
 /// outlive the store; `gpa` owns the slot storage.
 pub fn init(gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllocator) Error!Textures {
     const vkd = context.device.api();
-    var slots = Slots.initMaxCapacity(gpa) catch return failed("reserving texture slots", error.OutOfMemory);
+    var slots = slot_pool.init(Slots, gpa) catch return failed("reserving texture slots", error.OutOfMemory);
     errdefer slots.deinit();
     var uploads: UploadQueue = .init(gpa);
     errdefer uploads.deinit(context, allocator);

@@ -21,6 +21,10 @@ Bugs found in dependencies, to report to their projects. Tick an item once it is
 - [ ] `WATERTIGHT_TRITEST` (Woop et al.'s test in `BVHBase::TriHit`) is not watertight when the compiler fuses multiply-adds, which clang does by default (`-ffp-contract=on`, also `zig c++`): `U = Cx * By - Cy * Bx` becomes an FMA, so an edge shared by two triangles is not evaluated as the exact negation in each, and a ray through it misses both. Repro (1.9.1, `-O2 -march=native`): triangles `(-0.25,5,-0.25) (0.25,5,0.25) (-0.25,5,0.25)` and `(-0.25,5,-0.25) (0.25,5,-0.25) (0.25,5,0.25)`, ray from `(0.159, 0.005, 0.159)` along `+Y`: `IsOccluded` is false (V comes out as -1.3e-9 instead of 0). `#pragma STDC FP_CONTRACT OFF` around the test, or explicit rounding, would fix it. Workaround: `build.zig` builds tinybvh with `-ffp-contract=off`.
 - [ ] The SIMD leaf tests of the wide CPU layouts (e.g. `BVH4_CPU`) are plain Moeller-Trumbore with no watertight option, so rays through shared edges can miss both triangles (the same repro misses with `BVH4_CPU`). Workaround: `tools/assetc/bvh_shim.cpp` uses the binary `BVH` with `WATERTIGHT_TRITEST`.
 
+## zpool (zig-gamedev/zpool)
+
+- [ ] A pool whose storage has reached `max_capacity` never hands out a handle again: `acquireAddressableHandle` returns `PoolIsFull` when `_storage.len == max_capacity`, before looking in the free queue. `Pool(4, 28, u8, T)` with 16 handles added and all 16 removed fails at the 17th `add` with 0 live. The check should come after the queue. Workaround: `src/renderer/vulkan/slot_pool.zig` makes pools one handle smaller.
+
 ## opus (allyourcodebase/opus)
 
 - [ ] On `0.17-dev` (7fc2bef), setting a feature option to false breaks the build: `-Ddeep-plc=false`, `-Ddred=false`, or `-Dosce=false` each fail with `'plc_data.h' file not found` or `'lace_data.h' file not found`. `build.zig` passes the `?bool` straight to the config header, so false still defines `ENABLE_DEEP_PLC` and friends, and libopus tests them with `#ifdef`. It should pass `if (flag orelse false) true else null`, as `.OPUS_HAVE_RTCD` does. Workaround: leave these options unset.

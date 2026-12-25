@@ -148,6 +148,7 @@ test {
     _ = @import("MeshBounds.zig");
     _ = @import("noise_image.zig");
     _ = @import("vulkan/Shaders.zig");
+    _ = @import("vulkan/slot_pool.zig");
     _ = @import("vulkan/MeshParts.zig");
     _ = @import("vulkan/TransparentPass.zig");
     _ = @import("vulkan/glass_cover.zig");

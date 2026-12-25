@@ -4,6 +4,7 @@ const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const zpool = @import("zpool");
+const slot_pool = @import("slot_pool.zig");
 const FrameSync = @import("FrameSync.zig");
 const FullscreenPass = @import("FullscreenPass.zig");
 const MaterialConstants = @import("MaterialConstants.zig").MaterialConstants;
@@ -213,7 +214,7 @@ slots: Slots,
 warned_unusable: bool = false,
 
 pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Shaders {
-    return .{ .slots = Slots.initMaxCapacity(gpa) catch return error.OutOfMemory };
+    return .{ .slots = slot_pool.init(Slots, gpa) catch return error.OutOfMemory };
 }
 
 /// Frees every shader, dying ones included.
