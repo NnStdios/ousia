@@ -340,7 +340,7 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
     const scene_viewport = depth.layerViewport(viewport, .scene);
     if (r.parts.world) {
         if (scene.list.world) |world| {
-            try passes.world_pass.record(pipelines.world, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, world, scene.constants, scene.frustum, scene_viewport, scissor);
+            try passes.world_pass.record(pipelines.world, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, world, scene.constants, scene.frustum, eyeOf(scene.camera.view), scene_viewport, scissor);
         }
         r.timers.mark(r.vkd, r.command_buffer, r.label, "world");
     }

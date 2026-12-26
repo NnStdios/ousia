@@ -44,6 +44,8 @@ public struct SurfaceInput
     float3 mesh_normal;
     float4 tangent;
     bool front_face;
+    // Whether it is lit with everything a material can have; known when compiling.
+    bool detailed;
     uint* data;
     uint* overlays;
 };
@@ -95,7 +97,9 @@ static const uint params_offset = 4;
 // The material's values and images, read at `uv`. `input.uv` draws it as without a shader.
 public Surface readMaterial(SurfaceInput input, float2 uv)
 {
-    return readWholeSurface(input.material, input.sections, uv, input.vertex_color, input.mesh_normal, input.tangent, input.front_face);
+    if (!input.detailed)
+        return readWholeSurface<false>(input.material, input.sections, uv, input.vertex_color, input.mesh_normal, input.tangent, input.front_face);
+    return readWholeSurface<true>(input.material, input.sections, uv, input.vertex_color, input.mesh_normal, input.tangent, input.front_face);
 }
 
 // OpenPBR's defaults, reading no image of the material but its tangent's:
@@ -170,7 +174,7 @@ public void dissolve(inout Surface surface, float pattern, float amount, float e
 }
 
 // For the engine.
-public SurfaceInput surfaceInput(Material material, Sections* sections, Scene* scene, uint* data, float3 world, float3 object_position, float2 uv, float2 lightmap_uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
+public SurfaceInput surfaceInput(Material material, Sections* sections, Scene* scene, uint* data, float3 world, float3 object_position, float2 uv, float2 lightmap_uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face, bool detailed)
 {
     SurfaceInput input;
     input.position = world;
@@ -186,6 +190,7 @@ public SurfaceInput surfaceInput(Material material, Sections* sections, Scene* s
     input.mesh_normal = normal;
     input.tangent = tangent;
     input.front_face = front_face;
+    input.detailed = detailed;
     input.data = data;
     input.overlays = scene.overlays;
     return input;

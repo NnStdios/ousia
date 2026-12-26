@@ -211,15 +211,15 @@ public float4 worldMask(WorldVertex v)
     return maskSurface(draw.material, v.uv, v.color);
 }
 
-SurfaceInput worldInput(WorldVertex v, bool front_face)
+SurfaceInput worldInput<let detailed : bool>(WorldVertex v, bool front_face)
 {
-    return surfaceInput(draw.material, draw.sections, draw.scene, draw.shader_data, v.world, v.world, v.uv, v.lightmap_uv, v.color, v.normal, v.tangent, front_face);
+    return surfaceInput(draw.material, draw.sections, draw.scene, draw.shader_data, v.world, v.world, v.uv, v.lightmap_uv, v.color, v.normal, v.tangent, front_face, detailed);
 }
 
 // The world as a game's shader draws it.
 public float4 shadedWorld<S : ISurfaceShader, let detailed : bool, let masked : bool>(WorldVertex v, bool front_face)
 {
-    Surface surface = S.surface(worldInput(v, front_face));
+    Surface surface = S.surface(worldInput<detailed>(v, front_face));
     if (masked)
         cutOut(draw.material, surface.opacity);
     return worldColor<detailed>(v, surface);
@@ -227,14 +227,14 @@ public float4 shadedWorld<S : ISurfaceShader, let detailed : bool, let masked : 
 
 public float4 shadedWorldSubsurface<S : ISurfaceShader>(WorldVertex v, bool front_face)
 {
-    Surface surface = S.surface(worldInput(v, front_face));
+    Surface surface = S.surface(worldInput<true>(v, front_face));
     cutOut(draw.material, surface.opacity);
     return worldSubsurfaceColor(v, surface);
 }
 
 public SplitOutput shadedWorldSubsurfaceSplit<S : ISurfaceShader>(WorldVertex v, bool front_face)
 {
-    Surface surface = S.surface(worldInput(v, front_face));
+    Surface surface = S.surface(worldInput<true>(v, front_face));
     cutOut(draw.material, surface.opacity);
     return worldSplitOutput(v, surface);
 }
@@ -242,24 +242,24 @@ public SplitOutput shadedWorldSubsurfaceSplit<S : ISurfaceShader>(WorldVertex v,
 public float4 shadedWorldBlended<S : ISurfaceShader, let detailed : bool>(WorldVertex v, bool front_face)
 {
     peelOut(draw.sections, v.position);
-    Surface surface = S.surface(worldInput(v, front_face));
+    Surface surface = S.surface(worldInput<detailed>(v, front_face));
     return worldBlendedColor<detailed>(v, surface);
 }
 
 public float4 shadedWorldGlass<S : ISurfaceShader>(WorldVertex v, bool front_face)
 {
     peelOut(draw.sections, v.position);
-    return worldGlassColor(v, S.surface(worldInput(v, front_face)));
+    return worldGlassColor(v, S.surface(worldInput<true>(v, front_face)));
 }
 
 public TintedGlass shadedWorldGlassTinted<S : ISurfaceShader>(WorldVertex v, bool front_face)
 {
     peelOut(draw.sections, v.position);
-    return worldGlassTintedColor(v, S.surface(worldInput(v, front_face)));
+    return worldGlassTintedColor(v, S.surface(worldInput<true>(v, front_face)));
 }
 
 public float4 shadedWorldMask<S : ISurfaceShader>(WorldVertex v, bool front_face)
 {
-    cutOut(draw.material, S.surface(worldInput(v, front_face)).opacity);
+    cutOut(draw.material, S.surface(worldInput<true>(v, front_face)).opacity);
     return float4(1.0);
 }

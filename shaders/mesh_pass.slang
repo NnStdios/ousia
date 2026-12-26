@@ -167,29 +167,29 @@ public ShadedMeshVertex shadedMeshVertex(uint vertex_index)
     return { meshVertex(vertex_index), draw.vertices[vertex_index].position };
 }
 
-SurfaceInput meshInput(ShadedMeshVertex v, bool front_face)
+SurfaceInput meshInput<let detailed : bool>(ShadedMeshVertex v, bool front_face)
 {
-    return surfaceInput(draw.material, draw.sections, draw.scene, draw.shader_data, v.base.world, v.object_position, v.base.uv, float2(0.0), v.base.color, v.base.normal, v.base.tangent, front_face);
+    return surfaceInput(draw.material, draw.sections, draw.scene, draw.shader_data, v.base.world, v.object_position, v.base.uv, float2(0.0), v.base.color, v.base.normal, v.base.tangent, front_face, detailed);
 }
 
 // The mesh as a game's shader draws it.
 public float4 shadedMesh<S : ISurfaceShader, let detailed : bool>(ShadedMeshVertex v, bool front_face)
 {
-    Surface surface = S.surface(meshInput(v, front_face));
+    Surface surface = S.surface(meshInput<detailed>(v, front_face));
     cutOut(draw.material, surface.opacity);
     return meshColor<detailed>(v.base, surface);
 }
 
 public float4 shadedMeshSubsurface<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)
 {
-    Surface surface = S.surface(meshInput(v, front_face));
+    Surface surface = S.surface(meshInput<true>(v, front_face));
     cutOut(draw.material, surface.opacity);
     return meshSubsurfaceColor(v.base, surface);
 }
 
 public SplitOutput shadedMeshSubsurfaceSplit<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)
 {
-    Surface surface = S.surface(meshInput(v, front_face));
+    Surface surface = S.surface(meshInput<true>(v, front_face));
     cutOut(draw.material, surface.opacity);
     return meshSplitOutput(v.base, surface);
 }
@@ -197,24 +197,24 @@ public SplitOutput shadedMeshSubsurfaceSplit<S : ISurfaceShader>(ShadedMeshVerte
 public float4 shadedMeshBlended<S : ISurfaceShader, let detailed : bool>(ShadedMeshVertex v, bool front_face)
 {
     peelOut(draw.sections, v.base.position);
-    Surface surface = S.surface(meshInput(v, front_face));
+    Surface surface = S.surface(meshInput<detailed>(v, front_face));
     return meshBlendedColor<detailed>(v.base, surface);
 }
 
 public float4 shadedMeshGlass<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)
 {
     peelOut(draw.sections, v.base.position);
-    return meshGlassColor(v.base, S.surface(meshInput(v, front_face)));
+    return meshGlassColor(v.base, S.surface(meshInput<true>(v, front_face)));
 }
 
 public TintedGlass shadedMeshGlassTinted<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)
 {
     peelOut(draw.sections, v.base.position);
-    return meshGlassTintedColor(v.base, S.surface(meshInput(v, front_face)));
+    return meshGlassTintedColor(v.base, S.surface(meshInput<true>(v, front_face)));
 }
 
 public float4 shadedMeshMask<S : ISurfaceShader>(ShadedMeshVertex v, bool front_face)
 {
-    cutOut(draw.material, S.surface(meshInput(v, front_face)).opacity);
+    cutOut(draw.material, S.surface(meshInput<true>(v, front_face)).opacity);
     return float4(1.0);
 }

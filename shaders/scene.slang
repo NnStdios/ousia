@@ -498,12 +498,15 @@ public Surface readOpaqueSurface<let detailed : bool>(Material material, Section
     return readRest<detailed>(material, sections, base, uv, normal, tangent, front_face);
 }
 
-// Reads all of `material`, opacity and tangent included, discarding nothing.
-public Surface readWholeSurface(Material material, Sections* sections, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
+// Reads all of `material`, opacity included, discarding nothing. Its uncommon
+// images, layers, subsurface, and tangent only if `detailed`, as nothing else is lit by them.
+public Surface readWholeSurface<let detailed : bool>(Material material, Sections* sections, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
 {
     float4 base = baseColor(material, uv, vertex_color);
-    Surface surface = readRest<true>(material, sections, base.rgb, uv, normal, tangent, front_face);
+    Surface surface = readRest<detailed>(material, sections, base.rgb, uv, normal, tangent, front_face);
     surface.opacity = base.a;
+    if (!detailed)
+        return surface;
     if ((material.bits & bit_subsurface) != 0)
         readSubsurface(sections, uv, surface);
     if (surface.anisotropy <= 0.0)

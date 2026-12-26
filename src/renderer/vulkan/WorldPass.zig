@@ -22,6 +22,7 @@ const Material = @import("../Material.zig");
 const GlassTargets = @import("GlassTargets.zig");
 const MeshParts = @import("MeshParts.zig");
 
+const Vec3 = core.math.Vec3;
 const log = core.log;
 
 /// Owns its pipelines; free with `deinit` once the GPU is done with them.
@@ -131,6 +132,9 @@ const Variant = enum {
 variants: std.EnumArray(Variant, PipelineVariants) = .initFill(.{}),
 /// Those that a surface needed extras in.
 wanted: Pipelines.Wanted = .initFill(.empty),
+/// What `findOrder` found: each surface's index in the low half, below what it
+/// is sorted by. Kept between frames only for its memory.
+order: std.ArrayList(u64) = .empty,
 /// Each set once its problem was logged, so a bad list does not flood the log.
 warned_stale_mesh: bool = false,
 warned_stale_texture: bool = false,
@@ -140,6 +144,7 @@ warned_bad_surface: bool = false,
 /// Frees the pipelines. The GPU must be done with them.
 pub fn deinit(pass: *WorldPass, builder: PipelineVariants.Builder) void {
     for (&pass.variants.values) |*variants| variants.free(builder);
+    pass.order.deinit(builder.gpa);
 }
 
 /// One pipeline per kind of surface.
@@ -231,8 +236,8 @@ const Recording = struct {
     cull: ?vk.CullModeFlags = null,
 };
 
-/// Records `world`'s surfaces that `frustum` may see, but the transparent
-/// ones and those left for `SubsurfacePass` (see `recordOne`), with the scene at
+/// Records `world`'s surfaces that `frustum`, seen from `eye`, may see, but the
+/// transparent ones and those left for `SubsurfacePass` (see `recordOne`), with the scene at
 /// `scene` (from `scene_constants.write`), drawn into `viewport` and clipped to
 /// `scissor`. A destroyed mesh draws nothing, a destroyed texture or shader is
 /// left out, and a destroyed lightmap draws with the fixed light (each logged once).
@@ -247,53 +252,53 @@ pub fn record(
     world: DrawList.World,
     scene: vk.DeviceAddress,
     frustum: Frustum,
+    eye: Vec3,
     viewport: vk.Viewport,
     scissor: vk.Rect2D,
 ) SurfaceDrawing.Error!void {
     vkd.cmdSetViewport(command_buffer, 0, &.{viewport});
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
     var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world, scene, frustum) orelse return;
-    // Those drawn alike together, as changing pipelines costs.
-    const present: Present = .of(world.surfaces, pipelines, surfaces);
-    for (std.enums.values(Variant)) |variant| {
-        if (variant.isTransparent()) continue;
-        for (std.enums.values(Extra)) |extra| {
-            if (!present.variants.get(extra).contains(variant)) continue;
-            for (world.surfaces, 0..) |*surface, i| {
-                const material = surface.material;
-                if (hasOwn(surface, surfaces) or Variant.of(material) != variant or pipelines.extraOf(material) != extra) continue;
-                if (try leaves(surfaces, pipelines, material, i)) continue;
-                try pass.recordSurface(&recording, pipelines.get(variant, material), surface);
-            }
-        }
-    }
-    for (world.surfaces, 0..) |*surface, i| {
-        if (!hasOwn(surface, surfaces) or surface.material.isTransparent()) continue;
-        if (try leaves(surfaces, pipelines, surface.material, i)) continue;
-        const own = try surfaces.pipeline(surface.material, surface.overlays, .world, .front);
+    try pass.findOrder(surfaces.builder.gpa, world.surfaces, pipelines, surfaces, frustum, eye);
+    for (pass.order.items) |place| {
+        const index: u32 = @truncate(place);
+        const surface = &world.surfaces[index];
+        if (try leaves(surfaces, pipelines, surface.material, index)) continue;
+        const own = if (hasOwn(surface, surfaces)) try surfaces.pipeline(surface.material, surface.overlays, .world, .front) else null;
         try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material), surface.material), surface);
     }
+}
+
+/// Fills `order` with the surfaces to draw that `frustum` may see: the near
+/// before the far, as what they hide is then not shaded, and of those about as
+/// near the ones drawn alike together, as changing pipelines costs.
+fn findOrder(pass: *WorldPass, gpa: std.mem.Allocator, world: []const DrawList.World.Surface, pipelines: Pipelines, surfaces: SurfaceDrawing, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
+    pass.order.clearRetainingCapacity();
+    try pass.order.ensureTotalCapacity(gpa, world.len);
+    for (world, 0..) |*surface, i| {
+        if (surface.material.isTransparent() or !frustum.intersects(surface.bounds)) continue;
+        const alike: u16 = if (hasOwn(surface, surfaces)) std.math.maxInt(u16) else @as(u16, @backingInt(pipelines.extraOf(surface.material))) << 8 | @backingInt(Variant.of(surface.material));
+        const band: u16 = @intFromFloat(@min(distanceTo(surface.bounds, eye) / band_width, std.math.maxInt(u16)));
+        pass.order.appendAssumeCapacity(@as(u64, band) << 48 | @as(u64, alike) << 32 | @as(u32, @intCast(i)));
+    }
+    std.mem.sortUnstable(u64, pass.order.items, {}, std.sort.asc(u64));
+}
+
+/// How much farther a surface may be than another and still count as about as near, m.
+const band_width = 4;
+
+/// 0 inside `box`.
+fn distanceTo(box: core.math.Aabb, point: Vec3) f32 {
+    const x = @max(box.min.x - point.x, 0, point.x - box.max.x);
+    const y = @max(box.min.y - point.y, 0, point.y - box.max.y);
+    const z = @max(box.min.z - point.z, 0, point.z - box.max.z);
+    return @sqrt(x * x + y * y + z * z);
 }
 
 /// Whether `surface` is drawn with a pipeline of its own: a game's shader, or its overlays.
 fn hasOwn(surface: *const DrawList.World.Surface, surfaces: SurfaceDrawing) bool {
     return surface.material.shader != null or surfaces.reaches(surface.overlays);
 }
-
-/// What surfaces without a game's shader or overlays are drawn with, so that they are not
-/// searched for what none of them is.
-const Present = struct {
-    variants: std.EnumArray(Extra, std.EnumSet(Variant)) = .initFill(.empty),
-
-    fn of(world: []const DrawList.World.Surface, pipelines: Pipelines, surfaces: SurfaceDrawing) Present {
-        var present: Present = .{};
-        for (world) |*surface| {
-            if (hasOwn(surface, surfaces)) continue;
-            present.variants.getPtr(pipelines.extraOf(surface.material)).insert(.of(surface.material));
-        }
-        return present;
-    }
-};
 
 /// Whether surface `index` is left for `recordOne`; see `SurfaceDrawing.leavesApart`.
 fn leaves(surfaces: SurfaceDrawing, pipelines: Pipelines, material: *const Material, index: usize) SurfaceDrawing.Error!bool {

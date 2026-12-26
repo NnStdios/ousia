@@ -163,29 +163,29 @@ public ShadedSkinnedVertex shadedSkinnedVertex(uint vertex_index)
     return { skinnedVertex(vertex_index), draw.vertices[vertex_index].position };
 }
 
-SurfaceInput skinnedInput(ShadedSkinnedVertex v, bool front_face)
+SurfaceInput skinnedInput<let detailed : bool>(ShadedSkinnedVertex v, bool front_face)
 {
-    return surfaceInput(draw.material, draw.sections, draw.scene, draw.shader_data, v.base.world, v.object_position, v.base.uv, float2(0.0), v.base.color, v.base.normal, v.base.tangent, front_face);
+    return surfaceInput(draw.material, draw.sections, draw.scene, draw.shader_data, v.base.world, v.object_position, v.base.uv, float2(0.0), v.base.color, v.base.normal, v.base.tangent, front_face, detailed);
 }
 
 // The mesh as a game's shader draws it.
 public float4 shadedSkinned<S : ISurfaceShader, let detailed : bool>(ShadedSkinnedVertex v, bool front_face)
 {
-    Surface surface = S.surface(skinnedInput(v, front_face));
+    Surface surface = S.surface(skinnedInput<detailed>(v, front_face));
     cutOut(draw.material, surface.opacity);
     return skinnedColor<detailed>(v.base, surface);
 }
 
 public float4 shadedSkinnedSubsurface<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)
 {
-    Surface surface = S.surface(skinnedInput(v, front_face));
+    Surface surface = S.surface(skinnedInput<true>(v, front_face));
     cutOut(draw.material, surface.opacity);
     return skinnedSubsurfaceColor(v.base, surface);
 }
 
 public SplitOutput shadedSkinnedSubsurfaceSplit<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)
 {
-    Surface surface = S.surface(skinnedInput(v, front_face));
+    Surface surface = S.surface(skinnedInput<true>(v, front_face));
     cutOut(draw.material, surface.opacity);
     return skinnedSplitOutput(v.base, surface);
 }
@@ -193,24 +193,24 @@ public SplitOutput shadedSkinnedSubsurfaceSplit<S : ISurfaceShader>(ShadedSkinne
 public float4 shadedSkinnedBlended<S : ISurfaceShader, let detailed : bool>(ShadedSkinnedVertex v, bool front_face)
 {
     peelOut(draw.sections, v.base.position);
-    Surface surface = S.surface(skinnedInput(v, front_face));
+    Surface surface = S.surface(skinnedInput<detailed>(v, front_face));
     return skinnedBlendedColor<detailed>(v.base, surface);
 }
 
 public float4 shadedSkinnedGlass<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)
 {
     peelOut(draw.sections, v.base.position);
-    return skinnedGlassColor(v.base, S.surface(skinnedInput(v, front_face)));
+    return skinnedGlassColor(v.base, S.surface(skinnedInput<true>(v, front_face)));
 }
 
 public TintedGlass shadedSkinnedGlassTinted<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)
 {
     peelOut(draw.sections, v.base.position);
-    return skinnedGlassTintedColor(v.base, S.surface(skinnedInput(v, front_face)));
+    return skinnedGlassTintedColor(v.base, S.surface(skinnedInput<true>(v, front_face)));
 }
 
 public float4 shadedSkinnedMask<S : ISurfaceShader>(ShadedSkinnedVertex v, bool front_face)
 {
-    cutOut(draw.material, S.surface(skinnedInput(v, front_face)).opacity);
+    cutOut(draw.material, S.surface(skinnedInput<true>(v, front_face)).opacity);
     return float4(1.0);
 }
