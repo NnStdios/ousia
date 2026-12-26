@@ -34,6 +34,7 @@ const warmth_property = "warmth";
 const class_property = "class";
 /// Custom property of a mesh drawn but not collided with.
 const no_collision_property = "no_collision";
+const no_overlays_property = "no_overlays";
 /// Custom properties of movers; see `doc/MAPS.md`.
 const mover_move_property = "move";
 const mover_turn_property = "turn_degrees";
@@ -269,12 +270,17 @@ const Builder = struct {
         return std.math.cast(u32, n) orelse unsupported(builder.diagnostics, "the map is over 4 GiB", .{});
     }
 
-    /// The name and the warmth of its own that `material` gives, for `substances.apply` to complete.
-    fn substanceOf(builder: *Builder, material: *const cgltf.Material) Error!core.material_format.Substance {
+    /// Puts what the custom properties of `material` say on `packed_material`:
+    /// the name and the warmth of its substance, for `substances.apply` to
+    /// complete, and whether nothing is laid over it.
+    fn readMaterialProperties(builder: *Builder, material: *const cgltf.Material, packed_material: *core.material_format.Material) Error!void {
         const name = if (material.name) |text| std.mem.span(text) else "(unnamed)";
-        const parsed = try parseExtras(builder.allocator, name, std.mem.span(gltf.extrasJson(material.extras) orelse ""), builder.diagnostics) orelse return .{};
+        const parsed = try parseExtras(builder.allocator, name, std.mem.span(gltf.extrasJson(material.extras) orelse ""), builder.diagnostics) orelse return;
         defer parsed.deinit();
-        return readSubstance(builder, parsed.value, name);
+        packed_material.substance = try readSubstance(builder, parsed.value, name);
+        if (parsed.value.object.get(no_overlays_property)) |value| {
+            packed_material.no_overlays = @intFromBool(try flag(name, no_overlays_property, value, builder.diagnostics));
+        }
     }
 
     fn addMaterials(builder: *Builder, materialx: ?[]const u8) Error!void {
@@ -285,7 +291,7 @@ const Builder = struct {
             const packed_material = &description.material;
             packed_material.name = try builder.string(std.mem.span(material.name orelse ""));
             packed_material.double_sided = @intFromBool(drawsBothSides(packed_material.*));
-            packed_material.substance = try builder.substanceOf(material);
+            try builder.readMaterialProperties(material, packed_material);
             try builder.materials.append(builder.allocator, description);
         }
         try source.finish(&builder.materials);
@@ -965,10 +971,11 @@ fn importWithMaterialExtras(extras: []const u8, diagnostics: *std.Io.Writer.Allo
 test "a material's properties say what it is made of, and its triangles keep it" {
     var diagnostics: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diagnostics.deinit();
-    var map = try importWithMaterialExtras("{\"substance\":\"oak\",\"warmth\":12.5}", &diagnostics);
+    var map = try importWithMaterialExtras("{\"substance\":\"oak\",\"warmth\":12.5,\"no_overlays\":1.0}", &diagnostics);
     defer map.deinit(testing.allocator);
     try testing.expectEqualStrings("oak", map.string(map.materials[0].substance.name));
     try testing.expectEqual(12.5, map.materials[0].substance.heat.warmth);
+    try testing.expectEqual(1, map.materials[0].no_overlays);
     try testing.expectEqualSlices(u32, &.{0}, map.collision_materials);
 }
 

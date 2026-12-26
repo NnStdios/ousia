@@ -56,6 +56,8 @@ Built in: `generic`, `brick`, `concrete`, `ceramic`, `gravel`, `carpet`, `glass`
 
 A material's own number **`warmth`** makes it that many degrees Celsius warmer than the air around it, such as an air vent or the window of a heated room, on top of its substance's; below 0 for colder.
 
+A material's checkbox **`no_overlays`** has a game lay nothing over it, such as snow, whatever the weather.
+
 To make your own substance, or replace a built-in for your maps, add `substances/<name>.json` beside the map. Built-ins are the same files (`tools/assetc/substances/`), so copy one to start. An unknown name stops the build.
 
 ```json
@@ -181,6 +183,10 @@ Unknown scene properties are reported as warnings; groups of properties (add-ons
 ### Baked sound
 
 The build places sound probes over every floor by itself and writes `<map>/acoustics.ouac` beside the map. From it, the game gives each room its own reverb. A map with no such file, or one baked before its walls or substances last changed, has no reverb. Sounds behind a wall coming round its corners need no bake: the game finds those ways from the collision geometry as it loads a map. A shut door counts as a long way round, so sound takes any open way first. Steam Audio's own baker, in any tool, can write the probe data the file holds (`core/acoustics_format.zig`).
+
+### Where the open air reaches
+
+With a baked lightmap the build also finds from which of 32 sides the open air reaches each of its texels, and writes `<map>/openness.ouop` (`core/openness_format.zig`). A game lets things come in with the wind by it: snow lies on open floors and blows in at doors. Doors and lifts count as open, windows that break as shut. It adds seconds to a build, and nothing to the game while nothing reads it.
 
 ### Lightmap UVs
 

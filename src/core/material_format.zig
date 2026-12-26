@@ -247,6 +247,8 @@ pub const Material = extern struct {
     alpha_cutoff: f32 = 0.5,
     /// 1 draws back faces too.
     double_sided: u32 = 0,
+    /// 1 asks a game to lay nothing over it, such as snow or moss.
+    no_overlays: u32 = 0,
     substance: Substance = .{},
 };
 

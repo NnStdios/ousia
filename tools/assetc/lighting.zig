@@ -15,6 +15,7 @@ const basis = @import("basis.zig");
 const RayScene = @import("RayScene.zig");
 const lightmap_bake = @import("lightmap_bake.zig");
 const lightmap_uv = @import("lightmap_uv.zig");
+const openness_bake = @import("openness_bake.zig");
 const probe_bake = @import("probe_bake.zig");
 const reflection_probe_place = @import("reflection_probe_place.zig");
 const srgbToLinear = @import("mipmaps.zig").srgbToLinear;
@@ -62,6 +63,8 @@ pub const Result = struct {
     /// written at `skyPaths`.
     sky_color_ktx2: ?[]u8 = null,
     sky_direction_ktx2: ?[]u8 = null,
+    /// A `core.openness_format` file, for a lightmap baked here.
+    openness: ?[]u8 = null,
     /// Files outside the glTF that were read, relative to its folder; the
     /// slice is allocated, its paths borrowed from the settings.
     inputs: []const []const u8 = &.{},
@@ -148,6 +151,8 @@ pub fn apply(
         result.sky_direction_ktx2 = try encodeSkyImage(allocator, sky_image.direction, sky_image.width, sky_image.height, .direction);
         sky_paths = try skyPaths(allocator, lightmap_path);
     }
+    errdefer if (result.openness) |bytes| allocator.free(bytes);
+    if (atlas) |a| result.openness = try openness_bake.bake(allocator, &rays, a);
     if (probes) |p| try storeProbes(allocator, map, p);
     try placeReflectionProbes(allocator, map, &rays, settings.reflection_probes);
     try pointSurfacesAt(allocator, map, lightmap_path, sky_paths);

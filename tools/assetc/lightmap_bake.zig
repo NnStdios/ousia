@@ -546,7 +546,7 @@ fn addSkyMoment(sum: *SkyMoment, moment: SkyMoment) void {
 }
 
 /// Every texel whose centre a triangle covers, in texel order, marked in `covered`.
-fn rasterize(allocator: std.mem.Allocator, map: *const Map, triangles: []const [3]u32, face_normals: []const Vec3, atlas: lightmap_uv.Atlas, covered: *std.bit_set.Dynamic) error{OutOfMemory}![]Sample {
+pub fn rasterize(allocator: std.mem.Allocator, map: *const Map, triangles: []const [3]u32, face_normals: []const Vec3, atlas: lightmap_uv.Atlas, covered: *std.bit_set.Dynamic) error{OutOfMemory}![]Sample {
     var samples: std.ArrayList(Sample) = .empty;
     errdefer samples.deinit(allocator);
     const size: Vec2 = .{ .x = @floatFromInt(atlas.width), .y = @floatFromInt(atlas.height) };

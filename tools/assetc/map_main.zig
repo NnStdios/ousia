@@ -53,6 +53,11 @@ fn writeMap(arena: std.mem.Allocator, io: std.Io, input: [:0]const u8, output_fo
         try folder.writeFile(io, .{ .sub_path = sky_paths.direction, .data = lit.sky_direction_ktx2.? });
     }
 
+    if (lit.openness) |openness| {
+        const openness_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ name, core.openness_format.file_name });
+        try folder.writeFile(io, .{ .sub_path = openness_path, .data = openness });
+    }
+
     if (try acoustics_bake.bake(arena, imported.map, imported.acoustics_bake, diagnostics)) |baked| {
         const acoustics_path = try std.fmt.allocPrint(arena, "{s}/{s}", .{ name, core.acoustics_format.file_name });
         try folder.writeFile(io, .{ .sub_path = acoustics_path, .data = baked });
@@ -93,6 +98,7 @@ fn coverOf(material: core.material_format.Material, textures: model_output.Textu
 
 test {
     _ = &substances;
+    _ = @import("openness_bake.zig");
     _ = &wall_thickness;
     _ = &lighting;
     _ = &map_import;

@@ -58,6 +58,7 @@ pub const AcousticGeometry = @import("AcousticGeometry.zig");
 
 /// A map's baked sound.
 pub const acoustics_format = @import("acoustics_format.zig");
+pub const openness_format = @import("openness_format.zig");
 
 test {
     _ = &log;
@@ -76,6 +77,7 @@ test {
     _ = &model_format;
     _ = &map_format;
     _ = &acoustics_format;
+    _ = &openness_format;
     _ = &AcousticGeometry;
 }
 
