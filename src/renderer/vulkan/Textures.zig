@@ -88,8 +88,13 @@ const ground_fog_descriptor_first = subsurface_descriptor_first + subsurface_ima
 pub const ground_fog_half_images_max = 8;
 /// Where their descriptors start, after the other images of ground fog.
 const ground_fog_half_descriptor_first = ground_fog_descriptor_first + ground_fog_images_max;
-/// Textures, targets, the noise, glass images, the sky's tables, subsurface images, and ground fog's.
-const descriptor_count = ground_fog_half_descriptor_first + ground_fog_half_images_max;
+/// How many images of loose ground can have a descriptor: a few grounds'
+/// worth, as a new one leaves the old one behind for a while; see `LooseGroundImages`.
+pub const loose_ground_images_max = 32;
+/// Where their descriptors start, after the fog worked out at half resolution.
+const loose_ground_descriptor_first = ground_fog_half_descriptor_first + ground_fog_half_images_max;
+/// Textures, targets, the noise, glass images, the sky's tables, subsurface images, ground fog's, and loose ground's.
+const descriptor_count = loose_ground_descriptor_first + loose_ground_images_max;
 
 /// The texture-array binding in the set; must match `shaders/ousia_quad.slang`.
 const textures_binding = 0;
@@ -482,6 +487,11 @@ pub fn groundFogHalfDescriptor(slot: u32) u32 {
     return ground_fog_half_descriptor_first + slot;
 }
 
+/// The descriptor-array slot of loose ground image slot `slot`, under `loose_ground_images_max`.
+pub fn looseGroundDescriptor(slot: u32) u32 {
+    return loose_ground_descriptor_first + slot;
+}
+
 /// Points `descriptor`, from `glassDescriptor` or another pass's, at `view`,
 /// sampled in `layout`. No frame in flight may be using it.
 pub fn writePassImage(textures: *const Textures, vkd: vk.DeviceProxy, descriptor: u32, view: vk.ImageView, layout: vk.ImageLayout) void {
@@ -614,14 +624,14 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_sam
             .descriptor_count = descriptor_count,
             // Compute too, for `GlassChain` copying the scene and `SkyPass` reading its tables,
             // and tessellation for overlays that raise surfaces.
-            .stage_flags = .{ .tessellation_control = true, .tessellation_evaluation = true, .fragment = true, .compute = true },
+            .stage_flags = .{ .vertex = true, .tessellation_control = true, .tessellation_evaluation = true, .fragment = true, .compute = true },
         },
         .{
             .binding = sampler_binding,
             .descriptor_type = .sampler,
             .descriptor_count = 1,
             // Compute too, for `SkyPass` reading its tables.
-            .stage_flags = .{ .fragment = true, .compute = true },
+            .stage_flags = .{ .vertex = true, .fragment = true, .compute = true },
             .p_immutable_samplers = @ptrCast(sampler),
         },
         .{
@@ -630,7 +640,7 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_sam
             .descriptor_count = material_sampler_count,
             // Compute too, for `SkyPass` measuring the light of sky images and its tables,
             // and tessellation for overlays that raise surfaces.
-            .stage_flags = .{ .tessellation_control = true, .tessellation_evaluation = true, .fragment = true, .compute = true },
+            .stage_flags = .{ .vertex = true, .tessellation_control = true, .tessellation_evaluation = true, .fragment = true, .compute = true },
             .p_immutable_samplers = material_samplers,
         },
         .{

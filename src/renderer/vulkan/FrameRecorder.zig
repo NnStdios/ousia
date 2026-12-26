@@ -13,6 +13,7 @@ const FullscreenPass = @import("FullscreenPass.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const GpuTimers = @import("GpuTimers.zig");
 const GroundFogSim = @import("GroundFogSim.zig");
+const LooseGroundSim = @import("LooseGroundSim.zig");
 const Meshes = @import("Meshes.zig");
 const ParticlePool = @import("ParticlePool.zig");
 const ParticleView = @import("ParticleView.zig");
@@ -131,6 +132,7 @@ shadow_casters: std.ArrayList(ShadowDraws.Boxed) = .empty,
 particles: ParticlePool,
 particle_view: ParticleView,
 ground_fog: GroundFogSim,
+loose_ground: LooseGroundSim,
 /// Made with the first frame drawn while `traced_reflections` are on.
 rays: ?ReflectionRays = null,
 /// See `Renderer.setTracedReflections`.
@@ -188,6 +190,7 @@ pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
         .particles = .init(gpu.gpa),
         .particle_view = .init(gpu.gpa),
         .ground_fog = .init(gpu.gpa),
+        .loose_ground = .init(gpu.gpa),
         .shaders = try .init(gpu.gpa),
     };
 }
@@ -209,6 +212,7 @@ pub fn deinit(recorder: *FrameRecorder) void {
     recorder.particles.deinit(gpu.context, gpu.allocator);
     recorder.particle_view.deinit(gpu.context, gpu.allocator);
     recorder.ground_fog.deinit(gpu.context, gpu.allocator);
+    recorder.loose_ground.deinit(gpu.context, gpu.allocator);
     if (recorder.rays) |*rays| rays.deinit(gpu.context, gpu.allocator);
     recorder.glass.deinit(gpu.context, gpu.allocator);
     recorder.quad_pass.deinit(builder);
@@ -316,6 +320,7 @@ pub fn begin(recorder: *FrameRecorder, slot: usize, submitted: u64, screen_forma
     recorder.particles.collect(recorder.gpu.context, recorder.gpu.allocator, slot, submitted);
     recorder.shadow_images.collect(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.ground_fog.collect(recorder.gpu.context, recorder.gpu.allocator, submitted);
+    recorder.loose_ground.collect(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.scenes.ground_fog_pass.targets.freeUnused(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.scenes.subsurface.targets.freeUnused(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.glass.collect(recorder.gpu.context, recorder.gpu.allocator, submitted);
@@ -359,6 +364,8 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
     recorder.scenes.light_shadows = &recorder.light_shadows;
     try recorder.ground_fog.prepare(gpu.context, gpu.allocator, gpu.builder(), gpu.textures, &recorder.arena, recorder.fogAround(frame));
     recorder.scenes.ground_fog = &recorder.ground_fog;
+    try recorder.loose_ground.prepare(gpu.context, gpu.allocator, gpu.builder(), gpu.textures, &recorder.arena, recorder.looseGroundEye(frame));
+    recorder.scenes.loose_ground = &recorder.loose_ground;
     try recorder.readyRays(submitted);
     for (frame.passes.items, recorder.prepared.items, 0..) |*pass, *prepared, i| {
         if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
@@ -499,6 +506,19 @@ fn fogAround(recorder: *const FrameRecorder, frame: *const Frame) ?GroundFogSim.
     return null;
 }
 
+/// Where the first scene showing loose ground is seen from; null when none does.
+fn looseGroundEye(recorder: *const FrameRecorder, frame: *const Frame) ?core.math.Vec3 {
+    for (frame.passes.items, 0..) |*pass, i| {
+        if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
+        const work = pass.work.scene;
+        if (work.list.loose_ground == null or work.light != .all or !work.parts.world) continue;
+        const camera = work.camera orelse work.list.camera orelse continue;
+        const eye = scene_constants.cameraPosition(camera.view);
+        return .{ .x = eye[0], .y = eye[1], .z = eye[2] };
+    }
+    return null;
+}
+
 fn showsGroundFog(list: *const DrawList, light: Frame.SceneLight, parts: Frame.Parts) bool {
     return list.ground_fog and light == .all and parts.world;
 }
@@ -525,6 +545,7 @@ pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame:
     }
     try recorder.recordShadows(vkd, command_buffer, timers);
     recorder.ground_fog.record(vkd, command_buffer, recorder.gpu.textures, timers);
+    recorder.loose_ground.record(vkd, command_buffer, recorder.gpu.textures, timers);
     if (recorder.scenes.rays) |rays| try rays.record(vkd, command_buffer, timers);
     recorder.particles.record(vkd, command_buffer, timers);
     recorder.particle_view.record(vkd, command_buffer, timers);

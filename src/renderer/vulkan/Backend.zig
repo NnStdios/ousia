@@ -13,6 +13,7 @@ const vk = @import("vulkan");
 const Context = @import("Context.zig");
 const Swapchain = @import("Swapchain.zig");
 const FrameSync = @import("FrameSync.zig");
+const GpuBuffer = @import("GpuBuffer.zig");
 const GpuTimers = @import("GpuTimers.zig");
 const PipelineCache = @import("PipelineCache.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
@@ -42,6 +43,7 @@ const ParticleBurst = @import("../ParticleBurst.zig");
 const ParticleCounts = @import("../ParticleCounts.zig");
 const ParticleShape = @import("../ParticleShape.zig");
 const GroundFog = @import("../GroundFog.zig");
+const LooseGround = @import("../LooseGround.zig");
 const GroundFogQuality = @import("../GroundFogQuality.zig");
 const Overlay = @import("../Overlay.zig");
 const ParticleWorld = @import("../ParticleWorld.zig");
@@ -71,6 +73,8 @@ pub const MeshError = Meshes.Error;
 
 /// Failures of `setGroundFogs`, logged before returning.
 pub const GroundFogError = GroundFogSim.SetError;
+/// See `Renderer.LooseGroundError`.
+pub const LooseGroundError = LooseGround.Error || GpuBuffer.Error || std.mem.Allocator.Error;
 
 /// Failures of `setParticleWorld`, logged before returning.
 pub const ParticleWorldError = ParticleCollisions.Error;
@@ -371,6 +375,32 @@ pub fn setGroundFogs(backend: *Backend, fogs: []const GroundFog.Desc) GroundFogE
 /// Moves the ground fogs on; see `Renderer.stepGroundFog`.
 pub fn stepGroundFog(backend: *Backend, seconds: f32, stirrers: []const GroundFog.Stirrer) void {
     backend.recorder.ground_fog.step(seconds, stirrers);
+}
+
+/// Replaces the loose ground; see `Renderer.setLooseGround`.
+pub fn setLooseGround(backend: *Backend, ground: ?LooseGround) LooseGroundError!void {
+    if (ground != null) try backend.recorder.scenes.loose_ground_pass.ready(backend.context, &backend.gpu_allocator, &backend.meshes.uploads);
+    return backend.recorder.loose_ground.set(ground, backend.frames.submitted);
+}
+
+/// Sets what may press into it; see `Renderer.setLooseGroundShapes`.
+pub fn setLooseGroundShapes(backend: *Backend, shapes: []const LooseGround.Shape) LooseGroundError!void {
+    return backend.recorder.loose_ground.setShapes(backend.context, &backend.gpu_allocator, &backend.meshes.uploads, shapes);
+}
+
+/// Presses into it; see `Renderer.pressLooseGround`.
+pub fn pressLooseGround(backend: *Backend, press: LooseGround.Press) std.mem.Allocator.Error!void {
+    return backend.recorder.loose_ground.press(press);
+}
+
+/// Takes back what was pressed; see `Renderer.smoothLooseGround`.
+pub fn smoothLooseGround(backend: *Backend) void {
+    backend.recorder.loose_ground.smooth();
+}
+
+/// Moves it on; see `Renderer.stepLooseGround`.
+pub fn stepLooseGround(backend: *Backend, seconds: f32, state: LooseGround.State) void {
+    backend.recorder.loose_ground.step(seconds, state);
 }
 
 /// Sets how ground fog is drawn; see `Renderer.setGroundFogQuality`.

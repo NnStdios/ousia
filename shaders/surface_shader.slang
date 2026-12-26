@@ -70,6 +70,12 @@ float4 worldMask(WorldVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 }
 
 [shader("fragment")]
+float4 looseMain(WorldVertex v) : SV_Target
+{
+    return shadedLooseGround<GameSurface>(v);
+}
+
+[shader("fragment")]
 float4 meshMain(ShadedMeshVertex v, bool front_face : SV_IsFrontFace) : SV_Target
 {
     return shadedMesh<GameSurface, false>(v, front_face);

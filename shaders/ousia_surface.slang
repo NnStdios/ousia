@@ -18,6 +18,18 @@ __exported import openpbr;
 __exported import ousia_noise;
 import scene;
 
+// What a pixel of loose ground (`Renderer.setLooseGround`) shows; all 0 for other surfaces.
+public struct LooseInput
+{
+    // How much lies there, and how much more than untouched, m.
+    public float depth;
+    public float raised;
+    // 0 fresh, 1 pressed hard.
+    public float packed;
+    // How far apart the heights it was read from are, m.
+    public float cell_size;
+};
+
 // One pixel of a surface.
 public struct SurfaceInput
 {
@@ -37,6 +49,7 @@ public struct SurfaceInput
     public float3 view;
     // Seconds; see `DrawList.time_seconds`.
     public float time;
+    public LooseInput loose;
 
     Material material;
     Sections* sections;
@@ -215,6 +228,7 @@ public SurfaceInput surfaceInput(Material material, Sections* sections, Scene* s
     input.normal = front_face ? normalize(normal) : -normalize(normal);
     input.view = normalize(scene.camera.xyz - world);
     input.time = scene.time;
+    input.loose = { 0.0, 0.0, 0.0, 0.0 };
     input.material = material;
     input.sections = sections;
     input.mesh_normal = normal;

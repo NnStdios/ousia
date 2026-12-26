@@ -31,8 +31,9 @@ const log = core.log;
 pub const WorldPass = @This();
 
 /// Must match `DrawConstants` in `shaders/world_pass.slang`.
-const DrawConstants = extern struct {
+pub const DrawConstants = extern struct {
     material: MaterialConstants,
+    /// Or a `LooseGroundSim.GpuGround`, drawn by `LooseGroundPass`.
     vertices: vk.DeviceAddress,
     scene: vk.DeviceAddress,
     /// What a game's shader reads; 0 without one.
@@ -437,9 +438,13 @@ pub const LightmapSlots = struct {
     stale: bool = false,
 
     pub fn of(surface: *const DrawList.World.Surface, textures: *const Textures) LightmapSlots {
+        return .ofImages(surface.lightmap, surface.sky_lightmap, textures);
+    }
+
+    pub fn ofImages(lightmap: ?Texture, sky_lightmap: ?DrawList.World.SkyLightmap, textures: *const Textures) LightmapSlots {
         var slots: LightmapSlots = .{};
-        if (surface.lightmap) |image| slots.lightmap = slots.slotOf(image, textures);
-        if (surface.sky_lightmap) |images| {
+        if (lightmap) |image| slots.lightmap = slots.slotOf(image, textures);
+        if (sky_lightmap) |images| {
             const color = slots.slotOf(images.color, textures);
             const direction = slots.slotOf(images.direction, textures);
             if (color != 0 and direction != 0) slots.sky_lightmaps = color | direction << 16;
@@ -456,7 +461,7 @@ pub const LightmapSlots = struct {
 };
 
 /// The fragment stage reads the scene's dynamic lights.
-const push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true, .fragment = true };
+pub const push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true, .fragment = true };
 /// Of pipelines that raise; those of `Shaders.overlaidDesc`.
 pub const raised_push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true, .tessellation_control = true, .tessellation_evaluation = true, .fragment = true };
 

@@ -8,6 +8,7 @@ const math = @import("core").math;
 const Aabb = math.Aabb;
 const Mat4 = math.Mat4;
 const Vec3 = math.Vec3;
+const LooseGround = @import("LooseGround.zig");
 const Mesh = @import("Mesh.zig");
 const Shader = @import("Shader.zig");
 const Texture = @import("Texture.zig");
@@ -423,6 +424,9 @@ particles: bool = false,
 /// Whether the 3D scene shows the fogs of `Renderer.setGroundFogs`, where it
 /// is drawn with its world and all its light.
 ground_fog: bool = false,
+/// Shows the ground of `Renderer.setLooseGround`, where the 3D scene is drawn
+/// with its world and all its light. Casts no shadows and shows in no reflection.
+loose_ground: ?LooseGround.Draw = null,
 /// Reflected by the world and meshes inside their boxes; see
 /// `ReflectionProbe`. Must stay alive until the list is drawn; `reset` leaves it.
 reflection_probes: []const ReflectionProbe = &.{},
@@ -474,6 +478,7 @@ pub fn reset(list: *DrawList, clear_color: Color) void {
     list.clip = null;
     list.particles = false;
     list.ground_fog = false;
+    list.loose_ground = null;
     list.quads.clearRetainingCapacity();
     list.backdrops.clearRetainingCapacity();
     list.meshes.clearRetainingCapacity();

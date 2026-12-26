@@ -3,6 +3,7 @@
 const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
+const engine_spirv = @import("shaders");
 const zpool = @import("zpool");
 const slot_pool = @import("slot_pool.zig");
 const FrameSync = @import("FrameSync.zig");
@@ -43,6 +44,8 @@ pub const SurfacePipeline = enum {
     world_glass_tinted,
     world_subsurface,
     world_subsurface_split,
+    /// Of `LooseGroundPass`; only for shaders that something loose is drawn with.
+    loose_ground,
     mesh,
     mesh_detailed,
     mesh_blended,
@@ -122,7 +125,7 @@ pub const SurfacePipeline = enum {
 
     fn pass(which: SurfacePipeline) ScenePass {
         return switch (which) {
-            .world, .world_masked, .world_detailed, .world_detailed_masked, .world_blended, .world_detailed_blended, .world_glass, .world_glass_tinted, .world_subsurface, .world_subsurface_split => .world,
+            .loose_ground, .world, .world_masked, .world_detailed, .world_detailed_masked, .world_blended, .world_detailed_blended, .world_glass, .world_glass_tinted, .world_subsurface, .world_subsurface_split => .world,
             .mesh, .mesh_detailed, .mesh_blended, .mesh_detailed_blended, .mesh_glass, .mesh_glass_tinted, .mesh_subsurface, .mesh_subsurface_split => .mesh,
             .skinned, .skinned_detailed, .skinned_blended, .skinned_detailed_blended, .skinned_glass, .skinned_glass_tinted, .skinned_subsurface, .skinned_subsurface_split => .skinned,
         };
@@ -151,6 +154,7 @@ pub const SurfacePipeline = enum {
             .world_glass_tinted => "worldGlassTinted",
             .world_subsurface => "worldSubsurface",
             .world_subsurface_split => "worldSubsurfaceSplit",
+            .loose_ground => "looseMain",
             .mesh => "meshMain",
             .mesh_detailed => "meshDetailed",
             .mesh_blended => "meshBlended",
@@ -183,7 +187,7 @@ pub const SurfacePipeline = enum {
             .skinned_blended, .skinned_detailed_blended => .skinned_detailed_blended,
             // These read everything already.
             .world_glass, .mesh_glass, .skinned_glass, .world_glass_tinted, .mesh_glass_tinted, .skinned_glass_tinted => which,
-            .world_subsurface, .mesh_subsurface, .skinned_subsurface => which,
+            .loose_ground, .world_subsurface, .mesh_subsurface, .skinned_subsurface => which,
             .world_subsurface_split, .mesh_subsurface_split, .skinned_subsurface_split => which,
         };
     }
@@ -316,7 +320,7 @@ pub fn warmUpSurfaces(shaders: *Shaders, builder: PipelineVariants.Builder, key:
         if (shaders.overlaid) |overlaid| if (std.meta.eql(overlaid.handle, handle)) continue;
         const desc = shaders.slots.getColumnAssumeLive(handle, .desc);
         for (std.enums.values(SurfacePipeline)) |which| {
-            if (which != which.withDetails(desc) or which.isSubsurface()) continue;
+            if (which != which.withDetails(desc) or which.isSubsurface() or which == .loose_ground) continue;
             try shaders.slots.getColumnPtrAssumeLive(handle, .surface_pipelines).getPtr(which).warmUp(builder, which.keyFor(key), surfaceDesc(desc, which, key), warm_up);
         }
     }
@@ -412,6 +416,10 @@ fn surfaceDesc(desc: Shader.Desc, which: SurfacePipeline, key: PipelineVariants.
         .world => "vertexMain",
         .mesh, .skinned => "vertexShaded",
     };
+    if (which == .loose_ground) {
+        result.spirv = &engine_spirv.loose_ground_draw;
+        result.vertex_entry = "looseVertex";
+    }
     result.fragment_spirv = desc.spirv;
     result.traced_spirv = desc.traced_spirv;
     result.depth_write = !which.isBlended();

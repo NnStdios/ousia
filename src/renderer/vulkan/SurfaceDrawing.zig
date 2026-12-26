@@ -95,6 +95,15 @@ pub fn raisedPipeline(drawing: SurfaceDrawing, material: *const Material, overla
     return drawing.shaders.overlaidPipeline(drawing.builder, if (material.shader) |surface| surface.shader else null, .usual(.world, material), key);
 }
 
+/// What loose ground of `material` is drawn with, shading itself if `shades`;
+/// null while that is not compiled, and without a shader.
+pub fn looseGroundPipeline(drawing: SurfaceDrawing, material: *const Material, shades: bool) Error!?Pipeline {
+    const surface = material.shader orelse return null;
+    if (drawing.key.isMask()) return null;
+    const key = drawing.key.tracing(false).inGroundFog(false).shadingRelief(drawing.key.relief_shadows and shades);
+    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, .loose_ground, key, .soon);
+}
+
 /// Whether any of `overlays` changes what is drawn.
 pub fn reaches(drawing: SurfaceDrawing, overlays: Overlay.Set) bool {
     return overlays.intersectWith(drawing.overlays).count() > 0 and !drawing.key.isMask();

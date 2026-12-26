@@ -24,6 +24,7 @@ const ParticleBurst = @import("ParticleBurst.zig");
 const ParticleCounts = @import("ParticleCounts.zig");
 const ParticleShape = @import("ParticleShape.zig");
 const GroundFog = @import("GroundFog.zig");
+const LooseGround = @import("LooseGround.zig");
 const GroundFogQuality = @import("GroundFogQuality.zig");
 const ParticleWorld = @import("ParticleWorld.zig");
 const Weather = @import("Weather.zig");
@@ -72,6 +73,8 @@ pub const ParticleWorldError = Backend.ParticleWorldError;
 /// Failures of `setGroundFogs` (a fog that cannot be made, out of memory);
 /// the reason is logged before returning.
 pub const GroundFogError = Backend.GroundFogError;
+/// Why loose ground cannot be set.
+pub const LooseGroundError = Backend.LooseGroundError;
 
 /// Where the renderer keeps files between launches (the pipeline cache).
 pub const Storage = Backend.Storage;
@@ -406,6 +409,37 @@ pub fn setGroundFogs(renderer: *Renderer, fogs: []const GroundFog.Desc) GroundFo
 /// from any fog first.
 pub fn stepGroundFog(renderer: *Renderer, seconds: f32, stirrers: []const GroundFog.Stirrer) void {
     renderer.backend.stepGroundFog(seconds, stirrers);
+}
+
+/// Puts `ground` in place of the loose ground there was, untouched; null
+/// takes it away. Scenes show it with `DrawList.loose_ground`, once
+/// `setLooseGroundShapes` was called. Once shown it takes 24 bytes a
+/// cell: 80 MB for 48 by 40 m with the default cells. On failure the old one stays.
+pub fn setLooseGround(renderer: *Renderer, ground: ?LooseGround) LooseGroundError!void {
+    return renderer.backend.setLooseGround(ground);
+}
+
+/// Sets what presses into loose ground, by `LooseGround.Press.shape`; copied
+/// during the call. Call before the first press.
+pub fn setLooseGroundShapes(renderer: *Renderer, shapes: []const LooseGround.Shape) LooseGroundError!void {
+    return renderer.backend.setLooseGroundShapes(shapes);
+}
+
+/// Presses into the loose ground once, over what was pressed before. An
+/// invalid press does nothing. The last `LooseGround.presses_max` are kept,
+/// for when the camera comes back to them.
+pub fn pressLooseGround(renderer: *Renderer, press: LooseGround.Press) std.mem.Allocator.Error!void {
+    return renderer.backend.pressLooseGround(press);
+}
+
+/// Takes back everything pressed into the loose ground.
+pub fn smoothLooseGround(renderer: *Renderer) void {
+    renderer.backend.smoothLooseGround();
+}
+
+/// Lets the loose ground move on by `seconds`, lying as `state` says. Call once a frame.
+pub fn stepLooseGround(renderer: *Renderer, seconds: f32, state: LooseGround.State) void {
+    renderer.backend.stepLooseGround(seconds, state);
 }
 
 /// Sets how finely ground fog is drawn. Cheap to call every frame. Applies from the next.

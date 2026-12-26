@@ -9,6 +9,7 @@ import scene;
 import glass;
 import ground_fog;
 import ground_fogs;
+import loose_ground;
 __exported import ousia_surface;
 
 // Must match `DrawConstants` in src/renderer/vulkan/WorldPass.zig.
@@ -57,6 +58,12 @@ public float3 worldCamera()
 public float worldProjectionScale()
 {
     return draw.scene.projection_scale.y;
+}
+
+// What `LooseGroundPass` draws has this in place of vertices.
+public LooseGround* worldLooseGround()
+{
+    return (LooseGround*)draw.vertices;
 }
 
 public WorldVertex worldVertex(uint vertex_index)
@@ -239,6 +246,49 @@ public float4 shadedWorld<S : ISurfaceShader, let detailed : bool, let masked : 
     if (masked)
         cutOut(draw.material, surface.opacity);
     return worldColor<detailed>(v, surface);
+}
+
+// Farther cells than this, in pixels each, show no slope of their own, or they would flicker.
+static const float loose_cell_pixels_min = 0.7;
+// Cells larger than this, in pixels, are blended smoothly.
+static const float loose_smooth_pixels = 3.0;
+
+// Loose ground as a game's shader draws it, which is given how it lies.
+public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v)
+{
+    LooseGround* ground = worldLooseGround();
+    float2 from_corner = v.world.xz - ground.corner;
+    float share = fineShare(ground, from_corner, draw.scene.camera.xz);
+    float2 right = ddx(v.world.xz);
+    float2 down = ddy(v.world.xz);
+    float pixel = sqrt(max(abs(right.x * down.y - right.y * down.x), 1e-12));
+    float cell = lerp(ground.coarse.cell_size, ground.fine.cell_size, share);
+    bool smoothly = cell > loose_smooth_pixels * pixel;
+    // Most of it is untouched as a rule, and costs no more than a floor there.
+    bool touched = isTouched(ground, from_corner, share);
+    float4 drawn = float4(0.0);
+    if (touched)
+        drawn = drawnAt(ground, from_corner, share, smoothly);
+    float seen = saturate(cell / (pixel * loose_cell_pixels_min) - 0.5);
+    WorldVertex own = v;
+    own.normal = normalize(float3(v.normal.x - drawn.z * seen, 1.0, v.normal.z - drawn.w * seen));
+    SurfaceInput input = worldInput<false>(own, true);
+    input.loose = { v.color.a + drawn.x, drawn.x, saturate(drawn.y), cell };
+    Surface surface = S.surface(input);
+    float open = 1.0;
+    surface.relief = noRelief();
+    if (touched && ground.shades != 0)
+    {
+        float4 even = blendedLoose(ground.coarse.even, ground.fine.even, ground, from_corner, share, smoothly);
+        float4 odd = blendedLoose(ground.coarse.odd, ground.fine.odd, ground, from_corner, share, smoothly);
+        surface.relief = reliefOf(even * seen, odd * seen, float3(0.0, 1.0, 0.0), float4(1.0, 0.0, 0.0, -1.0));
+        // The share of an even sky that is left over the horizons.
+        open = 1.0 - (dot(even, even) + dot(odd, odd)) * seen / 8.0;
+    }
+    float3 light;
+    float3 reflected;
+    worldLight(v, surface, light, reflected);
+    return float4(shade<false>(draw.scene, surface, v.world, light * open, reflected * open), 1.0);
 }
 
 public float4 shadedWorldSubsurface<S : ISurfaceShader>(WorldVertex v, bool front_face)
