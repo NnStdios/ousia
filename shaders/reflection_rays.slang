@@ -476,7 +476,7 @@ bool nearThings(Scene* scene, float3 world, float3 normal)
     float remaining = 1.0;
     for (uint i = 0; i < scene.reflection_probe_count && remaining > 1e-3; i++)
     {
-        ReflectionProbe probe = scene.reflection_probes[i];
+        ReflectionProbe* probe = &scene.reflection_probes[i];
         float weight = probeWeight(probe, world, normal) * remaining;
         if (weight > 0.0 && probe.moving_count != 0)
             return true;

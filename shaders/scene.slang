@@ -830,7 +830,7 @@ public float luminance(float3 rgb)
 }
 
 // The probe's light on a surface facing `n`, weighted as `ambientLight`.
-float probeAmbient(Scene* scene, ReflectionProbe probe, float3 n)
+float probeAmbient(Scene* scene, ReflectionProbe* probe, float3 n)
 {
     float3 weights = n * n;
     uint3 faces = select(n >= 0.0, uint3(0, 2, 4), uint3(1, 3, 5));
@@ -846,7 +846,7 @@ float probeAmbient(Scene* scene, ReflectionProbe probe, float3 n)
 
 // Where the ray from `world` along `r` leaves the probe's box, as a direction
 // from the probe, so the reflection lands on the room's walls (box projection).
-float3 boxProjected(ReflectionProbe probe, float3 world, float3 r)
+float3 boxProjected(ReflectionProbe* probe, float3 world, float3 r)
 {
     float3 safe_r = select(abs(r) < 1e-6, 1e-6, r);
     float3 to_max = (probe.box_max - world) / safe_r;
@@ -862,7 +862,7 @@ static const float probe_wall_slack = 0.1;
 // 0 outside the probe's box, rising to 1 its blend distance inside. A surface
 // facing `normal` may be right at the box's side behind it, as a mirror is on
 // its room's wall: what it shows is all in the box.
-float probeWeight(ReflectionProbe probe, float3 world, float3 normal)
+float probeWeight(ReflectionProbe* probe, float3 world, float3 normal)
 {
     float3 above_min = world - probe.box_min;
     float3 below_max = probe.box_max - world;
@@ -897,7 +897,8 @@ public float3 probeLight(Scene* scene, float3 world, float3 direction, float rou
     float remaining = 1.0;
     for (uint i = 0; i < scene.reflection_probe_count && remaining > 1e-3; i++)
     {
-        ReflectionProbe probe = scene.reflection_probes[i];
+        // Read in place: a copy of each probe made this several times slower.
+        ReflectionProbe* probe = &scene.reflection_probes[i];
         float weight = probeWeight(probe, world, normal) * remaining;
         if (weight <= 0.0)
             continue;
