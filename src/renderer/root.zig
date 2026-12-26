@@ -25,6 +25,7 @@ pub const ReflectionCapture = @import("ReflectionCapture.zig");
 /// A map's reflection probes, captured a few a frame.
 pub const ReflectionProbes = @import("ReflectionProbes.zig");
 /// A game's shader on a `DrawList.Material`.
+pub const Overlay = @import("Overlay.zig");
 pub const SurfaceShader = @import("SurfaceShader.zig");
 /// How far `Renderer.warmUp` has come.
 pub const WarmUpProgress = @import("WarmUpProgress.zig");

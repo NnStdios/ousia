@@ -19,6 +19,7 @@ const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
+const Overlay = @import("../Overlay.zig");
 const Frame = @import("../Frame.zig");
 
 const log = core.log;
@@ -136,7 +137,7 @@ pub fn record(
     if (list.meshes.items.len == 0) return;
     pass.parts.begin(vkd, command_buffer, pipelines, textures);
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
-    const drawing = partsDrawing(vkd, command_buffer, pipelines, surfaces, textures);
+    var drawing = partsDrawing(vkd, command_buffer, pipelines, surfaces, textures, .empty);
     var layer: ?DrawList.Layer = null;
     for (list.meshes.items, 0..) |draw, i| {
         if (!parts.hasLayer(draw.layer)) continue;
@@ -147,6 +148,7 @@ pub fn record(
         }
         var constants: DrawConstants = .{ .material = undefined, .draw = draws + i * @sizeOf(DrawData), .vertices = mesh.vertices, .scene = scene };
         vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
+        drawing.overlays = draw.overlays;
         try pass.parts.draw(drawing, mesh.index_count, i, draw.parts, &constants);
     }
 }
@@ -177,11 +179,11 @@ pub fn recordPart(
     const mesh = pass.drawable(meshes, draw) orelse return;
     var constants: DrawConstants = .{ .material = undefined, .draw = draws + index * @sizeOf(DrawData), .vertices = mesh.vertices, .scene = scene };
     vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-    try pass.parts.drawPart(partsDrawing(vkd, command_buffer, pipelines, surfaces, textures), mesh.index_count, draw.parts.?[part], side, &constants);
+    try pass.parts.drawPart(partsDrawing(vkd, command_buffer, pipelines, surfaces, textures, draw.overlays), mesh.index_count, draw.parts.?[part], side, &constants);
 }
 
-fn partsDrawing(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pipelines: MeshParts.Pipelines, surfaces: SurfaceDrawing, textures: *const Textures) MeshParts.Drawing {
-    return .{ .vkd = vkd, .command_buffer = command_buffer, .pipelines = pipelines, .surfaces = surfaces, .pass = .mesh, .stages = push_constant_stages, .textures = textures };
+fn partsDrawing(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pipelines: MeshParts.Pipelines, surfaces: SurfaceDrawing, textures: *const Textures, overlays: Overlay.Set) MeshParts.Drawing {
+    return .{ .vkd = vkd, .command_buffer = command_buffer, .pipelines = pipelines, .surfaces = surfaces, .pass = .mesh, .stages = push_constant_stages, .textures = textures, .overlays = overlays };
 }
 
 /// `draw`'s mesh, or null for a destroyed one (logged once).

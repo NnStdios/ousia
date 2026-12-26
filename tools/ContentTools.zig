@@ -98,14 +98,78 @@ pub fn installHrtfs(tools: ContentTools) void {
 /// exposing each one's SPIR-V under its file name without `.slang`, as a
 /// 4-byte-aligned array, as Vulkan requires.
 pub fn addShaders(tools: ContentTools, sources: []const []const u8) *std.Build.Module {
-    return tools.compileShaders(sources, &.{.whole});
+    return tools.compileShaders(sources, &.{.whole}, null);
+}
+
+/// How many overlays a game can have. Must match `Overlay.max` in `src/renderer/Overlay.zig`.
+const overlays_max = 8;
+/// The specialization constant switching the first overlay on, with the others after
+/// it. Must match `src/renderer/vulkan/Pipeline.zig`.
+const first_overlay_constant = 8;
+
+/// A game's layers over all surfaces, by `addOverlays`.
+pub const Overlays = struct {
+    /// For `renderer.Overlay.Shaders`: `material_surface` and `material_surface_traced`.
+    module: *std.Build.Module,
+    /// Where surface shaders import them from.
+    folders: [2]std.Build.LazyPath,
+};
+
+/// Compiles the overlays `<folder>/<name>.slang`, each defining `IOverlay` in
+/// `ousia_surface.slang` with its name in PascalCase, to be laid over surfaces
+/// in this order, the first at the bottom. Give them to `addSurfaceShaders`
+/// too, so that they show on the game's own shaders.
+pub fn addOverlays(tools: ContentTools, folder: []const u8, names: []const []const u8) Overlays {
+    const b = tools.project;
+    if (names.len > overlays_max) std.debug.panic("{d} overlays, but at most {d} fit", .{ names.len, overlays_max });
+    var imports: []const u8 = "import ousia_surface;\n";
+    var constants: []const u8 = "";
+    var body: []const u8 = "";
+    var indices: []const u8 = "";
+    for (names, 0..) |name, i| {
+        imports = b.fmt("{s}import {s};\n", .{ imports, name });
+        constants = b.fmt("{s}[vk::constant_id({d})]\nconst bool {s}_on = false;\n", .{ constants, first_overlay_constant + i, name });
+        body = b.fmt("{s}    if ({s}_on)\n        overlaid<{s}, R>(input, {d}, surface);\n", .{ body, name, pascalCase(b, name), i });
+        indices = b.fmt("{s}public static const uint overlay_{s} = {d};\n", .{ indices, name, i });
+    }
+    const files = b.addWriteFiles();
+    _ = files.add("overlay_names.slang", indices);
+    _ = files.add("game_overlays.slang", b.fmt(
+        "{s}\n{s}\npublic void applyOverlays<R : IReaction>(SurfaceInput input, inout Surface surface)\n{{\n{s}}}\n",
+        .{ imports, constants, body },
+    ));
+    const folders = [_]std.Build.LazyPath{ files.getDirectory(), b.path(folder) };
+    const of_engine: ContentTools = .{ .project = tools.engine, .engine = tools.engine };
+    return .{
+        .module = of_engine.compileShaders(&.{"shaders/material_surface.slang"}, &.{ .surface, .surface_traced }, &folders),
+        .folders = folders,
+    };
+}
+
+fn pascalCase(b: *std.Build, name: []const u8) []const u8 {
+    const result = b.allocator.alloc(u8, name.len) catch @panic("OOM");
+    var len: usize = 0;
+    var starts_word = true;
+    for (name) |byte| {
+        if (byte != '_') {
+            result[len] = if (starts_word) std.ascii.toUpper(byte) else byte;
+            len += 1;
+        }
+        starts_word = byte == '_';
+    }
+    return result[0..len];
 }
 
 /// Like `addShaders` for shaders of kind `surface`: each defines `surface`,
 /// as the engine's `ousia_surface.slang` describes. Each is there once more
 /// with `_traced` after its name, for `renderer.Shader.Desc.traced_spirv`.
-pub fn addSurfaceShaders(tools: ContentTools, sources: []const []const u8) *std.Build.Module {
-    return tools.compileShaders(sources, &.{ .surface, .surface_traced });
+/// The game's `overlays`, if it has any, show on them.
+pub fn addSurfaceShaders(tools: ContentTools, sources: []const []const u8, overlays: ?Overlays) *std.Build.Module {
+    const folders = if (overlays) |of| b: {
+        const copy = tools.project.allocator.dupe(std.Build.LazyPath, &of.folders) catch @panic("OOM");
+        break :b copy;
+    } else &.{};
+    return tools.compileShaders(sources, &.{ .surface, .surface_traced }, folders);
 }
 
 /// How a Slang source is compiled.
@@ -130,8 +194,9 @@ const ShaderBuild = enum {
     }
 };
 
-/// Each source once for each of `kinds`.
-fn compileShaders(tools: ContentTools, sources: []const []const u8, kinds: []const ShaderBuild) *std.Build.Module {
+/// Each source once for each of `kinds`. Surfaces import their overlays from
+/// `overlay_folders`, none when empty; null for what are no surfaces.
+fn compileShaders(tools: ContentTools, sources: []const []const u8, kinds: []const ShaderBuild, overlay_folders: ?[]const std.Build.LazyPath) *std.Build.Module {
     const b = tools.project;
     const files = b.addWriteFiles();
     var root: []const u8 = "//! SPIR-V compiled at build time.\n";
@@ -144,6 +209,10 @@ fn compileShaders(tools: ContentTools, sources: []const []const u8, kinds: []con
         const spv = compile.addOutputFileArg2(spv_name, .{});
         _ = compile.addDepFileOutputArg2(b.fmt("{s}.d", .{name}), .{});
         compile.addDirectoryArg2(tools.engine.path("shaders"), .{});
+        if (overlay_folders) |folders| {
+            for (folders) |folder| compile.addDirectoryArg2(folder, .{});
+            if (folders.len == 0) compile.addDirectoryArg2(tools.engine.path("shaders/no_overlays"), .{});
+        }
         _ = files.addCopyFile(spv, spv_name);
         root = b.fmt(
             \\{s}

@@ -177,6 +177,9 @@ public struct Scene
     public uint light_shadow_filter;
     // 1 when the moving things in the lights' shadow maps are this scene's.
     public uint moving_light_shadows;
+    // Where each of the game's overlays finds its data, in 4-byte words after this, one
+    // word for each; null without. See `SurfaceDrawing.writeOverlays`.
+    public uint* overlays;
 };
 
 // Must match `MaterialConstants` in src/renderer/vulkan/MaterialConstants.zig,

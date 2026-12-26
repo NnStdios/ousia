@@ -5,6 +5,7 @@ const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const DrawList = @import("../DrawList.zig");
+const Overlay = @import("../Overlay.zig");
 const DynamicLights = @import("../DynamicLights.zig");
 const Frame = @import("../Frame.zig");
 const Frustum = @import("../Frustum.zig");
@@ -44,6 +45,7 @@ const TransparentPass = @import("TransparentPass.zig");
 const GlassPass = @import("GlassPass.zig");
 const WorldPass = @import("WorldPass.zig");
 
+const log = core.log;
 const Mat4 = core.math.Mat4;
 
 /// Owns the passes; free with `deinit` once the GPU is done with them. Main thread only.
@@ -172,6 +174,8 @@ rays: ?*ReflectionRays = null,
 /// The frame's ground fogs; null shows none.
 ground_fog: ?*const GroundFogSim = null,
 warned_transparent_scattering: bool = false,
+/// Set once logged, so a bad list does not flood the log.
+warned_stale_overlay: bool = false,
 
 /// `layer_tables` are read by every scene's layered materials.
 pub fn init(gpa: std.mem.Allocator, layer_tables: LayerTables.Addresses) std.mem.Allocator.Error!ScenePasses {
@@ -241,7 +245,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .has_traced = traced != 0,
         .fogs_blended = fogs.len != 0,
         .scattering = passes.scatteringOf(list),
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, light_shadows, traced, fogs, brightness, @floatCast(list.time_seconds)),
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, light_shadows, traced, try passes.overlaysFor(arena, textures, list), fogs, brightness, @floatCast(list.time_seconds)),
         .draws = draws,
         .skinned = skinned,
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),
@@ -330,7 +334,7 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
         .skinned = if (scene.scattering.skinned and (r.parts.meshes or r.parts.held)) subsurface else .{},
     });
     const particles: ?ParticlePass.Drawing = if (scene.particles) |of| try passes.particle_pass.drawingOf(builder, key, passes.particle_view.?.ordered(of)) else null;
-    const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = lit_key, .subsurface = subsurface, .apart = if (apart != null) &passes.subsurface else null };
+    const surfaces: SurfaceDrawing = .{ .shaders = r.shaders, .builder = builder, .arena = r.arena, .textures = r.textures, .key = lit_key, .subsurface = subsurface, .apart = if (apart != null) &passes.subsurface else null, .overlays = drawnOverlays(r.shaders, scene.list), .roughness_max = pipelines.world.roughness_max };
     const scissor = rect2d(r.layout.placement.dst);
     const viewport = contentViewport(r.layout);
     const scene_viewport = depth.layerViewport(viewport, .scene);
@@ -375,6 +379,24 @@ fn subsurfacesApart(passes: *ScenePasses, builder: PipelineVariants.Builder, key
         .rendering = rendering,
         .blur = blur,
     };
+}
+
+/// What the overlays of `list` read, for `scene_constants.write`.
+fn overlaysFor(passes: *ScenePasses, arena: *FrameArena, textures: *const Textures, list: *const DrawList) FrameArena.Error!vk.DeviceAddress {
+    var stale = false;
+    const address = try SurfaceDrawing.writeOverlays(arena, textures, list.overlays, &stale);
+    if (stale and !passes.warned_stale_overlay) {
+        log.warn(.render, "an overlay used a destroyed texture; drawing without it (logged once)", .{});
+        passes.warned_stale_overlay = true;
+    }
+    return address;
+}
+
+/// The overlays of `list` that can be drawn: those it has data for, once the game has given their shaders.
+fn drawnOverlays(shaders: *const Shaders, list: *const DrawList) Overlay.Set {
+    var drawn: Overlay.Set = .empty;
+    if (shaders.overlaid != null) drawn.setRangeValue(.{ .start = 0, .end = @min(list.overlays.len, Overlay.max) }, true);
+    return drawn;
 }
 
 fn subsurfaceNeed(key: PipelineVariants.Key, scene: *const Scene, spread: bool) PipelineVariants.SubsurfaceNeed {

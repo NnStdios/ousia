@@ -6,6 +6,7 @@ const core = @import("core");
 const vk = @import("vulkan");
 const Device = @import("Device.zig");
 const Frame = @import("../Frame.zig");
+const Overlay = @import("../Overlay.zig");
 const Pipeline = @import("Pipeline.zig");
 const PipelineQueue = @import("PipelineQueue.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
@@ -32,6 +33,8 @@ pub const Key = struct {
     /// Whether the light entering surfaces goes into images of its own
     /// (`SubsurfaceTargets.drawn_formats`) beside the colour.
     split: bool = false,
+    /// The game's overlays on the surface; only for its own shaders and `Shaders.overlaid`.
+    overlays: Overlay.Set = .empty,
 
     /// Whether what is drawn is only marked.
     pub fn isMask(key: Key) bool {
@@ -82,6 +85,13 @@ pub const Key = struct {
     pub fn inGroundFog(key: Key, has_fog: bool) Key {
         var result = key;
         result.ground_fog = has_fog and !key.isMask();
+        return result;
+    }
+
+    /// As surfaces that `overlays` reach are drawn into it. Masks are not lit.
+    pub fn under(key: Key, overlays: Overlay.Set) Key {
+        var result = key;
+        result.overlays = if (key.isMask()) .empty else overlays;
         return result;
     }
 
@@ -150,8 +160,18 @@ pub fn find(all: *const PipelineVariants, key: Key) ?Pipeline {
     return null;
 }
 
+/// Of the pipelines like the one for `key` but with fewer of its overlays, the one with the most.
+pub fn findFewerOverlays(all: *const PipelineVariants, key: Key) ?Pipeline {
+    var best: ?*const Variant = null;
+    for (all.variants.items) |*variant| {
+        if (!std.meta.eql(variant.key.under(key.overlays), key) or !variant.key.overlays.subsetOf(key.overlays)) continue;
+        if (best == null or variant.key.overlays.count() > best.?.key.overlays.count()) best = variant;
+    }
+    return if (best) |variant| variant.pipeline else null;
+}
+
 /// The pipeline for `key`, built from `desc` (whose formats, blend,
-/// `sun_shadows`, `relief_shadows`, `ground_fog`, and tracing are filled in here) if it was not yet.
+/// `sun_shadows`, `relief_shadows`, `ground_fog`, `overlays`, and tracing are filled in here) if it was not yet.
 pub fn get(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.Desc) Error!Pipeline {
     if (all.find(key)) |pipeline| return pipeline;
     try all.variants.ensureUnusedCapacity(builder.gpa, 1);
@@ -194,17 +214,34 @@ fn filled(builder: Builder, key: Key, desc: Pipeline.Desc) Pipeline.Desc {
     result.sun_shadows = key.sun_shadows;
     result.relief_shadows = key.relief_shadows;
     result.ground_fog = key.ground_fog;
+    result.overlays = key.overlays;
     if (key.traced) result.fragment_spirv = desc.traced_spirv.?;
     result.set_layout = builder.set_layout;
     return result;
 }
 
-test "masks neither trace nor read shadows nor show fog, and what is blended keeps both" {
+test "masks neither trace nor read shadows nor show fog or overlays, and what is blended keeps both" {
     const color: Key = .{ .color_format = .r8g8b8a8_unorm };
     const mask: Key = .{ .color_format = Targets.vulkanFormat(.mask, .undefined) };
     try std.testing.expect(color.splitting().split and !mask.splitting().split);
-    try std.testing.expect(!mask.tracing(true).traced and !mask.litBySuns(true).sun_shadows and !mask.shadingRelief(true).relief_shadows and !mask.inGroundFog(true).ground_fog);
+    try std.testing.expect(!mask.tracing(true).traced and !mask.litBySuns(true).sun_shadows and !mask.shadingRelief(true).relief_shadows and !mask.inGroundFog(true).ground_fog and mask.under(.full).overlays.count() == 0);
     try std.testing.expect(color.tracing(true).blended().traced);
     try std.testing.expect(color.litBySuns(true).tracing(true).sun_shadows);
     try std.testing.expect(!color.tracing(true).tracing(false).traced);
+}
+
+test "until a pipeline is compiled, the one with the most of its overlays stands in" {
+    const gpa = std.testing.allocator;
+    var all: PipelineVariants = .{};
+    defer all.variants.deinit(gpa);
+    const base: Key = .{ .color_format = .r8g8b8a8_unorm };
+    const wet: Overlay.Set = .{ .mask = 0b001 };
+    const wet_and_moss: Overlay.Set = .{ .mask = 0b011 };
+    for ([_]Key{ base, base.under(wet), base.under(wet_and_moss), base.tracing(true).under(.{ .mask = 0b111 }) }, 1..) |key, i| {
+        try all.variants.append(gpa, .{ .key = key, .pipeline = .{ .handle = @fromBackingInt(@intCast(i)), .layout = .null } });
+    }
+    try std.testing.expectEqual(@as(vk.Pipeline, @fromBackingInt(@intCast(3))), all.findFewerOverlays(base.under(.{ .mask = 0b1011 })).?.handle);
+    try std.testing.expectEqual(@as(vk.Pipeline, @fromBackingInt(@intCast(2))), all.findFewerOverlays(base.under(.{ .mask = 0b101 })).?.handle);
+    try std.testing.expectEqual(@as(vk.Pipeline, @fromBackingInt(@intCast(1))), all.findFewerOverlays(base.under(.{ .mask = 0b100 })).?.handle);
+    try std.testing.expect(all.findFewerOverlays(base.shadingRelief(true).under(wet)) == null);
 }

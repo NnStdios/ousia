@@ -2,17 +2,28 @@
 // loads as `game_surface`. Entry points must match `Shaders.SurfacePipeline`.
 
 import game_surface;
+import game_overlays;
 import mesh_pass;
 import skinned_pass;
 import world_pass;
 import glass;
 import scene;
 
+struct GameReaction : IReaction
+{
+    static Surface covered(SurfaceInput input, uint overlay, Surface before, Surface after)
+    {
+        return ::covered(input, overlay, before, after);
+    }
+};
+
 struct GameSurface : ISurfaceShader
 {
     static Surface surface(SurfaceInput input)
     {
-        return ::surface(input);
+        Surface surface = ::surface(input);
+        applyOverlays<GameReaction>(input, surface);
+        return surface;
     }
 };
 

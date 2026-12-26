@@ -17,6 +17,7 @@ const Textures = @import("Textures.zig");
 const GlassTargets = @import("GlassTargets.zig");
 const DrawList = @import("../DrawList.zig");
 const Material = @import("../Material.zig");
+const Overlay = @import("../Overlay.zig");
 
 const log = core.log;
 
@@ -192,6 +193,8 @@ pub const Drawing = struct {
     pass: Shaders.ScenePass,
     stages: vk.ShaderStageFlags,
     textures: *const Textures,
+    /// Those of the draw the parts belong to.
+    overlays: Overlay.Set = .empty,
 };
 
 /// `constants` points at a pass's push constants, whose `material`,
@@ -247,7 +250,7 @@ pub fn drawPart(state: *MeshParts, d: Drawing, index_count: u32, part: DrawList.
         state.warned_stale_texture = true;
     }
     const pipeline = switch (side) {
-        .front, .front_split, .front_tinted => try d.surfaces.pipeline(part.material, d.pass, side) orelse d.pipelines.get(.onSide(part.material, side), part.material),
+        .front, .front_split, .front_tinted => try d.surfaces.pipeline(part.material, d.overlays, d.pass, side) orelse d.pipelines.get(.onSide(part.material, side), part.material),
         .glass_back, .peel => d.pipelines.get(.onSide(part.material, side), part.material),
     };
     if (state.bound != pipeline.handle) {

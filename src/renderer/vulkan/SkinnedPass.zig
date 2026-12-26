@@ -18,6 +18,7 @@ const PipelineWarmUp = @import("PipelineWarmUp.zig");
 const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
+const Overlay = @import("../Overlay.zig");
 const Frame = @import("../Frame.zig");
 
 const log = core.log;
@@ -122,7 +123,7 @@ pub fn record(
     if (list.skinned.items.len == 0) return;
     pass.parts.begin(vkd, command_buffer, pipelines, textures);
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
-    const drawing = partsDrawing(vkd, command_buffer, pipelines, surfaces, textures);
+    var drawing = partsDrawing(vkd, command_buffer, pipelines, surfaces, textures, .empty);
     var layer: ?DrawList.Layer = null;
     for (list.skinned.items, 0..) |skinned, i| {
         if (!parts.hasLayer(skinned.draw.layer)) continue;
@@ -133,6 +134,7 @@ pub fn record(
         }
         var constants = drawConstants(prepared, scene, mesh, skinned, i);
         vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
+        drawing.overlays = skinned.draw.overlays;
         try pass.parts.draw(drawing, mesh.index_count, i, skinned.draw.parts, &constants);
     }
 }
@@ -163,7 +165,7 @@ pub fn recordPart(
     const mesh = pass.drawable(meshes, skinned) orelse return;
     var constants = drawConstants(prepared, scene, mesh, skinned, index);
     vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-    try pass.parts.drawPart(partsDrawing(vkd, command_buffer, pipelines, surfaces, textures), mesh.index_count, skinned.draw.parts.?[part], side, &constants);
+    try pass.parts.drawPart(partsDrawing(vkd, command_buffer, pipelines, surfaces, textures, skinned.draw.overlays), mesh.index_count, skinned.draw.parts.?[part], side, &constants);
 }
 
 fn drawConstants(prepared: Prepared, scene: vk.DeviceAddress, mesh: Meshes.Drawable, skinned: DrawList.SkinnedDraw, index: usize) DrawConstants {
@@ -177,8 +179,8 @@ fn drawConstants(prepared: Prepared, scene: vk.DeviceAddress, mesh: Meshes.Drawa
     };
 }
 
-fn partsDrawing(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pipelines: MeshParts.Pipelines, surfaces: SurfaceDrawing, textures: *const Textures) MeshParts.Drawing {
-    return .{ .vkd = vkd, .command_buffer = command_buffer, .pipelines = pipelines, .surfaces = surfaces, .pass = .skinned, .stages = push_constant_stages, .textures = textures };
+fn partsDrawing(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pipelines: MeshParts.Pipelines, surfaces: SurfaceDrawing, textures: *const Textures, overlays: Overlay.Set) MeshParts.Drawing {
+    return .{ .vkd = vkd, .command_buffer = command_buffer, .pipelines = pipelines, .surfaces = surfaces, .pass = .skinned, .stages = push_constant_stages, .textures = textures, .overlays = overlays };
 }
 
 fn drawable(pass: *SkinnedPass, meshes: *const Meshes, skinned: DrawList.SkinnedDraw) ?Meshes.Drawable {

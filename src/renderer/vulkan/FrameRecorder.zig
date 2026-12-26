@@ -30,6 +30,7 @@ const Textures = @import("Textures.zig");
 const Batcher2d = @import("../Batcher2d.zig");
 const DrawList = @import("../DrawList.zig");
 const Frame = @import("../Frame.zig");
+const Overlay = @import("../Overlay.zig");
 const Shader = @import("../Shader.zig");
 const Texture = @import("../Texture.zig");
 const TracedReflections = @import("../TracedReflections.zig");
@@ -225,6 +226,11 @@ pub fn setSky(recorder: *FrameRecorder, sky: ?Sky) void {
 /// Creates a shader; see `Renderer.createShader`.
 pub fn createShader(recorder: *FrameRecorder, desc: Shader.Desc) Shaders.Error!Shader {
     return recorder.shaders.create(desc);
+}
+
+/// Replaces the overlays; see `Renderer.setOverlays`.
+pub fn setOverlays(recorder: *FrameRecorder, overlays: ?Overlay.Shaders, submitted: u64, warm_up: *PipelineWarmUp) Shaders.Error!void {
+    return recorder.shaders.setOverlays(overlays, submitted, warm_up);
 }
 
 /// Adds every pipeline `frame` draws with to `warm_up`, but those for suns'

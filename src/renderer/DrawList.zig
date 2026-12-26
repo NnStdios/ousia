@@ -156,6 +156,7 @@ pub const SkyCube = [6]SkyResponse;
 
 /// How a surface looks.
 pub const Material = @import("Material.zig");
+const Overlay = @import("Overlay.zig");
 
 /// A box turned any way, as `Mesh.indexedOrientedBounds` fits one.
 pub const OrientedBox = struct {
@@ -227,6 +228,8 @@ pub const MeshDraw = struct {
     /// with `Material.default`.
     parts: ?[]const Part = null,
     layer: Layer = .scene,
+    /// Which of the list's `overlays` reach it.
+    overlays: Overlay.Set = .empty,
 };
 
 /// One skinned mesh to draw in the 3D scene.
@@ -298,6 +301,8 @@ pub const World = struct {
         /// How the surface answers the sky, added to `lightmap`; null
         /// gets nothing from it.
         sky_lightmap: ?SkyLightmap = null,
+        /// Which of the list's `overlays` reach it.
+        overlays: Overlay.Set = .empty,
     };
 
     /// A `SkyResponse` per texel of a lightmap, on the same lightmap UVs.
@@ -407,6 +412,10 @@ ground_fog: bool = false,
 /// Reflected by the world and meshes inside their boxes; see
 /// `ReflectionProbe`. Must stay alive until the list is drawn; `reset` leaves it.
 reflection_probes: []const ReflectionProbe = &.{},
+/// What each of the game's overlays reads, in the order of
+/// `ContentTools.addOverlays`; see `Renderer.setOverlays`. Must stay alive
+/// until the list is drawn; `reset` leaves it.
+overlays: []const Overlay = &.{},
 /// Light the world and meshes; the renderer draws at most its cap of
 /// them (see `Renderer.setDynamicLightsMax`), nearest the camera first.
 lights: std.ArrayList(Light) = .empty,

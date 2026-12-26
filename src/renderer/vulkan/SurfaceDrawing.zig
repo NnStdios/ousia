@@ -14,6 +14,7 @@ const SubsurfacePass = @import("SubsurfacePass.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 const Material = @import("../Material.zig");
+const Overlay = @import("../Overlay.zig");
 const GlassDetail = @import("../GlassDetail.zig");
 const SurfaceShader = @import("../SurfaceShader.zig");
 
@@ -29,6 +30,12 @@ pub const Error = FrameArena.Error || PipelineVariants.Error;
 const SurfaceData = extern struct {
     images: [SurfaceShader.images_max]ImageSlot,
     padding: [2]u32 = @splat(0),
+
+    fn of(images: *const [SurfaceShader.images_max]?Material.Image, textures: *const Textures, stale: *bool) SurfaceData {
+        var result: SurfaceData = .{ .images = undefined };
+        for (&result.images, images) |*slot, image| slot.* = .of(image, textures, stale);
+        return result;
+    }
 };
 
 shaders: *Shaders,
@@ -50,11 +57,25 @@ subsurface: PipelineVariants.SubsurfaceNeed = .{},
 /// Gets the surfaces scattering light inside that are left out of the
 /// solids, to be drawn after them; null leaves nothing out.
 apart: ?*SubsurfacePass = null,
+/// The overlays there is a shader and data for; those of anything drawn that are not among them are left out.
+overlays: Overlay.Set = .empty,
+/// See `MaterialPipelines.roughness_max`, for materials with overlays but no shader.
+roughness_max: f32 = 0,
 
 /// What a front `side` of `material` is drawn with in `pass`; null when it
-/// has no shader, or one that cannot be drawn (logged once). Without its
-/// subsurface until that is compiled.
-pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, pass: Shaders.ScenePass, side: MeshParts.Side) Error!?Pipeline {
+/// has no shader and none of `overlays` reach it, or a shader that cannot be
+/// drawn (logged once). Without its subsurface or its overlays until those are compiled.
+pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, overlays: Overlay.Set, pass: Shaders.ScenePass, side: MeshParts.Side) Error!?Pipeline {
+    if (drawing.reaches(overlays)) {
+        const which: Shaders.SurfacePipeline = switch (side) {
+            .front_split => .split(pass),
+            .front_tinted => Shaders.SurfacePipeline.usual(pass, material).tinted(),
+            else => .of(pass, material),
+        };
+        const traces = drawing.key.traced and (material.shader != null or material.canMirror(drawing.roughness_max));
+        const key = drawing.keyOf(material).tracing(traces).under(overlays.intersectWith(drawing.overlays));
+        if (try drawing.shaders.overlaidPipeline(drawing.builder, if (material.shader) |surface| surface.shader else null, which, key)) |own| return own;
+    }
     const surface = material.shader orelse return null;
     if (side == .front_split) return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, .split(pass), drawing.keyOf(material), .now);
     const which: Shaders.SurfacePipeline = .of(pass, material);
@@ -63,6 +84,11 @@ pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, pass: Shader
     }
     const usual: Shaders.SurfacePipeline = .usual(pass, material);
     return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (side == .front_tinted) usual.tinted() else usual, drawing.keyOf(material), .now);
+}
+
+/// Whether any of `overlays` changes what is drawn.
+pub fn reaches(drawing: SurfaceDrawing, overlays: Overlay.Set) bool {
+    return overlays.intersectWith(drawing.overlays).count() > 0 and !drawing.key.isMask();
 }
 
 /// Of its pipeline, which shades relief only for a material that has some,
@@ -90,13 +116,38 @@ pub fn leavesApart(drawing: SurfaceDrawing, material: *const Material, piece: Su
 /// without. A destroyed image sets `stale`, for the caller to log once.
 pub fn data(drawing: SurfaceDrawing, material: *const Material, stale: *bool) Error!vk.DeviceAddress {
     const surface = material.shader orelse return 0;
-    var header: SurfaceData = .{ .images = undefined };
-    for (&header.images, surface.images) |*slot, image| slot.* = .of(image, drawing.textures, stale);
+    const header: SurfaceData = .of(&surface.images, drawing.textures, stale);
     const piece = try drawing.arena.alloc(@sizeOf(SurfaceData) + surface.params.len);
     @memcpy(piece.bytes[0..@sizeOf(SurfaceData)], std.mem.asBytes(&header));
     @memcpy(piece.bytes[@sizeOf(SurfaceData)..], surface.params);
     return piece.address;
 }
+
+/// What `overlays` read, written for this frame, as `Scene.overlays` in
+/// `shaders/scene.slang` has it; 0 for none. A destroyed image sets `stale`,
+/// for the caller to log once.
+pub fn writeOverlays(arena: *FrameArena, textures: *const Textures, overlays: []const Overlay, stale: *bool) FrameArena.Error!vk.DeviceAddress {
+    if (overlays.len == 0) return 0;
+    const used = overlays[0..@min(overlays.len, Overlay.max)];
+    var starts: [Overlay.max]u32 = @splat(0);
+    var size: usize = std.mem.alignForward(usize, @sizeOf(@TypeOf(starts)), overlay_alignment);
+    for (used, starts[0..used.len]) |overlay, *start| {
+        start.* = @intCast(size / @sizeOf(u32));
+        size = std.mem.alignForward(usize, size + @sizeOf(SurfaceData) + overlay.params.len, overlay_alignment);
+    }
+    const piece = try arena.alloc(size);
+    @memcpy(piece.bytes[0..@sizeOf(@TypeOf(starts))], std.mem.asBytes(&starts));
+    for (used, starts[0..used.len]) |overlay, start| {
+        const header: SurfaceData = .of(&overlay.images, textures, stale);
+        const at = start * @sizeOf(u32);
+        @memcpy(piece.bytes[at..][0..@sizeOf(SurfaceData)], std.mem.asBytes(&header));
+        @memcpy(piece.bytes[at + @sizeOf(SurfaceData) ..][0..overlay.params.len], overlay.params);
+    }
+    return piece.address;
+}
+
+/// Of the vectors that params may hold.
+const overlay_alignment = 16;
 
 /// The sections of `material` (see `MaterialSections`), written for this
 /// frame; 0 for one without. A destroyed image sets `stale`, for the caller to log once.

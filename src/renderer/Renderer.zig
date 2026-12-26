@@ -31,6 +31,7 @@ const Shader = @import("Shader.zig");
 const Sky = @import("Sky.zig");
 const SubsurfaceScattering = @import("SubsurfaceScattering.zig");
 const LightShadows = @import("LightShadows.zig");
+const Overlay = @import("Overlay.zig");
 const SunShadows = @import("SunShadows.zig");
 const TracedReflections = @import("TracedReflections.zig");
 const Texture = @import("Texture.zig");
@@ -156,6 +157,14 @@ pub fn createShader(renderer: *Renderer, desc: Shader.Desc) ShaderError!Shader {
 /// that was already destroyed is logged and ignored.
 pub fn destroyShader(renderer: *Renderer, shader: Shader) void {
     renderer.backend.destroyShader(shader);
+}
+
+/// Replaces the layers that surfaces can have over them, whatever their material (`Overlay`);
+/// null takes them away. A list says what they read (`DrawList.overlays`), and
+/// each thing drawn which of them reach it, which are compiled in the
+/// background the first time something has them.
+pub fn setOverlays(renderer: *Renderer, overlays: ?Overlay.Shaders) ShaderError!void {
+    return renderer.backend.setOverlays(overlays);
 }
 
 /// Draws `list`, as `passes.standard` does, and presents it. Returns false

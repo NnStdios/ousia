@@ -8,6 +8,7 @@ const core = @import("core");
 const vk = @import("vulkan");
 const Device = @import("Device.zig");
 const spirv_code = @import("spirv.zig");
+const Overlay = @import("../Overlay.zig");
 
 const log = core.log;
 
@@ -88,6 +89,8 @@ pub const Desc = struct {
     relief_shadows: bool = false,
     /// Whether ground fog in front of what blends hides it. Built in for the same reason.
     ground_fog: bool = false,
+    /// Which of the game's overlays the surface has. Built in for the same reason.
+    overlays: Overlay.Set = .empty,
     /// For the log.
     name: []const u8,
 };
@@ -98,6 +101,8 @@ const sun_shadows_constant = 0;
 const relief_shadows_constant = 1;
 /// Must match `ground_fog_on` in `shaders/ground_fogs.slang`.
 const ground_fog_constant = 2;
+/// Of the first overlay, the others after it. Must match `tools/ContentTools.zig`.
+const first_overlay_constant = 8;
 
 handle: vk.Pipeline,
 layout: vk.PipelineLayout,
@@ -235,8 +240,13 @@ fn createModule(gpa: std.mem.Allocator, vkd: vk.DeviceProxy, spirv: []align(4) c
     defer gpa.free(with_suns);
     const with_relief = try spirv_code.frozen(gpa, with_suns, relief_shadows_constant, desc.relief_shadows);
     defer gpa.free(with_relief);
-    const words = try spirv_code.frozen(gpa, with_relief, ground_fog_constant, desc.ground_fog);
+    var words = try spirv_code.frozen(gpa, with_relief, ground_fog_constant, desc.ground_fog);
     defer gpa.free(words);
+    for (0..Overlay.max) |i| {
+        const with_overlay = try spirv_code.frozen(gpa, words, @intCast(first_overlay_constant + i), desc.overlays.isSet(i));
+        gpa.free(words);
+        words = with_overlay;
+    }
     return vkd.createShaderModule(&.{
         .code_size = words.len * @sizeOf(u32),
         .p_code = words.ptr,

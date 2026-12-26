@@ -43,6 +43,7 @@ const ParticleCounts = @import("../ParticleCounts.zig");
 const ParticleShape = @import("../ParticleShape.zig");
 const GroundFog = @import("../GroundFog.zig");
 const GroundFogQuality = @import("../GroundFogQuality.zig");
+const Overlay = @import("../Overlay.zig");
 const ParticleWorld = @import("../ParticleWorld.zig");
 const Weather = @import("../Weather.zig");
 const frame_plan = @import("../frame_plan.zig");
@@ -234,6 +235,12 @@ pub fn createShader(backend: *Backend, desc: Shader.Desc) ShaderError!Shader {
 /// Frees a shader; see `Renderer.destroyShader`.
 pub fn destroyShader(backend: *Backend, shader: Shader) void {
     backend.recorder.shaders.destroy(shader, backend.frames.submitted, &backend.warm_up);
+}
+
+/// Replaces the overlays; see `Renderer.setOverlays`.
+pub fn setOverlays(backend: *Backend, overlays: ?Overlay.Shaders) ShaderError!void {
+    if (overlays != null) try backend.textures.createNoise(backend.gpa, backend.context, &backend.gpu_allocator);
+    return backend.recorder.setOverlays(overlays, backend.frames.submitted, &backend.warm_up);
 }
 
 /// Compiles what `frame` draws with in the background; see `Renderer.warmUp`.

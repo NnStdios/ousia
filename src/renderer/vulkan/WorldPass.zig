@@ -254,36 +254,41 @@ pub fn record(
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
     var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world, scene, frustum) orelse return;
     // Those drawn alike together, as changing pipelines costs.
-    const present: Present = .of(world.surfaces, pipelines);
+    const present: Present = .of(world.surfaces, pipelines, surfaces);
     for (std.enums.values(Variant)) |variant| {
         if (variant.isTransparent()) continue;
         for (std.enums.values(Extra)) |extra| {
             if (!present.variants.get(extra).contains(variant)) continue;
             for (world.surfaces, 0..) |*surface, i| {
                 const material = surface.material;
-                if (material.shader != null or Variant.of(material) != variant or pipelines.extraOf(material) != extra) continue;
+                if (hasOwn(surface, surfaces) or Variant.of(material) != variant or pipelines.extraOf(material) != extra) continue;
                 if (try leaves(surfaces, pipelines, material, i)) continue;
                 try pass.recordSurface(&recording, pipelines.get(variant, material), surface);
             }
         }
     }
     for (world.surfaces, 0..) |*surface, i| {
-        if (surface.material.shader == null or surface.material.isTransparent()) continue;
+        if (!hasOwn(surface, surfaces) or surface.material.isTransparent()) continue;
         if (try leaves(surfaces, pipelines, surface.material, i)) continue;
-        const own = try surfaces.pipeline(surface.material, .world, .front);
+        const own = try surfaces.pipeline(surface.material, surface.overlays, .world, .front);
         try pass.recordSurface(&recording, own orelse pipelines.get(.of(surface.material), surface.material), surface);
     }
 }
 
-/// What surfaces without a game's shader are drawn with, so that they are not
+/// Whether `surface` is drawn with a pipeline of its own: a game's shader, or its overlays.
+fn hasOwn(surface: *const DrawList.World.Surface, surfaces: SurfaceDrawing) bool {
+    return surface.material.shader != null or surfaces.reaches(surface.overlays);
+}
+
+/// What surfaces without a game's shader or overlays are drawn with, so that they are not
 /// searched for what none of them is.
 const Present = struct {
     variants: std.EnumArray(Extra, std.EnumSet(Variant)) = .initFill(.empty),
 
-    fn of(surfaces: []const DrawList.World.Surface, pipelines: Pipelines) Present {
+    fn of(world: []const DrawList.World.Surface, pipelines: Pipelines, surfaces: SurfaceDrawing) Present {
         var present: Present = .{};
-        for (surfaces) |surface| {
-            if (surface.material.shader != null) continue;
+        for (world) |*surface| {
+            if (hasOwn(surface, surfaces)) continue;
             present.variants.getPtr(pipelines.extraOf(surface.material)).insert(.of(surface.material));
         }
         return present;
@@ -315,9 +320,9 @@ pub fn recordOne(
     const surface = &world.surfaces[index];
     recording.cull = side.cullMode(surface.material);
     const pipeline = switch (side) {
-        .front_split => try surfaces.pipeline(surface.material, .world, side) orelse pipelines.get(.subsurface_split, surface.material),
-        .front => try surfaces.pipeline(surface.material, .world, side) orelse pipelines.get(.of(surface.material), surface.material),
-        .front_tinted => try surfaces.pipeline(surface.material, .world, side) orelse pipelines.get(if (surface.material.letsLightThrough()) .glass_tinted else .of(surface.material), surface.material),
+        .front_split => try surfaces.pipeline(surface.material, surface.overlays, .world, side) orelse pipelines.get(.subsurface_split, surface.material),
+        .front => try surfaces.pipeline(surface.material, surface.overlays, .world, side) orelse pipelines.get(.of(surface.material), surface.material),
+        .front_tinted => try surfaces.pipeline(surface.material, surface.overlays, .world, side) orelse pipelines.get(if (surface.material.letsLightThrough()) .glass_tinted else .of(surface.material), surface.material),
         .glass_back => pipelines.get(.glass_back, surface.material),
         .peel => pipelines.get(.peel, surface.material),
     };

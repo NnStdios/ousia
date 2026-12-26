@@ -17,6 +17,7 @@ const QuadPass = @import("QuadPass.zig");
 const SkinnedPass = @import("SkinnedPass.zig");
 const WorldPass = @import("WorldPass.zig");
 const Material = @import("../Material.zig");
+const Overlay = @import("../Overlay.zig");
 const Shader = @import("../Shader.zig");
 
 const log = core.log;
@@ -211,6 +212,11 @@ const Slot = struct {
 const Slots = zpool.Pool(Shader.index_bits, Shader.generation_bits, Shader, Slot);
 
 slots: Slots,
+/// Draws materials without a shader of their own that overlays reach; null
+/// while the game has no overlays.
+overlaid: ?Shader = null,
+/// The overlays drawn with everything a material can have.
+detailed_overlays: Overlay.Set = .empty,
 warned_unusable: bool = false,
 
 pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Shaders {
@@ -240,6 +246,14 @@ pub fn create(shaders: *Shaders, desc: Shader.Desc) Error!Shader {
         return error.TooManyShaders;
     };
     return .{ .handle = handle };
+}
+
+/// Replaces the overlays; see `Renderer.setOverlays`.
+pub fn setOverlays(shaders: *Shaders, overlays: ?Overlay.Shaders, submitted: u64, warm_up: *PipelineWarmUp) Error!void {
+    const made: ?Shader = if (overlays) |of| try shaders.create(.{ .kind = .surface, .name = "overlays", .spirv = of.spirv, .traced_spirv = of.traced_spirv }) else null;
+    if (shaders.overlaid) |old| shaders.destroy(old, submitted, warm_up);
+    shaders.overlaid = made;
+    shaders.detailed_overlays = if (overlays) |of| of.detailed else .empty;
 }
 
 /// Frees a shader; see `Renderer.destroyShader`.
@@ -295,6 +309,8 @@ pub fn warmUpSurfaces(shaders: *Shaders, builder: PipelineVariants.Builder, key:
     var live = shaders.slots.liveHandles();
     while (live.next()) |handle| {
         if (shaders.liveKind(.{ .handle = handle }) != .surface) continue;
+        // Drawn with only under overlays, each compiled once some surface has it.
+        if (shaders.overlaid) |overlaid| if (std.meta.eql(overlaid.handle, handle)) continue;
         const desc = shaders.slots.getColumnAssumeLive(handle, .desc);
         for (std.enums.values(SurfacePipeline)) |which| {
             if (which != which.withDetails(desc) or which.isSubsurface()) continue;
@@ -319,6 +335,32 @@ pub fn surfacePipeline(shaders: *Shaders, builder: PipelineVariants.Builder, sha
     }
     const plain = Extra.none.only(key);
     return variants.getNeeded(builder, which.keyFor(plain), surfaceDesc(desc, which, plain), need);
+}
+
+/// The pipeline drawing surfaces that the overlays of `key` reach into targets
+/// like it, with `shader` or, for a material without one, as it is by itself.
+/// Until it is compiled in the background, one with the most of its overlays
+/// that is; null without any, when the surface is to be drawn plainly, and for a
+/// shader that cannot be drawn.
+pub fn overlaidPipeline(shaders: *Shaders, builder: PipelineVariants.Builder, shader: ?Shader, wanted: SurfacePipeline, key: PipelineVariants.Key) PipelineVariants.Error!?Pipeline {
+    const base = shader orelse shaders.overlaid orelse return null;
+    if (!shaders.isUsable(base, .surface)) return null;
+    var desc = shaders.slots.getColumnAssumeLive(base.handle, .desc);
+    const without = wanted.withDetails(desc);
+    if (key.overlays.intersectWith(shaders.detailed_overlays).count() > 0) desc.detailed = true;
+    const which = wanted.withDetails(desc);
+    const pipelines = shaders.slots.getColumnPtrAssumeLive(base.handle, .surface_pipelines);
+    const variants = pipelines.getPtr(which);
+    const own = key.tracing(key.traced and desc.traced_spirv != null);
+    if (try variants.getCompiled(builder, which.keyFor(own), surfaceDesc(desc, which, own))) |compiled| return compiled;
+    const plain = Extra.none.only(key);
+    if (!std.meta.eql(plain, own)) {
+        if (try variants.getCompiled(builder, which.keyFor(plain), surfaceDesc(desc, which, plain))) |compiled| return compiled;
+    }
+    for ([_]SurfacePipeline{ which, without }) |look| {
+        for ([_]PipelineVariants.Key{ own, plain }) |like| if (pipelines.getPtr(look).findFewerOverlays(look.keyFor(like))) |fewer| return fewer;
+    }
+    return null;
 }
 
 fn isUsable(shaders: *Shaders, shader: Shader, kind: Shader.Kind) bool {

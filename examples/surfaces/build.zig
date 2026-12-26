@@ -5,7 +5,10 @@ const ousia = @import("ousia");
 const layers = [_][]const u8{ "core", "renderer", "ui", "app" };
 
 /// The game's own surface shaders.
-const shaders = [_][]const u8{ "shaders/lava.slang", "shaders/burn.slang", "shaders/wet.slang" };
+const shaders = [_][]const u8{ "shaders/lava.slang", "shaders/burn.slang" };
+
+/// What it lays over any surface, the first at the bottom. Must match `Overlay` in src/main.zig.
+const overlays = [_][]const u8{ "wet", "moss", "frost" };
 
 /// Builds and installs the example, and adds a `run` step for it.
 pub fn build(b: *std.Build) void {
@@ -26,7 +29,9 @@ pub fn build(b: *std.Build) void {
     for (layers) |layer| {
         module.addImport(layer, engine.module(layer));
     }
-    module.addImport("shaders", content.addSurfaceShaders(&shaders));
+    const over = content.addOverlays("shaders/overlays", &overlays);
+    module.addImport("overlays", over.module);
+    module.addImport("shaders", content.addSurfaceShaders(&shaders, over));
     const game = b.addExecutable(.{ .name = "surfaces_example", .root_module = module });
     b.installArtifact(game);
 

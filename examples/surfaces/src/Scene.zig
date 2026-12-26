@@ -48,8 +48,8 @@ pub fn deinit(scene: *Scene) void {
     scene.gfx.destroyMesh(scene.room);
 }
 
-/// Draws the scene into `list` as it is after `seconds`.
-pub fn draw(scene: *Scene, list: *DrawList, looks: *const Looks, seconds: f32) !void {
+/// Draws the scene into `list` as it is after `seconds`, with `overlays` on everything.
+pub fn draw(scene: *Scene, list: *DrawList, looks: *const Looks, overlays: renderer.Overlay.Set, seconds: f32) !void {
     const eye: Vec3 = .{ .x = 3 * @sin(seconds * 0.3), .y = 2.2, .z = -6 };
     const target: Vec3 = .{ .x = 0, .y = 1.2, .z = 1 };
     list.camera = .{ .view = .lookTo(eye, target.sub(eye).normalized(), .{ .x = 0, .y = 1, .z = 0 }), .fov_y = 1 };
@@ -57,19 +57,19 @@ pub fn draw(scene: *Scene, list: *DrawList, looks: *const Looks, seconds: f32) !
 
     const everywhere: core.math.Aabb = .{ .min = .{ .x = -6, .y = 0, .z = -6 }, .max = .{ .x = 6, .y = 4, .z = 6 } };
     scene.surfaces = .{
-        .{ .first_index = 0, .index_count = floor_indices, .bounds = everywhere, .material = &looks.floor },
-        .{ .first_index = floor_indices, .index_count = 6, .bounds = everywhere, .material = &looks.wall },
+        .{ .first_index = 0, .index_count = floor_indices, .bounds = everywhere, .material = &looks.floor, .overlays = overlays },
+        .{ .first_index = floor_indices, .index_count = 6, .bounds = everywhere, .material = &looks.wall, .overlays = overlays },
     };
     list.world = .{ .mesh = scene.room, .surfaces = &scene.surfaces };
 
     scene.box_part = .{.{ .first_index = 0, .index_count = 36, .material = &looks.box }};
     const turn = Mat4.fromQuat(.fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, seconds * 0.5));
-    try list.drawMesh(.{ .mesh = scene.box, .transform = turn.mul(.fromTranslation(.{ .x = -1.6, .y = 1, .z = 0.5 })), .parts = &scene.box_part });
+    try list.drawMesh(.{ .mesh = scene.box, .transform = turn.mul(.fromTranslation(.{ .x = -1.6, .y = 1, .z = 0.5 })), .parts = &scene.box_part, .overlays = overlays });
 
     scene.column_part = .{.{ .first_index = 0, .index_count = column_sides * column_rings * 6, .material = &looks.column }};
     const sway = Mat4.fromQuat(.fromAxisAngle(.{ .x = 0, .y = 0, .z = 1 }, 0.4 * @sin(seconds * 1.5)));
     try list.drawSkinned(
-        .{ .mesh = scene.column, .transform = .fromTranslation(.{ .x = 1.6, .y = 0, .z = 0.5 }), .parts = &scene.column_part },
+        .{ .mesh = scene.column, .transform = .fromTranslation(.{ .x = 1.6, .y = 0, .z = 0.5 }), .parts = &scene.column_part, .overlays = overlays },
         &.{ .identity, sway },
     );
 }

@@ -27,6 +27,8 @@ public struct SurfaceInput
     // bind pose. The same as `position` for the world.
     public float3 object_position;
     public float2 uv;
+    // Unique to each spot of the world, for images laid out like its baked light; 0 for meshes.
+    public float2 lightmap_uv;
     // Linear, and opacity.
     public float4 vertex_color;
     // The mesh's, with no normal map, on the side being seen. Unit length, world space.
@@ -43,11 +45,48 @@ public struct SurfaceInput
     float4 tangent;
     bool front_face;
     uint* data;
+    uint* overlays;
 };
 
 public interface ISurfaceShader
 {
     public static Surface surface(SurfaceInput input);
+}
+
+// A layer over any surface, such as snow. A game's `shaders/overlays/wet_moss.slang`
+// imports this module and defines `public struct WetMoss : IOverlay`, and
+// `ContentTools.addOverlays` puts it on every surface shader. It changes `surface`,
+// which the ones before it already did; `readParams` and `readImage` give what is its
+// own (`Overlay` in src/renderer/Overlay.zig). It cannot cut holes.
+public interface IOverlay
+{
+    public static void apply(SurfaceInput input, inout Surface surface);
+}
+
+// What a surface shader makes of an overlay on it: `before`, what it was without, and
+// `after`, what the overlay made of it. This one leaves it at that. A shader that
+// reacts in its own way, as lava melts snow, defines
+// `public Surface covered(SurfaceInput input, uint overlay, Surface before, Surface after)`
+// and compares `overlay` with the names in `overlay_names`, such as `overlay_wet_moss`.
+public Surface covered<T>(SurfaceInput input, uint overlay, Surface before, T after) where T == Surface
+{
+    return after;
+}
+
+// For the engine: `covered` of the shader being drawn with.
+public interface IReaction
+{
+    public static Surface covered(SurfaceInput input, uint overlay, Surface before, Surface after);
+}
+
+// For the engine: puts overlay `index`, which is `O`, on `surface`.
+public void overlaid<O : IOverlay, R : IReaction>(SurfaceInput input, uint index, inout Surface surface)
+{
+    Surface before = surface;
+    SurfaceInput own = input;
+    own.data = input.overlays + input.overlays[index];
+    O.apply(own, surface);
+    surface = R.covered(input, index, before, surface);
 }
 
 // Must match `SurfaceData` in src/renderer/vulkan/SurfaceDrawing.zig, which `params` follow.
@@ -131,12 +170,13 @@ public void dissolve(inout Surface surface, float pattern, float amount, float e
 }
 
 // For the engine.
-public SurfaceInput surfaceInput(Material material, Sections* sections, Scene* scene, uint* data, float3 world, float3 object_position, float2 uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
+public SurfaceInput surfaceInput(Material material, Sections* sections, Scene* scene, uint* data, float3 world, float3 object_position, float2 uv, float2 lightmap_uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face)
 {
     SurfaceInput input;
     input.position = world;
     input.object_position = object_position;
     input.uv = uv;
+    input.lightmap_uv = lightmap_uv;
     input.vertex_color = vertex_color;
     input.normal = front_face ? normalize(normal) : -normalize(normal);
     input.view = normalize(scene.camera.xyz - world);
@@ -147,5 +187,6 @@ public SurfaceInput surfaceInput(Material material, Sections* sections, Scene* s
     input.tangent = tangent;
     input.front_face = front_face;
     input.data = data;
+    input.overlays = scene.overlays;
     return input;
 }

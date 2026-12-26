@@ -51,6 +51,8 @@ const Scene = extern struct {
     light_shadows: vk.DeviceAddress,
     light_shadow_filter: u32,
     moving_light_shadows: u32,
+    /// From `SurfaceDrawing.writeOverlays`; 0 without overlays.
+    overlays: vk.DeviceAddress,
 };
 
 /// Where each array starts in the memory; the shader reads them as structs, so keep them 16-byte aligned.
@@ -63,8 +65,9 @@ const array_alignment = 16;
 /// `traced_things.TracedScene` at `traced` (0 for nothing), scaled by
 /// `brightness`, and `time` seconds in, for this frame, and returns its device
 /// address. `fogs` is a `GroundFogs` of `shaders/ground_fogs.slang` for what
-/// blends to be seen through, or empty for none.
-pub fn write(arena: *FrameArena, view: Mat4, projection: Mat4, lights: *const DynamicLights, probes: []const ReflectionProbeList.GpuProbe, layer_tables: LayerTables.Addresses, sky: vk.DeviceAddress, shadows: SunShadowPass.ForScene, light_shadows: LightShadowPass.ForScene, traced: vk.DeviceAddress, fogs: []const u8, brightness: f32, time: f32) FrameArena.Error!vk.DeviceAddress {
+/// blends to be seen through, or empty for none. `overlays` is from
+/// `SurfaceDrawing.writeOverlays`.
+pub fn write(arena: *FrameArena, view: Mat4, projection: Mat4, lights: *const DynamicLights, probes: []const ReflectionProbeList.GpuProbe, layer_tables: LayerTables.Addresses, sky: vk.DeviceAddress, shadows: SunShadowPass.ForScene, light_shadows: LightShadowPass.ForScene, traced: vk.DeviceAddress, overlays: vk.DeviceAddress, fogs: []const u8, brightness: f32, time: f32) FrameArena.Error!vk.DeviceAddress {
     const light_bytes = std.mem.sliceAsBytes(lights.lights.items);
     const cluster_bytes = std.mem.sliceAsBytes(lights.clusters);
     const index_bytes = std.mem.sliceAsBytes(lights.indices.items);
@@ -103,6 +106,7 @@ pub fn write(arena: *FrameArena, view: Mat4, projection: Mat4, lights: *const Dy
         .light_shadows = light_shadows.address,
         .light_shadow_filter = light_shadows.filter,
         .moving_light_shadows = @intFromBool(light_shadows.moving),
+        .overlays = overlays,
     };
     @memcpy(piece.bytes[0..@sizeOf(Scene)], std.mem.asBytes(&scene));
     @memcpy(piece.bytes[lights_offset..][0..light_bytes.len], light_bytes);
@@ -127,7 +131,7 @@ pub fn cameraPosition(view: Mat4) [4]f32 {
 }
 
 comptime {
-    std.debug.assert(@offsetOf(Scene, "view") == 64 and @offsetOf(Scene, "lights") == 144 and @offsetOf(Scene, "projection_scale") == 168 and @offsetOf(Scene, "reflection_probes") == 192 and @offsetOf(Scene, "layer_tables") == 208 and @offsetOf(Scene, "sky") == 224 and @offsetOf(Scene, "sun_shadows") == 232 and @offsetOf(Scene, "traced") == 248 and @offsetOf(Scene, "ground_fogs") == 260 and @offsetOf(Scene, "light_shadows") == 264 and @sizeOf(Scene) == 280);
+    std.debug.assert(@offsetOf(Scene, "view") == 64 and @offsetOf(Scene, "lights") == 144 and @offsetOf(Scene, "projection_scale") == 168 and @offsetOf(Scene, "reflection_probes") == 192 and @offsetOf(Scene, "layer_tables") == 208 and @offsetOf(Scene, "sky") == 224 and @offsetOf(Scene, "sun_shadows") == 232 and @offsetOf(Scene, "traced") == 248 and @offsetOf(Scene, "ground_fogs") == 260 and @offsetOf(Scene, "light_shadows") == 264 and @offsetOf(Scene, "overlays") == 280 and @sizeOf(Scene) == 288);
 }
 
 test "the camera position comes back out of its view matrix" {

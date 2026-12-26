@@ -26,3 +26,10 @@ public Surface surface(SurfaceInput input)
     s.emission += p.glow * (0.15 * fresnel(input, s.normal, 4.0));
     return s;
 }
+
+// Nothing lies on what glows.
+public Surface covered(SurfaceInput input, uint overlay, Surface before, Surface after)
+{
+    float glow = max(before.emission.r, max(before.emission.g, before.emission.b));
+    return glow > 0.25 ? before : after;
+}
