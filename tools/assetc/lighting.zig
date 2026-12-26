@@ -63,7 +63,7 @@ pub const Result = struct {
     /// written at `skyPaths`.
     sky_color_ktx2: ?[]u8 = null,
     sky_direction_ktx2: ?[]u8 = null,
-    /// A `core.openness_format` file, for a lightmap baked here.
+    /// A `core.openness_format` file.
     openness: ?[]u8 = null,
     /// Files outside the glTF that were read, relative to its folder; the
     /// slice is allocated, its paths borrowed from the settings.
@@ -152,7 +152,7 @@ pub fn apply(
         sky_paths = try skyPaths(allocator, lightmap_path);
     }
     errdefer if (result.openness) |bytes| allocator.free(bytes);
-    if (atlas) |a| result.openness = try openness_bake.bake(allocator, &rays, a);
+    result.openness = try openness_bake.bake(allocator, &rays, atlas orelse .{ .width = image.width, .height = image.height });
     if (probes) |p| try storeProbes(allocator, map, p);
     try placeReflectionProbes(allocator, map, &rays, settings.reflection_probes);
     try pointSurfacesAt(allocator, map, lightmap_path, sky_paths);

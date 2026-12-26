@@ -186,7 +186,7 @@ The build places sound probes over every floor by itself and writes `<map>/acous
 
 ### Where the open air reaches
 
-With a baked lightmap the build also finds from which of 32 sides the open air reaches each of its texels, and writes `<map>/openness.ouop` (`core/openness_format.zig`). A game lets things come in with the wind by it: snow lies on open floors and blows in at doors. Doors and lifts count as open, windows that break as shut. It adds seconds to a build, and nothing to the game while nothing reads it.
+With a lightmap, its own or another tool's, the build also finds from which of 32 sides the open air reaches each of its texels, and writes `<map>/openness.ouop` (`core/openness_format.zig`). A game lets things come in with the wind by it: snow lies on open floors and blows in at doors. Doors and lifts count as open, windows that break as shut. It adds seconds to a build, and nothing to the game while nothing reads it.
 
 ### Lightmap UVs
 
