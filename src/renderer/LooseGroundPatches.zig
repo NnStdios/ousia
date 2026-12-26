@@ -33,8 +33,9 @@ const reach_min: f32 = 2.2;
 const reach_growth: f32 = 1.6;
 /// How many times as far they go where nothing was pressed in.
 const reach_untouched: f32 = 0.4;
-/// The share of its reach over which a size's corners move.
-const morph_share: f32 = 0.2;
+/// The share of its reach over which a size's corners move: about all that it is
+/// drawn over, so that they do slowly. More would have them start while nearer ones are finer.
+const morph_share: f32 = 1 - 1 / reach_growth;
 /// How far away a patch may be wrong by 1 m, m: about two pixels of a high picture.
 const reach_per_error: f32 = 400;
 

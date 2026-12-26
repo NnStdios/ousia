@@ -258,7 +258,7 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     float height = heightOf(before);
     float packed = packedOf(before);
     float2 local = localOf(job, cell);
-    LooseSpot spot = untouchedAt(step.bed, job.sheet, local);
+    LooseSpot spot = untouchedAt(step.bed, job.sheet, local, float2(1.0));
     float untouched = spot.depth;
     float3 at = float3(step.bed.sheets[job.sheet].corner + local, step.bed.sheets[job.sheet].base + spot.floor).xzy;
     for (uint i = 0; i < job.press_count; i++)
@@ -297,7 +297,7 @@ int given(Job job, int2 at, uint from, uint to, float apart)
     float excess = down - steepest;
     if (excess <= 0.0)
         return 0;
-    float there = untouchedAt(step.bed, job.sheet, localOf(job, at)).depth * units_per_meter + float(heightUnits(from));
+    float there = untouchedAt(step.bed, job.sheet, localOf(job, at), float2(1.0)).depth * units_per_meter + float(heightUnits(from));
     return int(min(excess * slide_share / apart, max(there, 0.0) * 0.125));
 }
 

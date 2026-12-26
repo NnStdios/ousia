@@ -94,13 +94,27 @@ public struct LooseGround
     public uint odd;
 };
 
-// Ground thinner than this, m, sinks under the floor, which then shows, by up to so much.
-static const float loose_thin = 0.012;
-static const float loose_hidden = 0.006;
+// Ground thinner than this, m, is not drawn: what is painted on the floor shows instead.
+public static const float loose_thin = 0.012;
+// Where it starts, it lies this far over the floor, m, not to be cut off by it.
+static const float loose_lift = 0.002;
+// Over how much more, m, it gets as steep as it lies.
+static const float loose_rise = 0.012;
+// Under this many times `loose_thin` pixels look for themselves whether it is that thin.
+public static const float loose_near_thin = 4.0;
 // How far from a ledge it starts to get thin, in its depth there.
 static const float ledge_round = 1.3;
 static const float ledge_least = 0.02;
 static const float ledge_near = 0.03;
+// How far it hangs over a ledge, m, and at most, in its depth, so that the ledge's rim is under it.
+static const float ledge_over = 0.015;
+static const float ledge_over_most = 0.3;
+// How far it comes down there at most, in how far it hangs over: nobody is to see in under it from below.
+static const float ledge_curl = 2.0;
+// The share of how far it could before the rim shows through.
+static const float ledge_curl_safe = 0.6;
+// How much farther than a floor's end a ledge is that this end is not.
+static const float ledge_apart = 0.03;
 
 // How a spot of a floor lies: heights are over the sheet's base, m.
 public struct LooseSpot
@@ -111,6 +125,11 @@ public struct LooseSpot
     public float at_ledge;
     // Below 0 where there is none, as the floor has ended.
     public float inside;
+    // How far it hangs over a ledge that ends the floor here, m.
+    public float hanging;
+    // How much would lie there far from a ledge, and how deep that is, m.
+    float full;
+    float drop;
 };
 
 // Where a spot of `sheet` is in the images of the sheets, `local` m from its corner.
@@ -120,7 +139,22 @@ public float2 sheetPlace(LooseBed bed, uint sheet, float2 local)
     return (first + 1.5 + local / bed.spacing) * float2(1.0 / float(sheets_per_row * sheet_side), bed.texel_y);
 }
 
-public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local)
+// How much of its larger and its smaller unevenness ground has that is `away` m off:
+// each is gone before the mesh is too coarse for it, or it would change shape as one gets nearer.
+public float2 unevenLeft(float away)
+{
+    return 1.0 - smoothstep(float2(8.0, 2.5), float2(24.0, 7.0), float2(away));
+}
+
+// How much lies `ledge` m from where it ends at a ledge as deep as `drop`, `full` lying far from it.
+float depthBy(float ledge, float full, float drop)
+{
+    float past = 1.0 - saturate(max(ledge, 0.0) / (ledge_least + ledge_round * min(full, drop)));
+    return lerp(max(full - drop, 0.0), full, sqrt(max(1.0 - past * past, 0.0)));
+}
+
+// `uneven_left` is as `unevenLeft` has it, 1 for all there is.
+public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 uneven_left)
 {
     float2 place = sheetPlace(bed, sheet, local);
     float4 floor_ = textures[NonUniformResourceIndex(bed.floors)].SampleLevel(clamp_sampler, place, 0.0);
@@ -131,19 +165,23 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local)
     // Two sizes of unevenness, turned so that no cell of the noise lines up with a
     // wall, and with the height, so that floors above each other are not alike.
     float3 turned = float3(0.8 * at.x - 0.6 * at.y, 2.3 * world.y, 0.6 * at.x + 0.8 * at.y);
-    float uneven = 1.0 - bed.unevenness * (0.75 * noisePairAt(turned * 0.8, 0.0).x + 0.25 * noisePairAt(turned * 2.9 + 17.0, 0.0).x);
+    float2 bumps = float2(noisePairAt(turned * 0.8, 0.0).x, noisePairAt(turned * 2.9 + 17.0, 0.0).x);
+    float uneven = 1.0 - bed.unevenness * dot(float2(0.75, 0.25), lerp(float2(0.5), bumps, uneven_left));
     float full = bed.depth * share * uneven;
     if (bed.bare_depth > 0.0 && full > 0.0)
         full = max(full - bed.bare_depth * patchesAt(world, bed.bare_share, bed.bare_seed, 0.0), 0.0);
     // At a ledge it is as thin as makes it meet what lies on the floor below.
     float drop = floor_.w;
     float least = max(full - drop, 0.0);
-    float past = 1.0 - saturate(max(floor_.z, 0.0) / (ledge_least + ledge_round * min(full, drop)));
+    float over = min(ledge_over, ledge_over_most * full);
     LooseSpot spot;
     spot.floor = floor_.x;
-    spot.depth = lerp(least, full, sqrt(max(1.0 - past * past, 0.0)));
+    spot.depth = depthBy(floor_.z + over, full, drop);
     spot.at_ledge = floor_.z < ledge_near ? least : spot.depth;
-    spot.inside = floor_.y;
+    spot.hanging = over * saturate(1.0 - (floor_.z - floor_.y) / ledge_apart);
+    spot.inside = floor_.y + spot.hanging;
+    spot.full = full;
+    spot.drop = drop;
     return spot;
 }
 
@@ -250,8 +288,26 @@ public float cellSize(LooseGround* ground, float share)
     return lerp(ground.size, ground.part_size, share) / float(tile_cells);
 }
 
-// Where the surface is over the floor, m, `depth` being how much lies there.
+// Where the surface is over the floor, m, `depth` being how much lies there: next to
+// nothing where that is `loose_thin`, and flat there, so that it rises out of what is painted.
 public float raisedBy(float depth)
 {
-    return depth - loose_hidden * (1.0 - smoothstep(0.0, loose_thin, depth));
+    float more = max(depth - loose_thin, 0.0);
+    return loose_lift + more * more / (more + loose_rise);
+}
+
+// How much steeper than the depth's own slope that is, 0 to 1.
+public float raisedSlope(float depth)
+{
+    float flat = loose_rise / (max(depth - loose_thin, 0.0) + loose_rise);
+    return 1.0 - flat * flat;
+}
+
+// How far down over a ledge the ground reaches at its very end, m, where the mesh's
+// squares are `spacing` wide: with one straight side from there up to the next corner,
+// the ledge's rim has to stay under it.
+public float curlAt(LooseSpot spot, float spacing)
+{
+    float next = raisedBy(depthBy(spacing, spot.full, spot.drop));
+    return min(min(ledge_curl * spot.hanging, spot.drop), ledge_curl_safe * spot.hanging * next / spacing);
 }
