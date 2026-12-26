@@ -45,6 +45,8 @@ const mover_door_wait_seconds = 3;
 const mover_platform_wait_seconds = 1;
 /// Custom property of a mesh collided with but not drawn.
 const no_render_property = "no_render";
+/// Custom property of a mesh that stops players and nothing else.
+const players_only_property = "players_only";
 const dynamic_property = "dynamic";
 /// The `class` of an empty placing a reflection probe by hand; see `doc/MAPS.md`.
 const reflection_probe_class = "reflection_probe";
@@ -123,6 +125,7 @@ const Properties = struct {
     class: ?[]const u8 = null,
     no_collision: bool = false,
     no_render: bool = false,
+    players_only: bool = false,
     /// A light drawn live by the game instead of baked.
     dynamic: bool = false,
 };
@@ -147,6 +150,8 @@ const Builder = struct {
     collision_vertices: std.ArrayList(Vec3) = .empty,
     collision_triangles: std.ArrayList([3]u32) = .empty,
     collision_materials: std.ArrayList(u32) = .empty,
+    player_collision_vertices: std.ArrayList(Vec3) = .empty,
+    player_collision_triangles: std.ArrayList([3]u32) = .empty,
     entities: std.ArrayList(format.Entity) = .empty,
     lights: std.ArrayList(format.Light) = .empty,
     reflection_probes: std.ArrayList(format.ReflectionProbe) = .empty,
@@ -180,6 +185,8 @@ const Builder = struct {
         builder.collision_vertices.deinit(allocator);
         builder.collision_triangles.deinit(allocator);
         builder.collision_materials.deinit(allocator);
+        builder.player_collision_vertices.deinit(allocator);
+        builder.player_collision_triangles.deinit(allocator);
         builder.entities.deinit(allocator);
         builder.lights.deinit(allocator);
         builder.reflection_probes.deinit(allocator);
@@ -232,6 +239,8 @@ const Builder = struct {
         map.collision_vertices = try gltf.weld(allocator, builder.collision_vertices.items, builder.collision_triangles.items);
         map.collision_triangles = try builder.collision_triangles.toOwnedSlice(allocator);
         map.collision_materials = try builder.collision_materials.toOwnedSlice(allocator);
+        map.player_collision_vertices = try gltf.weld(allocator, builder.player_collision_vertices.items, builder.player_collision_triangles.items);
+        map.player_collision_triangles = try builder.player_collision_triangles.toOwnedSlice(allocator);
         map.strings = try builder.strings.toOwnedSlice(allocator);
         map.vertices = try vertices.toOwnedSlice(allocator);
         map.indices = try indices.toOwnedSlice(allocator);
@@ -463,16 +472,18 @@ const Builder = struct {
             for (indices) |index| try source.indices.append(allocator, first_vertex + index);
         }
         if (!properties.no_collision) {
-            const first_vertex = try builder.count(builder.collision_vertices.items.len);
+            const vertices = if (properties.players_only) &builder.player_collision_vertices else &builder.collision_vertices;
+            const collision_triangles = if (properties.players_only) &builder.player_collision_triangles else &builder.collision_triangles;
+            const first_vertex = try builder.count(vertices.items.len);
             for (0..attributes.position.count) |i| {
                 var position: [3]f32 = undefined;
                 _ = attributes.position.readFloat(i, &position);
-                try builder.collision_vertices.append(allocator, transform.point(position));
+                try vertices.append(allocator, transform.point(position));
             }
             const triangles = std.mem.bytesAsSlice([3]u32, std.mem.sliceAsBytes(indices));
             for (triangles) |triangle| {
-                try builder.collision_triangles.append(allocator, .{ first_vertex + triangle[0], first_vertex + triangle[1], first_vertex + triangle[2] });
-                try builder.collision_materials.append(allocator, if (materialIndex(builder.data, primitive.material)) |index| @intCast(index) else format.none);
+                try collision_triangles.append(allocator, .{ first_vertex + triangle[0], first_vertex + triangle[1], first_vertex + triangle[2] });
+                if (!properties.players_only) try builder.collision_materials.append(allocator, if (materialIndex(builder.data, primitive.material)) |index| @intCast(index) else format.none);
             }
         }
     }
@@ -667,6 +678,8 @@ fn readProperties(name: []const u8, extras: ?std.json.Value, is_mesh: bool, diag
             properties.no_collision = try flag(name, key, entry.value_ptr.*, diagnostics);
         } else if (std.mem.eql(u8, key, no_render_property)) {
             properties.no_render = try flag(name, key, entry.value_ptr.*, diagnostics);
+        } else if (std.mem.eql(u8, key, players_only_property)) {
+            properties.players_only = try flag(name, key, entry.value_ptr.*, diagnostics);
         } else if (std.mem.eql(u8, key, dynamic_property)) {
             properties.dynamic = try flag(name, key, entry.value_ptr.*, diagnostics);
         } else if (is_mesh) {
@@ -1066,6 +1079,23 @@ test "no_collision and no_render split the render and collision meshes" {
     for (map.vertices) |vertex| try testing.expect(vertex.position.x < -4 or vertex.position.x > 7);
     try testing.expectEqual(2, map.collision_triangles.len);
     for (map.collision_vertices) |position| try testing.expect(position.x > -2);
+}
+
+test "players_only keeps a mesh out of what stops everything else" {
+    var diagnostics: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer diagnostics.deinit();
+    var map = try importTestMap(
+        \\{"name":"wall","mesh":0},
+        \\{"name":"clip","mesh":0,"translation":[5,0,0],"extras":{"no_render":true,"players_only":true}}
+    , &diagnostics);
+    defer map.deinit(testing.allocator);
+
+    // After reflection the wall spans X -1 to 0 and the clip -6 to -5.
+    try testing.expectEqual(map.collision_triangles.len, map.collision_materials.len);
+    for (map.collision_vertices) |position| try testing.expect(position.x > -2);
+    try testing.expectEqual(1, map.player_collision_triangles.len);
+    for (map.player_collision_vertices) |position| try testing.expect(position.x < -4);
+    for (map.vertices) |vertex| try testing.expect(vertex.position.x > -2);
 }
 
 test "a node with a class is an entity, facing and placed through its parents" {

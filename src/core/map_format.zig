@@ -19,7 +19,7 @@ const Pose = math.Pose;
 pub const magic = "OUMP".*;
 
 /// Bumped whenever the layout changes; `decode` refuses any other version.
-pub const version: u16 = 15;
+pub const version: u16 = 16;
 
 /// File extension of packed maps.
 pub const extension = ".oumap";
@@ -247,6 +247,10 @@ pub const Map = struct {
     /// How far each of `collision_triangles` is through its solid, m, with 0
     /// when it has no far side; empty when unmeasured.
     collision_thickness: []const f32 = &.{},
+    /// What stops only players, apart from `collision_vertices`.
+    player_collision_vertices: []const Vec3 = &.{},
+    /// Like `collision_triangles`, into `player_collision_vertices`.
+    player_collision_triangles: []const [3]u32 = &.{},
     entities: []const Entity = &.{},
     lights: []const Light = &.{},
     /// None, or one grid for `probes`.
@@ -314,6 +318,9 @@ pub fn validate(map: Map) bool {
     for (map.skies) |sky| if (std.enums.tagName(SkyLight, sky.light) == null or !(sky.haze >= 0)) return false;
     for (map.collision_triangles) |triangle| {
         for (triangle) |index| if (index >= map.collision_vertices.len) return false;
+    }
+    for (map.player_collision_triangles) |triangle| {
+        for (triangle) |index| if (index >= map.player_collision_vertices.len) return false;
     }
     if (map.collision_materials.len != 0 and map.collision_materials.len != map.collision_triangles.len) return false;
     for (map.collision_materials) |material| if (!optionalInRange(material, map.materials.len)) return false;
@@ -401,6 +408,8 @@ const sample: Map = .{
     .collision_triangles = &.{ .{ 0, 2, 1 }, .{ 0, 3, 2 } },
     .collision_materials = &.{ 0, none },
     .collision_thickness = &.{ 1, 0 },
+    .player_collision_vertices = &.{ .zero, .{ .x = 1, .y = 0, .z = 0 }, .{ .x = 0, .y = 1, .z = 0 } },
+    .player_collision_triangles = &.{.{ 0, 2, 1 }},
     .entities = &.{.{
         .class = .{ .offset = 26, .len = 12 },
         .position = .{ .x = 0, .y = 0, .z = 0.5 },

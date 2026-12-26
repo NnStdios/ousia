@@ -84,8 +84,9 @@ To change how a mesh object behaves, give it a checkbox: **Object Properties > C
 | (none) | Drawn and solid | Walls, floors, crates. |
 | `no_collision` | Drawn, players pass through | Grass, wires, small trim. |
 | `no_render` | Solid to everything, not drawn | Invisible walls; smoothing a staircase into a ramp. |
+| `players_only` | Solid to players alone: shots, grenades, and sound pass through | With `no_render`, keeping players off a ledge or railing without stopping anything else. |
 
-A new property starts as the number 1.0; a non-zero number counts as ticked, so forgetting to change the type still works. Other custom properties on a mesh are reported as warnings, since they are most likely misspelt. More specific kinds of collision (solid to players only, for example) are planned as further properties of the same kind.
+A new property starts as the number 1.0; a non-zero number counts as ticked, so forgetting to change the type still works. Other custom properties on a mesh are reported as warnings, since they are most likely misspelt.
 
 ## Entities
 

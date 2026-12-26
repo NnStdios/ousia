@@ -59,6 +59,8 @@ const rounding = 1e-3;
 const static_category: u64 = 1 << 0;
 /// Shape category of moving bodies, so a query can ask for only them.
 const moving_category: u64 = 1 << 1;
+/// Shape category of static meshes that only boxes run into.
+const boxes_only_category: u64 = 1 << 2;
 
 /// A moving body. Plain data; valid for the world's lifetime.
 pub const BodyId = enum(u16) {
@@ -182,11 +184,21 @@ pub const AddMeshError = error{ OutOfMemory, InvalidMesh };
 /// Returns `error.InvalidMesh` for empty input or out-of-range indices.
 pub fn addMesh(world: *CollisionWorld, vertices: []const Vec3, triangles: []const [3]u32) AddMeshError!void {
     try world.static_meshes.ensureUnusedCapacity(world.allocator, 1);
+    world.static_meshes.appendAssumeCapacity(try world.addStaticShape(vertices, triangles, static_category));
+}
+
+/// As `addMesh`, for walls that stop only boxes, which is what players are: rays go
+/// through, and so do the bodies of a `PhysicsWorld`.
+pub fn addBoxesOnlyMesh(world: *CollisionWorld, vertices: []const Vec3, triangles: []const [3]u32) AddMeshError!void {
+    _ = try world.addStaticShape(vertices, triangles, boxes_only_category);
+}
+
+fn addStaticShape(world: *CollisionWorld, vertices: []const Vec3, triangles: []const [3]u32, category: u64) AddMeshError!*const b3.MeshData {
     const mesh = try world.createMesh(vertices, triangles);
-    world.static_meshes.appendAssumeCapacity(mesh);
     var shape_def = b3.defaultShapeDef();
-    shape_def.filter.categoryBits = static_category;
+    shape_def.filter.categoryBits = category;
     _ = world.body.createMeshShape(&shape_def, mesh, .one);
+    return mesh;
 }
 
 /// Adds a moving body with the shape of a triangle mesh in its own space,
@@ -255,9 +267,11 @@ comptime {
 
 /// The closest surface a ray from `origin` along `translation` hits, or
 /// null. Surfaces facing away from the ray, and any the ray starts inside,
-/// are not hit.
+/// are not hit, and neither are walls that stop only boxes.
 pub fn castRay(world: *const CollisionWorld, origin: Vec3, translation: Vec3) ?Hit {
-    const result = world.world.castRayClosest(convert.toPos(origin), convert.toB3(translation), b3.defaultQueryFilter());
+    var filter = b3.defaultQueryFilter();
+    filter.maskBits = ~boxes_only_category;
+    const result = world.world.castRayClosest(convert.toPos(origin), convert.toB3(translation), filter);
     if (!result.hit) return null;
     return .{
         .point = convert.fromPos(result.point),
@@ -423,7 +437,8 @@ pub fn overlaps(world: *const CollisionWorld, box: Box, origin: Vec3) bool {
     return world.overlapsIgnoring(box, origin, null);
 }
 
-/// As `overlaps`, with the static map alone: moving bodies do not count.
+/// As `overlaps`, with what `addMesh` added alone: moving bodies and walls that stop
+/// only boxes do not count.
 pub fn overlapsStatic(world: *const CollisionWorld, box: Box, origin: Vec3) bool {
     var filter = b3.defaultQueryFilter();
     filter.maskBits = static_category;
@@ -1132,4 +1147,18 @@ test "clipping against two planes slides along their crease, and against three s
     try testing.expectEqual(v(2, 0, 3), clipToPlanes(v(2, -1, 3), &.{floor}, 1));
     try testing.expectEqual(Vec3.zero, clipToPlanes(v(2, -1, 3), &.{ floor, wall, back }, 1));
     try testing.expectEqual(v(-2, 1, 3), clipToPlanes(v(-2, 1, 3), &.{ floor, wall }, 1));
+}
+
+test "a wall that stops only boxes lets rays through" {
+    var world: CollisionWorld = .init(testing.allocator);
+    defer world.deinit();
+    // Facing -Z at z = 5.
+    const corners = [_]Vec3{ v(-5, -5, 5), v(-5, 5, 5), v(5, 5, 5), v(5, -5, 5) };
+    try world.addBoxesOnlyMesh(&corners, &.{ .{ 0, 1, 2 }, .{ 0, 2, 3 } });
+    const box: Box = .{ .half_extents = v(0.5, 0.5, 0.5) };
+    const hit = world.castBox(box, .zero, v(0, 0, 10)).?;
+    try testing.expectApproxEqAbs(0.45, hit.fraction, 1e-3);
+    try testing.expect(world.overlaps(box, v(0, 0, 5)));
+    try testing.expect(!world.overlapsStatic(box, v(0, 0, 5)));
+    try testing.expectEqual(null, world.castRay(.zero, v(0, 0, 10)));
 }
