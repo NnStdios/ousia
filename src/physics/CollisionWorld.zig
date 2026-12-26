@@ -40,10 +40,20 @@ const edge_contact_cos = 0.9999;
 /// How far (m) a move sliding along a surface is lifted off it to retry a
 /// ghost hit: beyond Box3D's contact gap, where edges no longer report.
 const ghost_lift = 0.01;
+/// As `ghost_lift`, where that much has no room: enough for rounding not to
+/// find the surface.
+const rounding_lift = 0.0005;
+/// How much (m) a box is narrowed on each side to retry where not even that has room.
+const narrowing = 0.002;
+/// How far (m) a box found inside a surface is moved to get out of it, nearest first.
+/// The first ones are finer than the room a box has between walls as far apart as it is wide.
+const unstick_distances = [_]f32{ 0.0005, 0.001, 0.0015, 0.002, 0.0025, 0.003, 0.004, 0.006, 0.01, 0.016 };
 /// How far (m) casts reach past their end. Box3D culls surfaces whose bounds
 /// a sweep does not reach before it keeps the contact gap, so a short sweep
 /// ending just short of a surface would otherwise close the gap to nothing.
 const cast_reach = 0.01;
+/// The share of a move that may point into a surface by rounding alone.
+const rounding = 1e-3;
 
 /// Shape category of the static map; Box3D's default shape is in every one.
 const static_category: u64 = 1 << 0;
@@ -367,15 +377,43 @@ fn castOne(body: b3.Body, pose: Pose, box: Box, origin: Vec3, translation: Vec3)
 
 /// `castBox` for a move, skipping ghost hits: a box resting within Box3D's
 /// contact gap of a surface and sliding along it hits the edges between the
-/// surface's triangles, though the move never goes into the surface. Such a
-/// sweep is retried from `ghost_lift` off the surface, clear of its edges.
+/// surface's triangles, or by rounding the surface itself, though the move never
+/// goes into it. Such a sweep is retried from a little off the surface.
 fn castMove(world: *const CollisionWorld, box: Box, origin: Vec3, translation: Vec3, ignored: ?BodyId) ?Hit {
     const hit = world.castBoxIgnoring(box, origin, translation, ignored) orelse return null;
-    if (!hit.at_edge or translation.dot(hit.normal) < 0) return hit;
-    const lifted = origin.add(hit.normal.scale(ghost_lift));
-    if (world.overlapsIgnoring(box, lifted, ignored)) return hit;
-    const retry = world.castBoxIgnoring(box, lifted, translation, ignored) orelse return null;
+    if (!isGhost(hit, translation)) return hit;
+    for ([_]f32{ ghost_lift, rounding_lift }) |lift| {
+        const lifted = origin.add(hit.normal.scale(lift));
+        if (world.overlapsIgnoring(box, lifted, ignored)) continue;
+        const retry = world.castBoxIgnoring(box, lifted, translation, ignored) orelse return null;
+        if (retry.normal.dot(retry.normal) > 0 and !isGhost(retry, translation)) return retry;
+    }
+    // Between walls with no room to spare. A hair too far into what lies ahead is undone by `unstick`.
+    var narrow = box;
+    narrow.half_extents.x -= narrowing;
+    narrow.half_extents.z -= narrowing;
+    const retry = world.castBoxIgnoring(narrow, origin, translation, ignored) orelse return null;
     return if (retry.normal.dot(retry.normal) == 0) hit else retry;
+}
+
+/// Whether `translation` never goes into the surface it is said to hit.
+fn isGhost(hit: Hit, translation: Vec3) bool {
+    if (hit.normal.dot(hit.normal) == 0) return false;
+    return (hit.at_edge or hit.fraction == 0) and translation.dot(hit.normal) >= -rounding * translation.length();
+}
+
+/// The nearest place to `origin` found where `box` is inside nothing and can begin
+/// `translation`, or null when it is in too deep.
+fn unstick(world: *const CollisionWorld, box: Box, origin: Vec3, translation: Vec3, ignored: ?BodyId) ?Vec3 {
+    for (unstick_distances) |distance| {
+        for ([_]f32{ 0, 1, -1 }) |y| for ([_]f32{ 0, 1, -1 }) |x| for ([_]f32{ 0, 1, -1 }) |z| {
+            const place = origin.add((Vec3{ .x = x, .y = y, .z = z }).scale(distance));
+            if (world.overlapsIgnoring(box, place, ignored)) continue;
+            const hit = world.castBoxIgnoring(box, place, translation, ignored) orelse return place;
+            if (hit.normal.dot(hit.normal) > 0) return place;
+        };
+    }
+    return null;
 }
 
 /// Whether `box`, placed at `origin`, reaches more than 1 mm into any
@@ -477,7 +515,8 @@ const BoxPoints = struct {
 /// `walkable_normal_y` block like vertical walls, so a walker cannot climb
 /// them; 0 slides up any slope. Above 0, walkable surfaces steer the move
 /// but leave `velocity` alone: a walker's velocity stays horizontal, and
-/// only walls take speed off it.
+/// only walls take speed off it. A box that starts a hair inside a surface is
+/// first moved out of it, by less than 3 cm.
 pub fn moveBox(world: *const CollisionWorld, box: Box, origin: Vec3, translation: Vec3, velocity: Vec3, walkable_normal_y: f32) Move {
     return world.moveBoxIgnoring(box, origin, translation, velocity, walkable_normal_y, null);
 }
@@ -490,6 +529,7 @@ pub fn moveBoxIgnoring(world: *const CollisionWorld, box: Box, origin: Vec3, tra
     var clipping_count: usize = 0;
     var time_left: f32 = 1;
     var remaining = translation;
+    var was_stuck = false;
     for (0..max_move_iterations) |_| {
         if (remaining.length() < min_move_length) break;
         const hit = world.castMove(box, move.position, remaining, ignored) orelse {
@@ -498,7 +538,12 @@ pub fn moveBoxIgnoring(world: *const CollisionWorld, box: Box, origin: Vec3, tra
         };
         move.position = move.position.add(remaining.scale(hit.fraction));
         time_left *= 1 - hit.fraction;
-        if (hit.normal.dot(hit.normal) == 0) break;
+        if (hit.normal.dot(hit.normal) == 0) {
+            if (was_stuck) break;
+            was_stuck = true;
+            move.position = world.unstick(box, move.position, remaining, ignored) orelse break;
+            continue;
+        }
         const plane = movePlane(hit.normal, walkable_normal_y);
         if (!containsNormal(move.touching(), plane)) {
             if (move.normal_count == max_move_planes) break;
@@ -534,9 +579,9 @@ fn movePlane(normal: Vec3, walkable_normal_y: f32) Vec3 {
 }
 
 /// `vector` with the parts pointing into the unit `normals` removed, times
-/// `overbounce`: slid along one plane, along the crease of two, or stopped
-/// by more. Stops rather than turn back against `vector`, which would jitter
-/// in corners.
+/// `overbounce`: slid along one plane, or along the crease of two that clears the
+/// rest, as down a corner of many walls. Stops rather than turn back against
+/// `vector`, which would jitter in corners.
 fn clipToPlanes(vector: Vec3, normals: []const Vec3, overbounce: f32) Vec3 {
     if (normals.len == 0) return vector;
     for (normals, 0..) |normal, i| {
@@ -546,17 +591,24 @@ fn clipToPlanes(vector: Vec3, normals: []const Vec3, overbounce: f32) Vec3 {
         } else true;
         if (fits) return if (clipped.dot(vector) < 0) .zero else clipped;
     }
-    if (normals.len == 2) {
-        const crease = normals[0].cross(normals[1]);
+    var best: Vec3 = .zero;
+    for (normals, 0..) |first, i| for (normals[i + 1 ..]) |second| {
+        const crease = first.cross(second);
         const length = crease.length();
-        if (length < 1e-6) return .zero;
+        if (length < 1e-6) continue;
         const direction = crease.scale(1 / length);
         const along = direction.scale(direction.dot(vector));
-        if (along.dot(vector) < 0) return .zero;
-        const away = normals[0].add(normals[1]).scale(along.length() * (overbounce - 1));
-        return along.add(away);
-    }
-    return .zero;
+        if (along.length() <= best.length() or !clears(along, normals)) continue;
+        best = along.add(first.add(second).scale(along.length() * (overbounce - 1)));
+    };
+    return best;
+}
+
+/// Whether `vector` points into none of `normals`, but for rounding.
+fn clears(vector: Vec3, normals: []const Vec3) bool {
+    return for (normals) |normal| {
+        if (vector.dot(normal) < -rounding * vector.length()) break false;
+    } else true;
 }
 
 /// `vector` with the part pointing into the plane with unit `normal`
@@ -943,6 +995,95 @@ test "a turned body takes its surface's own normal and the static map stays bodi
     try testing.expectApproxEqAbs(1, hit.normal.z, 1e-4);
     const floor = world.castBox(unit_box, v(5, 3, 0), v(0, -6, 0)) orelse return error.TestExpectedHit;
     try testing.expectEqual(null, floor.body);
+}
+
+/// A tall wall through `at`, turned `angle` rad about Y from facing -Z.
+fn turnedWall(at: Vec3, angle: f32) Quad {
+    const along: Vec3 = v(@cos(angle), 0, -@sin(angle));
+    const front: Vec3 = v(-@sin(angle), 0, -@cos(angle));
+    const near = at.sub(along.scale(5));
+    const far = at.add(along.scale(5));
+    const down: Vec3 = v(0, -50, 0);
+    const up: Vec3 = v(0, 50, 0);
+    return .{ .corners = .{ near.add(down), near.add(up), far.add(up), far.add(down) }, .front = front };
+}
+
+/// How far `box` falls from `start` in 100 moves of 1/128 s, keeping the velocity
+/// each move leaves it.
+fn fallAlong(world: *const CollisionWorld, box: Box, start: Vec3, push: Vec3) f32 {
+    var position = start;
+    var velocity = push;
+    for (0..100) |_| {
+        velocity.y -= 20.0 / 128.0;
+        const move = world.moveBox(box, position, velocity.scale(1.0 / 128.0), velocity, 0);
+        position = move.position;
+        velocity = move.velocity;
+    }
+    return start.y - position.y;
+}
+
+test "a box falls along a wall turned any way, wherever on the map it is" {
+    const box: Box = .{ .half_extents = v(0.4, 0.9, 0.4) };
+    for (0..720) |i| {
+        const angle = std.math.degreesToRadians(@as(f32, @floatFromInt(i)) / 2);
+        const at: Vec3 = v(@as(f32, @floatFromInt(i % 7)) * 11.3 - 40, 0, @as(f32, @floatFromInt(i % 11)) * 9.7 - 50);
+        const wall = turnedWall(at, angle);
+        var world: CollisionWorld = .init(testing.allocator);
+        defer world.deinit();
+        try addQuads(&world, &.{wall});
+        const fallen = fallAlong(&world, box, at.add(wall.front.scale(0.8)), wall.front.scale(-6).add(wall.front.cross(v(0, 1, 0)).scale(0.5)));
+        testing.expect(fallen > 5) catch |err| {
+            std.debug.print("turned {d} rad at {any}: fell {d} m\n", .{ angle, at, fallen });
+            return err;
+        };
+    }
+}
+
+test "a box falls down a shaft exactly as wide as it is, and out of a wall it is a hair inside" {
+    const box: Box = .{ .half_extents = v(0.4, 0.9, 0.4) };
+    for (0..72) |i| {
+        const angle = std.math.degreesToRadians(@as(f32, @floatFromInt(i)) * 5);
+        const at: Vec3 = v(20.8, 0, -31.2);
+        const facing = turnedWall(at, angle).front;
+        // Turned, its corners reach further, and get 1 cm more.
+        const spare: f32 = if (i % 18 == 0) 0 else 0.01;
+        const reach = 0.4 * (@abs(facing.x) + @abs(facing.z)) + spare;
+        var world: CollisionWorld = .init(testing.allocator);
+        defer world.deinit();
+        try addQuads(&world, &.{ turnedWall(at.sub(facing.scale(reach)), angle), turnedWall(at.add(facing.scale(reach)), angle + std.math.pi) });
+        for ([_]f32{ 0, 0.0009, -0.0009, 0.003, -0.003 }) |off| {
+            const fallen = fallAlong(&world, box, at.add(facing.scale(off)), facing.scale(2));
+            testing.expect(fallen > 5) catch |err| {
+                std.debug.print("turned {d} rad, {d} m off: fell {d} m\n", .{ angle, off, fallen });
+                return err;
+            };
+        }
+    }
+}
+
+test "a box pushed into a corner of three walls still falls down it" {
+    const box: Box = .{ .half_extents = v(0.4, 0.9, 0.4) };
+    var world: CollisionWorld = .init(testing.allocator);
+    defer world.deinit();
+    const tau = std.math.tau;
+    const at = v(23.2, 0, -44);
+    // Walls on three sides, each through the corner of the box that reaches it.
+    var walls: [3]Quad = undefined;
+    for (&walls, [_]f32{ -0.7, 0, 0.7 }) |*wall, turn| {
+        const front = turnedWall(at, tau / 8.0 + turn).front;
+        wall.* = turnedWall(at.sub(front.scale(0.4 * (@abs(front.x) + @abs(front.z)))), tau / 8.0 + turn);
+    }
+    try addQuads(&world, &walls);
+    const into = turnedWall(at, tau / 8.0).front.scale(-1);
+    var position = at;
+    var velocity: Vec3 = .zero;
+    for (0..100) |_| {
+        velocity = velocity.add(into).add(v(0, -20.0 / 128.0, 0));
+        const move = world.moveBox(box, position, velocity.scale(1.0 / 128.0), velocity, 0);
+        position = move.position;
+        velocity = move.velocity;
+    }
+    try testing.expect(position.y < -5);
 }
 
 test "a disabled body is out of every query and an ignored one out of moves" {
