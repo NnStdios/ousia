@@ -2,8 +2,9 @@
 //! straight and unblocked: what `assetc` writes as `<map>/openness.ouop`
 //! beside the map's `.oumap`, and what any other tool may write instead. For
 //! what comes in with the wind, such as snow, dust, or rain. The spots are the
-//! texels of the map's lightmap (`Vertex.lightmap_uv`). What never opens is
-//! in the way, doors and lifts are not. A map without a lightmap has no such file.
+//! texels of the map's lightmap (`Vertex.lightmap_uv`). What is solid and
+//! never opens is in the way; doors, lifts, and what can be walked through
+//! are not. A map without a lightmap has no such file.
 
 const std = @import("std");
 const packed_sections = @import("packed_sections.zig");

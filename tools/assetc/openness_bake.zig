@@ -19,6 +19,10 @@ pub const Error = std.mem.Allocator.Error || std.Thread.SpawnError || error{TooM
 const surface_offset = 0.01;
 /// A spot from which more than this share of rays meets the back of a wall is inside it.
 const inside_share_max = 0.1;
+/// A spot facing up with something less than this far over it, m, is taken as
+/// covered by it, such as the ground under a floor or a box that stands on it.
+/// It gets what is beside it, so that things lie as thick up to where that starts.
+const buried_clearance = 0.25;
 /// How many texels past a surface's edges take on what is at its edge, for
 /// filtering. Must stay within `lighting.Settings.padding` of both neighbours.
 const spread_steps = 2;
@@ -35,8 +39,8 @@ pub fn bake(allocator: std.mem.Allocator, rays: *const RayScene, atlas: lightmap
     defer covered.deinit(allocator);
     const samples = try lightmap_bake.rasterize(allocator, map, rays.triangles, rays.face_normals, atlas, &covered);
     defer allocator.free(samples);
-    var shut: Shut = try .init(allocator, map);
-    defer shut.deinit(allocator);
+    var blockers: Blockers = try .init(allocator, rays);
+    defer blockers.deinit(allocator);
 
     const open = try allocator.alloc(u32, texel_count);
     defer allocator.free(open);
@@ -49,7 +53,7 @@ pub fn bake(allocator: std.mem.Allocator, rays: *const RayScene, atlas: lightmap
     const inside = try allocator.alloc(bool, samples.len);
     defer allocator.free(inside);
 
-    var job: Job = .{ .rays = rays, .shut = &shut, .samples = samples, .open = open, .inside = inside };
+    var job: Job = .{ .rays = rays, .blockers = &blockers, .samples = samples, .open = open, .inside = inside };
     try job.run();
     for (samples, inside) |sample, is_inside| {
         surfaces[sample.texel] = triangle_surfaces[sample.triangle];
@@ -66,41 +70,92 @@ fn surfacesOfTriangles(allocator: std.mem.Allocator, map: *const format.Map) std
     return result;
 }
 
-/// The map's movers that stay where they are until something breaks or
-/// presses them, such as a window.
-const Shut = struct {
+/// What keeps the open air out: what is solid in the map, and its movers
+/// that stay where they are until something breaks or presses them, such as
+/// a window. As what falls meets it, so that it lies where it is seen to land:
+/// not what can be walked through, however it looks.
+const Blockers = struct {
     vertices: std.ArrayList(Vec3) = .empty,
     triangles: std.ArrayList([3]u32) = .empty,
+    /// Per triangle, the share of rays it stops: less than 1 for those with holes, such as fences, and 1 for glass.
+    covers: std.ArrayList(f32) = .empty,
     bvh: ?Bvh = null,
 
-    fn init(allocator: std.mem.Allocator, map: *const format.Map) Error!Shut {
-        var shut: Shut = .{};
-        errdefer shut.deinit(allocator);
+    /// The back of one so near the start of a ray is of a simple shape round a finer one, m.
+    const hull_slack = 0.1;
+    /// How far past a triangle a ray that it let through goes on from, m.
+    const past = 1e-4;
+
+    fn init(allocator: std.mem.Allocator, rays: *const RayScene) Error!Blockers {
+        const map = rays.map;
+        const covers = try coversOfMaterials(allocator, rays);
+        defer allocator.free(covers);
+        var blockers: Blockers = .{};
+        errdefer blockers.deinit(allocator);
+        try blockers.vertices.appendSlice(allocator, map.collision_vertices);
+        for (map.collision_triangles, 0..) |triangle, i| {
+            const material = if (map.collision_materials.len == 0) format.none else map.collision_materials[i];
+            // Invisible walls and the sky.
+            if (material != format.none and map.materials[material].substance.sound.blocks_sound == 0) continue;
+            try blockers.triangles.append(allocator, triangle);
+            try blockers.covers.append(allocator, if (material == format.none) 1 else covers[material]);
+        }
         for (map.movers) |mover| {
             if (mover.kind == .door or mover.kind == .elevator) continue;
-            const first: u32 = @intCast(shut.vertices.items.len);
+            const first: u32 = @intCast(blockers.vertices.items.len);
             for (map.mover_collision_vertices[mover.first_collision_vertex..][0..mover.collision_vertex_count]) |vertex| {
-                try shut.vertices.append(allocator, mover.start.position.add(mover.start.rotation.rotate(vertex)));
+                try blockers.vertices.append(allocator, mover.start.position.add(mover.start.rotation.rotate(vertex)));
             }
             for (map.mover_collision_triangles[mover.first_collision_triangle..][0..mover.collision_triangle_count]) |triangle| {
-                try shut.triangles.append(allocator, .{ first + triangle[0], first + triangle[1], first + triangle[2] });
+                try blockers.triangles.append(allocator, .{ first + triangle[0], first + triangle[1], first + triangle[2] });
+                try blockers.covers.append(allocator, 1);
             }
         }
-        if (shut.triangles.items.len > 0) shut.bvh = try .init(allocator, shut.vertices.items, shut.triangles.items);
-        return shut;
+        if (blockers.triangles.items.len > 0) blockers.bvh = try .init(allocator, blockers.vertices.items, blockers.triangles.items);
+        return blockers;
     }
 
-    fn deinit(shut: *Shut, allocator: std.mem.Allocator) void {
-        if (shut.bvh) |*bvh| bvh.deinit(allocator);
-        shut.triangles.deinit(allocator);
-        shut.vertices.deinit(allocator);
+    fn deinit(blockers: *Blockers, allocator: std.mem.Allocator) void {
+        if (blockers.bvh) |*bvh| bvh.deinit(allocator);
+        blockers.covers.deinit(allocator);
+        blockers.triangles.deinit(allocator);
+        blockers.vertices.deinit(allocator);
+    }
+
+    /// The caller owns the result.
+    fn coversOfMaterials(allocator: std.mem.Allocator, rays: *const RayScene) std.mem.Allocator.Error![]f32 {
+        const covers = try allocator.alloc(f32, rays.map.materials.len);
+        @memset(covers, 1);
+        for (rays.map.surfaces) |surface| if (surface.material != format.none and surface.index_count > 0 and rays.map.materials[surface.material].alpha_mode == .mask) {
+            covers[surface.material] = rays.covers[surface.first_index / 3];
+        };
+        return covers;
+    }
+
+    fn stops(blockers: *const Blockers, origin: Vec3, direction: Vec3, random: std.Random) bool {
+        const bvh = blockers.bvh orelse return false;
+        var start: f32 = 0;
+        while (bvh.intersect(origin.add(direction.scale(start)), direction, RayScene.far)) |hit| {
+            start += hit.t + past;
+            if (start < hull_slack and blockers.normalOf(hit.triangle).dot(direction) > 0) continue;
+            const cover = blockers.covers.items[hit.triangle];
+            if (cover == 1 or random.float(f32) < cover) return true;
+        }
+        return false;
+    }
+
+    fn normalOf(blockers: *const Blockers, number: u32) Vec3 {
+        const triangle = blockers.triangles.items[number];
+        const vertices = blockers.vertices.items;
+        const a = vertices[triangle[0]];
+        return vertices[triangle[1]].sub(a).cross(vertices[triangle[2]].sub(a));
     }
 };
 
 /// Every texel, split across threads.
 const Job = struct {
     rays: *const RayScene,
-    shut: *const Shut,
+    blockers: *const Blockers,
     samples: []const lightmap_bake.Sample,
     /// Per texel; each thread writes only its samples'.
     open: []u32,
@@ -138,14 +193,15 @@ const Job = struct {
             const direction = openness_format.directionWithin(side, random.float(f32), random.float(f32));
             if (direction.dot(sample.face_normal) <= 0) continue;
             looked += 1;
-            if (job.rays.trace(origin, direction, RayScene.far, random)) |hit| {
-                if (hit.from_inside) back_faces += 1;
+            if (job.rays.trace(origin, direction, RayScene.far, random)) |hit| if (hit.from_inside) {
+                back_faces += 1;
                 continue;
-            }
-            if (job.shut.bvh) |*bvh| if (bvh.occluded(origin, direction, RayScene.far)) continue;
+            };
+            if (job.blockers.stops(origin, direction, random)) continue;
             open |= @as(u32, 1) << @intCast(side);
         }
-        inside.* = back_faces > inside_share_max * looked;
+        const is_buried = sample.face_normal.y > 0.5 and job.rays.solid.bvh.occluded(origin, .{ .x = 0, .y = 1, .z = 0 }, buried_clearance);
+        inside.* = is_buried or back_faces > inside_share_max * looked;
         return open;
     }
 };
@@ -200,7 +256,9 @@ test "a floor is open to every side, less under a roof, from straight above leas
     var charted = try lightmap_uv.generate(allocator, .{ .vertices = vertices.items, .indices = indices.items }, .{ .texel_size = 0.5, .padding = 2 });
     defer charted.deinit(allocator);
     const surfaces = [_]format.Surface{ .{ .first_index = 0, .index_count = 6 }, .{ .first_index = 6, .index_count = 12 } };
-    var map: format.Map = .{ .vertices = charted.vertices, .indices = charted.indices, .surfaces = &surfaces };
+    // The roof is solid; the floors need not be.
+    const roof = [_]Vec3{ .{ .x = 97, .y = 1, .z = -3 }, .{ .x = 103, .y = 1, .z = -3 }, .{ .x = 103, .y = 1, .z = 3 }, .{ .x = 97, .y = 1, .z = 3 } };
+    var map: format.Map = .{ .vertices = charted.vertices, .indices = charted.indices, .surfaces = &surfaces, .collision_vertices = &roof, .collision_triangles = &.{ .{ 0, 1, 2 }, .{ 0, 2, 3 } } };
 
     var baked = try bakeTest(allocator, &map, charted.atlas);
     defer baked.deinit(allocator);
@@ -224,6 +282,16 @@ test "a floor is open to every side, less under a roof, from straight above leas
     var with_pane = try bakeTest(allocator, &map, charted.atlas);
     defer with_pane.deinit(allocator);
     for (with_pane.open, with_pane.surfaces) |open, surface| if (surface == 0) try testing.expectEqual(0, open & 1);
+
+    // What can be walked through lets all in, though it is there to see.
+    map.collision_triangles = &.{};
+    var past_net = try bakeTest(allocator, &map, charted.atlas);
+    defer past_net.deinit(allocator);
+    var open_past: u32 = std.math.maxInt(u32);
+    for (past_net.open, past_net.surfaces) |open, surface| if (surface == 1 and open & 1 == 1) {
+        open_past &= open;
+    };
+    try testing.expectEqual(std.math.maxInt(u32), open_past);
 }
 
 fn bakeTest(allocator: std.mem.Allocator, map: *const format.Map, atlas: lightmap_uv.Atlas) !openness_format.Openness {
