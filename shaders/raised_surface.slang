@@ -28,15 +28,22 @@ WorldVertex raisedVertex(uint vertex_index : SV_VulkanVertexID)
     return worldVertex(vertex_index);
 }
 
+// `precise`, as patches have to agree on the edge they share to the last bit, or
+// cracks show: fused multiply-adds would round it by which corner comes first.
 WorldVertex between(WorldVertex a, WorldVertex b, WorldVertex c, float3 share)
 {
+    precise float3 world = a.world * share.x + b.world * share.y + c.world * share.z;
+    precise float3 normal = a.normal * share.x + b.normal * share.y + c.normal * share.z;
+    precise float4 color = a.color * share.x + b.color * share.y + c.color * share.z;
+    precise float2 uv = a.uv * share.x + b.uv * share.y + c.uv * share.z;
+    precise float2 lightmap_uv = a.lightmap_uv * share.x + b.lightmap_uv * share.y + c.lightmap_uv * share.z;
     WorldVertex v = a;
-    v.world = a.world * share.x + b.world * share.y + c.world * share.z;
-    v.normal = normalize(a.normal * share.x + b.normal * share.y + c.normal * share.z);
+    v.world = world;
+    v.normal = normalize(normal);
     v.tangent = a.tangent * share.x + b.tangent * share.y + c.tangent * share.z;
-    v.color = a.color * share.x + b.color * share.y + c.color * share.z;
-    v.uv = a.uv * share.x + b.uv * share.y + c.uv * share.z;
-    v.lightmap_uv = a.lightmap_uv * share.x + b.lightmap_uv * share.y + c.lightmap_uv * share.z;
+    v.color = color;
+    v.uv = uv;
+    v.lightmap_uv = lightmap_uv;
     return v;
 }
 
@@ -66,11 +73,12 @@ float edgeSpacing(float distance)
     return max(edge_per_meter * distance / worldProjectionScale(), edge_min);
 }
 
-// From its ends alone, so that both sides of an edge cut it alike.
+// From its ends alone, so that both sides of an edge cut it alike. Doubling, so that
+// no cut moves along the surface as the view comes closer: more only come between them.
 float cutsOf(WorldVertex a, WorldVertex b)
 {
     float near = distance(worldCamera(), 0.5 * (a.world + b.world));
-    return clamp(distance(a.world, b.world) / edgeSpacing(near), 1.0, cuts_max);
+    return exp2(round(log2(clamp(distance(a.world, b.world) / edgeSpacing(near), 1.0, cuts_max))));
 }
 
 Cuts cuts(InputPatch<WorldVertex, 3> corners)
@@ -98,7 +106,7 @@ Cuts cuts(InputPatch<WorldVertex, 3> corners)
 
 [shader("hull")]
 [domain("tri")]
-[partitioning("fractional_odd")]
+[partitioning("integer")]
 [outputtopology("triangle_cw")]
 [outputcontrolpoints(3)]
 [patchconstantfunc("cuts")]
@@ -109,7 +117,7 @@ WorldVertex raisedCuts(InputPatch<WorldVertex, 3> corners, uint corner : SV_Outp
 
 [shader("domain")]
 [domain("tri")]
-[partitioning("fractional_odd")]
+[partitioning("integer")]
 [outputtopology("triangle_cw")]
 WorldVertex raisedPoint(Cuts cut, float3 share : SV_DomainLocation, const OutputPatch<WorldVertex, 3> corners)
 {
