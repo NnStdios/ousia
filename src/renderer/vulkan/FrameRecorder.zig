@@ -14,6 +14,7 @@ const GpuAllocator = @import("GpuAllocator.zig");
 const GpuTimers = @import("GpuTimers.zig");
 const GroundFogSim = @import("GroundFogSim.zig");
 const LooseGroundSim = @import("LooseGroundSim.zig");
+const LooseGround = @import("../LooseGround.zig");
 const Meshes = @import("Meshes.zig");
 const ParticlePool = @import("ParticlePool.zig");
 const ParticleView = @import("ParticleView.zig");
@@ -234,7 +235,7 @@ pub fn createShader(recorder: *FrameRecorder, desc: Shader.Desc) Shaders.Error!S
 
 /// Replaces the overlays; see `Renderer.setOverlays`.
 pub fn setOverlays(recorder: *FrameRecorder, overlays: ?Overlay.Shaders, submitted: u64, warm_up: *PipelineWarmUp) Shaders.Error!void {
-    return recorder.shaders.setOverlays(overlays, recorder.gpu.context.gpu.tessellation, submitted, warm_up);
+    return recorder.shaders.setOverlays(overlays, submitted, warm_up);
 }
 
 /// Adds every pipeline `frame` draws with to `warm_up`, but those for suns'
@@ -364,7 +365,8 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
     recorder.scenes.light_shadows = &recorder.light_shadows;
     try recorder.ground_fog.prepare(gpu.context, gpu.allocator, gpu.builder(), gpu.textures, &recorder.arena, recorder.fogAround(frame));
     recorder.scenes.ground_fog = &recorder.ground_fog;
-    try recorder.loose_ground.prepare(gpu.context, gpu.allocator, gpu.builder(), gpu.textures, &recorder.arena, recorder.looseGroundEye(frame));
+    const shown = recorder.looseGroundShown(frame);
+    try recorder.loose_ground.prepare(gpu.context, gpu.allocator, gpu.builder(), &gpu.meshes.uploads, gpu.textures, &recorder.arena, if (shown) |at| at.eye else null, if (shown) |at| at.draw else null);
     recorder.scenes.loose_ground = &recorder.loose_ground;
     try recorder.readyRays(submitted);
     for (frame.passes.items, recorder.prepared.items, 0..) |*pass, *prepared, i| {
@@ -506,15 +508,16 @@ fn fogAround(recorder: *const FrameRecorder, frame: *const Frame) ?GroundFogSim.
     return null;
 }
 
-/// Where the first scene showing loose ground is seen from; null when none does.
-fn looseGroundEye(recorder: *const FrameRecorder, frame: *const Frame) ?core.math.Vec3 {
+/// How the first scene showing loose ground does, and where it is seen from; null when none does.
+fn looseGroundShown(recorder: *const FrameRecorder, frame: *const Frame) ?struct { eye: core.math.Vec3, draw: *const LooseGround.Draw } {
     for (frame.passes.items, 0..) |*pass, i| {
         if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
         const work = pass.work.scene;
-        if (work.list.loose_ground == null or work.light != .all or !work.parts.world) continue;
+        const draw = if (work.list.loose_ground) |*draw| draw else continue;
+        if (work.light != .all or !work.parts.world) continue;
         const camera = work.camera orelse work.list.camera orelse continue;
         const eye = scene_constants.cameraPosition(camera.view);
-        return .{ .x = eye[0], .y = eye[1], .z = eye[2] };
+        return .{ .eye = .{ .x = eye[0], .y = eye[1], .z = eye[2] }, .draw = draw };
     }
     return null;
 }

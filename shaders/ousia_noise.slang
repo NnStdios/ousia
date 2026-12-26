@@ -93,6 +93,17 @@ public float2 noisePairAt(float3 p, float width)
     return lerp(float2(0.5), rawNoise(p), detailLeft(width));
 }
 
+// Patches with soft edges that cover `share` of a space, 1 within them, m; others
+// for each `seed`. The same in any stage where points are `spacing` apart.
+public float patchesAt(float3 p, float share, float seed, float spacing)
+{
+    // Turned, as the cells of noise would else line up with floors and walls.
+    p = mul(float3x3(0.36, 0.48, -0.8, -0.8, 0.6, 0.0, 0.48, 0.64, 0.6), p) + seed;
+    float field = 0.65 * noisePairAt(p * 0.21, 0.0).x + 0.25 * noisePairAt(p.yzx * 0.9, spacing * 0.9).x + 0.1 * noisePairAt(p.zxy * 3.7, spacing * 3.7).x;
+    float edge = lerp(0.2, 0.8, share);
+    return 1.0 - smoothstep(edge - 0.05, edge + 0.05, field);
+}
+
 // `noise` without the texture's filtering, whose steps show when a cell
 // covers hundreds of pixels. Four texture reads, which cost little more.
 public float noiseExact(float3 p)

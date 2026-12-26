@@ -1,7 +1,6 @@
-//! Keeps loose ground on the GPU by `shaders/loose_ground_sim.slang`: what
-//! was pressed into it, in a coarse level of cells for all of it and a fine
-//! one that follows the camera, each working only on the tiles where
-//! something happened, in steps all as long.
+//! Keeps loose ground on the GPU by `shaders/loose_ground_sim.slang`: its
+//! floors, and what was pressed into it in tiles of cells, working only on
+//! those where something happened, in steps all as long.
 
 const std = @import("std");
 const core = @import("core");
@@ -22,7 +21,9 @@ const PipelineVariants = @import("PipelineVariants.zig");
 const Retired = @import("Retired.zig").Retired;
 const Textures = @import("Textures.zig");
 const LooseGround = @import("../LooseGround.zig");
+const LooseGroundPatches = @import("../LooseGroundPatches.zig");
 const LooseGroundTiles = @import("../LooseGroundTiles.zig");
+const WorldPass = @import("WorldPass.zig");
 
 const Vec3 = core.math.Vec3;
 const Shape = LooseGround.Shape;
@@ -38,38 +39,31 @@ pub const Error = LooseGroundImages.Error || ComputePipeline.Error || FrameArena
 const step_seconds: f32 = 1.0 / 60.0;
 /// After a long frame the rest is left out.
 const steps_max = 4;
-/// Cells of the coarse level along a side of the bed's texels.
-const bed_cells = 2;
 /// The share of the way to its edge at which the fine level starts to fade out.
 const fine_fades_from = 0.7;
-/// How much deeper or shallower it has to lie before what was pressed is pressed in anew: a share of it, and m.
-const depth_step_share = 0.02;
-const depth_step: f32 = 0.002;
-/// The same of what was laid on top, m.
-const laid_step: f32 = 0.004;
-
 /// The entry points of the shader.
-const Entry = enum { lay, stamp, slide, keep, publish, shadow };
+const Entry = enum { lay, stamp, slide, keep, mark, publish, shadow, markShaded };
 
 /// Must match `Press` in `shaders/loose_ground_sim.slang`.
 const GpuPress = extern struct {
-    at: [2]f32,
-    along: [2]f32,
+    at: [3]f32,
     half_width: f32,
+    along: [2]f32,
     half_length: f32,
     share: f32,
+    depth: f32,
     rim: f32,
     laid: f32,
     shape: u32,
-    padding: [2]f32 = @splat(0),
 
-    fn of(one: *const LooseGround.Press, corner: Vec3) GpuPress {
+    fn of(one: *const LooseGround.Press) GpuPress {
         return .{
-            .at = .{ one.at[0] - corner.x, one.at[1] - corner.z },
-            .along = .{ @sin(one.turn), @cos(one.turn) },
+            .at = .{ one.at.x, one.at.y, one.at.z },
             .half_width = one.half_width,
+            .along = .{ @sin(one.turn), @cos(one.turn) },
             .half_length = one.half_length,
             .share = one.share,
+            .depth = one.depth,
             .rim = one.rim,
             .laid = one.laid,
             .shape = one.shape,
@@ -77,18 +71,35 @@ const GpuPress = extern struct {
     }
 };
 
+/// Must match `LooseSheet` in `shaders/loose_ground.slang`.
+const GpuSheet = extern struct { corner: [2]f32, base: f32, padding: u32 = 0 };
+
+/// Must match `LooseBed` in `shaders/loose_ground.slang`.
+const GpuBed = extern struct {
+    sheets: vk.DeviceAddress,
+    depth: f32,
+    unevenness: f32,
+    spacing: f32,
+    floors: u32,
+    shares: u32,
+    texel_y: f32,
+    bare_share: f32,
+    bare_depth: f32,
+    bare_seed: f32,
+    padding: u32 = 0,
+};
+
 /// Must match `Step` in `shaders/loose_ground_sim.slang`.
 const Step = extern struct {
-    tiles: [2]i32,
-    cell_size: f32,
-    depth: f32,
-    size: [2]f32,
+    bed: GpuBed,
     laid: f32,
-    unevenness: f32,
     slide: f32,
     packed_slide: f32,
-    bed: u32,
-    padding: u32 = 0,
+    light: u32,
+    sky_color: u32,
+    sky_direction: u32,
+    samples: vk.DeviceAddress,
+    sample_shares: vk.DeviceAddress,
     cells: vk.DeviceAddress,
     next_cells: vk.DeviceAddress,
     presses: vk.DeviceAddress,
@@ -101,103 +112,75 @@ const Constants = extern struct { step: vk.DeviceAddress, jobs: vk.DeviceAddress
 
 const Programs = ComputePrograms(Entry, Constants);
 
-/// Must match `LooseLevel` in `shaders/loose_ground.slang`.
-const GpuLevel = extern struct {
-    per_meter: [2]f32,
-    cell_size: f32,
+/// Must match `LooseGround` in `shaders/loose_ground.slang`.
+pub const GpuGround = extern struct {
+    bed: GpuBed,
+    patches: vk.DeviceAddress = 0,
+    slots: vk.DeviceAddress = 0,
+    touched: vk.DeviceAddress,
+    fine_from: f32,
+    fine_to: f32,
+    parts: u32,
+    part_size: f32,
+    size: f32,
+    shades: u32,
+    light: u32,
+    sky_color: u32,
+    sky_direction: u32,
     drawn: u32,
     even: u32,
     odd: u32,
-    blocks: [2]u32,
-    touched: vk.DeviceAddress,
-};
-
-/// Must match `LooseGround` in `shaders/loose_ground.slang`.
-pub const GpuGround = extern struct {
-    corner: [2]f32,
-    size: [2]f32,
-    floor: f32,
-    depth: f32,
-    fine_from: f32,
-    fine_to: f32,
-    coarse: GpuLevel,
-    fine: GpuLevel,
-    bed: u32,
-    shades: u32,
-    padding: [2]u32 = @splat(0),
-    lightmap_u: [4]f32,
-    lightmap_v: [4]f32,
-    patches: vk.DeviceAddress,
 };
 
 /// A list of tiles as the GPU has it this frame.
 const Jobs = struct { address: vk.DeviceAddress = 0, count: u32 = 0 };
 
-const Level = struct {
-    cell_size: f32,
-    tiles: LooseGroundTiles,
-    images: LooseGroundImages,
-    /// Whether its images were ever used.
-    ready: bool = false,
-    /// What `record` does this frame.
-    step: vk.DeviceAddress = 0,
-    stamped: Jobs = .{},
-    sliding: Jobs = .{},
-    changed: Jobs = .{},
-
-    fn deinit(level: *Level, context: *const Context, allocator: *GpuAllocator) void {
-        level.tiles.deinit();
-        level.images.deinit(context, allocator);
-    }
-
-    fn gpu(level: *const Level) GpuLevel {
-        const side = level.tiles.tile_size;
-        return .{
-            .per_meter = .{ 1 / (side * @as(f32, @floatFromInt(level.tiles.count[0]))), 1 / (side * @as(f32, @floatFromInt(level.tiles.count[1]))) },
-            .cell_size = level.cell_size,
-            .drawn = level.images.descriptor(.drawn),
-            .even = level.images.descriptor(.even),
-            .odd = level.images.descriptor(.odd),
-            .blocks = .{ level.tiles.count[0] * blocks_per_side, level.tiles.count[1] * blocks_per_side },
-            .touched = level.images.touched.address,
-        };
-    }
-};
-
 /// What a ground takes on the GPU, made once it is shown.
 const Made = struct {
-    bed: PassImage,
-    /// Whether the bed was laid, with the unevenness there is.
-    laid: bool = false,
-    bed_ready: bool = false,
-    coarse: Level,
-    fine: Level,
+    images: LooseGroundImages,
+    /// Of `GpuSheet`s, `LooseGround.Sample`s, and their shares.
+    sheets: GpuBuffer,
+    samples: GpuBuffer,
+    shares: GpuBuffer,
+    /// Whether the images were ever used.
+    ready: bool = false,
 
     /// For `Retired`.
     pub fn deinit(made: *Made, context: *const Context, allocator: *GpuAllocator) void {
-        made.coarse.deinit(context, allocator);
-        made.fine.deinit(context, allocator);
-        made.bed.deinit(context, allocator);
-    }
-
-    fn markSlots(made: *const Made, used: *std.StaticBitSet(Textures.loose_ground_images_max)) void {
-        used.set(made.bed.slot);
-        for ([_]*const Level{ &made.coarse, &made.fine }) |level| for (&level.images.images) |*image| used.set(image.slot);
+        made.images.deinit(context, allocator);
+        made.sheets.deinit(context, allocator);
+        made.samples.deinit(context, allocator);
+        made.shares.deinit(context, allocator);
     }
 };
 
-const slots_per_ground = 1 + 2 * @typeInfo(LooseGroundImages.Slots).array.len;
+/// What is known of a ground without the GPU.
+const Plan = struct {
+    tiles: LooseGroundTiles,
+    patches: LooseGroundPatches,
+
+    fn deinit(plan: *Plan) void {
+        plan.tiles.deinit();
+        plan.patches.deinit();
+    }
+};
+
+const slots_per_ground = LooseGroundImages.image_count;
 
 gpa: std.mem.Allocator,
 ground: ?LooseGround = null,
 state: LooseGround.State = .{},
-/// What the tiles were pressed into with.
-stamped_depth: f32 = 0,
-stamped_laid: f32 = 0,
 presses: std.ArrayList(LooseGround.Press) = .empty,
 /// Of `presses`, how many are in the cells.
 pressed_count: usize = 0,
 seconds: f32 = 0,
+plan: ?Plan = null,
+/// Per sample, how much of the ground it gets, 255 for `LooseGround.share_most`.
+shares: std.ArrayList(u8) = .empty,
+/// Whether the sheets' images are to be made again, of the baked light in `lightmaps`.
+unlaid: bool = true,
+shares_changed: bool = false,
+lightmaps: WorldPass.LightmapSlots = .{},
 made: ?Made = null,
 retired: Retired(Made) = .{},
 /// `shapes_max` of them, one after the other; made with the first.
@@ -206,8 +189,17 @@ layout: ?vk.DescriptorSetLayout = null,
 /// On the heap, as `programs` keeps a slice of it.
 set_layouts: ?*[2]vk.DescriptorSetLayout = null,
 programs: Programs = .{ .spirv = &shaders.loose_ground_sim, .name = "loose ground" },
-/// Whether `record` has anything to do this frame.
-prepared: ?u32 = null,
+/// What `record` does this frame; null for nothing.
+prepared: ?Prepared = null,
+
+const Prepared = struct {
+    /// Steps of sliding.
+    due: u32,
+    step: vk.DeviceAddress,
+    stamped: Jobs,
+    sliding: Jobs,
+    changed: Jobs,
+};
 
 pub fn init(gpa: std.mem.Allocator) LooseGroundSim {
     return .{ .gpa = gpa };
@@ -215,6 +207,8 @@ pub fn init(gpa: std.mem.Allocator) LooseGroundSim {
 
 pub fn deinit(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllocator) void {
     const vkd = context.device.api();
+    if (sim.plan) |*plan| plan.deinit();
+    sim.shares.deinit(sim.gpa);
     if (sim.made) |*made| made.deinit(context, allocator);
     sim.retired.deinit(sim.gpa, context, allocator);
     if (sim.shapes) |*shapes| shapes.deinit(context, allocator);
@@ -228,10 +222,39 @@ pub fn deinit(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllo
 pub fn set(sim: *LooseGroundSim, ground: ?LooseGround, submitted: u64) (LooseGround.Error || std.mem.Allocator.Error)!void {
     if (ground) |*wanted| try wanted.validate();
     try sim.retired.reserve(sim.gpa, 1);
+    const plan: ?Plan = if (ground) |*wanted| new: {
+        try sim.shares.resize(sim.gpa, wanted.samples.len);
+        var tiles: LooseGroundTiles = try .init(sim.gpa, wanted.*);
+        errdefer tiles.deinit();
+        break :new .{ .tiles = tiles, .patches = .{ .gpa = sim.gpa } };
+    } else null;
+    // None lies anywhere until it is said how much.
+    @memset(sim.shares.items, 0);
+    if (sim.plan) |*old| old.deinit();
+    sim.plan = plan;
     if (sim.made) |made| sim.retired.add(made, submitted);
     sim.made = null;
     sim.ground = ground;
+    sim.unlaid = true;
     sim.presses.clearRetainingCapacity();
+    sim.pressed_count = 0;
+}
+
+/// See `Renderer.setLooseGroundShares`.
+pub fn setShares(sim: *LooseGroundSim, shares: []const u8) void {
+    if (sim.ground == null or shares.len != sim.shares.items.len) return;
+    if (std.mem.eql(u8, sim.shares.items, shares)) return;
+    @memcpy(sim.shares.items, shares);
+    sim.shares_changed = true;
+}
+
+/// See `Renderer.setLooseGroundFineness`.
+pub fn setFineness(sim: *LooseGroundSim, parts: u32) void {
+    const ground = if (sim.ground) |*ground| ground else return;
+    if (ground.fine_parts == parts or !std.math.isPowerOfTwo(parts) or parts > LooseGround.fine_parts_max) return;
+    ground.fine_parts = parts;
+    sim.plan.?.tiles.setFineParts(parts);
+    // All that was pressed in is taken anew.
     sim.pressed_count = 0;
 }
 
@@ -251,6 +274,8 @@ pub fn press(sim: *LooseGroundSim, one: LooseGround.Press) std.mem.Allocator.Err
         // What they left stays in the cells until those are made anew.
         const dropped = LooseGround.presses_max / 8;
         sim.presses.replaceRangeAssumeCapacity(0, dropped, &.{});
+        // Those that no tile has yet are not known to them either.
+        if (sim.pressed_count > 0) sim.plan.?.tiles.forget(dropped);
         sim.pressed_count -|= dropped;
     }
     try sim.presses.append(sim.gpa, one);
@@ -260,7 +285,7 @@ pub fn press(sim: *LooseGroundSim, one: LooseGround.Press) std.mem.Allocator.Err
 pub fn smooth(sim: *LooseGroundSim) void {
     sim.presses.clearRetainingCapacity();
     sim.pressed_count = 0;
-    sim.restart();
+    if (sim.plan) |*plan| plan.tiles.smooth();
 }
 
 /// See `Renderer.stepLooseGround`.
@@ -269,23 +294,9 @@ pub fn step(sim: *LooseGroundSim, seconds: f32, state: LooseGround.State) void {
     const old = sim.state;
     sim.state = state.clamped();
     const now = &sim.state;
-    if (old.unevenness != now.unevenness) if (sim.made) |*made| {
-        made.laid = false;
-    };
-    const same = old.unevenness == now.unevenness and old.slide_degrees == now.slide_degrees and old.packed_slide_degrees == now.packed_slide_degrees and
-        old.settles == now.settles and old.fine == now.fine and old.shades == now.shades;
-    if (!same) return sim.restart();
-    const deeper = @abs(now.depth - sim.stamped_depth) > depth_step + depth_step_share * now.depth;
-    if (!deeper and @abs(now.laid - sim.stamped_laid) <= laid_step) return;
-    sim.stamped_depth = now.depth;
-    sim.stamped_laid = now.laid;
-    if (sim.made) |*made| for ([_]*Level{ &made.coarse, &made.fine }) |level| level.tiles.refresh();
-}
-
-fn restart(sim: *LooseGroundSim) void {
-    sim.stamped_depth = sim.state.depth;
-    sim.stamped_laid = sim.state.laid;
-    if (sim.made) |*made| for ([_]*Level{ &made.coarse, &made.fine }) |level| level.tiles.restart();
+    const same = old.slide_degrees == now.slide_degrees and old.packed_slide_degrees == now.packed_slide_degrees and
+        old.settles == now.settles and old.shades == now.shades;
+    if (!same) if (sim.plan) |*plan| plan.tiles.restart();
 }
 
 /// Frees what no frame in flight uses any more, `submitted` frames in.
@@ -294,51 +305,98 @@ pub fn collect(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAll
 }
 
 /// Readies what the frame about to be recorded does to the ground, seen from
-/// `eye`; null when it shows none. The first time it does, what that needs is
-/// compiled in the background, and the ground waits for it.
-pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllocator, builder: PipelineVariants.Builder, textures: *Textures, arena: *FrameArena, eye: ?Vec3) Error!void {
+/// `eye` and shown as `draw` says; null when it shows none. What that needs is
+/// compiled in the background as soon as a frame shows one, even with none
+/// lying yet, and the ground waits for it.
+pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllocator, builder: PipelineVariants.Builder, uploads: *BufferUploads, textures: *Textures, arena: *FrameArena, eye: ?Vec3, draw: ?*const LooseGround.Draw) Error!void {
     sim.prepared = null;
     const from = eye orelse return;
     const ground = if (sim.ground) |*ground| ground else return;
-    if (sim.state.depth <= 0 or sim.shapes == null) return;
     if (!try sim.readyPrograms(context, allocator, builder, textures)) return;
-    if (sim.made == null) sim.made = try sim.make(context, allocator, textures, ground) orelse return;
+    if (sim.state.depth <= 0 or sim.shapes == null or ground.sheets.len == 0) return;
+    if (sim.made == null) sim.made = try sim.make(context, allocator, uploads, textures, ground) orelse return;
     const made = &sim.made.?;
+    if (sim.shares_changed) try uploads.write(made.shares.handle, 0, sim.shares.items);
+    const lightmaps: WorldPass.LightmapSlots = .ofImages(draw.?.lightmap, draw.?.sky_lightmap, textures);
+    if (sim.shares_changed or !std.meta.eql(lightmaps, sim.lightmaps)) sim.unlaid = true;
+    sim.shares_changed = false;
+    sim.lightmaps = lightmaps;
     const due: u32 = @intFromFloat(@min(sim.seconds / step_seconds + 1e-3, steps_max));
-    const presses = try sim.writePresses(arena, ground);
-    if (sim.state.fine) made.fine.tiles.moveTo(.{ from.x - ground.corner.x, from.z - ground.corner.z });
+    const tiles = &sim.plan.?.tiles;
     // What was planned and not written would be lost.
-    errdefer sim.restart();
-    try sim.plan(arena, &made.coarse, ground, presses, due);
-    if (sim.state.fine) try sim.plan(arena, &made.fine, ground, presses, due) else {
-        made.fine.stamped = .{};
-        made.fine.sliding = .{};
-        made.fine.changed = .{};
-    }
+    errdefer tiles.restart();
+    try tiles.plan(sim.presses.items, @intCast(sim.pressed_count), .{
+        .eye = from,
+        .steps = if (sim.state.settles) due else 0,
+        .fine = sim.state.fine,
+        .laid = sim.state.laid,
+        .depth = sim.state.depth,
+    });
     sim.pressed_count = sim.presses.items.len;
-    sim.prepared = due;
+    const written: Step = .{
+        .bed = sim.gpuBed(),
+        .laid = sim.state.laid,
+        .slide = @tan(std.math.degreesToRadians(sim.state.slide_degrees)),
+        .packed_slide = @tan(std.math.degreesToRadians(sim.state.packed_slide_degrees)),
+        .light = lightmaps.lightmap,
+        .sky_color = lightmaps.sky_lightmaps & 0xffff,
+        .sky_direction = lightmaps.sky_lightmaps >> 16,
+        .samples = made.samples.address,
+        .sample_shares = made.shares.address,
+        .cells = made.images.cells.address,
+        .next_cells = made.images.next_cells.address,
+        .presses = if (tiles.press_indices.items.len == 0) 0 else try sim.writePresses(arena),
+        .press_indices = if (tiles.press_indices.items.len == 0) 0 else (try arena.write(std.mem.sliceAsBytes(tiles.press_indices.items))).address,
+        .shapes = sim.shapes.?.address,
+        .touched = made.images.touched.address,
+    };
+    sim.prepared = .{
+        .due = due,
+        .step = (try arena.write(std.mem.asBytes(&written))).address,
+        .stamped = try writeJobs(arena, tiles.stamped.items),
+        .sliding = try writeJobs(arena, tiles.sliding.items),
+        .changed = try writeJobs(arena, tiles.changed.items),
+    };
 }
 
-/// What scenes read, but for what `Draw` says; null when nothing is to be seen.
+fn gpuBed(sim: *const LooseGroundSim) GpuBed {
+    const made = &sim.made.?;
+    return .{
+        .sheets = made.sheets.address,
+        .depth = sim.state.depth,
+        .unevenness = sim.state.unevenness,
+        .spacing = sim.ground.?.spacing,
+        .floors = made.images.descriptor(.floors),
+        .shares = made.images.descriptor(.shares),
+        .texel_y = 1 / @as(f32, @floatFromInt(made.images.sheetRows() * LooseGround.sheet_side)),
+        .bare_share = sim.state.bare_share,
+        .bare_depth = sim.state.bare_depth,
+        .bare_seed = sim.state.bare_seed,
+    };
+}
+
+/// What scenes read, but for the patches; null when nothing is to be seen.
 pub fn gpuGround(sim: *const LooseGroundSim) ?GpuGround {
     if (sim.prepared == null) return null;
-    const made = &sim.made.?;
+    const images = &sim.made.?.images;
     const ground = &sim.ground.?;
-    const edge = made.fine.tiles.tile_size * @as(f32, @floatFromInt(made.fine.tiles.count[0] / 2)) - ground.fine_cell_size;
+    const size = ground.sheetSize();
+    const has_sky = sim.lightmaps.sky_lightmaps != 0;
     return .{
-        .corner = .{ ground.corner.x, ground.corner.z },
-        .size = ground.size,
-        .floor = ground.corner.y,
-        .depth = sim.state.depth,
-        .fine_from = if (sim.state.fine) edge * fine_fades_from else 0,
-        .fine_to = if (sim.state.fine) edge else 0,
-        .coarse = made.coarse.gpu(),
-        .fine = made.fine.gpu(),
-        .bed = Textures.looseGroundDescriptor(made.bed.slot),
+        .bed = sim.gpuBed(),
+        .touched = images.touched.address,
+        .fine_from = if (sim.state.fine) ground.fine_reach * fine_fades_from else 0,
+        .fine_to = if (sim.state.fine) ground.fine_reach else 0,
+        .parts = ground.fine_parts,
+        .part_size = size / @as(f32, @floatFromInt(ground.fine_parts)),
+        .size = size,
         .shades = @intFromBool(sim.state.shades),
-        .lightmap_u = @splat(0),
-        .lightmap_v = @splat(0),
-        .patches = 0,
+        .light = if (sim.lightmaps.lightmap != 0) images.descriptor(.light) else 0,
+        .sky_color = if (has_sky) images.descriptor(.sky_color) else 0,
+        .sky_direction = if (has_sky) images.descriptor(.sky_direction) else 0,
+        .drawn = images.descriptor(.drawn),
+        .even = images.descriptor(.even),
+        .odd = images.descriptor(.odd),
     };
 }
 
@@ -360,32 +418,29 @@ fn readyPrograms(sim: *LooseGroundSim, context: *const Context, allocator: *GpuA
 }
 
 /// Null while the last grounds still hold too many slots, for a frame or two.
-fn make(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllocator, textures: *const Textures, ground: *const LooseGround) Error!?Made {
+fn make(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllocator, uploads: *BufferUploads, textures: *const Textures, ground: *const LooseGround) Error!?Made {
     const slots = sim.freeSlots() orelse return null;
-    const coarse_tile = ground.cell_size * LooseGroundTiles.tile_cells;
-    var coarse_count: [2]u32 = undefined;
-    for (&coarse_count, ground.size) |*count, size| count.* = @intFromFloat(@ceil(size / coarse_tile));
-    const fine_half: u32 = @intFromFloat(@ceil(ground.fine_reach / (ground.fine_cell_size * LooseGroundTiles.tile_cells)));
-    const fine_count: [2]u32 = @splat(2 * fine_half + 1);
-    const bed_count = [2]u32{ coarse_count[0] * LooseGroundTiles.tile_cells / bed_cells, coarse_count[1] * LooseGroundTiles.tile_cells / bed_cells };
-    var bed = try LooseGroundImages.createBed(context, allocator, textures, bed_count, slots[0]);
-    errdefer bed.deinit(context, allocator);
-    var coarse = try sim.makeLevel(context, allocator, textures, ground.cell_size, coarse_count, &bed, slots[1..4].*);
-    errdefer coarse.deinit(context, allocator);
-    const fine = try sim.makeLevel(context, allocator, textures, ground.fine_cell_size, fine_count, &bed, slots[4..7].*);
-    return .{ .bed = bed, .coarse = coarse, .fine = fine };
-}
-
-fn makeLevel(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllocator, textures: *const Textures, cell_size: f32, count: [2]u32, bed: *const PassImage, slots: LooseGroundImages.Slots) Error!Level {
-    var tiles: LooseGroundTiles = try .init(sim.gpa, cell_size, count);
-    errdefer tiles.deinit();
-    const cells = [2]u32{ count[0] * LooseGroundTiles.tile_cells, count[1] * LooseGroundTiles.tile_cells };
-    return .{ .cell_size = cell_size, .tiles = tiles, .images = try .init(context, allocator, textures, sim.layout.?, cells, bed, slots) };
+    var images: LooseGroundImages = try .init(context, allocator, textures, sim.layout.?, ground.sheets.len, slots);
+    errdefer images.deinit(context, allocator);
+    var sheets: GpuBuffer = try .init(context, allocator, ground.sheets.len * @sizeOf(GpuSheet), .device_local, "loose ground sheets");
+    errdefer sheets.deinit(context, allocator);
+    var samples: GpuBuffer = try .init(context, allocator, ground.samples.len * @sizeOf(LooseGround.Sample), .device_local, "loose ground samples");
+    errdefer samples.deinit(context, allocator);
+    // Read four at a time.
+    var shares: GpuBuffer = try .init(context, allocator, std.mem.alignForward(usize, ground.samples.len, 4), .device_local, "loose ground shares");
+    errdefer shares.deinit(context, allocator);
+    const placed = try sim.gpa.alloc(GpuSheet, ground.sheets.len);
+    defer sim.gpa.free(placed);
+    for (placed, ground.sheets) |*to, *sheet| to.* = .{ .corner = ground.cornerOf(sheet), .base = sheet.base };
+    try uploads.write(sheets.handle, 0, std.mem.sliceAsBytes(placed));
+    try uploads.write(samples.handle, 0, std.mem.sliceAsBytes(ground.samples));
+    sim.shares_changed = true;
+    return .{ .images = images, .sheets = sheets, .samples = samples, .shares = shares };
 }
 
 fn freeSlots(sim: *const LooseGroundSim) ?[slots_per_ground]u32 {
     var used: std.StaticBitSet(Textures.loose_ground_images_max) = .empty;
-    for (sim.retired.list.items) |*entry| entry.resource.markSlots(&used);
+    for (sim.retired.list.items) |*entry| for (&entry.resource.images.images.values) |*image| used.set(image.slot);
     var free: [slots_per_ground]u32 = undefined;
     for (&free) |*slot| {
         const found = used.complement().findFirstSet() orelse return null;
@@ -395,40 +450,12 @@ fn freeSlots(sim: *const LooseGroundSim) ?[slots_per_ground]u32 {
     return free;
 }
 
-/// All of them, as any may be pressed in anew; 0 while no tile needs one.
-fn writePresses(sim: *const LooseGroundSim, arena: *FrameArena, ground: *const LooseGround) Error!vk.DeviceAddress {
-    const count = sim.presses.items.len;
-    if (count == 0) return 0;
-    const piece = try arena.alloc(count * @sizeOf(GpuPress));
+/// All of them, as any may be pressed in anew.
+fn writePresses(sim: *const LooseGroundSim, arena: *FrameArena) Error!vk.DeviceAddress {
+    const piece = try arena.alloc(sim.presses.items.len * @sizeOf(GpuPress));
     const written: []GpuPress = @alignCast(std.mem.bytesAsSlice(GpuPress, piece.bytes));
-    for (written, sim.presses.items) |*to, *one| to.* = .of(one, ground.corner);
+    for (written, sim.presses.items) |*to, *one| to.* = .of(one);
     return piece.address;
-}
-
-fn plan(sim: *const LooseGroundSim, arena: *FrameArena, level: *Level, ground: *const LooseGround, presses: vk.DeviceAddress, due: u32) Error!void {
-    const tiles = &level.tiles;
-    try tiles.plan(sim.presses.items, sim.pressed_count, .{ ground.corner.x, ground.corner.z }, if (sim.state.settles) due else 0);
-    level.stamped = try writeJobs(arena, tiles.stamped.items);
-    level.sliding = try writeJobs(arena, tiles.sliding.items);
-    level.changed = try writeJobs(arena, tiles.changed.items);
-    const written: Step = .{
-        .tiles = .{ @intCast(tiles.count[0]), @intCast(tiles.count[1]) },
-        .cell_size = level.cell_size,
-        .depth = sim.state.depth,
-        .size = ground.size,
-        .laid = sim.state.laid,
-        .unevenness = sim.state.unevenness,
-        .slide = @tan(std.math.degreesToRadians(sim.state.slide_degrees)),
-        .packed_slide = @tan(std.math.degreesToRadians(sim.state.packed_slide_degrees)),
-        .bed = Textures.looseGroundDescriptor(sim.made.?.bed.slot),
-        .cells = level.images.cells.address,
-        .next_cells = level.images.next_cells.address,
-        .presses = presses,
-        .press_indices = if (tiles.press_indices.items.len == 0) 0 else (try arena.write(std.mem.sliceAsBytes(tiles.press_indices.items))).address,
-        .shapes = sim.shapes.?.address,
-        .touched = level.images.touched.address,
-    };
-    level.step = (try arena.write(std.mem.asBytes(&written))).address;
 }
 
 fn writeJobs(arena: *FrameArena, jobs: []const LooseGroundTiles.Job) Error!Jobs {
@@ -438,20 +465,12 @@ fn writeJobs(arena: *FrameArena, jobs: []const LooseGroundTiles.Job) Error!Jobs 
 
 /// Records what `prepare` readied, before anything reads the ground.
 pub fn record(sim: *LooseGroundSim, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, textures: *const Textures, timers: *GpuTimers) void {
-    const due = sim.prepared orelse return;
-    sim.seconds = if (sim.seconds >= steps_max * step_seconds) 0 else @max(sim.seconds - @as(f32, @floatFromInt(due)) * step_seconds, 0);
+    const prepared = sim.prepared orelse return;
+    sim.seconds = if (sim.seconds >= steps_max * step_seconds) 0 else @max(sim.seconds - @as(f32, @floatFromInt(prepared.due)) * step_seconds, 0);
     const made = &sim.made.?;
-    const levels = [_]*Level{ &made.coarse, &made.fine };
-    var changes: u32 = 0;
-    for (levels) |level| {
-        changes += level.changed.count;
-        if (level.ready) continue;
-        level.ready = true;
-        for (&level.images.images) |*image| LooseGroundImages.readyLayout(vkd, command_buffer, image);
-    }
-    if (!made.bed_ready) LooseGroundImages.readyLayout(vkd, command_buffer, &made.bed);
-    made.bed_ready = true;
-    if (changes == 0 and made.laid) return;
+    if (!made.ready) made.images.readyLayouts(vkd, command_buffer);
+    made.ready = true;
+    if (prepared.changed.count == 0 and !sim.unlaid) return;
     // The last frame, on the same queue, is done reading them.
     barrier.memory(vkd, command_buffer, .{
         .src_stage_mask = readers.merge(.{ .compute_shader = true }),
@@ -459,26 +478,29 @@ pub fn record(sim: *LooseGroundSim, vkd: vk.DeviceProxy, command_buffer: vk.Comm
         .dst_stage_mask = .{ .compute_shader = true },
         .dst_access_mask = both,
     });
-    const r: Recording = .{ .sim = sim, .vkd = vkd, .command_buffer = command_buffer, .textures = textures };
-    if (!made.laid) {
-        r.lay(made);
-        made.laid = true;
-    }
-    r.runAll(.stamp, &levels, .stamped);
+    const r: Recording = .{ .sim = sim, .vkd = vkd, .command_buffer = command_buffer, .textures = textures, .step = prepared.step };
+    if (sim.unlaid) r.run(.lay, .{ .count = @intCast(sim.ground.?.sheets.len) }, groups_per_sheet * groups_per_sheet);
+    sim.unlaid = false;
+    timers.mark(vkd, command_buffer, "loose_ground", "lay");
+    r.run(.stamp, prepared.stamped, groups_per_tile);
     timers.mark(vkd, command_buffer, "loose_ground", "press");
-    if (made.coarse.sliding.count + made.fine.sliding.count > 0) for (0..due) |_| {
-        r.runAll(.slide, &levels, .sliding);
-        r.runAll(.keep, &levels, .sliding);
+    if (prepared.sliding.count > 0) for (0..prepared.due) |_| {
+        r.run(.slide, prepared.sliding, groups_per_tile);
+        r.run(.keep, prepared.sliding, groups_per_tile);
     };
     timers.mark(vkd, command_buffer, "loose_ground", "slide");
-    r.runAll(.publish, &levels, .changed);
+    r.run(.mark, prepared.changed, groups_per_tile);
+    r.run(.publish, prepared.changed, groups_per_slot * groups_per_slot);
     timers.mark(vkd, command_buffer, "loose_ground", "publish");
-    if (sim.state.shades) r.runAll(.shadow, &levels, .changed);
+    if (sim.state.shades) {
+        r.run(.shadow, prepared.changed, groups_per_slot * groups_per_slot);
+        r.run(.markShaded, prepared.changed, groups_per_tile);
+    }
     barrier.memory(vkd, command_buffer, .{
         .src_stage_mask = .{ .compute_shader = true },
         .src_access_mask = .{ .shader_storage_write = true },
         .dst_stage_mask = readers,
-        .dst_access_mask = .{ .shader_sampled_read = true },
+        .dst_access_mask = .{ .shader_sampled_read = true, .shader_storage_read = true },
     });
     timers.mark(vkd, command_buffer, "loose_ground", "shadow");
 }
@@ -487,40 +509,24 @@ pub fn record(sim: *LooseGroundSim, vkd: vk.DeviceProxy, command_buffer: vk.Comm
 const readers: vk.PipelineStageFlags2 = .{ .vertex_shader = true, .fragment_shader = true };
 const both: vk.AccessFlags2 = .{ .shader_storage_read = true, .shader_storage_write = true, .shader_sampled_read = true };
 
-/// Groups of threads per tile, a block of cells each; see `cellOfThread` in the shader.
+/// Groups of threads, a block of cells each, per tile, and along each side of
+/// a tile's place and of a sheet's; as in the shader.
 const groups_per_tile = blocks_per_side * blocks_per_side;
 const blocks_per_side = LooseGroundTiles.tile_cells / LooseGroundImages.block_cells;
+const groups_per_slot = 5;
+const groups_per_sheet = 3;
 
 const Recording = struct {
     sim: *const LooseGroundSim,
     vkd: vk.DeviceProxy,
     command_buffer: vk.CommandBuffer,
     textures: *const Textures,
+    step: vk.DeviceAddress,
 
-    const List = enum { stamped, sliding, changed };
-
-    /// Runs `entry` over that list of every level, and waits for it.
-    fn runAll(r: Recording, entry: Entry, levels: []const *Level, list: List) void {
-        for (levels) |level| {
-            const jobs = switch (list) {
-                .stamped => level.stamped,
-                .sliding => level.sliding,
-                .changed => level.changed,
-            };
-            if (jobs.count == 0) continue;
-            r.sim.programs.dispatchOver(r.vkd, r.command_buffer, entry, &.{ r.textures.set, level.images.set }, &.{ .step = level.step, .jobs = jobs.address }, .{ jobs.count, groups_per_tile });
-        }
-        r.wait();
-    }
-
-    fn lay(r: Recording, made: *const Made) void {
-        const count = made.coarse.tiles.count;
-        const groups = LooseGroundTiles.tile_cells / bed_cells / 8;
-        r.sim.programs.dispatchOver(r.vkd, r.command_buffer, .lay, &.{ r.textures.set, made.coarse.images.set }, &.{ .step = made.coarse.step, .jobs = 0 }, .{ count[0] * groups, count[1] * groups });
-        r.wait();
-    }
-
-    fn wait(r: Recording) void {
+    /// Runs `entry` over `jobs`, `groups` for each, and waits for it.
+    fn run(r: Recording, entry: Entry, jobs: Jobs, groups: u32) void {
+        if (jobs.count == 0) return;
+        r.sim.programs.dispatchOver(r.vkd, r.command_buffer, entry, &.{ r.textures.set, r.sim.made.?.images.set }, &.{ .step = r.step, .jobs = jobs.address }, .{ jobs.count, groups });
         barrier.memory(r.vkd, r.command_buffer, .{
             .src_stage_mask = .{ .compute_shader = true },
             .src_access_mask = .{ .shader_storage_write = true },
@@ -531,8 +537,7 @@ const Recording = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(GpuPress) == 48 and @sizeOf(LooseGroundTiles.Job) == 32);
-    std.debug.assert(@offsetOf(Step, "cells") == 48 and @sizeOf(Step) == 96);
-    std.debug.assert(@sizeOf(GpuLevel) == 40 and @offsetOf(GpuGround, "coarse") == 32 and @offsetOf(GpuGround, "bed") == 112);
-    std.debug.assert(@offsetOf(GpuGround, "lightmap_u") == 128 and @offsetOf(GpuGround, "patches") == 160);
+    std.debug.assert(@sizeOf(GpuPress) == 48 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 12);
+    std.debug.assert(@sizeOf(GpuBed) == 48 and @offsetOf(Step, "samples") == 72 and @sizeOf(Step) == 136);
+    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 72 and @sizeOf(GpuGround) == 120);
 }

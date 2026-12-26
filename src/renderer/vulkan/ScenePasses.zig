@@ -179,7 +179,7 @@ rays: ?*ReflectionRays = null,
 /// The frame's ground fogs; null shows none.
 ground_fog: ?*const GroundFogSim = null,
 /// The frame's loose ground; null shows none.
-loose_ground: ?*const LooseGroundSim = null,
+loose_ground: ?*LooseGroundSim = null,
 warned_transparent_scattering: bool = false,
 /// Set once logged, so a bad list does not flood the log.
 warned_stale_overlay: bool = false,
@@ -198,7 +198,7 @@ pub fn deinit(passes: *ScenePasses, context: *const Context, allocator: *GpuAllo
     passes.transparent_pass.deinit(passes.gpa);
     passes.subsurface.deinit(context, allocator, builder);
     passes.ground_fog_pass.deinit(context, allocator, builder);
-    passes.loose_ground_pass.deinit(passes.gpa, context, allocator);
+    passes.loose_ground_pass.deinit(context, allocator);
     passes.dynamic_lights.deinit();
     passes.reflection_probes.deinit();
     passes.scenes.deinit(passes.gpa);
@@ -243,7 +243,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
     }, submitted) else 0) else 0;
     const ground_fog = if (passes.ground_fog) |sim| (if (list.ground_fog and light == .all) try passes.ground_fog_pass.prepare(arena, sim, frustum, brightness) else null) else null;
     const fogs: []const u8 = if (ground_fog) |*fog| (if (passes.ground_fog_pass.draws) std.mem.asBytes(&fog.constants) else &.{}) else &.{};
-    const loose_ground = if (passes.loose_ground) |sim| (if (list.loose_ground != null and light == .all) try passes.loose_ground_pass.prepare(passes.gpa, arena, sim, &list.loose_ground.?, frustum, eyeOf(camera.view)) else null) else null;
+    const loose_ground = if (passes.loose_ground) |sim| (if (list.loose_ground != null and light == .all) try passes.loose_ground_pass.prepare(arena, sim, frustum, eyeOf(camera.view)) else null) else null;
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,
@@ -350,7 +350,10 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
     const scene_viewport = depth.layerViewport(viewport, .scene);
     if (r.parts.world) {
         // First, as what it covers is then not shaded.
-        if (scene.loose_ground) |prepared| {
+        if (scene.list.loose_ground) |*draw| if (scene.loose_ground == null and scene.light == .all) {
+            try LooseGroundPass.warmUp(surfaces, draw, passes.loose_ground.?.state.shades);
+        };
+        if (scene.loose_ground) |*prepared| {
             r.vkd.cmdSetViewport(r.command_buffer, 0, &.{scene_viewport});
             r.vkd.cmdSetScissor(r.command_buffer, 0, &.{scissor});
             try passes.loose_ground_pass.record(surfaces, r.vkd, r.command_buffer, r.textures, prepared, &scene.list.loose_ground.?, passes.loose_ground.?.state.shades, scene.constants);

@@ -17,7 +17,7 @@ const Textures = @import("Textures.zig");
 const WorldPass = @import("WorldPass.zig");
 const Frustum = @import("../Frustum.zig");
 const LooseGround = @import("../LooseGround.zig");
-const patches_ = @import("../LooseGroundPatches.zig");
+const patches_ = @import("../LooseGroundPatches.zig").LooseGroundPatches;
 
 const Vec3 = core.math.Vec3;
 const log = core.log;
@@ -25,25 +25,32 @@ const log = core.log;
 /// Free with `deinit` once the GPU is done with it. Main thread only.
 pub const LooseGroundPass = @This();
 
-/// Those of a patch and of the strip hanging down round it.
-const quads = patches_.quads + 2;
-const index_count = quads * quads * 6;
+/// For each step patches are drawn with, all the triangles of one, and of the strip hanging down round it.
+const index_count = count: {
+    var count: u32 = 0;
+    for (0..patches_.step_count) |i| count += indexCount(i);
+    break :count count;
+};
+
+fn indexCount(step_index: usize) u32 {
+    const across = (@as(u32, patches_.quads) >> @intCast(step_index)) + 2;
+    return across * across * 6;
+}
 
 /// The corners of a patch's triangles, made with the first ground.
 indices: ?GpuBuffer = null,
-patches: std.ArrayList(patches_.Patch) = .empty,
 warned: bool = false,
 
 /// What a scene draws of it.
 pub const Prepared = struct {
     /// A `LooseGroundSim.GpuGround`.
     ground: vk.DeviceAddress,
-    patch_count: u32,
+    /// By step.
+    patch_counts: [patches_.step_count]u32,
 };
 
-pub fn deinit(pass: *LooseGroundPass, gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllocator) void {
+pub fn deinit(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAllocator) void {
     if (pass.indices) |*indices| indices.deinit(context, allocator);
-    pass.patches.deinit(gpa);
 }
 
 /// Makes what every ground is drawn with. Call before the first is shown.
@@ -56,34 +63,71 @@ pub fn ready(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAll
     pass.indices = buffer;
 }
 
+/// Those of each step, one after the other.
 fn patchIndices() [index_count]u16 {
+    @setEvalBranchQuota(10000);
+    const side = patches_.quads + 3;
     var indices: [index_count]u16 = undefined;
-    const side = quads + 1;
-    for (0..quads) |z| for (0..quads) |x| {
-        const first: u16 = @intCast(z * side + x);
-        const quad = [_]u16{ first, first + side, first + 1, first + 1, first + side, first + side + 1 };
-        indices[(z * quads + x) * 6 ..][0..6].* = quad;
-    };
+    var at: usize = 0;
+    for (0..patches_.step_count) |i| {
+        const across = (@as(usize, patches_.quads) >> @intCast(i)) + 2;
+        for (0..across) |z| for (0..across) |x| {
+            const low = [2]usize{ cornerAt(x, i, across), cornerAt(z, i, across) };
+            const high = [2]usize{ cornerAt(x + 1, i, across), cornerAt(z + 1, i, across) };
+            const quad = [_]usize{
+                low[1] * side + low[0],  high[1] * side + low[0], low[1] * side + high[0],
+                low[1] * side + high[0], high[1] * side + low[0], high[1] * side + high[0],
+            };
+            for (quad) |corner| {
+                indices[at] = @intCast(corner);
+                at += 1;
+            }
+        };
+    }
     return indices;
+}
+
+/// The `i`th corner along a side, of those with one more hanging down at each end.
+fn cornerAt(i: usize, step_index: usize, across: usize) usize {
+    if (i == 0) return 0;
+    if (i == across) return patches_.quads + 2;
+    return ((i - 1) << @intCast(step_index)) + 1;
 }
 
 /// What a scene seen from `eye` through `frustum` draws, written for this
 /// frame; null for nothing.
-pub fn prepare(pass: *LooseGroundPass, gpa: std.mem.Allocator, arena: *FrameArena, sim: *const LooseGroundSim, draw: *const LooseGround.Draw, frustum: Frustum, eye: Vec3) FrameArena.Error!?Prepared {
+pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim, frustum: Frustum, eye: Vec3) FrameArena.Error!?Prepared {
     var ground = sim.gpuGround() orelse return null;
     if (pass.indices == null) return null;
-    pass.patches.clearRetainingCapacity();
-    try patches_.select(gpa, &pass.patches, &sim.ground.?, ground.depth, &sim.made.?.coarse.tiles, frustum, eye);
-    if (pass.patches.items.len == 0) return null;
-    ground.lightmap_u = draw.lightmap_place[0] ++ .{0};
-    ground.lightmap_v = draw.lightmap_place[1] ++ .{0};
-    ground.patches = (try arena.write(std.mem.sliceAsBytes(pass.patches.items))).address;
-    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_count = @intCast(pass.patches.items.len) };
+    const plan = &sim.plan.?;
+    try plan.patches.select(&sim.ground.?, sim.state.depth, &plan.tiles, frustum, eye);
+    var counts: [patches_.step_count]u32 = undefined;
+    var total: usize = 0;
+    for (&counts, &plan.patches.by_step) |*count, *list| {
+        count.* = @intCast(list.items.len);
+        total += list.items.len;
+    }
+    if (total == 0) return null;
+    const piece = try arena.alloc(total * @sizeOf(patches_.Patch));
+    ground.patches = piece.address;
+    var at: usize = 0;
+    for (&plan.patches.by_step) |*list| {
+        const bytes = std.mem.sliceAsBytes(list.items);
+        @memcpy(piece.bytes[at..][0..bytes.len], bytes);
+        at += bytes.len;
+    }
+    if (plan.patches.slots.items.len > 0) ground.slots = (try arena.write(std.mem.sliceAsBytes(plan.patches.slots.items))).address;
+    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_counts = counts };
+}
+
+/// Has what draws `draw` compiled in the background, so that it is there once the ground is.
+pub fn warmUp(surfaces: SurfaceDrawing, draw: *const LooseGround.Draw, shades: bool) SurfaceDrawing.Error!void {
+    _ = try surfaces.looseGroundPipeline(draw.material, shades);
 }
 
 /// Records it into the scene at `scene`, with the viewport and scissor
 /// already set. Nothing until its shader is compiled.
-pub fn record(pass: *LooseGroundPass, surfaces: SurfaceDrawing, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, textures: *const Textures, prepared: Prepared, draw: *const LooseGround.Draw, shades: bool, scene: vk.DeviceAddress) SurfaceDrawing.Error!void {
+pub fn record(pass: *LooseGroundPass, surfaces: SurfaceDrawing, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, textures: *const Textures, prepared: *const Prepared, draw: *const LooseGround.Draw, shades: bool, scene: vk.DeviceAddress) SurfaceDrawing.Error!void {
     const pipeline = try surfaces.looseGroundPipeline(draw.material, shades) orelse {
         if (draw.material.shader == null and !pass.warned) {
             log.warn(.render, "loose ground's material has no shader; not drawing it (logged once)", .{});
@@ -91,35 +135,48 @@ pub fn record(pass: *LooseGroundPass, surfaces: SurfaceDrawing, vkd: vk.DevicePr
         }
         return;
     };
-    const lightmaps: WorldPass.LightmapSlots = .ofImages(draw.lightmap, draw.sky_lightmap, textures);
-    var stale = lightmaps.stale;
+    var stale = false;
     const constants: WorldPass.DrawConstants = .{
         .material = .init(draw.material, textures, &stale),
         .vertices = prepared.ground,
         .scene = scene,
         .shader_data = try surfaces.data(draw.material, &stale),
         .sections = try surfaces.sections(draw.material, &stale),
-        .lightmap = lightmaps.lightmap,
-        .sky_lightmaps = lightmaps.sky_lightmaps,
+        // The ground has its own.
+        .lightmap = 0,
+        .sky_lightmaps = 0,
     };
     vkd.cmdBindPipeline(command_buffer, .graphics, pipeline.handle);
     vkd.cmdBindDescriptorSets(command_buffer, .graphics, pipeline.layout, 0, &.{textures.set}, null);
     vkd.cmdBindIndexBuffer(command_buffer, pass.indices.?.handle, 0, .uint16);
     vkd.cmdSetCullMode(command_buffer, .{ .back = true });
     vkd.cmdPushConstants(command_buffer, pipeline.layout, WorldPass.push_constant_stages, 0, @sizeOf(WorldPass.DrawConstants), &constants);
-    vkd.cmdDrawIndexed(command_buffer, index_count, prepared.patch_count, 0, 0, 0);
+    var first_index: u32 = 0;
+    var first_patch: u32 = 0;
+    for (prepared.patch_counts, 0..) |count, i| {
+        if (count > 0) vkd.cmdDrawIndexed(command_buffer, indexCount(i), count, first_index, 0, first_patch);
+        first_index += indexCount(i);
+        first_patch += count;
+    }
 }
 
-test "a patch's triangles all face up, as the world's do" {
+test "a patch's triangles all face up, as the world's do, and cover it once whichever its step" {
     const indices = patchIndices();
-    const side = quads + 1;
-    var i: usize = 0;
-    while (i < indices.len) : (i += 3) {
-        var corners: [3][2]i32 = undefined;
-        for (&corners, indices[i..][0..3]) |*corner, index| corner.* = .{ index % side, index / side };
-        const b = [2]i32{ corners[1][0] - corners[0][0], corners[1][1] - corners[0][1] };
-        const c = [2]i32{ corners[2][0] - corners[0][0], corners[2][1] - corners[0][1] };
-        // The y of (b - a) x (c - a).
-        try std.testing.expect(b[1] * c[0] - b[0] * c[1] > 0);
+    const side = patches_.quads + 3;
+    var at: usize = 0;
+    for (0..patches_.step_count) |step| {
+        var area: i32 = 0;
+        for (0..indexCount(step) / 3) |_| {
+            var corners: [3][2]i32 = undefined;
+            for (&corners, indices[at..][0..3]) |*corner, index| corner.* = .{ index % side, index / side };
+            at += 3;
+            const b = [2]i32{ corners[1][0] - corners[0][0], corners[1][1] - corners[0][1] };
+            const c = [2]i32{ corners[2][0] - corners[0][0], corners[2][1] - corners[0][1] };
+            // The y of (b - a) x (c - a).
+            const double = b[1] * c[0] - b[0] * c[1];
+            try std.testing.expect(double > 0);
+            area += double;
+        }
+        try std.testing.expectEqual(2 * (side - 1) * (side - 1), area);
     }
 }

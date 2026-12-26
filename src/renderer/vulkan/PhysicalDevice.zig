@@ -39,11 +39,12 @@ pub const Candidate = struct {
     sampler_anisotropy: bool,
     /// Blending by a second output of the fragment shader, which every desktop GPU has.
     dual_source_blend: bool,
+    /// Cutting triangles off to the pixel, and storage images of the smaller float formats, which every desktop GPU has.
+    clip_distance: bool,
+    storage_image_formats: bool,
     swapchain: bool,
     /// See `PhysicalDevice.ray_queries`.
     ray_queries: bool,
-    /// See `PhysicalDevice.tessellation`.
-    tessellation: bool,
     families: []const Family,
 
     /// What one queue family can do.
@@ -63,6 +64,8 @@ pub const Rejection = enum {
     no_texture_compression_bc,
     no_sampler_anisotropy,
     no_dual_source_blend,
+    no_clip_distance,
+    no_storage_image_formats,
     no_swapchain,
     no_graphics_queue,
     no_present_queue,
@@ -78,6 +81,8 @@ pub const Rejection = enum {
             .no_texture_compression_bc => "no BC texture compression",
             .no_sampler_anisotropy => "no anisotropic filtering",
             .no_dual_source_blend => "no dual-source blending",
+            .no_clip_distance => "no clip distances",
+            .no_storage_image_formats => "no storage images of extended formats",
             .no_swapchain => "no VK_KHR_swapchain",
             .no_graphics_queue => "no graphics queue",
             .no_present_queue => "no queue can present to the window",
@@ -97,9 +102,6 @@ queues: QueueFamilies,
 /// Whether shaders can trace rays (`ray_query_extensions` and their
 /// features), which `Device` then enables; nothing may depend on it.
 ray_queries: bool,
-/// Whether it can cut triangles finer, for surfaces that are raised, which
-/// `Device` then enables; nothing else may depend on it.
-tessellation: bool,
 
 /// What tracing rays in any shader stage takes.
 pub const ray_query_extensions = [_][*:0]const u8{
@@ -141,7 +143,6 @@ pub fn select(gpa: std.mem.Allocator, instance: *const Instance, library: *const
         .properties = properties[index],
         .queues = evaluate(candidates[index]).usable,
         .ray_queries = candidates[index].ray_queries,
-        .tessellation = candidates[index].tessellation,
     };
 }
 
@@ -161,6 +162,8 @@ pub fn evaluate(candidate: Candidate) Verdict {
     if (!candidate.texture_compression_bc) return .{ .rejected = .no_texture_compression_bc };
     if (!candidate.sampler_anisotropy) return .{ .rejected = .no_sampler_anisotropy };
     if (!candidate.dual_source_blend) return .{ .rejected = .no_dual_source_blend };
+    if (!candidate.clip_distance) return .{ .rejected = .no_clip_distance };
+    if (!candidate.storage_image_formats) return .{ .rejected = .no_storage_image_formats };
     if (!candidate.swapchain) return .{ .rejected = .no_swapchain };
 
     var graphics: ?u32 = null;
@@ -236,9 +239,10 @@ fn describe(
         .texture_compression_bc = features.features.texture_compression_bc == .true,
         .sampler_anisotropy = features.features.sampler_anisotropy == .true,
         .dual_source_blend = features.features.dual_src_blend == .true,
+        .clip_distance = features.features.shader_clip_distance == .true,
+        .storage_image_formats = features.features.shader_storage_image_extended_formats == .true,
         .swapchain = hasExtensions(extensions, &.{vk.device_extensions.khr_swapchain.name}),
         .ray_queries = traces and acceleration_structure.acceleration_structure == .true and ray_query.ray_query == .true,
-        .tessellation = features.features.tessellation_shader == .true,
         .families = families,
     };
 }
@@ -291,9 +295,10 @@ fn testCandidate(kind: vk.PhysicalDeviceType, families: []const Candidate.Family
         .texture_compression_bc = true,
         .sampler_anisotropy = true,
         .dual_source_blend = true,
+        .clip_distance = true,
+        .storage_image_formats = true,
         .swapchain = true,
         .ray_queries = true,
-        .tessellation = true,
         .families = families,
     };
 }

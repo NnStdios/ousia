@@ -411,12 +411,25 @@ pub fn stepGroundFog(renderer: *Renderer, seconds: f32, stirrers: []const Ground
     renderer.backend.stepGroundFog(seconds, stirrers);
 }
 
-/// Puts `ground` in place of the loose ground there was, untouched; null
-/// takes it away. Scenes show it with `DrawList.loose_ground`, once
-/// `setLooseGroundShapes` was called. Once shown it takes 24 bytes a
-/// cell: 80 MB for 48 by 40 m with the default cells. On failure the old one stays.
+/// Puts `ground` in place of the loose ground there was, with none of it
+/// lying anywhere until `setLooseGroundShares`; null takes it away. What
+/// `ground` points to must stay as it is until then. Scenes show it with
+/// `DrawList.loose_ground`, once `setLooseGroundShapes` was called. Once shown
+/// it takes 100 MB on the GPU, and 13 KB for each of its sheets.
 pub fn setLooseGround(renderer: *Renderer, ground: ?LooseGround) LooseGroundError!void {
     return renderer.backend.setLooseGround(ground);
+}
+
+/// Says how much of the loose ground each of its samples gets of what lies in
+/// the open, 255 for `LooseGround.share_most` times as much; copied. Does nothing when
+/// there are not as many as samples. What was pressed in stays.
+pub fn setLooseGroundShares(renderer: *Renderer, shares: []const u8) void {
+    renderer.backend.setLooseGroundShares(shares);
+}
+
+/// Changes the loose ground's `fine_parts`. Does nothing for one it cannot have.
+pub fn setLooseGroundFineness(renderer: *Renderer, fine_parts: u32) void {
+    renderer.backend.setLooseGroundFineness(fine_parts);
 }
 
 /// Sets what presses into loose ground, by `LooseGround.Press.shape`; copied

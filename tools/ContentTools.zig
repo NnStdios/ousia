@@ -109,7 +109,7 @@ const first_overlay_constant = 8;
 
 /// A game's layers over all surfaces, by `addOverlays`.
 pub const Overlays = struct {
-    /// For `renderer.Overlay.Shaders`: `material_surface`, `material_surface_traced`, and `raised_surface`.
+    /// For `renderer.Overlay.Shaders`: `material_surface` and `material_surface_traced`.
     module: *std.Build.Module,
     /// Where surface shaders import them from.
     folders: [2]std.Build.LazyPath,
@@ -124,28 +124,22 @@ pub fn addOverlays(tools: ContentTools, folder: []const u8, names: []const []con
     if (names.len > overlays_max) std.debug.panic("{d} overlays, but at most {d} fit", .{ names.len, overlays_max });
     var imports: []const u8 = "import ousia_surface;\nimport overlay_names;\n";
     var body: []const u8 = "";
-    var raises: []const u8 = "";
     var of_names: []const u8 = "";
     for (names, 0..) |name, i| {
         imports = b.fmt("{s}import {s};\n", .{ imports, name });
         body = b.fmt("{s}    if ({s}_on)\n        overlaid<{s}, R>(input, {d}, surface);\n", .{ body, name, pascalCase(b, name), i });
-        raises = b.fmt("{s}    if ({s}_on)\n        height += raised<{s}>(input, {d}, spacing);\n", .{ raises, name, pascalCase(b, name), i });
         of_names = b.fmt("{s}public static const uint overlay_{s} = {d};\n[vk::constant_id({d})]\npublic const bool {s}_on = false;\n", .{ of_names, name, i, first_overlay_constant + i, name });
     }
     const files = b.addWriteFiles();
     _ = files.add("overlay_names.slang", of_names);
     _ = files.add("game_overlays.slang", b.fmt(
-        "{s}\npublic void applyOverlays<R : IReaction>(SurfaceInput input, inout Surface surface)\n{{\n{s}}}\n\npublic float raiseOverlays(SurfaceInput input, float spacing)\n{{\n    float height = 0.0;\n{s}    return height;\n}}\n",
-        .{ imports, body, raises },
+        "{s}\npublic void applyOverlays<R : IReaction>(SurfaceInput input, inout Surface surface)\n{{\n{s}}}\n",
+        .{ imports, body },
     ));
     const folders = [_]std.Build.LazyPath{ files.getDirectory(), b.path(folder) };
     const of_engine: ContentTools = .{ .project = tools.engine, .engine = tools.engine };
-    var shaders: ShaderSet = .init(of_engine, &folders);
-    shaders.add("shaders/material_surface.slang", .surface);
-    shaders.add("shaders/material_surface.slang", .surface_traced);
-    shaders.add("shaders/raised_surface.slang", .whole);
     return .{
-        .module = shaders.module(),
+        .module = of_engine.compileShaders(&.{"shaders/material_surface.slang"}, &.{ .surface, .surface_traced }, &folders),
         .folders = folders,
     };
 }
@@ -198,28 +192,13 @@ const ShaderBuild = enum {
     }
 };
 
-/// Each source once for each of `kinds`; see `ShaderSet.overlay_folders`.
+/// Each source once for each of `kinds`. Surfaces import their overlays from
+/// `overlay_folders`, none when empty; null for what are no surfaces.
 fn compileShaders(tools: ContentTools, sources: []const []const u8, kinds: []const ShaderBuild, overlay_folders: ?[]const std.Build.LazyPath) *std.Build.Module {
-    var shaders: ShaderSet = .init(tools, overlay_folders);
-    for (sources) |source| for (kinds) |kind| shaders.add(source, kind);
-    return shaders.module();
-}
-
-/// Shaders compiled into one module, each a constant of it.
-const ShaderSet = struct {
-    tools: ContentTools,
-    /// Where surfaces import their overlays from, none when empty; null for what are no surfaces.
-    overlay_folders: ?[]const std.Build.LazyPath,
-    files: *std.Build.Step.WriteFile,
-    root: []const u8 = "//! SPIR-V compiled at build time.\n",
-
-    fn init(tools: ContentTools, overlay_folders: ?[]const std.Build.LazyPath) ShaderSet {
-        return .{ .tools = tools, .overlay_folders = overlay_folders, .files = tools.project.addWriteFiles() };
-    }
-
-    fn add(set: *ShaderSet, source: []const u8, kind: ShaderBuild) void {
-        const tools = set.tools;
-        const b = tools.project;
+    const b = tools.project;
+    const files = b.addWriteFiles();
+    var root: []const u8 = "//! SPIR-V compiled at build time.\n";
+    for (sources) |source| for (kinds) |kind| {
         const name = b.fmt("{s}{s}", .{ std.fs.path.stem(source), kind.suffix() });
         const spv_name = b.fmt("{s}.spv", .{name});
         const compile = tools.runTool(engine_build.shaderCompiler(tools.engine), "shaderc", source);
@@ -228,23 +207,20 @@ const ShaderSet = struct {
         const spv = compile.addOutputFileArg2(spv_name, .{});
         _ = compile.addDepFileOutputArg2(b.fmt("{s}.d", .{name}), .{});
         compile.addDirectoryArg2(tools.engine.path("shaders"), .{});
-        if (set.overlay_folders) |folders| {
+        if (overlay_folders) |folders| {
             for (folders) |folder| compile.addDirectoryArg2(folder, .{});
             if (folders.len == 0) compile.addDirectoryArg2(tools.engine.path("shaders/no_overlays"), .{});
         }
-        _ = set.files.addCopyFile(spv, spv_name);
-        set.root = b.fmt(
+        _ = files.addCopyFile(spv, spv_name);
+        root = b.fmt(
             \\{s}
             \\/// `{s}`, every entry point in one SPIR-V module.
             \\pub const {s} align(4) = @embedFile("{s}").*;
             \\
-        , .{ set.root, source, name, spv_name });
-    }
-
-    fn module(set: *ShaderSet) *std.Build.Module {
-        return set.tools.project.createModule(.{ .root_source_file = set.files.add("root.zig", set.root) });
-    }
-};
+        , .{ root, source, name, spv_name });
+    };
+    return b.createModule(.{ .root_source_file = files.add("root.zig", root) });
+}
 
 /// Converts `source` and returns the packed file.
 pub fn convert(tools: ContentTools, kind: AssetKind, source: []const u8) std.Build.LazyPath {

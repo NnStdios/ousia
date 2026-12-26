@@ -54,12 +54,6 @@ public float3 worldCamera()
     return draw.scene.camera.xyz;
 }
 
-// 1 where the view is 90 degrees high, more where it is narrower.
-public float worldProjectionScale()
-{
-    return draw.scene.projection_scale.y;
-}
-
 // What `LooseGroundPass` draws has this in place of vertices.
 public LooseGround* worldLooseGround()
 {
@@ -94,17 +88,22 @@ float3 lightmapRead(uint slot, float2 uv)
     return smooth > 0.0 ? lerp(plain, cubicRead(slot, uv, 1.0 / size, 0.0), smooth) : plain;
 }
 
+// What a surface with this baked light, and answer to the sky, is lit by.
+float3 bakedLight(float3 normal, float2 uv, uint lightmap, uint sky_color, uint sky_direction, bool plain)
+{
+    float3 light = lightmap == 0
+        ? sceneLight(draw.scene, normal)
+        : (plain ? textures[NonUniformResourceIndex(lightmap)].SampleLevel(clamp_sampler, uv, 0.0).rgb : lightmapRead(lightmap, uv));
+    if (sky_color == 0)
+        return light;
+    float3 color = plain ? textures[NonUniformResourceIndex(sky_color)].SampleLevel(clamp_sampler, uv, 0.0).rgb : lightmapRead(sky_color, uv);
+    float3 direction = textures[NonUniformResourceIndex(sky_direction)].SampleLevel(clamp_sampler, uv, 0.0).rgb * 2.0 - 1.0;
+    return light + skyResponse(draw.scene, color, direction);
+}
+
 void worldLight(WorldVertex v, Surface surface, out float3 light, out float3 reflected)
 {
-    light = draw.lightmap == 0
-        ? sceneLight(draw.scene, surface.normal)
-        : lightmapRead(draw.lightmap, v.lightmap_uv);
-    if (draw.sky_lightmaps != 0)
-    {
-        float3 color = lightmapRead(draw.sky_lightmaps & 0xffff, v.lightmap_uv);
-        float3 direction = textures[NonUniformResourceIndex(draw.sky_lightmaps >> 16)].Sample(clamp_sampler, v.lightmap_uv).rgb * 2.0 - 1.0;
-        light += skyResponse(draw.scene, color, direction);
-    }
+    light = bakedLight(surface.normal, v.lightmap_uv, draw.lightmap, draw.sky_lightmaps & 0xffff, draw.sky_lightmaps >> 16, false);
     reflected = reflectedLight(draw.scene, surface, v.world, light, light);
 }
 
@@ -257,18 +256,19 @@ static const float loose_smooth_pixels = 3.0;
 public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v)
 {
     LooseGround* ground = worldLooseGround();
-    float2 from_corner = v.world.xz - ground.corner;
-    float share = fineShare(ground, from_corner, draw.scene.camera.xz);
+    uint sheet = uint(v.color.r + 0.5);
+    uint slots = v.color.g < 0.0 ? no_slot : uint(v.color.g + 0.5);
+    float2 local = clamp(v.world.xz - ground.bed.sheets[sheet].corner, 0.0, ground.size);
+    LooseTiles tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz);
     float2 right = ddx(v.world.xz);
     float2 down = ddy(v.world.xz);
     float pixel = sqrt(max(abs(right.x * down.y - right.y * down.x), 1e-12));
-    float cell = lerp(ground.coarse.cell_size, ground.fine.cell_size, share);
+    float cell = cellSize(ground, tiles.share);
     bool smoothly = cell > loose_smooth_pixels * pixel;
     // Most of it is untouched as a rule, and costs no more than a floor there.
-    bool touched = isTouched(ground, from_corner, share);
     float4 drawn = float4(0.0);
-    if (touched)
-        drawn = drawnAt(ground, from_corner, share, smoothly);
+    if (tiles.touched)
+        drawn = tiles.read(ground.drawn, smoothly);
     float seen = saturate(cell / (pixel * loose_cell_pixels_min) - 0.5);
     WorldVertex own = v;
     own.normal = normalize(float3(v.normal.x - drawn.z * seen, 1.0, v.normal.z - drawn.w * seen));
@@ -277,17 +277,16 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v)
     Surface surface = S.surface(input);
     float open = 1.0;
     surface.relief = noRelief();
-    if (touched && ground.shades != 0)
+    if (tiles.touched && ground.shades != 0)
     {
-        float4 even = blendedLoose(ground.coarse.even, ground.fine.even, ground, from_corner, share, smoothly);
-        float4 odd = blendedLoose(ground.coarse.odd, ground.fine.odd, ground, from_corner, share, smoothly);
+        float4 even = tiles.read(ground.even, smoothly);
+        float4 odd = tiles.read(ground.odd, smoothly);
         surface.relief = reliefOf(even * seen, odd * seen, float3(0.0, 1.0, 0.0), float4(1.0, 0.0, 0.0, -1.0));
         // The share of an even sky that is left over the horizons.
         open = 1.0 - (dot(even, even) + dot(odd, odd)) * seen / 8.0;
     }
-    float3 light;
-    float3 reflected;
-    worldLight(v, surface, light, reflected);
+    float3 light = bakedLight(surface.normal, v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true);
+    float3 reflected = reflectedLight(draw.scene, surface, v.world, light, light);
     return float4(shade<false>(draw.scene, surface, v.world, light * open, reflected * open), 1.0);
 }
 

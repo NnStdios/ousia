@@ -1,105 +1,213 @@
-//! The mesh a `LooseGround` is drawn with: square patches of as many
-//! triangles each, larger the farther they are, whose corners move onto those
-//! of the next larger before that takes over, so nothing pops (Strugar,
+//! The mesh a `LooseGround` is drawn with: square patches of its sheets, of
+//! as many squares each, larger the farther they are, whose corners move onto
+//! those of the next larger before that takes over, so nothing pops (Strugar,
 //! "Continuous Distance-Dependent Level of Detail", 2010). Finer where
-//! something was pressed in, as only that has more shape than its slopes show.
-//! A strip hanging down round each closes the seams between the two kinds. No Vulkan.
+//! something was pressed in and where a floor bends or ends, as only those have
+//! more shape than slopes show. A strip hanging down round each closes the
+//! seams between patches of different kinds. No Vulkan.
 
 const std = @import("std");
 const core = @import("core");
 const Frustum = @import("Frustum.zig");
 const LooseGround = @import("LooseGround.zig");
+const LooseGroundOutline = @import("LooseGroundOutline.zig");
 const LooseGroundTiles = @import("LooseGroundTiles.zig");
 
 const Vec3 = core.math.Vec3;
 
-/// Squares along each side of a patch, an even number.
+/// Free with `deinit`. Main thread only.
+pub const LooseGroundPatches = @This();
+
+/// Squares along each side of a patch, a power of 2. Must match `quads` in `shaders/loose_ground_draw.slang`.
 pub const quads = 8;
-/// How long the sides of the smallest squares are, m.
-const spacing_min: f32 = 0.01;
-/// How far from the camera those go, m, before ones twice as long take over,
-/// and how many times as far each next size goes. Less than twice, as the
-/// ground is seen the flatter the farther it is, and triangles less than a
-/// pixel high cost the most.
+/// A patch drawn with only every second, fourth, or eighth of its corners is listed apart.
+pub const step_count = std.math.log2(quads) + 1;
+/// The size of a patch that is a whole sheet with all its corners; the ones below are half as long each.
+const whole = 4;
+const size_max = whole + step_count - 1;
+/// How far from the camera the smallest go, m, before ones twice as long
+/// take over, and how many times as far each next size goes. Less than twice, as
+/// the ground is seen the flatter the farther it is, and triangles less than
+/// a pixel high cost the most.
 const reach_min: f32 = 2.2;
+const reach_growth: f32 = 1.6;
 /// How many times as far they go where nothing was pressed in.
 const reach_untouched: f32 = 0.4;
-const reach_growth: f32 = 1.6;
 /// The share of its reach over which a size's corners move.
 const morph_share: f32 = 0.2;
-/// Larger ones would not have the room to move before the next takes over.
-const size_max = 5;
-/// Squares of this many patches are more than the largest ground.
-const root_max = 10;
+/// How far away a patch may be wrong by 1 m, m: about two pixels of a high picture.
+const reach_per_error: f32 = 400;
 
-/// One patch; must match `Patch` in `shaders/loose_ground.slang`.
+/// One patch; must match `LoosePatch` in `shaders/loose_ground.slang`.
 pub const Patch = extern struct {
-    /// World x and z of its first corner.
+    sheet: u32,
+    /// Where the slots of the sheet's tiles are among `slots`, or `LooseGroundTiles.none`.
+    slots: u32,
+    /// Its first corner, m from the sheet's.
     corner: [2]f32,
     /// Between two corners, m.
     spacing: f32,
+    /// How many corners apart those are that it is drawn with.
+    step: u32,
     /// How far from the camera its corners start to move, and are there, m.
     morph_from: f32,
     morph_to: f32,
-    padding: [3]f32 = @splat(0),
 };
 
-/// Appends the patches of `ground`, lying `depth` deep with `tiles` over all of it, that `frustum` may see
-/// from `eye`, the nearest about first.
-pub fn select(gpa: std.mem.Allocator, out: *std.ArrayList(Patch), ground: *const LooseGround, depth: f32, tiles: *const LooseGroundTiles, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
-    const longest = @max(ground.size[0], ground.size[1]);
-    var size: u5 = 0;
-    while (sideOf(size) < longest and size < root_max) size += 1;
-    const selection: Selection = .{ .gpa = gpa, .out = out, .ground = ground, .height = 2 * depth, .tiles = tiles, .frustum = frustum, .eye = eye };
-    try selection.visit(.{ ground.corner.x, ground.corner.z }, size);
+gpa: std.mem.Allocator,
+/// What the last `select` found, by the step they are drawn with, the nearest about first.
+by_step: [step_count]std.ArrayList(Patch) = @splat(.empty),
+/// For each sheet in those with tiles, the slot of its coarse one and those of
+/// its fine ones, row by row.
+slots: std.ArrayList(u32) = .empty,
+/// Reused to go over the sheets from the nearest.
+near: std.ArrayList(Near) = .empty,
+
+const Near = struct {
+    sheet: u32,
+    distance: f32,
+
+    fn isBefore(_: void, a: Near, b: Near) bool {
+        return a.distance < b.distance;
+    }
+};
+
+pub fn deinit(patches: *LooseGroundPatches) void {
+    for (&patches.by_step) |*list| list.deinit(patches.gpa);
+    patches.slots.deinit(patches.gpa);
+    patches.near.deinit(patches.gpa);
 }
 
-fn spacingOf(size: u5) f32 {
-    return spacing_min * @as(f32, @floatFromInt(@as(u32, 1) << size));
+/// Lists the patches that `frustum` may see from `eye`, the ground lying up to `depth` deep.
+pub fn select(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, tiles: *const LooseGroundTiles, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
+    for (&patches.by_step) |*list| list.clearRetainingCapacity();
+    patches.slots.clearRetainingCapacity();
+    patches.near.clearRetainingCapacity();
+    const size = ground.sheetSize();
+    for (ground.sheets, ground.outlines, 0..) |*sheet, *outline, i| {
+        if (outline.covered == 0) continue;
+        const corner = ground.cornerOf(sheet);
+        const box: core.math.Aabb = .{
+            .min = .{ .x = corner[0], .y = outline.low - strip_most, .z = corner[1] },
+            .max = .{ .x = corner[0] + size, .y = outline.high + rise_most * depth, .z = corner[1] + size },
+        };
+        if (!frustum.intersects(box)) continue;
+        try patches.near.append(patches.gpa, .{ .sheet = @intCast(i), .distance = distanceTo(box, eye) });
+    }
+    std.mem.sortUnstable(Near, patches.near.items, {}, Near.isBefore);
+    for (patches.near.items) |near| try patches.add(ground, depth, tiles, frustum, eye, near);
 }
 
-fn sideOf(size: u5) f32 {
-    return spacingOf(size) * quads;
+/// How many times as high as it lies it can be piled up, about.
+const rise_most = 2;
+/// How far the strips hang down at most, m.
+const strip_most = 0.2;
+
+fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, tiles: *const LooseGroundTiles, frustum: Frustum, eye: Vec3, near: Near) std.mem.Allocator.Error!void {
+    const coarse = tiles.slotOf(near.sheet, null);
+    var slots: u32 = LooseGroundTiles.none;
+    if (coarse != LooseGroundTiles.none) {
+        slots = @intCast(patches.slots.items.len);
+        try patches.slots.append(patches.gpa, coarse);
+        for (0..ground.fine_parts * ground.fine_parts) |part| try patches.slots.append(patches.gpa, tiles.slotOf(near.sheet, part));
+    }
+    const outline = &ground.outlines[near.sheet];
+    const selection: Selection = .{
+        .patches = patches,
+        .ground = ground,
+        .tiles = tiles,
+        .frustum = frustum,
+        .eye = eye,
+        .sheet = near.sheet,
+        .slots = slots,
+        .corner = ground.cornerOf(&ground.sheets[near.sheet]),
+        .outline = outline,
+        .high = outline.high + rise_most * depth,
+        .plain = reachesOf(outline, reach_untouched),
+        .touched = reachesOf(outline, 1),
+    };
+    var size: u5 = size_max;
+    const reaches = if (slots == LooseGroundTiles.none) &selection.plain else &selection.touched;
+    while (size > whole and near.distance < reaches[size - 1]) size -= 1;
+    if (size > whole) return selection.append(.{ 0, 0 }, size, reaches);
+    return selection.visit(.{ 0, 0 }, whole);
 }
 
-/// How far from the camera squares of `size` go.
-fn reachOf(size: u5) f32 {
-    return reach_min * std.math.pow(f32, reach_growth, @floatFromInt(size));
+/// How far from the camera patches of each size go.
+fn reachesOf(outline: *const LooseGroundOutline, scale: f32) [size_max + 1]f32 {
+    var reaches: [size_max + 1]f32 = undefined;
+    var least: f32 = 0;
+    for (&reaches, 0..) |*reach, size| {
+        // With every sample, a patch is one size below the first that leaves some out.
+        const err = if (size + 1 >= whole and size + 1 - whole < outline.errors.len) outline.errors[size + 1 - whole] else 0;
+        reach.* = @max(scale * reach_min * std.math.pow(f32, reach_growth, @floatFromInt(size)), err * reach_per_error, least * 1.3);
+        least = reach.*;
+    }
+    return reaches;
 }
 
 const Selection = struct {
-    gpa: std.mem.Allocator,
-    out: *std.ArrayList(Patch),
+    patches: *LooseGroundPatches,
     ground: *const LooseGround,
-    height: f32,
     tiles: *const LooseGroundTiles,
     frustum: Frustum,
     eye: Vec3,
+    sheet: u32,
+    slots: u32,
+    /// Of the sheet, world x and z.
+    corner: [2]f32,
+    outline: *const LooseGroundOutline,
+    high: f32,
+    plain: [size_max + 1]f32,
+    touched: [size_max + 1]f32,
 
-    /// Adds the square of `size` at `corner`, or what it is made of.
-    fn visit(s: Selection, corner: [2]f32, size: u5) std.mem.Allocator.Error!void {
-        const side = sideOf(size);
+    fn sideOf(s: Selection, size: u5) f32 {
+        return s.ground.sheetSize() / @as(f32, @floatFromInt(@as(u32, 1) << (whole - size)));
+    }
+
+    /// Adds the square of `size` at `at`, m from the sheet's corner, or what it is made of.
+    fn visit(s: Selection, at: [2]f32, size: u5) std.mem.Allocator.Error!void {
+        const side = s.sideOf(size);
+        if (!s.isCovered(at, side)) return;
         const box: core.math.Aabb = .{
-            .min = .{ .x = corner[0], .y = s.ground.corner.y, .z = corner[1] },
-            .max = .{ .x = corner[0] + side, .y = s.ground.corner.y + s.height, .z = corner[1] + side },
+            .min = .{ .x = s.corner[0] + at[0], .y = s.outline.low - strip_most, .z = s.corner[1] + at[1] },
+            .max = .{ .x = s.corner[0] + at[0] + side, .y = s.high, .z = s.corner[1] + at[1] + side },
         };
-        if (corner[0] >= s.ground.corner.x + s.ground.size[0] or corner[1] >= s.ground.corner.z + s.ground.size[1]) return;
-        if (!s.frustum.intersects(box)) return;
-        const from_corner = [2]f32{ corner[0] - s.ground.corner.x, corner[1] - s.ground.corner.z };
-        const scale: f32 = if (s.tiles.anyTouched(from_corner, .{ from_corner[0] + side, from_corner[1] + side })) 1 else reach_untouched;
-        if (size > size_max or (size > 0 and distanceTo(box, s.eye) < scale * reachOf(size - 1))) {
-            const half = side / 2;
-            // From the quarter the camera is over or nearest to.
-            const right: u1 = @intFromBool(s.eye.x > corner[0] + half);
-            const far: u1 = @intFromBool(s.eye.z > corner[1] + half);
-            for ([_][2]u1{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |flip| {
-                try s.visit(.{ corner[0] + half * @as(f32, @floatFromInt(right ^ flip[0])), corner[1] + half * @as(f32, @floatFromInt(far ^ flip[1])) }, size - 1);
-            }
-            return;
+        if (size < whole and !s.frustum.intersects(box)) return;
+        const touched = s.slots != LooseGroundTiles.none and s.tiles.isTouched(s.sheet, at, .{ at[0] + side, at[1] + side });
+        const reaches = if (touched) &s.touched else &s.plain;
+        if (size == 0 or distanceTo(box, s.eye) >= reaches[size - 1]) return s.append(at, size, reaches);
+        const half = side / 2;
+        for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |quarter| {
+            try s.visit(.{ at[0] + half * quarter[0], at[1] + half * quarter[1] }, size - 1);
         }
+    }
+
+    fn append(s: Selection, at: [2]f32, size: u5, reaches: *const [size_max + 1]f32) std.mem.Allocator.Error!void {
+        const step: u5 = size -| whole;
+        const side = s.sideOf(@min(size, whole));
         // The largest have none to move onto.
-        const reach = if (size == size_max) 4 * LooseGround.side_max else scale * reachOf(size);
-        try s.out.append(s.gpa, .{ .corner = corner, .spacing = spacingOf(size), .morph_from = reach * (1 - morph_share), .morph_to = reach });
+        const reach = if (size == size_max) 1e6 else reaches[size];
+        try s.patches.by_step[step].append(s.patches.gpa, .{
+            .sheet = s.sheet,
+            .slots = s.slots,
+            .corner = at,
+            .spacing = side / quads,
+            .step = @as(u32, 1) << step,
+            .morph_from = reach * (1 - morph_share),
+            .morph_to = reach,
+        });
+    }
+
+    fn isCovered(s: Selection, at: [2]f32, side: f32) bool {
+        const block = s.ground.spacing * 2;
+        const x: usize = @intFromFloat(@floor(at[0] / block + 0.01));
+        const z: usize = @intFromFloat(@floor(at[1] / block + 0.01));
+        const across: usize = @intFromFloat(@max(@round(side / block), 1));
+        for (z..z + across) |row| for (x..x + across) |column| {
+            if (s.outline.covered >> @intCast(row * LooseGroundOutline.blocks + column) & 1 == 1) return true;
+        };
+        return false;
     }
 };
 
@@ -116,66 +224,80 @@ const testing = std.testing;
 /// Sees everything.
 const open: Frustum = .{ .planes = @splat(.{ .normal = .{ .x = 0, .y = 1, .z = 0 }, .d = 1e6 }) };
 
-fn patchesFrom(eye: Vec3, pressed: []const LooseGround.Press) !std.ArrayList(Patch) {
-    const ground: LooseGround = .{ .corner = .{ .x = -20, .y = 0, .z = 3 }, .size = .{ 40, 30 } };
-    var out: std.ArrayList(Patch) = .empty;
-    errdefer out.deinit(testing.allocator);
-    var tiles: LooseGroundTiles = try .init(testing.allocator, ground.cell_size, .{ 42, 32 });
-    defer tiles.deinit();
-    tiles.moveTo(.{ 21 * tiles.tile_size, 16 * tiles.tile_size });
-    try tiles.plan(pressed, 0, .{ ground.corner.x, ground.corner.z }, 0);
-    try select(testing.allocator, &out, &ground, 0.2, &tiles, open, eye);
-    return out;
-}
+/// A level floor of `across` by `across` sheets with `press` in it. Free with `deinit`.
+const Scene = struct {
+    ground: LooseGround,
+    tiles: LooseGroundTiles,
+    patches: LooseGroundPatches,
 
-test "patches cover the ground once, and are finer where something was pressed in" {
-    const press: LooseGround.Press = .{ .at = .{ 3, 12 }, .half_width = 0.1, .half_length = 0.1, .share = 1 };
-    var out = try patchesFrom(.{ .x = 1, .y = 1.7, .z = 10 }, &.{press});
-    defer out.deinit(testing.allocator);
-    var prng: std.Random.DefaultPrng = .init(1);
-    for (0..500) |_| {
-        const x = -20 + 40 * prng.random().float(f32);
-        const z = 3 + 30 * prng.random().float(f32);
-        var over: u32 = 0;
-        for (out.items) |patch| {
+    fn init(across: usize, press: LooseGround.Press, eye: Vec3) !Scene {
+        const gpa = testing.allocator;
+        const sheets = try gpa.alloc(LooseGround.Sheet, across * across);
+        for (sheets, 0..) |*sheet, i| {
+            sheet.* = .{ .at = .{ @intCast(i % across), @intCast(i / across) }, .base = 0 };
+        }
+        const samples = try gpa.alloc(LooseGround.Sample, sheets.len * LooseGround.samples_per_sheet);
+        @memset(samples, .{ .height = 0, .inside = 5, .ledge = 5, .drop = 0, .light = .{ 0, 0 } });
+        var ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = sheets, .samples = samples, .outlines = &.{} };
+        const outlines = try gpa.alloc(LooseGroundOutline, sheets.len);
+        for (outlines, 0..) |*outline, i| outline.* = .of(&ground, i);
+        ground.outlines = outlines;
+        var scene: Scene = .{ .ground = ground, .tiles = try .init(gpa, ground), .patches = .{ .gpa = gpa } };
+        try scene.tiles.plan(&.{press}, 0, .{ .eye = eye, .steps = 0 });
+        try scene.patches.select(&ground, 0.2, &scene.tiles, open, eye);
+        return scene;
+    }
+
+    fn deinit(scene: *Scene) void {
+        scene.tiles.deinit();
+        scene.patches.deinit();
+        testing.allocator.free(scene.ground.sheets);
+        testing.allocator.free(scene.ground.samples);
+        testing.allocator.free(scene.ground.outlines);
+    }
+
+    /// The one patch over a place, whose sheets are 1.28 m long.
+    fn over(scene: *const Scene, x: f32, z: f32) !Patch {
+        var found: ?Patch = null;
+        for (scene.patches.by_step) |list| for (list.items) |patch| {
+            const from = scene.ground.cornerOf(&scene.ground.sheets[patch.sheet]);
             const side = patch.spacing * quads;
-            if (x >= patch.corner[0] and x < patch.corner[0] + side and z >= patch.corner[1] and z < patch.corner[1] + side) over += 1;
-        }
-        try testing.expectEqual(1, over);
+            const low = [2]f32{ from[0] + patch.corner[0], from[1] + patch.corner[1] };
+            if (x < low[0] or x >= low[0] + side or z < low[1] or z >= low[1] + side) continue;
+            try testing.expectEqual(null, found);
+            found = patch;
+        };
+        return found.?;
     }
-    try testing.expect(spacingAt(out.items, press.at) < spacingAt(out.items, .{ -1, 8 }));
+};
+
+test "patches cover the ground once, coarser far away, and finer where something was pressed in" {
+    const press: LooseGround.Press = .{ .at = .{ .x = 5, .y = 0, .z = 3 }, .half_width = 0.1, .half_length = 0.1, .share = 1 };
+    var scene: Scene = try .init(24, press, .{ .x = 3, .y = 1.7, .z = 3 });
+    defer scene.deinit();
+    var prng: std.Random.DefaultPrng = .init(1);
+    for (0..500) |_| _ = try scene.over(30 * prng.random().float(f32), 30 * prng.random().float(f32));
+    try testing.expect((try scene.over(5, 3)).spacing < (try scene.over(1, 3)).spacing);
+    try testing.expectEqual(quads, (try scene.over(29, 29)).step);
 }
 
-fn spacingAt(patches: []const Patch, at: [2]f32) f32 {
-    for (patches) |patch| {
+test "a size only starts where the corners of the one below have moved onto its own" {
+    const press: LooseGround.Press = .{ .at = .{ .x = 100, .y = 0, .z = 3 }, .half_width = 0.1, .half_length = 0.1, .share = 1 };
+    const eye: Vec3 = .{ .x = 3, .y = 1.7, .z = 3 };
+    var scene: Scene = try .init(24, press, eye);
+    defer scene.deinit();
+    const reaches = reachesOf(&scene.ground.outlines[0], reach_untouched);
+    var sizes: std.EnumSet(enum { small, large }) = .empty;
+    for (scene.patches.by_step) |list| for (list.items) |patch| {
+        const smallest = scene.ground.sheetSize() / (1 << whole) / quads;
+        const size: usize = std.math.log2_int(u32, @intFromFloat(@round(patch.spacing * @as(f32, @floatFromInt(patch.step)) / smallest)));
+        if (size < size_max) try testing.expectEqual(reaches[size], patch.morph_to);
+        if (size == 0) continue;
+        sizes.insert(if (size > whole) .large else .small);
+        const from = scene.ground.cornerOf(&scene.ground.sheets[patch.sheet]);
         const side = patch.spacing * quads;
-        if (at[0] >= patch.corner[0] and at[0] < patch.corner[0] + side and at[1] >= patch.corner[1] and at[1] < patch.corner[1] + side) return patch.spacing;
-    }
-    unreachable;
-}
-
-test "where patches of two sizes meet, the smaller one's corners are there and the larger one's have not begun to move" {
-    // Pressed in all over, as only between equally fine ones they have to meet.
-    const press: LooseGround.Press = .{ .at = .{ 0, 18 }, .half_width = 16, .half_length = 16, .share = 1 };
-    var out = try patchesFrom(.{ .x = 1, .y = 1.7, .z = 10 }, &.{press});
-    defer out.deinit(testing.allocator);
-    const eye: Vec3 = .{ .x = 1, .y = 1.7, .z = 10 };
-    var meetings: u32 = 0;
-    for (out.items) |small| for (out.items) |large| {
-        if (small.spacing >= large.spacing) continue;
-        const side = small.spacing * quads;
-        const large_side = large.spacing * quads;
-        const beside_x = small.corner[0] + side == large.corner[0] or large.corner[0] + large_side == small.corner[0];
-        if (!beside_x or small.corner[1] < large.corner[1] or small.corner[1] + side > large.corner[1] + large_side) continue;
-        meetings += 1;
-        try testing.expectEqual(2 * small.spacing, large.spacing);
-        const x = if (small.corner[0] + side == large.corner[0]) large.corner[0] else small.corner[0];
-        for (0..quads + 1) |i| {
-            const at: Vec3 = .{ .x = x, .y = 0, .z = small.corner[1] + small.spacing * @as(f32, @floatFromInt(i)) };
-            const distance = at.sub(eye).length();
-            try testing.expect(distance >= small.morph_to);
-            try testing.expect(distance <= large.morph_from);
-        }
+        const low: Vec3 = .{ .x = from[0] + patch.corner[0], .y = 0, .z = from[1] + patch.corner[1] };
+        try testing.expect(distanceTo(.{ .min = low, .max = low.add(.{ .x = side, .y = 0.4, .z = side }) }, eye) >= reaches[size - 1] - 1e-3);
     };
-    try testing.expect(meetings > 10);
+    try testing.expectEqual(2, sizes.count());
 }

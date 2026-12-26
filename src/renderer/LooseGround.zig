@@ -1,37 +1,84 @@
-//! Loose ground such as snow or sand lying on a level floor, which what
-//! presses into it dents and which slides where it is too steep; see
-//! `Renderer.setLooseGround`. Kept on the GPU as a height per cell, finer
-//! near the camera.
+//! Loose ground such as snow or sand lying on the floors of a scene, which
+//! what presses into it dents and which slides where it is too steep; see
+//! `Renderer.setLooseGround`. The game finds the floors and says how much of it
+//! each spot gets. What was pressed in is kept on the GPU as a height per
+//! cell, finer near the camera, and only where there is any.
 
 const std = @import("std");
 const core = @import("core");
 const DrawList = @import("DrawList.zig");
+const LooseGroundOutline = @import("LooseGroundOutline.zig");
 const Texture = @import("Texture.zig");
 
 const Vec3 = core.math.Vec3;
 
-/// Plain data; copy freely.
+/// Plain data; copy freely. What it points to must stay as it is until another is set.
 pub const LooseGround = @This();
 
-/// The floor's corner with the lowest x and z, world metres.
-corner: Vec3,
-/// Along x and z, m.
-size: [2]f32,
-/// Of a cell of the whole ground, m.
-cell_size: f32 = 0.03,
-/// Of a cell of the patch around the camera, m.
-fine_cell_size: f32 = 0.01,
-/// How far from the camera that patch goes, m.
+/// World x and z of the first corner of the sheets at `.{ 0, 0 }`.
+origin: [2]f32,
+/// How far apart samples are, m.
+spacing: f32 = 0.08,
+sheets: []const Sheet,
+/// `samples_per_sheet` for each of `sheets`.
+samples: []const Sample,
+/// `Outline.of` each of `sheets`, which takes long for those of a whole map.
+outlines: []const Outline,
+/// How many times finer cells are near the camera than elsewhere, where a
+/// sheet has 32 along each side: a power of 2.
+fine_parts: u32 = 4,
+/// How far from the camera those go, m.
 fine_reach: f32 = 5,
 
-/// The longest a side may be, m.
-pub const side_max = 64;
+/// Squares between samples along each side of a sheet.
+pub const sheet_quads = 16;
+/// Samples along each side: those of its corners, and one more all around it, which the sheets beside it have too.
+pub const sheet_side = sheet_quads + 3;
+pub const samples_per_sheet = sheet_side * sheet_side;
+/// The most sheets there can be.
+pub const sheets_max = 16384;
+/// The most a spot can get, of what lies in the open; see `Renderer.setLooseGroundShares`. Must match `share_most` in `shaders/loose_ground_sim.slang`.
+pub const share_most = 2;
+/// The most of `fine_parts`.
+pub const fine_parts_max = 8;
 /// The deepest it may lie or be piled up, m.
 pub const depth_max = 2;
-const cell_size_min = 0.004;
-const cell_size_max = 0.25;
-/// The most cells along a side, of all of it and of the patch.
-pub const cells_max = 4096;
+
+pub const Outline = LooseGroundOutline;
+
+/// A square piece of one storey's floors that hang together. Where floors lie
+/// above each other, a place has several.
+pub const Sheet = struct {
+    /// Counted in sheets from the origin, along x and z.
+    at: [2]i32,
+    /// What its samples' heights are measured from, world m.
+    base: f32,
+    /// The sheets it goes on into, by `neighbors`, or `none`. Each must name the other.
+    links: [8]u32 = @splat(none),
+
+    pub const none = std.math.maxInt(u32);
+    /// Along x and z, in the order of `links`. Must match `neighbors` in `shaders/loose_ground_sim.slang`.
+    pub const neighbors = [_][2]i32{ .{ -1, -1 }, .{ 0, -1 }, .{ 1, -1 }, .{ -1, 0 }, .{ 1, 0 }, .{ -1, 1 }, .{ 0, 1 }, .{ 1, 1 } };
+
+    /// Which of `neighbors` lies opposite.
+    pub fn opposite(neighbor: usize) usize {
+        return neighbors.len - 1 - neighbor;
+    }
+};
+
+/// A spot of the floor. Between samples all of it is blended. Must match `Sample` in `shaders/loose_ground_sim.slang`.
+pub const Sample = extern struct {
+    /// Height over the sheet's base, m. Past the floor's end, as it would go on.
+    height: f16,
+    /// 0 where the ground is cut off, more inside and less outside.
+    inside: f16,
+    /// How far it is to where the floor drops, m; below 0 past that. The ground gets thin toward it.
+    ledge: f16,
+    /// How far it drops there, m.
+    drop: f16,
+    /// Where the spot is in the images of its baked light, 65535 for 1.
+    light: [2]u16,
+};
 
 /// How it lies now; see `Renderer.stepLooseGround`.
 pub const State = struct {
@@ -41,6 +88,10 @@ pub const State = struct {
     laid: f32 = 0,
     /// The share of `depth` by which it is thinner in places, 0 to 1.
     unevenness: f32 = 0.3,
+    /// The share of the ground, in patches, where `bare_depth`, m, less lies than elsewhere; which ones is up to `bare_seed`. As `patchesAt` in `shaders/ousia_noise.slang` has them, for overlays to agree.
+    bare_share: f32 = 0,
+    bare_depth: f32 = 0,
+    bare_seed: f32 = 0,
     /// Steeper than this it slides.
     slide_degrees: f32 = 50,
     /// The same of what is packed hard.
@@ -58,6 +109,9 @@ pub const State = struct {
         result.depth = finite(state.depth, 0, depth_max);
         result.laid = finite(state.laid, 0, std.math.floatMax(f32));
         result.unevenness = finite(state.unevenness, 0, 1);
+        result.bare_share = finite(state.bare_share, 0, 1);
+        result.bare_depth = finite(state.bare_depth, 0, depth_max);
+        result.bare_seed = finite(state.bare_seed, 0, 1000);
         result.slide_degrees = finite(state.slide_degrees, 1, 89);
         result.packed_slide_degrees = finite(state.packed_slide_degrees, result.slide_degrees, 89);
         return result;
@@ -102,14 +156,17 @@ pub const presses_max = 4096;
 
 /// Something pressed into it once.
 pub const Press = struct {
-    /// World x and z of its middle.
-    at: [2]f32,
+    /// Its middle, on the floor. It reaches floors that are higher or lower by
+    /// no more than a walkable slope would make them.
+    at: Vec3,
     half_width: f32,
     half_length: f32,
     /// Where its length points, radians from +Z toward +X.
     turn: f32 = 0,
     /// How much of the depth there it takes away, 0 to 1.
     share: f32,
+    /// `State.depth` when it was made: ground laid later makes it no deeper.
+    depth: f32 = depth_max,
     /// How high its rim is, of what it took away.
     rim: f32 = 0,
     /// `State.laid` when it was made.
@@ -119,10 +176,10 @@ pub const Press = struct {
 
     /// Whether every value can be drawn.
     pub fn isValid(press: *const Press) bool {
-        for ([_]f32{ press.at[0], press.at[1], press.turn, press.laid }) |value| if (!std.math.isFinite(value)) return false;
+        for ([_]f32{ press.at.x, press.at.y, press.at.z, press.turn, press.laid }) |value| if (!std.math.isFinite(value)) return false;
         for ([_]f32{ press.half_width, press.half_length }) |half| if (!(half > 0 and half <= half_max)) return false;
         for ([_]f32{ press.share, press.rim }) |value| if (!(value >= 0 and value <= 1)) return false;
-        return press.shape < shapes_max;
+        return press.depth >= 0 and press.depth <= depth_max and press.shape < shapes_max;
     }
 
     const half_max = 16;
@@ -138,23 +195,54 @@ pub const Draw = struct {
     /// Must have a shader, which finds the depth and how packed it is in
     /// `SurfaceInput.loose`. Read when the list is drawn, so it must stay alive until then.
     material: *const DrawList.Material,
-    /// The baked light of the floor under it; as `DrawList.World.Surface`.
+    /// The baked light of the floors under it, all in the same images; as `DrawList.World.Surface`.
     lightmap: ?Texture = null,
     sky_lightmap: ?DrawList.World.SkyLightmap = null,
-    /// Two rows: their dot products with (world x, world z, 1) are the place in those images.
-    lightmap_place: [2][3]f32 = @splat(@splat(0)),
 };
 
 /// Why it cannot be made.
 pub const Error = error{InvalidLooseGround};
 
-/// Finds one with sides or cells that are no positive number or past their limits.
+/// Finds one with sizes that are no positive number or past their limits, or
+/// links that do not fit.
 pub fn validate(ground: *const LooseGround) Error!void {
-    for ([_]f32{ ground.corner.x, ground.corner.y, ground.corner.z }) |value| if (!std.math.isFinite(value)) return error.InvalidLooseGround;
-    for (ground.size) |side| if (!(side > 0 and side <= side_max)) return error.InvalidLooseGround;
-    for ([_]f32{ ground.cell_size, ground.fine_cell_size }) |size| if (!(size >= cell_size_min and size <= cell_size_max)) return error.InvalidLooseGround;
-    if (!(ground.fine_reach > 0 and 2 * ground.fine_reach / ground.fine_cell_size <= cells_max - 128)) return error.InvalidLooseGround;
-    if (@max(ground.size[0], ground.size[1]) / ground.cell_size > cells_max - 128) return error.InvalidLooseGround;
+    for (ground.origin) |value| if (!std.math.isFinite(value)) return error.InvalidLooseGround;
+    if (!(ground.spacing >= 0.01 and ground.spacing <= 1)) return error.InvalidLooseGround;
+    if (!std.math.isPowerOfTwo(ground.fine_parts) or ground.fine_parts > fine_parts_max) return error.InvalidLooseGround;
+    if (!(ground.fine_reach > 0 and ground.fine_reach <= 16)) return error.InvalidLooseGround;
+    if (ground.sheets.len > sheets_max or ground.samples.len != ground.sheets.len * samples_per_sheet or ground.outlines.len != ground.sheets.len) return error.InvalidLooseGround;
+    for (ground.sheets, 0..) |*sheet, i| {
+        if (!std.math.isFinite(sheet.base)) return error.InvalidLooseGround;
+        for (sheet.links, Sheet.neighbors, 0..) |link, to, side| {
+            if (link == Sheet.none) continue;
+            if (link >= ground.sheets.len) return error.InvalidLooseGround;
+            const other = &ground.sheets[link];
+            if (other.at[0] != sheet.at[0] + to[0] or other.at[1] != sheet.at[1] + to[1]) return error.InvalidLooseGround;
+            if (other.links[Sheet.opposite(side)] != i) return error.InvalidLooseGround;
+        }
+    }
+}
+
+/// Of a sheet, m.
+pub fn sheetSize(ground: *const LooseGround) f32 {
+    return ground.spacing * sheet_quads;
+}
+
+/// World x and z of the first corner of `sheet`.
+pub fn cornerOf(ground: *const LooseGround, sheet: *const Sheet) [2]f32 {
+    var corner: [2]f32 = undefined;
+    for (&corner, ground.origin, sheet.at) |*to, from, at| to.* = from + @as(f32, @floatFromInt(at)) * ground.sheetSize();
+    return corner;
+}
+
+/// The samples of the sheet `index`.
+pub fn samplesOf(ground: *const LooseGround, index: usize) *const [samples_per_sheet]Sample {
+    return ground.samples[index * samples_per_sheet ..][0..samples_per_sheet];
+}
+
+/// Of a sample within its sheet, `x` and `z` counted from the first corner, -1 to `sheet_quads` + 1.
+pub fn sampleIndex(x: i32, z: i32) usize {
+    return @intCast((z + 1) * sheet_side + x + 1);
 }
 
 const testing = std.testing;
@@ -167,15 +255,29 @@ test "states no renderer can draw are made ones it can" {
 }
 
 test "presses without a size, or past the shapes, are not valid" {
-    const press: Press = .{ .at = .{ 1, 2 }, .half_width = 0.05, .half_length = 0.14, .share = 0.8 };
+    const press: Press = .{ .at = .{ .x = 1, .y = 0, .z = 2 }, .half_width = 0.05, .half_length = 0.14, .share = 0.8 };
     try testing.expect(press.isValid());
     var bad = press;
     bad.half_width = 0;
     try testing.expect(!bad.isValid());
     bad = press;
-    bad.at[1] = std.math.nan(f32);
+    bad.at.z = std.math.nan(f32);
     try testing.expect(!bad.isValid());
     bad = press;
     bad.shape = shapes_max;
     try testing.expect(!bad.isValid());
+}
+
+test "sheets that do not name each other, or not one beside them, are not valid" {
+    var samples: [2 * samples_per_sheet]Sample = @splat(.{ .height = 0, .inside = 1, .ledge = 1, .drop = 0, .light = .{ 0, 0 } });
+    var sheets = [_]Sheet{ .{ .at = .{ 0, 0 }, .base = 0 }, .{ .at = .{ 1, 0 }, .base = 0 } };
+    const outlines: [2]Outline = @splat(.{ .low = 0, .high = 0, .errors = @splat(0), .covered = std.math.maxInt(u64) });
+    const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &outlines };
+    try ground.validate();
+    sheets[0].links[4] = 1;
+    try testing.expectError(error.InvalidLooseGround, ground.validate());
+    sheets[1].links[3] = 0;
+    try ground.validate();
+    sheets[1].at[0] = 2;
+    try testing.expectError(error.InvalidLooseGround, ground.validate());
 }

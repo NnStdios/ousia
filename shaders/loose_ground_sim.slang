@@ -4,62 +4,74 @@
 // bit. Runs only over tiles that have work (`LooseGroundTiles`).
 
 import scene;
-import ousia_noise;
+import loose_ground;
 
-// Must match `tile_cells` in src/renderer/LooseGroundTiles.zig.
-static const int tile_cells = 32;
-static const int group_cells = 8;
-static const int groups_per_side = tile_cells / group_cells;
+static const int group_cells = block_cells;
 
 // Must match `Job` in src/renderer/LooseGroundTiles.zig.
 struct Job
 {
-    int2 tile;
+    uint sheet;
+    uint slot;
+    uint2 part;
+    float cell_size;
     uint first_press;
     uint press_count;
     uint reset;
+    // By `neighbors` in src/renderer/LooseGround.zig, or `no_slot`.
+    uint around[8];
     uint sliding;
+    float fill;
     uint2 padding;
 };
 
 // Must match `GpuPress` in src/renderer/vulkan/LooseGroundSim.zig.
 struct Press
 {
-    // From the ground's corner, m.
-    float2 at;
+    // World m.
+    float3 at;
+    float half_width;
     // Where its length points.
     float2 along;
-    float half_width;
     float half_length;
     float share;
+    float depth;
     float rim;
     float laid;
     uint shape;
-    float2 padding;
+};
+
+// Must match `Sample` in src/renderer/LooseGround.zig.
+struct Sample
+{
+    // Its height and how far inside it is.
+    uint floor_;
+    // How far the next ledge is, and how deep.
+    uint ledge;
+    uint light;
 };
 
 // Must match `Step` in src/renderer/vulkan/LooseGroundSim.zig.
 struct Step
 {
-    // Tiles along x and z; the cells wrap around in them.
-    int2 tiles;
-    float cell_size;
-    float depth;
-    float2 size;
+    LooseBed bed;
     float laid;
-    float unevenness;
     // The steepest it lies, as height over length.
     float slide;
     float packed_slide;
-    // The slot of the bed's image.
-    uint bed;
-    uint padding;
+    // Slots in `textures` of the floors' baked light, as `DrawConstants` has them; 0 means none.
+    uint light;
+    uint sky_color;
+    uint sky_direction;
+    Sample* samples;
+    // Four to a number, 255 for `share_most`.
+    uint* sample_shares;
     uint* cells;
     uint* next_cells;
     Press* presses;
     uint* press_indices;
     uint* shapes;
-    // Per block of `group_cells` by as many cells, whether it is to be drawn as anything but untouched.
+    // Per block of `block_cells` by as many cells, whether it is to be drawn as anything but untouched.
     uint* touched;
 };
 
@@ -72,16 +84,32 @@ struct Constants
 [[vk::push_constant]]
 ConstantBuffer<Constants> constants;
 
-// Must match `LooseGroundImages.writeSet`.
-static const uint target_bed = 0;
-static const uint target_drawn = 1;
+// In the order of `Image` in src/renderer/vulkan/LooseGroundImages.zig.
 [[vk::binding(0, 1)]]
 [format("rgba16f")]
-RWTexture2D<float4> targets[2];
-// The sines of `Relief`: even, then odd.
+RWTexture2D<float4> floors;
 [[vk::binding(1, 1)]]
+[format("r16f")]
+RWTexture2D<float> shares;
+[[vk::binding(2, 1)]]
+[format("r11f_g11f_b10f")]
+RWTexture2D<float3> light;
+[[vk::binding(3, 1)]]
+[format("r11f_g11f_b10f")]
+RWTexture2D<float3> sky_color;
+[[vk::binding(4, 1)]]
 [format("rgba8")]
-RWTexture2D<float4> horizons[2];
+RWTexture2D<float4> sky_direction;
+[[vk::binding(5, 1)]]
+[format("rgba16f")]
+RWTexture2D<float4> drawn;
+// The sines of `Relief`.
+[[vk::binding(6, 1)]]
+[format("rgba8")]
+RWTexture2D<float4> even_horizons;
+[[vk::binding(7, 1)]]
+[format("rgba8")]
+RWTexture2D<float4> odd_horizons;
 
 // A cell is its height over untouched in the high bits, signed, and how packed it is in the low ones.
 static const int packed_bits = 8;
@@ -108,60 +136,70 @@ uint cellOf(int units, float packed)
     return uint(units << packed_bits) | uint(saturate(packed) * packed_max + 0.5);
 }
 
-uint wrapped(int2 cell)
+// Which of `Job.around` lies over that edge, along x and z; not for `int2(0, 0)`.
+int besideAt(int2 over)
 {
-    int2 count = constants.step.tiles * tile_cells;
-    int2 at = ((cell % count) + count) % count;
-    return uint(at.y * count.x + at.x);
+    int index = (over.y + 1) * 3 + over.x + 1;
+    return index > 4 ? index - 1 : index;
 }
 
-int2 pixelOf(int2 cell)
+// Where a cell of the job's tile or up to a tile past its edges is kept; `no_slot` for one that is nowhere.
+uint placeOf(Job job, int2 cell)
 {
-    int2 count = constants.step.tiles * tile_cells;
-    return ((cell % count) + count) % count;
+    int2 over = int2(cell.x < 0 ? -1 : (cell.x >= tile_cells ? 1 : 0), cell.y < 0 ? -1 : (cell.y >= tile_cells ? 1 : 0));
+    uint slot = all(over == 0) ? job.slot : job.around[besideAt(over)];
+    if (slot == no_slot)
+        return no_slot;
+    cell -= over * tile_cells;
+    return slot * uint(tile_cells * tile_cells) + uint(cell.y * tile_cells + cell.x);
 }
 
-uint load(int2 cell)
+uint load(Job job, int2 cell)
 {
-    return constants.step.cells[wrapped(cell)];
+    uint place = placeOf(job, cell);
+    return place == no_slot ? 0 : constants.step.cells[place];
 }
 
-// Dispatched with a tile per group along x and its parts along y. The cell of this thread, counted from the ground's corner.
-int2 cellOfThread(uint3 group, uint3 thread, out Job job, out int2 in_tile)
+// Dispatched with a tile per group along x and its parts along y. The cell of this thread in its tile.
+int2 cellOfThread(uint3 group, uint3 thread, out Job job)
 {
     job = constants.jobs[group.x];
     int part = int(group.y);
-    in_tile = int2(part % groups_per_side, part / groups_per_side) * group_cells + int2(thread.xy);
-    return job.tile * tile_cells + in_tile;
+    return int2(part % blocks_per_side, part / blocks_per_side) * group_cells + int2(thread.xy);
 }
 
-float bedValue(float2 from_corner)
+// The middle of the job's `cell`, m from the corner of its sheet.
+float2 localOf(Job job, int2 cell)
 {
-    // Two sizes of unevenness, turned so that no cell of the noise lines up with a wall.
-    float2 at = float2(0.8 * from_corner.x - 0.6 * from_corner.y, 0.6 * from_corner.x + 0.8 * from_corner.y);
-    return 1.0 - constants.step.unevenness * (0.75 * noiseAlways(at * 0.8) + 0.25 * noiseAlways(at * 2.9 + 17.0));
+    return (float2(int2(job.part) * tile_cells + cell) + 0.5) * job.cell_size;
 }
 
-// How thick it lies in each place, for all of it at once.
+// The most a spot can have, of what lies in the open. Must match `share_most` in src/renderer/LooseGround.zig.
+static const float share_most = 2.0;
+
+static const int groups_per_sheet = 3;
+
+// Puts the floors, and the light on them, where they can be read blended. Dispatched with a sheet per group along x and its parts along y.
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void lay(uint3 thread : SV_DispatchThreadID)
+void lay(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
-    uint2 count;
-    targets[target_bed].GetDimensions(count.x, count.y);
-    if (any(thread.xy >= count))
+    Step* step = constants.step;
+    int2 at = int2(int(group.y) % groups_per_sheet, int(group.y) / groups_per_sheet) * 8 + int2(thread.xy);
+    if (any(at >= sheet_side))
         return;
-    float2 texel = constants.step.size / float2(count);
-    float2 at = (float2(thread.xy) + 0.5) * texel;
-    float2 slope = float2(
-        bedValue(at + float2(texel.x, 0.0)) - bedValue(at - float2(texel.x, 0.0)),
-        bedValue(at + float2(0.0, texel.y)) - bedValue(at - float2(0.0, texel.y))) / (2.0 * texel);
-    targets[target_bed][thread.xy] = float4(bedValue(at), slope, 0.0);
-}
-
-float untouchedDepth(float2 from_corner)
-{
-    return constants.step.depth * textures[constants.step.bed].SampleLevel(clamp_sampler, from_corner / constants.step.size, 0.0).x;
+    uint index = group.x * uint(sheet_side * sheet_side) + uint(at.y * sheet_side + at.x);
+    int2 pixel = int2(group.x % uint(sheets_per_row), group.x / uint(sheets_per_row)) * sheet_side + at;
+    Sample sample = step.samples[index];
+    floors[pixel] = float4(unpackHalf2x16ToFloat(sample.floor_), unpackHalf2x16ToFloat(sample.ledge));
+    shares[pixel] = float(step.sample_shares[index >> 2] >> ((index & 3) * 8) & 0xff) / 255.0 * share_most;
+    float2 uv = float2(sample.light & 0xffff, sample.light >> 16) / 65535.0;
+    if (step.light != 0)
+        light[pixel] = textures[step.light].SampleLevel(clamp_sampler, uv, 0.0).rgb;
+    if (step.sky_color == 0)
+        return;
+    sky_color[pixel] = textures[step.sky_color].SampleLevel(clamp_sampler, uv, 0.0).rgb;
+    sky_direction[pixel] = textures[step.sky_direction].SampleLevel(clamp_sampler, uv, 0.0);
 }
 
 // Must match `LooseGround.Shape` in src/renderer/LooseGround.zig.
@@ -191,28 +229,50 @@ float2 readShape(uint shape, float2 at)
 static const float rim_packs = 0.6;
 // Rims are at most as high as this share of the depth.
 static const float rim_most = 0.8;
+// A press reaches floors as much higher or lower as this, m, and for each m from its middle, as slopes are.
+static const float press_reach = 0.06;
+static const float press_slope = 0.9;
+// Must match `press_height` in src/renderer/LooseGroundTiles.zig.
+static const float press_height = 0.6;
+// What was laid on top hides that what is under it was packed, m.
+static const float packed_under = 0.03;
+
+// What `cell` is once `fill` more was laid all over: holes fill in and rims sink.
+uint filled(uint cell, float fill)
+{
+    float height = heightOf(cell);
+    height = height < 0.0 ? min(height + fill, 0.0) : max(height - fill, 0.0);
+    return cellOf(int(round(height * units_per_meter)), packedOf(cell) * saturate(1.0 - fill / packed_under));
+}
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     Job job;
-    int2 in_tile;
-    int2 cell = cellOfThread(group, thread, job, in_tile);
+    int2 cell = cellOfThread(group, thread, job);
     Step* step = constants.step;
-    uint before = job.reset != 0 ? 0 : load(cell);
+    uint before = job.reset != 0 ? 0 : load(job, cell);
+    if (job.fill > 0.0 && before != 0)
+        before = filled(before, job.fill);
     float height = heightOf(before);
     float packed = packedOf(before);
-    float2 at = (float2(cell) + 0.5) * step.cell_size;
-    float untouched = untouchedDepth(at);
+    float2 local = localOf(job, cell);
+    LooseSpot spot = untouchedAt(step.bed, job.sheet, local);
+    float untouched = spot.depth;
+    float3 at = float3(step.bed.sheets[job.sheet].corner + local, step.bed.sheets[job.sheet].base + spot.floor).xzy;
     for (uint i = 0; i < job.press_count; i++)
     {
         Press press = step.presses[step.press_indices[job.first_press + i]];
-        float2 from = at - press.at;
-        float2 place = float2(from.x * press.along.y - from.y * press.along.x, dot(from, press.along)) / float2(press.half_width, press.half_length);
+        float3 from = at - press.at;
+        float2 place = float2(from.x * press.along.y - from.z * press.along.x, dot(from.xz, press.along)) / float2(press.half_width, press.half_length);
         if (any(abs(place) >= shape_reach))
             continue;
-        float hole = max(press.share * untouched - (step.laid - press.laid), 0.0);
+        // Floors above and below are not pressed.
+        if (abs(from.y) > min(press_reach + press_slope * length(from.xz), press_height))
+            continue;
+        float then = min(1.0, press.depth / max(step.bed.depth, 1e-4));
+        float hole = max(press.share * untouched * then - (step.laid - press.laid), 0.0);
         float2 shape = readShape(press.shape, place);
         float to = -hole * shape.x;
         if (shape.x > 0.0)
@@ -220,7 +280,7 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         height = min(height + hole * press.rim * shape.y, max(height, rim_most * untouched));
         packed = max(packed, max(shape.x, rim_packs * shape.y) * saturate(hole / 0.01));
     }
-    step.cells[wrapped(cell)] = cellOf(int(round(max(height, -untouched) * units_per_meter)), packed);
+    step.cells[placeOf(job, cell)] = cellOf(int(round(max(height, -untouched) * units_per_meter)), packed);
 }
 
 // The share of what is too steep that goes to each cell beside, a step.
@@ -229,16 +289,15 @@ static const float slide_share = 0.11;
 static const float loosened_by = 0.01;
 
 // How much `from` gives `to`, in units, `apart` cells away. The same whichever of the two asks.
-int given(uint from, uint to, float apart)
+int given(Job job, int2 at, uint from, uint to, float apart)
 {
     Step* step = constants.step;
     float down = float(heightUnits(from) - heightUnits(to));
-    float steepest = lerp(step.slide, step.packed_slide, packedOf(from)) * apart * step.cell_size * units_per_meter;
+    float steepest = lerp(step.slide, step.packed_slide, packedOf(from)) * apart * job.cell_size * units_per_meter;
     float excess = down - steepest;
     if (excess <= 0.0)
         return 0;
-    // By the least that may lie there, as that needs no image.
-    float there = step.depth * (1.0 - step.unevenness) * units_per_meter + float(heightUnits(from));
+    float there = untouchedAt(step.bed, job.sheet, localOf(job, at)).depth * units_per_meter + float(heightUnits(from));
     return int(min(excess * slide_share / apart, max(there, 0.0) * 0.125));
 }
 
@@ -247,9 +306,8 @@ int given(uint from, uint to, float apart)
 void slide(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     Job job;
-    int2 in_tile;
-    int2 cell = cellOfThread(group, thread, job, in_tile);
-    uint own = load(cell);
+    int2 cell = cellOfThread(group, thread, job);
+    uint own = load(job, cell);
     int gained = 0;
     int lost = 0;
     for (int z = -1; z <= 1; z++)
@@ -258,24 +316,19 @@ void slide(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         {
             if (x == 0 && z == 0)
                 continue;
-            int2 beside = in_tile + int2(x, z);
+            int2 beside = cell + int2(x, z);
             // Tiles at rest neither give nor take.
-            int2 tile = int2(beside.x < 0 ? -1 : (beside.x >= tile_cells ? 1 : 0), beside.y < 0 ? -1 : (beside.y >= tile_cells ? 1 : 0));
-            if (any(tile != 0))
-            {
-                int bit = (tile.y + 1) * 3 + tile.x + 1;
-                bit -= bit > 4 ? 1 : 0;
-                if ((job.sliding >> bit & 1) == 0)
-                    continue;
-            }
-            uint other = load(cell + int2(x, z));
+            int2 over = int2(beside.x < 0 ? -1 : (beside.x >= tile_cells ? 1 : 0), beside.y < 0 ? -1 : (beside.y >= tile_cells ? 1 : 0));
+            if (any(over != 0) && (job.sliding >> besideAt(over) & 1) == 0)
+                continue;
+            uint other = load(job, beside);
             float apart = x != 0 && z != 0 ? 1.41421356 : 1.0;
-            gained += given(other, own, apart);
-            lost += given(own, other, apart);
+            gained += given(job, beside, other, own, apart);
+            lost += given(job, cell, own, other, apart);
         }
     }
     float packed = packedOf(own) * saturate(1.0 - float(gained) / (loosened_by * units_per_meter));
-    constants.step.next_cells[wrapped(cell)] = gained == 0 && lost == 0 ? own : cellOf(heightUnits(own) + gained - lost, packed);
+    constants.step.next_cells[placeOf(job, cell)] = gained == 0 && lost == 0 ? own : cellOf(heightUnits(own) + gained - lost, packed);
 }
 
 [shader("compute")]
@@ -283,15 +336,15 @@ void slide(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 void keep(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     Job job;
-    int2 in_tile;
-    uint index = wrapped(cellOfThread(group, thread, job, in_tile));
+    int2 cell = cellOfThread(group, thread, job);
+    uint index = placeOf(job, cell);
     constants.step.cells[index] = constants.step.next_cells[index];
 }
 
 groupshared uint any_touched;
 
 // Notes for the block of `cell`, a group's, whether any of its threads found something. All of its threads must call it.
-void noteTouched(bool found, int2 cell, uint3 thread, bool starts)
+void noteTouched(bool found, Job job, int2 cell, uint3 thread, bool starts)
 {
     if (thread.x + thread.y == 0)
         any_touched = 0;
@@ -301,8 +354,8 @@ void noteTouched(bool found, int2 cell, uint3 thread, bool starts)
     GroupMemoryBarrierWithGroupSync();
     if (thread.x + thread.y != 0)
         return;
-    int2 block = pixelOf(cell) / group_cells;
-    int index = block.y * constants.step.tiles.x * groups_per_side + block.x;
+    int2 block = cell / block_cells;
+    uint index = job.slot * uint(blocks_per_side * blocks_per_side) + uint(block.y * blocks_per_side + block.x);
     if (starts)
         constants.step.touched[index] = any_touched;
     else if (any_touched != 0)
@@ -311,40 +364,61 @@ void noteTouched(bool found, int2 cell, uint3 thread, bool starts)
 
 [shader("compute")]
 [numthreads(8, 8, 1)]
-void publish(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+void mark(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     Job job;
-    int2 in_tile;
-    int2 cell = cellOfThread(group, thread, job, in_tile);
-    float around[9];
+    int2 cell = cellOfThread(group, thread, job);
     // Of the cells next to the block, too, which are blended in at its edges.
     uint any = 0;
     for (int i = 0; i < 9; i++)
-    {
-        uint beside = load(cell + int2(i % 3 - 1, i / 3 - 1));
-        any |= beside;
-        around[i] = heightOf(beside);
-    }
-    noteTouched(any != 0, cell, thread, true);
-    float2 slope = float2(
-        around[2] - around[0] + 2.0 * (around[5] - around[3]) + around[8] - around[6],
-        around[6] - around[0] + 2.0 * (around[7] - around[1]) + around[8] - around[2]) / (8.0 * constants.step.cell_size);
-    targets[target_drawn][pixelOf(cell)] = float4(around[4], packedOf(load(cell)), slope);
+        any |= load(job, cell + int2(i % 3 - 1, i / 3 - 1));
+    noteTouched(any != 0, job, cell, thread, true);
 }
 
-// How far away, in cells, what may stand in the light is looked for.
+// The groups along each side of a tile's place in the images, which goes past its edges.
+static const int groups_per_slot = 5;
+
+// As `cellOfThread`, for all of its place; false for one past that.
+bool cellOfPlace(uint3 group, uint3 thread, out Job job, out int2 cell, out int2 pixel)
+{
+    job = constants.jobs[group.x];
+    int2 at = int2(int(group.y) % groups_per_slot, int(group.y) / groups_per_slot) * 8 + int2(thread.xy);
+    cell = at - slot_edge;
+    pixel = int2(job.slot % uint(slots_per_row), job.slot / uint(slots_per_row)) * slot_side + at;
+    return all(at < slot_side);
+}
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void publish(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    Job job;
+    int2 cell;
+    int2 pixel;
+    if (!cellOfPlace(group, thread, job, cell, pixel))
+        return;
+    float around[9];
+    for (int i = 0; i < 9; i++)
+        around[i] = heightOf(load(job, cell + int2(i % 3 - 1, i / 3 - 1)));
+    float2 slope = float2(
+        around[2] - around[0] + 2.0 * (around[5] - around[3]) + around[8] - around[6],
+        around[6] - around[0] + 2.0 * (around[7] - around[1]) + around[8] - around[2]) / (8.0 * job.cell_size);
+    drawn[pixel] = float4(around[4], packedOf(load(job, cell)), slope);
+}
+
+// How far away, in cells, what may stand in the light is looked for: at most as far as the tiles beside it go.
 static const int looks[] = { 1, 2, 3, 5, 8, 12, 18, 27 };
 
 // A lower one keeps no light out that would be missed.
 static const float horizon_seen = 0.03;
 
-float horizonAlong(int2 cell, int2 direction, float height)
+float horizonAlong(Job job, int2 cell, int2 direction, float height)
 {
     float steepest = 0.0;
     float apart = all(direction != 0) ? 1.41421356 : 1.0;
     for (int i = 0; i < 8; i++)
-        steepest = max(steepest, (heightOf(load(cell + direction * looks[i])) - height) / (float(looks[i]) * apart));
-    steepest /= constants.step.cell_size;
+        steepest = max(steepest, (heightOf(load(job, cell + direction * looks[i])) - height) / (float(looks[i]) * apart));
+    steepest /= job.cell_size;
     return steepest / sqrt(1.0 + steepest * steepest);
 }
 
@@ -353,17 +427,26 @@ float horizonAlong(int2 cell, int2 direction, float height)
 void shadow(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     Job job;
-    int2 in_tile;
-    int2 cell = cellOfThread(group, thread, job, in_tile);
-    float height = heightOf(load(cell));
-    int2 pixel = pixelOf(cell);
-    float4 even = float4(
-        horizonAlong(cell, int2(1, 0), height), horizonAlong(cell, int2(0, 1), height),
-        horizonAlong(cell, int2(-1, 0), height), horizonAlong(cell, int2(0, -1), height));
-    float4 odd = float4(
-        horizonAlong(cell, int2(1, 1), height), horizonAlong(cell, int2(-1, 1), height),
-        horizonAlong(cell, int2(-1, -1), height), horizonAlong(cell, int2(1, -1), height));
-    horizons[0][pixel] = even;
-    horizons[1][pixel] = odd;
-    noteTouched(any(max(even, odd) > horizon_seen), cell, thread, false);
+    int2 cell;
+    int2 pixel;
+    if (!cellOfPlace(group, thread, job, cell, pixel))
+        return;
+    float height = heightOf(load(job, cell));
+    even_horizons[pixel] = float4(
+        horizonAlong(job, cell, int2(1, 0), height), horizonAlong(job, cell, int2(0, 1), height),
+        horizonAlong(job, cell, int2(-1, 0), height), horizonAlong(job, cell, int2(0, -1), height));
+    odd_horizons[pixel] = float4(
+        horizonAlong(job, cell, int2(1, 1), height), horizonAlong(job, cell, int2(-1, 1), height),
+        horizonAlong(job, cell, int2(-1, -1), height), horizonAlong(job, cell, int2(1, -1), height));
+}
+
+// Has blocks drawn that lie in the shade of something, though untouched themselves.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void markShaded(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    Job job;
+    int2 cell = cellOfThread(group, thread, job);
+    int2 pixel = int2(job.slot % uint(slots_per_row), job.slot / uint(slots_per_row)) * slot_side + slot_edge + cell;
+    noteTouched(any(max(even_horizons[pixel], odd_horizons[pixel]) > horizon_seen), job, cell, thread, false);
 }

@@ -1,6 +1,8 @@
-//! What one level of a loose ground's cells is kept in: their heights in
-//! buffers, and the images made of them, which `shaders/loose_ground_sim.slang`
-//! writes through a descriptor set of their own. The images stay in the general layout.
+//! What loose ground is kept in: images of its floors and their baked light,
+//! a place in them for each sheet; and the heights of what was pressed into it
+//! with the images made of them, a place for each tile. All written by
+//! `shaders/loose_ground_sim.slang` through one descriptor set. The images stay
+//! in the general layout.
 
 const std = @import("std");
 const core = @import("core");
@@ -11,6 +13,8 @@ const GpuAllocator = @import("GpuAllocator.zig");
 const GpuBuffer = @import("GpuBuffer.zig");
 const PassImage = @import("PassImage.zig");
 const Textures = @import("Textures.zig");
+const LooseGround = @import("../LooseGround.zig");
+const LooseGroundTiles = @import("../LooseGroundTiles.zig");
 
 const log = core.log;
 
@@ -20,28 +24,60 @@ pub const LooseGroundImages = @This();
 /// Creation failures; the reason is logged before returning.
 pub const Error = PassImage.Error || GpuBuffer.Error;
 
-/// The images, each with a slot among `Textures.looseGroundDescriptor`s.
-pub const Image = enum { drawn, even, odd };
-const image_count = std.enums.values(Image).len;
-pub const Slots = [image_count]u32;
+/// The images, each at the set's binding of its number, in `shaders/loose_ground_sim.slang` too.
+pub const Image = enum {
+    /// Per sample: height, where it is cut off, and how far away and deep the next ledge is.
+    floors,
+    /// Per sample, how much of the ground it gets.
+    shares,
+    /// Per sample, the baked light there, as `WorldPass.LightmapSlots` has it.
+    light,
+    sky_color,
+    sky_direction,
+    /// Per cell: height over untouched, how packed, and the height's slopes.
+    drawn,
+    /// Per cell, the horizons, as `Relief` has them.
+    even,
+    odd,
 
-/// Along each side of a block. Must match `group_cells` in `shaders/loose_ground_sim.slang`.
+    fn format(image: Image) vk.Format {
+        return switch (image) {
+            .floors, .drawn => .r16g16b16a16_sfloat,
+            .shares => .r16_sfloat,
+            .light, .sky_color => .b10g11r11_ufloat_pack32,
+            .sky_direction, .even, .odd => .r8g8b8a8_unorm,
+        };
+    }
+
+    fn isOfTiles(image: Image) bool {
+        return switch (image) {
+            .drawn, .even, .odd => true,
+            else => false,
+        };
+    }
+};
+pub const image_count = std.enums.values(Image).len;
+
+/// Along each side of a block. Must match `block_cells` in `shaders/loose_ground.slang`.
 pub const block_cells = 8;
+const blocks_per_tile = (LooseGroundTiles.tile_cells / block_cells) * (LooseGroundTiles.tile_cells / block_cells);
+/// Of a tile's place, with what is beside it round its edge. Must match `slot_side` in `shaders/loose_ground.slang`.
+const slot_side = LooseGroundTiles.tile_cells + 4;
+/// How many places a row has. The first must match `sheets_per_row`, the second `slots_per_row` in `shaders/loose_ground.slang`.
+const sheets_per_row = 128;
+const slots_per_row = 52;
 
-/// The set's bindings: the bed and `drawn`, then `even` and `odd`. Must match `shaders/loose_ground_sim.slang`.
-const binding_images = 2;
-
-/// Of the descriptor sets, shared by both levels.
+/// Of the descriptor sets.
 pub fn createLayout(vkd: vk.DeviceProxy) Error!vk.DescriptorSetLayout {
-    const bindings = [_]vk.DescriptorSetLayoutBinding{
-        .{ .binding = 0, .descriptor_type = .storage_image, .descriptor_count = binding_images, .stage_flags = .{ .compute = true } },
-        .{ .binding = 1, .descriptor_type = .storage_image, .descriptor_count = binding_images, .stage_flags = .{ .compute = true } },
-    };
+    var bindings: [image_count]vk.DescriptorSetLayoutBinding = undefined;
+    for (&bindings, 0..) |*binding, i| binding.* = .{ .binding = @intCast(i), .descriptor_type = .storage_image, .descriptor_count = 1, .stage_flags = .{ .compute = true } };
     return vkd.createDescriptorSetLayout(&.{ .binding_count = bindings.len, .p_bindings = &bindings }, null) catch |err| failed("creating a descriptor set layout", err);
 }
 
-images: [image_count]PassImage,
-/// The heights, and those of the next step.
+images: std.EnumArray(Image, PassImage),
+/// Of sheets.
+rows: u32,
+/// The heights of the tiles' cells, and those of the next step.
 cells: GpuBuffer,
 next_cells: GpuBuffer,
 /// Per block of cells, whether anything but untouched ground is in it.
@@ -49,33 +85,43 @@ touched: GpuBuffer,
 pool: vk.DescriptorPool,
 set: vk.DescriptorSet,
 
-/// `count` cells along x and z, and free `slots`. `bed` is `createBed`'s and outlives them.
-pub fn init(context: *const Context, allocator: *GpuAllocator, textures: *const Textures, layout: vk.DescriptorSetLayout, count: [2]u32, bed: *const PassImage, slots: Slots) Error!LooseGroundImages {
+/// With places for `sheet_count` sheets, and all tiles there can be. `slots`
+/// are free ones among `Textures.looseGroundDescriptor`s.
+pub fn init(context: *const Context, allocator: *GpuAllocator, textures: *const Textures, layout: vk.DescriptorSetLayout, sheet_count: usize, slots: [image_count]u32) Error!LooseGroundImages {
     const vkd = context.device.api();
-    var images: [image_count]PassImage = undefined;
+    var images: std.EnumArray(Image, PassImage) = undefined;
     var made: usize = 0;
-    errdefer for (images[0..made]) |*image| image.deinit(context, allocator);
-    for (&images, std.enums.values(Image), slots) |*image, which, slot| {
-        image.* = try create(context, allocator, count, if (which == .drawn) .r16g16b16a16_sfloat else .r8g8b8a8_unorm, slot);
+    errdefer for (images.values[0..made]) |*image| image.deinit(context, allocator);
+    const rows: u32 = @intCast(@max((sheet_count + sheets_per_row - 1) / sheets_per_row, 1));
+    const of_sheets: vk.Extent2D = .{ .width = sheets_per_row * LooseGround.sheet_side, .height = rows * LooseGround.sheet_side };
+    const of_tiles: vk.Extent2D = .{ .width = slots_per_row * slot_side, .height = slots_per_row * slot_side };
+    for (std.enums.values(Image), slots) |which, slot| {
+        images.set(which, try .init(context, allocator, .{
+            .extent = if (which.isOfTiles()) of_tiles else of_sheets,
+            .format = which.format(),
+            .usage = .{ .storage = true, .sampled = true },
+            .slot = slot,
+            .pass = "loose ground",
+        }));
         made += 1;
     }
-    const size = @as(u64, count[0]) * count[1] * @sizeOf(u32);
-    var cells: GpuBuffer = try .init(context, allocator, size, .device_local, "loose ground cells");
+    const cell_count = LooseGroundTiles.slots_max * LooseGroundTiles.tile_cells * LooseGroundTiles.tile_cells;
+    var cells: GpuBuffer = try .init(context, allocator, cell_count * @sizeOf(u32), .device_local, "loose ground cells");
     errdefer cells.deinit(context, allocator);
-    var next_cells: GpuBuffer = try .init(context, allocator, size, .device_local, "loose ground's next cells");
+    var next_cells: GpuBuffer = try .init(context, allocator, cell_count * @sizeOf(u32), .device_local, "loose ground's next cells");
     errdefer next_cells.deinit(context, allocator);
-    var touched: GpuBuffer = try .init(context, allocator, size / (block_cells * block_cells), .device_local, "loose ground's touched blocks");
+    var touched: GpuBuffer = try .init(context, allocator, LooseGroundTiles.slots_max * blocks_per_tile * @sizeOf(u32), .device_local, "loose ground's touched blocks");
     errdefer touched.deinit(context, allocator);
-    const pool_sizes = [_]vk.DescriptorPoolSize{.{ .type = .storage_image, .descriptor_count = 2 * binding_images }};
+    const pool_sizes = [_]vk.DescriptorPoolSize{.{ .type = .storage_image, .descriptor_count = image_count }};
     const pool = vkd.createDescriptorPool(&.{ .max_sets = 1, .pool_size_count = pool_sizes.len, .p_pool_sizes = &pool_sizes }, null) catch |err| return failed("creating a descriptor pool", err);
     errdefer vkd.destroyDescriptorPool(pool, null);
     var set: vk.DescriptorSet = .null;
     vkd.allocateDescriptorSets(&.{ .descriptor_pool = pool, .descriptor_set_count = 1, .p_set_layouts = &.{layout} }, (&set)[0..1]) catch |err| return failed("allocating a descriptor set", err);
 
-    const result: LooseGroundImages = .{ .images = images, .cells = cells, .next_cells = next_cells, .touched = touched, .pool = pool, .set = set };
-    result.writeSet(vkd, bed);
-    for (&result.images) |*image| textures.writePassImage(vkd, Textures.looseGroundDescriptor(image.slot), image.view, .general);
-    log.debug(.render, "loose ground cells {d}x{d}", .{ count[0], count[1] });
+    const result: LooseGroundImages = .{ .images = images, .rows = rows, .cells = cells, .next_cells = next_cells, .touched = touched, .pool = pool, .set = set };
+    result.writeSet(vkd);
+    for (&result.images.values) |*image| textures.writePassImage(vkd, Textures.looseGroundDescriptor(image.slot), image.view, .general);
+    log.debug(.render, "loose ground of {d} sheets", .{sheet_count});
     return result;
 }
 
@@ -84,24 +130,22 @@ pub fn deinit(all: *LooseGroundImages, context: *const Context, allocator: *GpuA
     all.cells.deinit(context, allocator);
     all.next_cells.deinit(context, allocator);
     all.touched.deinit(context, allocator);
-    for (&all.images) |*image| image.deinit(context, allocator);
+    for (&all.images.values) |*image| image.deinit(context, allocator);
 }
 
-/// The image of how thick the ground lies in each place, `count` texels along x and z. The caller owns it.
-pub fn createBed(context: *const Context, allocator: *GpuAllocator, textures: *const Textures, count: [2]u32, slot: u32) Error!PassImage {
-    const bed = try create(context, allocator, count, .r16g16b16a16_sfloat, slot);
-    textures.writePassImage(context.device.api(), Textures.looseGroundDescriptor(slot), bed.view, .general);
-    return bed;
+/// How many rows of sheets the images have.
+pub fn sheetRows(all: *const LooseGroundImages) u32 {
+    return all.rows;
 }
 
 /// Where shaders find `which` among the bindless textures.
 pub fn descriptor(all: *const LooseGroundImages, which: Image) u32 {
-    return Textures.looseGroundDescriptor(all.images[@backingInt(which)].slot);
+    return Textures.looseGroundDescriptor(all.images.getPtrConst(which).slot);
 }
 
-/// Puts an image never used before in the general layout for compute shaders.
-pub fn readyLayout(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, image: *const PassImage) void {
-    barrier.transition(vkd, command_buffer, image.handle, .{
+/// Puts images never used before in the general layout for compute shaders.
+pub fn readyLayouts(all: *const LooseGroundImages, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer) void {
+    for (&all.images.values) |*image| barrier.transition(vkd, command_buffer, image.handle, .{
         .dst_stage_mask = .{ .compute_shader = true },
         .dst_access_mask = .{ .shader_storage_read = true, .shader_storage_write = true },
         .old_layout = .undefined,
@@ -109,31 +153,30 @@ pub fn readyLayout(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, image:
     });
 }
 
-fn create(context: *const Context, allocator: *GpuAllocator, count: [2]u32, format: vk.Format, slot: u32) Error!PassImage {
-    return .init(context, allocator, .{ .extent = .{ .width = count[0], .height = count[1] }, .format = format, .usage = .{ .storage = true, .sampled = true }, .slot = slot, .pass = "loose ground" });
-}
-
-fn writeSet(all: *const LooseGroundImages, vkd: vk.DeviceProxy, bed: *const PassImage) void {
-    const views = [_]vk.ImageView{ bed.view, all.images[@backingInt(Image.drawn)].view, all.images[@backingInt(Image.even)].view, all.images[@backingInt(Image.odd)].view };
-    var infos: [views.len]vk.DescriptorImageInfo = undefined;
-    for (&infos, views) |*info, view| info.* = .{ .sampler = .null, .image_view = view, .image_layout = .general };
-    vkd.updateDescriptorSets(&.{ write(all.set, 0, infos[0..binding_images]), write(all.set, 1, infos[binding_images..]) }, null);
-}
-
-fn write(set: vk.DescriptorSet, binding: u32, infos: []const vk.DescriptorImageInfo) vk.WriteDescriptorSet {
-    return .{
-        .dst_set = set,
-        .dst_binding = binding,
-        .dst_array_element = 0,
-        .descriptor_count = @intCast(infos.len),
-        .descriptor_type = .storage_image,
-        .p_image_info = infos.ptr,
-        .p_buffer_info = &.{},
-        .p_texel_buffer_view = &.{},
-    };
+fn writeSet(all: *const LooseGroundImages, vkd: vk.DeviceProxy) void {
+    var infos: [image_count]vk.DescriptorImageInfo = undefined;
+    var writes: [image_count]vk.WriteDescriptorSet = undefined;
+    for (&infos, &writes, &all.images.values, 0..) |*info, *write, *image, binding| {
+        info.* = .{ .sampler = .null, .image_view = image.view, .image_layout = .general };
+        write.* = .{
+            .dst_set = all.set,
+            .dst_binding = @intCast(binding),
+            .dst_array_element = 0,
+            .descriptor_count = 1,
+            .descriptor_type = .storage_image,
+            .p_image_info = info[0..1],
+            .p_buffer_info = &.{},
+            .p_texel_buffer_view = &.{},
+        };
+    }
+    vkd.updateDescriptorSets(&writes, null);
 }
 
 fn failed(what: []const u8, err: anyerror) Error {
     log.err(.render, "loose ground: {s} failed: {t}", .{ what, err });
     return error.TargetCreateFailed;
+}
+
+comptime {
+    std.debug.assert(slots_per_row * slots_per_row == LooseGroundTiles.slots_max);
 }

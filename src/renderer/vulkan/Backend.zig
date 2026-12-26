@@ -383,6 +383,16 @@ pub fn setLooseGround(backend: *Backend, ground: ?LooseGround) LooseGroundError!
     return backend.recorder.loose_ground.set(ground, backend.frames.submitted);
 }
 
+/// Says how much of it each spot gets; see `Renderer.setLooseGroundShares`.
+pub fn setLooseGroundShares(backend: *Backend, shares: []const u8) void {
+    backend.recorder.loose_ground.setShares(shares);
+}
+
+/// Makes cells near the camera finer or coarser; see `Renderer.setLooseGroundFineness`.
+pub fn setLooseGroundFineness(backend: *Backend, parts: u32) void {
+    backend.recorder.loose_ground.setFineness(parts);
+}
+
 /// Sets what may press into it; see `Renderer.setLooseGroundShapes`.
 pub fn setLooseGroundShapes(backend: *Backend, shapes: []const LooseGround.Shape) LooseGroundError!void {
     return backend.recorder.loose_ground.setShapes(backend.context, &backend.gpu_allocator, &backend.meshes.uploads, shapes);
