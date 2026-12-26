@@ -28,7 +28,8 @@ const slice = gltf.slice;
 const indexOf = gltf.indexOf;
 
 /// Custom property of a material naming how it changes sound; see `doc/MAPS.md`.
-const acoustic_property = "acoustic";
+const substance_property = "substance";
+const warmth_property = "warmth";
 /// Custom property naming a node's entity class; see `doc/MAPS.md`.
 const class_property = "class";
 /// Custom property of a mesh drawn but not collided with.
@@ -268,12 +269,12 @@ const Builder = struct {
         return std.math.cast(u32, n) orelse unsupported(builder.diagnostics, "the map is over 4 GiB", .{});
     }
 
-    /// `material`'s acoustic material's name, for `acoustics.apply` to find.
-    fn acousticString(builder: *Builder, material: *const cgltf.Material) Error!format.Str {
+    /// The name and the warmth of its own that `material` gives, for `substances.apply` to complete.
+    fn substanceOf(builder: *Builder, material: *const cgltf.Material) Error!core.material_format.Substance {
         const name = if (material.name) |text| std.mem.span(text) else "(unnamed)";
-        const parsed = try parseExtras(builder.allocator, name, std.mem.span(gltf.extrasJson(material.extras) orelse ""), builder.diagnostics) orelse return .empty;
+        const parsed = try parseExtras(builder.allocator, name, std.mem.span(gltf.extrasJson(material.extras) orelse ""), builder.diagnostics) orelse return .{};
         defer parsed.deinit();
-        return try builder.string(try acousticName(parsed, name, builder.diagnostics) orelse return .empty);
+        return readSubstance(builder, parsed.value, name);
     }
 
     fn addMaterials(builder: *Builder, materialx: ?[]const u8) Error!void {
@@ -284,7 +285,7 @@ const Builder = struct {
             const packed_material = &description.material;
             packed_material.name = try builder.string(std.mem.span(material.name orelse ""));
             packed_material.double_sided = @intFromBool(drawsBothSides(packed_material.*));
-            packed_material.acoustic.name = try builder.acousticString(material);
+            packed_material.substance = try builder.substanceOf(material);
             try builder.materials.append(builder.allocator, description);
         }
         try source.finish(&builder.materials);
@@ -705,17 +706,19 @@ fn flag(name: []const u8, key: []const u8, value: std.json.Value, diagnostics: *
     };
 }
 
-/// The name in `material`'s `acoustic` custom property, or null. Borrows `parsed`.
-fn acousticName(parsed: std.json.Parsed(std.json.Value), name: []const u8, diagnostics: *std.Io.Writer) Error!?[]const u8 {
-    const object = switch (parsed.value) {
+/// What the custom properties `extras` of the material `name` say it is made of.
+fn readSubstance(builder: *Builder, extras: std.json.Value, name: []const u8) Error!core.material_format.Substance {
+    const object = switch (extras) {
         .object => |object| object,
-        else => return fail(diagnostics, "material '{s}': its custom properties are not a JSON object", .{name}),
+        else => return fail(builder.diagnostics, "material '{s}': its custom properties are not a JSON object", .{name}),
     };
-    const value = object.get(acoustic_property) orelse return null;
-    return switch (value) {
-        .string => |text| text,
-        else => fail(diagnostics, "material '{s}': '" ++ acoustic_property ++ "' must be text (a String property)", .{name}),
+    var substance: core.material_format.Substance = .{};
+    if (object.get(substance_property)) |value| switch (value) {
+        .string => |text| substance.name = try builder.string(text),
+        else => return fail(builder.diagnostics, "material '{s}': '" ++ substance_property ++ "' must be text (a String property)", .{name}),
     };
+    if (object.get(warmth_property)) |value| substance.heat.warmth = try numberProperty(warmth_property, value, builder.diagnostics);
+    return substance;
 }
 
 /// The lighting choices in the scene's custom properties (see
@@ -795,7 +798,7 @@ fn numberProperty(key: []const u8, value: std.json.Value, diagnostics: *std.Io.W
     return switch (value) {
         .integer => |n| @floatFromInt(n),
         .float => |n| @floatCast(n),
-        else => fail(diagnostics, "scene: '{s}' must be a number", .{key}),
+        else => fail(diagnostics, "custom property '{s}' must be a number", .{key}),
     };
 }
 
@@ -959,19 +962,20 @@ fn importWithMaterialExtras(extras: []const u8, diagnostics: *std.Io.Writer.Allo
     return imported.map;
 }
 
-test "a material's acoustic property names its acoustic material, and its triangles keep it" {
+test "a material's properties say what it is made of, and its triangles keep it" {
     var diagnostics: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diagnostics.deinit();
-    var map = try importWithMaterialExtras("{\"acoustic\":\"oak\"}", &diagnostics);
+    var map = try importWithMaterialExtras("{\"substance\":\"oak\",\"warmth\":12.5}", &diagnostics);
     defer map.deinit(testing.allocator);
-    try testing.expectEqualStrings("oak", map.string(map.materials[0].acoustic.name));
+    try testing.expectEqualStrings("oak", map.string(map.materials[0].substance.name));
+    try testing.expectEqual(12.5, map.materials[0].substance.heat.warmth);
     try testing.expectEqualSlices(u32, &.{0}, map.collision_materials);
 }
 
-test "an acoustic property that is not text is refused" {
+test "a substance that is not text is refused" {
     var diagnostics: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diagnostics.deinit();
-    try testing.expectError(error.InvalidGltf, importWithMaterialExtras("{\"acoustic\":1.0}", &diagnostics));
+    try testing.expectError(error.InvalidGltf, importWithMaterialExtras("{\"substance\":1.0}", &diagnostics));
 }
 
 test "only masked map materials stay double-sided" {

@@ -61,7 +61,7 @@ const SurfaceTable = struct {
     indices: std.AutoHashMapUnmanaged(SurfaceKey, u32) = .empty,
 
     fn index(table: *SurfaceTable, material: u32, thickness: f32) std.mem.Allocator.Error!?u32 {
-        const acoustic: Acoustic = if (material == format.none) .{} else table.materials[material].acoustic;
+        const acoustic: Acoustic = if (material == format.none) .{} else table.materials[material].substance.sound;
         if (acoustic.blocks_sound == 0) return null;
         const step: ?i16 = if (thickness > 0) @intFromFloat(@round(@log2(thickness / acoustic.reference_thickness) * thickness_steps_per_doubling)) else null;
         const key: SurfaceKey = .{ .material = material, .step = step };
@@ -174,7 +174,7 @@ const testing = std.testing;
 
 test "triangles keep their material, unnamed ones are generic, and sound-letting ones are gone" {
     const map: format.Map = .{
-        .materials = &.{ .{ .acoustic = .{ .scattering = 0.5 } }, .{ .acoustic = .{ .blocks_sound = 0 } } },
+        .materials = &.{ .{ .substance = .{ .sound = .{ .scattering = 0.5 } } }, .{ .substance = .{ .sound = .{ .blocks_sound = 0 } } } },
         .collision_vertices = &.{ .zero, .{ .x = 1, .y = 0, .z = 0 }, .{ .x = 0, .y = 1, .z = 0 } },
         .collision_triangles = &.{ .{ 0, 1, 2 }, .{ 2, 1, 0 }, .{ 1, 2, 0 } },
         .collision_materials = &.{ 0, format.none, 1 },
@@ -198,7 +198,7 @@ test "a map that names no materials is all generic" {
 
 test "a wall twice as thick lets through half, a thin one more, never over all of it" {
     const map: format.Map = .{
-        .materials = &.{.{ .acoustic = .{ .transmission = .{ 0.4, 0.2, 0.1 }, .reference_thickness = 0.1 } }},
+        .materials = &.{.{ .substance = .{ .sound = .{ .transmission = .{ 0.4, 0.2, 0.1 }, .reference_thickness = 0.1 } } }},
         .collision_vertices = &.{ .zero, .{ .x = 1, .y = 0, .z = 0 }, .{ .x = 0, .y = 1, .z = 0 } },
         .collision_triangles = &.{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 2, 0 }, .{ 2, 0, 1 } },
         .collision_materials = &.{ 0, 0, 0, 0 },
@@ -231,7 +231,7 @@ test "walls of nearly the same thickness share a surface" {
 test "a body's triangles take their surface's material and its pose starts at the mover's" {
     const start: Pose = .{ .position = .{ .x = 3, .y = 0, .z = 0 } };
     const map: format.Map = .{
-        .materials = &.{ .{ .acoustic = .{ .scattering = 0.5 } }, .{ .acoustic = .{ .scattering = 0.25 } } },
+        .materials = &.{ .{ .substance = .{ .sound = .{ .scattering = 0.5 } } }, .{ .substance = .{ .sound = .{ .scattering = 0.25 } } } },
         .movers = &.{.{
             .kind = .door,
             .start = start,
@@ -254,7 +254,7 @@ test "a body's triangles take their surface's material and its pose starts at th
 
 test "a world's hash follows its triangles and what they are made of, not its movers" {
     const map: format.Map = .{
-        .materials = &.{.{ .acoustic = .{ .scattering = 0.5 } }},
+        .materials = &.{.{ .substance = .{ .sound = .{ .scattering = 0.5 } } }},
         .collision_vertices = &.{ .zero, .{ .x = 1, .y = 0, .z = 0 }, .{ .x = 0, .y = 1, .z = 0 } },
         .collision_triangles = &.{.{ 0, 1, 2 }},
         .collision_materials = &.{0},
@@ -269,7 +269,7 @@ test "a world's hash follows its triangles and what they are made of, not its mo
     try testing.expect(geometry.worldHash() != moved_geometry.worldHash());
 
     var softer = map;
-    softer.materials = &.{.{ .acoustic = .{ .scattering = 0.25 } }};
+    softer.materials = &.{.{ .substance = .{ .sound = .{ .scattering = 0.25 } } }};
     const softer_geometry: *AcousticGeometry = try .create(testing.allocator, softer);
     defer softer_geometry.destroy();
     try testing.expect(geometry.worldHash() != softer_geometry.worldHash());

@@ -2,13 +2,14 @@
 
 const std = @import("std");
 const core = @import("core");
-const acoustics = @import("acoustics.zig");
 const acoustics_bake = @import("acoustics_bake.zig");
 const lighting = @import("lighting.zig");
 const RayScene = @import("RayScene.zig");
 const map_import = @import("map_import.zig");
 const model_output = @import("model_output.zig");
 const program = @import("program.zig");
+const substances = @import("substances.zig");
+const wall_thickness = @import("wall_thickness.zig");
 
 const usage =
     \\usage: assetc_map <input.gltf|input.glb> <output folder> [<output.d>]
@@ -39,7 +40,8 @@ fn writeMap(arena: std.mem.Allocator, io: std.Io, input: [:0]const u8, output_fo
     const input_folder = std.fs.path.dirname(input) orelse ".";
     const textures = try model_output.writeTextures(arena, io, folder, name, input, .of(imported.map), imported.images, &inputs, diagnostics);
     model_output.replaceMaterials(&imported.map, textures.set);
-    try inputs.appendSlice(arena, try acoustics.apply(arena, io, &imported.map, input_folder, diagnostics));
+    try inputs.appendSlice(arena, try substances.apply(arena, io, &imported.map, input_folder, diagnostics));
+    try wall_thickness.apply(arena, &imported.map);
 
     const lightmap_path = try std.fmt.allocPrint(arena, "{s}/lightmap.ktx2", .{name});
     const lit = try lighting.apply(arena, &imported.map, imported.lighting, imported.has_lightmap_uvs, try materialLooks(arena, textures), input_folder, lightmap_path, diagnostics);
@@ -90,7 +92,8 @@ fn coverOf(material: core.material_format.Material, textures: model_output.Textu
 }
 
 test {
-    _ = &acoustics;
+    _ = &substances;
+    _ = &wall_thickness;
     _ = &lighting;
     _ = &map_import;
     _ = @import("Bvh.zig");

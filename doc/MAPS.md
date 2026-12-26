@@ -48,32 +48,42 @@ A surface's colour is its material's base colour times its base colour image tim
 - **Baked materials:** procedural OpenPBR materials are baked as they are exported. On a map, pick **Tile** or **Unique** in the material's Ousia panel. Tile suits most surfaces; Unique gives every object images of its own, which adds up.
 - Surfaces with no material at all show a 1 m grid, so they are easy to spot.
 
-### Acoustic materials
+### Substances
 
-A material's String custom property **`acoustic`** (Material tab, Custom Properties) names what its surfaces are made of, for sound. A material without one is `generic`. Sound uses the collision mesh, so a `no_collision` surface does not block it.
+A material's String custom property **`substance`** (Material tab, Custom Properties) names what its surfaces are made of. A material without one is `generic`. Everything that cares reads it: sound today, and snow, footsteps, or bullets as a game adds them. Sound uses the collision mesh, so a `no_collision` surface does not block it.
 
 Built in: `generic`, `brick`, `concrete`, `ceramic`, `gravel`, `carpet`, `glass`, `plaster`, `wood`, `metal`, `rock`, and `none`, which leaves a surface out of what sound can hit, for invisible walls.
 
-To make your own, or replace a built-in for your maps, add `materials/<name>.json` beside the map. Built-ins are the same files (`tools/assetc/materials/`), so copy one to start. An unknown name stops the build.
+A material's own number **`warmth`** makes it that many degrees Celsius warmer than the air around it, such as an air vent or the window of a heated room, on top of its substance's; below 0 for colder.
+
+To make your own substance, or replace a built-in for your maps, add `substances/<name>.json` beside the map. Built-ins are the same files (`tools/assetc/substances/`), so copy one to start. An unknown name stops the build.
 
 ```json
 {
-  "version": 1,
-  "absorption": [0.11, 0.07, 0.06],
-  "scattering": 0.05,
-  "transmission": [0.07, 0.014, 0.005],
-  "reference_thickness_m": 0.1
+  "version": 2,
+  "sound": {
+    "absorption": [0.11, 0.07, 0.06],
+    "scattering": 0.05,
+    "transmission": [0.07, 0.014, 0.005],
+    "reference_thickness_m": 0.1
+  },
+  "heat": {
+    "warmth": 0,
+    "inertia": 0.6
+  }
 }
 ```
 
 | Field | Meaning |
 |---|---|
-| `absorption` | Fraction taken in as sound reflects off it, at 400 Hz, 2.5 kHz, and 15 kHz |
-| `scattering` | Fraction of reflected sound that goes off in random directions |
-| `transmission` | Fraction let through a wall `reference_thickness_m` thick, in the same three bands |
-| `blocks_sound` | `false` lets sound pass as if the surface were not there |
+| `sound.absorption` | Fraction taken in as sound reflects off it, at 400 Hz, 2.5 kHz, and 15 kHz |
+| `sound.scattering` | Fraction of reflected sound that goes off in random directions |
+| `sound.transmission` | Fraction let through a wall `reference_thickness_m` thick, in the same three bands |
+| `sound.blocks_sound` | `false` lets sound pass as if the surface were not there |
+| `heat.warmth` | Degrees Celsius above the air |
+| `heat.inertia` | How slowly it warms and cools with the air, times as slowly as `generic`: 0.3 for thin metal, 2 for rock |
 
-Fields left out take `generic`'s values. **Thickness comes from your geometry:** the build measures each collision triangle's distance to the far side of its solid, and what gets through halves each time a wall doubles, so one `wood` serves a thin partition and a thick beam. Walls must be closed solids to be measured; a lone plane uses `transmission` unchanged. These numbers change sound passing a surface; the sounds a surface makes, such as footsteps, are separate. The numbers go into the map, so changing a file means rebuilding the map, and adding a file with a built-in's name needs a clean rebuild of that map.
+Parts and fields left out take `generic`'s values. **Thickness comes from your geometry:** the build measures each collision triangle's distance to the far side of its solid, and what gets through halves each time a wall doubles, so one `wood` serves a thin partition and a thick beam. Walls must be closed solids to be measured; a lone plane uses `transmission` unchanged. These numbers change sound passing a surface; the sounds a surface makes, such as footsteps, are separate. The numbers go into the map, so changing a file means rebuilding the map, and adding a file with a built-in's name needs a clean rebuild of that map.
 
 ### Collision properties
 
@@ -170,7 +180,7 @@ Unknown scene properties are reported as warnings; groups of properties (add-ons
 
 ### Baked sound
 
-The build places sound probes over every floor by itself and writes `<map>/acoustics.ouac` beside the map. From it, the game gives each room its own reverb. A map with no such file, or one baked before its walls or acoustic materials last changed, has no reverb. Sounds behind a wall coming round its corners need no bake: the game finds those ways from the collision geometry as it loads a map. A shut door counts as a long way round, so sound takes any open way first. Steam Audio's own baker, in any tool, can write the probe data the file holds (`core/acoustics_format.zig`).
+The build places sound probes over every floor by itself and writes `<map>/acoustics.ouac` beside the map. From it, the game gives each room its own reverb. A map with no such file, or one baked before its walls or substances last changed, has no reverb. Sounds behind a wall coming round its corners need no bake: the game finds those ways from the collision geometry as it loads a map. A shut door counts as a long way round, so sound takes any open way first. Steam Audio's own baker, in any tool, can write the probe data the file holds (`core/acoustics_format.zig`).
 
 ### Lightmap UVs
 

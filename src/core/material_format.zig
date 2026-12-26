@@ -81,8 +81,6 @@ pub const Tangent = extern struct {
 /// How a surface changes sound, at 400 Hz, 2.5 kHz, and 15 kHz. The defaults
 /// are a generic solid. Fractions, 0 to 1.
 pub const Acoustic = extern struct {
-    /// What its author called it; empty when it was not picked by name.
-    name: Str = .empty,
     /// Taken in by the surface as sound reflects off it.
     absorption: [3]f32 = .{ 0.1, 0.2, 0.3 },
     /// Of what reflects, how much goes off in random directions.
@@ -94,6 +92,25 @@ pub const Acoustic = extern struct {
     reference_thickness: f32 = 0.1,
     /// 0 leaves the surface out of what sound can hit, such as an invisible wall.
     blocks_sound: u32 = 1,
+};
+
+/// How warm a surface is, for what lies on it, such as snow. The defaults are
+/// a generic solid, as warm as the air.
+pub const Heat = extern struct {
+    /// Degrees Celsius above the air, such as an air vent's; below 0 for colder.
+    warmth: f32 = 0,
+    /// How slowly it follows the air as that warms or cools, times as slowly
+    /// as a generic solid; above 0. Little for thin metal, much for thick stone.
+    inertia: f32 = 1,
+};
+
+/// What a surface is made of, for every system that cares: each reads its own
+/// part, and none owns it.
+pub const Substance = extern struct {
+    /// What its author called it, such as `wood`; empty when none was picked, which is generic.
+    name: Str = .empty,
+    sound: Acoustic = .{},
+    heat: Heat = .{},
 };
 
 /// Light passing through the surface into what is behind it.
@@ -230,7 +247,7 @@ pub const Material = extern struct {
     alpha_cutoff: f32 = 0.5,
     /// 1 draws back faces too.
     double_sided: u32 = 0,
-    acoustic: Acoustic = .{},
+    substance: Substance = .{},
 };
 
 /// The parts of a material only some have: `Material`'s index field, and the
@@ -269,8 +286,8 @@ pub const Set = struct {
     pub fn valid(set: Set) bool {
         for (set.textures) |texture| if (!set.holds(texture)) return false;
         for (set.materials) |material| {
-            if (!set.holds(material) or !set.holds(material.acoustic)) return false;
-            if (!(material.acoustic.reference_thickness > 0)) return false;
+            if (!set.holds(material) or !set.holds(material.substance)) return false;
+            if (!(material.substance.sound.reference_thickness > 0) or !(material.substance.heat.inertia > 0)) return false;
             inline for (optional_parts) |part| {
                 if (!packed_sections.optionalInRange(@field(material, part.index), @field(set, part.section).len)) return false;
             }
@@ -316,6 +333,9 @@ test "indices and numbers out of range are refused" {
     try testing.expect(!(Set{ .materials = &.{bad}, .textures = &textures, .coats = &coats }).valid());
     bad = good;
     bad.fuzz = 0;
+    try testing.expect(!(Set{ .materials = &.{bad}, .textures = &textures, .coats = &coats }).valid());
+    bad = good;
+    bad.substance.heat.inertia = 0;
     try testing.expect(!(Set{ .materials = &.{bad}, .textures = &textures, .coats = &coats }).valid());
     bad = good;
     bad.specular_ior.value = std.math.nan(f32);

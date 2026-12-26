@@ -87,7 +87,7 @@ test "a material's glass detail replaces only the steps it sets" {
 
 test "a material without glass detail keeps the renderer's" {
     try testing.expectEqual(format.GlassDetail{}, try readTest(""));
-    try testing.expectEqual(format.GlassDetail{}, try readTest("{\"acoustic\": \"glass\"}"));
+    try testing.expectEqual(format.GlassDetail{}, try readTest("{\"substance\": \"glass\"}"));
 }
 
 test "bad glass detail properties are refused" {

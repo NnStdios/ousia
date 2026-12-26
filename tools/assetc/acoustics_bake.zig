@@ -28,7 +28,7 @@ pub const Settings = struct {
 
 pub const Error = probes.Error || error{ TooManyTriangles, WriteFailed };
 
-/// The file for `map`, whose collision and acoustic materials must be in place,
+/// The file for `map`, whose collision and substances must be in place,
 /// or null if it gets none. Slow. The caller owns the result.
 pub fn bake(allocator: std.mem.Allocator, map: Map, settings: Settings, diagnostics: *std.Io.Writer) Error!?[]u8 {
     if (settings.mode == .none or map.collision_triangles.len == 0) return null;

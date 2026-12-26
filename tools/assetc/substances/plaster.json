@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "sound": {
+    "absorption": [0.12, 0.06, 0.04],
+    "scattering": 0.05,
+    "transmission": [0.056, 0.056, 0.004],
+    "reference_thickness_m": 0.02
+  },
+  "heat": {
+    "inertia": 0.8
+  }
+}

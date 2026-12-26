@@ -179,7 +179,7 @@ test "changing the output mode moves playing sounds to the other path, in the sa
 /// A wall across X = 2 of one `transmission`, for sounds at X > 2 heard from the origin.
 fn wallGeometry(transmission: [3]f32) !*AcousticGeometry {
     return .create(testing.allocator, .{
-        .materials = &.{.{ .acoustic = .{ .transmission = transmission } }},
+        .materials = &.{.{ .substance = .{ .sound = .{ .transmission = transmission } } }},
         .collision_vertices = &.{
             .{ .x = 2, .y = -10, .z = -10 }, .{ .x = 2, .y = -10, .z = 10 },
             .{ .x = 2, .y = 10, .z = 10 },   .{ .x = 2, .y = 10, .z = -10 },

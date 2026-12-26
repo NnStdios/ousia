@@ -59,6 +59,6 @@ pub fn create(arena: std.mem.Allocator) std.mem.Allocator.Error!Map {
         }
     }
     const list = try arena.alloc(core.map_format.Material, 1);
-    list[0] = .{ .acoustic = .{ .transmission = .{ 0.015, 0.002, 0.001 }, .reference_thickness = 0.2 } };
+    list[0] = .{ .substance = .{ .sound = .{ .transmission = .{ 0.015, 0.002, 0.001 }, .reference_thickness = 0.2 } } };
     return .{ .materials = list, .collision_vertices = vertices, .collision_triangles = triangles, .collision_materials = materials, .collision_thickness = thicknesses };
 }

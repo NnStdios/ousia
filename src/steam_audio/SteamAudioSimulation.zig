@@ -775,14 +775,14 @@ const wall_vertices = [_]Vec3{
 };
 const wall_triangles = [_][3]u32{ .{ 0, 1, 2 }, .{ 0, 2, 3 } };
 const wall_map: core.map_format.Map = .{
-    .materials = &.{.{ .acoustic = concrete }},
+    .materials = &.{.{ .substance = .{ .sound = concrete } }},
     .collision_vertices = &wall_vertices,
     .collision_triangles = &wall_triangles,
     .collision_materials = &.{ 0, 0 },
 };
 /// The same wall as a door, with nothing else in the world.
 const door_map: core.map_format.Map = .{
-    .materials = &.{.{ .acoustic = concrete }},
+    .materials = &.{.{ .substance = .{ .sound = concrete } }},
     .movers = &.{.{ .kind = .door, .surface_count = 1, .collision_vertex_count = 4, .collision_triangle_count = 2 }},
     .mover_surfaces = &.{.{ .first_index = 0, .index_count = 6, .material = 0 }},
     .mover_collision_vertices = &wall_vertices,
@@ -890,7 +890,7 @@ test "a sound in the open is uncovered, and one behind a wall takes the wall's t
 
 test "a closed wall lets through exactly its transmission, halved at double its reference thickness" {
     var map = wall_map;
-    map.materials = &.{.{ .acoustic = .{ .transmission = concrete.transmission, .reference_thickness = 0.1 } }};
+    map.materials = &.{.{ .substance = .{ .sound = .{ .transmission = concrete.transmission, .reference_thickness = 0.1 } } }};
     map.collision_vertices = &.{
         .{ .x = -0.1, .y = -10, .z = -10 }, .{ .x = -0.1, .y = -10, .z = 10 }, .{ .x = -0.1, .y = 10, .z = 10 },
         .{ .x = 0.1, .y = -10, .z = -10 },  .{ .x = 0.1, .y = -10, .z = 10 },  .{ .x = 0.1, .y = 10, .z = 10 },
@@ -1092,7 +1092,7 @@ const two_rooms_triangles = [_][3]u32{
     .{ 8, 9, 10 }, .{ 8, 10, 11 },
 };
 const two_rooms: core.map_format.Map = .{
-    .materials = &.{.{ .acoustic = concrete }},
+    .materials = &.{.{ .substance = .{ .sound = concrete } }},
     .collision_vertices = &two_rooms_vertices,
     .collision_triangles = &two_rooms_triangles,
 };
