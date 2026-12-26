@@ -43,11 +43,27 @@ public struct WorldVertex
     public float2 lightmap_uv : TEXCOORD1;
 };
 
+public float4 worldPosition(float3 world)
+{
+    return mul(float4(world, 1.0), draw.scene.view_projection);
+}
+
+public float3 worldCamera()
+{
+    return draw.scene.camera.xyz;
+}
+
+// 1 where the view is 90 degrees high, more where it is narrower.
+public float worldProjectionScale()
+{
+    return draw.scene.projection_scale.y;
+}
+
 public WorldVertex worldVertex(uint vertex_index)
 {
     Vertex v = draw.vertices[vertex_index];
     WorldVertex output;
-    output.position = mul(float4(v.position, 1.0), draw.scene.view_projection);
+    output.position = worldPosition(v.position);
     output.world = v.position;
     output.normal = v.normal;
     output.tangent = v.tangent;
@@ -211,7 +227,7 @@ public float4 worldMask(WorldVertex v)
     return maskSurface(draw.material, v.uv, v.color);
 }
 
-SurfaceInput worldInput<let detailed : bool>(WorldVertex v, bool front_face)
+public SurfaceInput worldInput<let detailed : bool>(WorldVertex v, bool front_face)
 {
     return surfaceInput(draw.material, draw.sections, draw.scene, draw.shader_data, v.world, v.world, v.uv, v.lightmap_uv, v.color, v.normal, v.tangent, front_face, detailed);
 }

@@ -277,6 +277,20 @@ pub const World = struct {
     /// them (`Renderer.setTracedReflections`) but not the map, such as the
     /// map's collision; null hides nothing, so they show through walls.
     blocker: ?Mesh = null,
+    raised: ?Raised = null,
+
+    /// Surfaces cut finer near the camera and lifted along their normals as
+    /// their overlays say (`IOverlay.raise` in `ousia_surface.slang`), such as
+    /// deep snow. Drawn over flat ones in `surfaces` that lie where they do,
+    /// not in their place, as these leave out what is not lifted or is far
+    /// away; they cast no shadows and show in no reflection. Not drawn at all
+    /// on a GPU without tessellation, nor with a transparent or masked
+    /// material. An edge gets at most 64 cuts, so 2 m is long for one.
+    pub const Raised = struct {
+        mesh: Mesh,
+        /// Must stay alive until the list is drawn. Their `bounds` hold them as lifted.
+        surfaces: []const Surface,
+    };
 
     /// Triangles of `mesh` drawn with one material.
     pub const Surface = struct {

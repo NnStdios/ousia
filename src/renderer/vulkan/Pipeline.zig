@@ -48,6 +48,9 @@ pub const Desc = struct {
     /// `PipelineVariants` puts in `fragment_spirv` for keys that are `traced`.
     traced_spirv: ?[]align(4) const u8 = null,
     vertex_entry: [:0]const u8,
+    /// Cuts and lifts what the vertex stage gives, in place of `spirv`'s vertex
+    /// stage; needs `PhysicalDevice.tessellation`.
+    raising: ?Raising = null,
     /// Null runs no fragment stage, for pipelines that only write depth.
     fragment_entry: ?[:0]const u8,
     /// `.undefined` when rendering has no colour attachment.
@@ -95,6 +98,15 @@ pub const Desc = struct {
     name: []const u8,
 };
 
+/// The stages before the fragment one of a surface that is raised.
+pub const Raising = struct {
+    /// Holds all three.
+    spirv: []align(4) const u8,
+    vertex_entry: [:0]const u8,
+    control_entry: [:0]const u8,
+    evaluation_entry: [:0]const u8,
+};
+
 /// Must match `sun_shadows_on` in `shaders/sun_shadows.slang`.
 const sun_shadows_constant = 0;
 /// Must match `relief_shadows_on` in `shaders/scene.slang`.
@@ -112,8 +124,13 @@ layout: vk.PipelineLayout,
 pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCache, desc: Desc) Error!Pipeline {
     const vkd = device.api();
     // A shader module is only read while pipelines are created.
-    const module = try createModule(gpa, vkd, desc.spirv, desc.vertex_entry, desc);
+    const vertex_entry = if (desc.raising) |raising| raising.vertex_entry else desc.vertex_entry;
+    const module = try createModule(gpa, vkd, if (desc.raising) |raising| raising.spirv else desc.spirv, vertex_entry, desc);
     defer vkd.destroyShaderModule(module, null);
+    const control_module: vk.ShaderModule = if (desc.raising) |raising| try createModule(gpa, vkd, raising.spirv, raising.control_entry, desc) else .null;
+    defer vkd.destroyShaderModule(control_module, null);
+    const evaluation_module: vk.ShaderModule = if (desc.raising) |raising| try createModule(gpa, vkd, raising.spirv, raising.evaluation_entry, desc) else .null;
+    defer vkd.destroyShaderModule(evaluation_module, null);
     const fragment_module: vk.ShaderModule = if (desc.fragment_entry) |entry| try createModule(gpa, vkd, desc.fragment_spirv orelse desc.spirv, entry, desc) else .null;
     defer vkd.destroyShaderModule(fragment_module, null);
 
@@ -131,11 +148,14 @@ pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCac
     }, null) catch |err| return failed(desc.name, "vkCreatePipelineLayout", err);
     errdefer vkd.destroyPipelineLayout(layout, null);
 
-    const stages = [_]vk.PipelineShaderStageCreateInfo{
-        .{ .stage = .{ .vertex = true }, .module = module, .p_name = desc.vertex_entry },
-        .{ .stage = .{ .fragment = true }, .module = fragment_module, .p_name = desc.fragment_entry orelse "" },
-    };
-    const stage_count: u32 = if (desc.fragment_entry == null) stages.len - 1 else stages.len;
+    var stages_buffer: [4]vk.PipelineShaderStageCreateInfo = undefined;
+    var stages: std.ArrayList(vk.PipelineShaderStageCreateInfo) = .initBuffer(&stages_buffer);
+    stages.appendAssumeCapacity(.{ .stage = .{ .vertex = true }, .module = module, .p_name = vertex_entry });
+    if (desc.raising) |raising| {
+        stages.appendAssumeCapacity(.{ .stage = .{ .tessellation_control = true }, .module = control_module, .p_name = raising.control_entry });
+        stages.appendAssumeCapacity(.{ .stage = .{ .tessellation_evaluation = true }, .module = evaluation_module, .p_name = raising.evaluation_entry });
+    }
+    if (desc.fragment_entry) |entry| stages.appendAssumeCapacity(.{ .stage = .{ .fragment = true }, .module = fragment_module, .p_name = entry });
     var color_formats: [1 + extra_colors_max]vk.Format = @splat(.undefined);
     color_formats[0] = desc.color_format;
     @memcpy(color_formats[1..][0..desc.extra_color_formats.len], desc.extra_color_formats);
@@ -173,15 +193,16 @@ pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCac
     var handle: vk.Pipeline = .null;
     _ = vkd.createGraphicsPipelines(cache, &.{.{
         .p_next = &rendering,
-        .stage_count = stage_count,
-        .p_stages = &stages,
+        .stage_count = @intCast(stages.items.len),
+        .p_stages = stages.items.ptr,
         .p_vertex_input_state = &.{
             .vertex_binding_description_count = binding_count,
             .p_vertex_binding_descriptions = &vertex_bindings,
             .vertex_attribute_description_count = @intCast(desc.vertex_attributes.len),
             .p_vertex_attribute_descriptions = desc.vertex_attributes.ptr,
         },
-        .p_input_assembly_state = &.{ .topology = .triangle_list, .primitive_restart_enable = .false },
+        .p_input_assembly_state = &.{ .topology = if (desc.raising == null) .triangle_list else .patch_list, .primitive_restart_enable = .false },
+        .p_tessellation_state = if (desc.raising == null) null else &.{ .patch_control_points = 3 },
         .p_viewport_state = &.{ .viewport_count = 1, .scissor_count = 1 },
         .p_rasterization_state = &.{
             .depth_clamp_enable = .false,

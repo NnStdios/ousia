@@ -87,6 +87,12 @@ public float2 noisePair(float3 p)
     return lerp(float2(0.5), rawNoise(p), detailLeft(pixelWidth(p)));
 }
 
+// `noisePair` in any stage, faded as if a pixel spanned `width` of its cells.
+public float2 noisePairAt(float3 p, float width)
+{
+    return lerp(float2(0.5), rawNoise(p), detailLeft(width));
+}
+
 // `noise` without the texture's filtering, whose steps show when a cell
 // covers hundreds of pixels. Four texture reads, which cost little more.
 public float noiseExact(float3 p)

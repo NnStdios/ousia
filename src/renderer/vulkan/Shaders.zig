@@ -217,6 +217,8 @@ slots: Slots,
 overlaid: ?Shader = null,
 /// The overlays drawn with everything a material can have.
 detailed_overlays: Overlay.Set = .empty,
+/// See `Overlay.Shaders.raised_spirv`; null also on a GPU that cannot.
+raised_spirv: ?[]align(4) const u8 = null,
 warned_unusable: bool = false,
 
 pub fn init(gpa: std.mem.Allocator) std.mem.Allocator.Error!Shaders {
@@ -248,12 +250,13 @@ pub fn create(shaders: *Shaders, desc: Shader.Desc) Error!Shader {
     return .{ .handle = handle };
 }
 
-/// Replaces the overlays; see `Renderer.setOverlays`.
-pub fn setOverlays(shaders: *Shaders, overlays: ?Overlay.Shaders, submitted: u64, warm_up: *PipelineWarmUp) Error!void {
+/// Replaces the overlays; see `Renderer.setOverlays`. `can_raise` is `PhysicalDevice.tessellation`.
+pub fn setOverlays(shaders: *Shaders, overlays: ?Overlay.Shaders, can_raise: bool, submitted: u64, warm_up: *PipelineWarmUp) Error!void {
     const made: ?Shader = if (overlays) |of| try shaders.create(.{ .kind = .surface, .name = "overlays", .spirv = of.spirv, .traced_spirv = of.traced_spirv }) else null;
     if (shaders.overlaid) |old| shaders.destroy(old, submitted, warm_up);
     shaders.overlaid = made;
     shaders.detailed_overlays = if (overlays) |of| of.detailed else .empty;
+    shaders.raised_spirv = if (overlays) |of| (if (can_raise) of.raised_spirv else null) else null;
 }
 
 /// Frees a shader; see `Renderer.destroyShader`.
@@ -341,10 +344,11 @@ pub fn surfacePipeline(shaders: *Shaders, builder: PipelineVariants.Builder, sha
 /// like it, with `shader` or, for a material without one, as it is by itself.
 /// Until it is compiled in the background, one with the most of its overlays
 /// that is; null without any, when the surface is to be drawn plainly, and for a
-/// shader that cannot be drawn.
+/// shader that cannot be drawn. One that is `raised` is null until all of it is compiled.
 pub fn overlaidPipeline(shaders: *Shaders, builder: PipelineVariants.Builder, shader: ?Shader, wanted: SurfacePipeline, key: PipelineVariants.Key) PipelineVariants.Error!?Pipeline {
     const base = shader orelse shaders.overlaid orelse return null;
     if (!shaders.isUsable(base, .surface)) return null;
+    if (key.raised and shaders.raised_spirv == null) return null;
     var desc = shaders.slots.getColumnAssumeLive(base.handle, .desc);
     const without = wanted.withDetails(desc);
     if (key.overlays.intersectWith(shaders.detailed_overlays).count() > 0) desc.detailed = true;
@@ -352,15 +356,25 @@ pub fn overlaidPipeline(shaders: *Shaders, builder: PipelineVariants.Builder, sh
     const pipelines = shaders.slots.getColumnPtrAssumeLive(base.handle, .surface_pipelines);
     const variants = pipelines.getPtr(which);
     const own = key.tracing(key.traced and desc.traced_spirv != null);
-    if (try variants.getCompiled(builder, which.keyFor(own), surfaceDesc(desc, which, own))) |compiled| return compiled;
+    if (try variants.getCompiled(builder, which.keyFor(own), shaders.overlaidDesc(desc, which, own))) |compiled| return compiled;
     const plain = Extra.none.only(key);
     if (!std.meta.eql(plain, own)) {
-        if (try variants.getCompiled(builder, which.keyFor(plain), surfaceDesc(desc, which, plain))) |compiled| return compiled;
+        if (try variants.getCompiled(builder, which.keyFor(plain), shaders.overlaidDesc(desc, which, plain))) |compiled| return compiled;
     }
     for ([_]SurfacePipeline{ which, without }) |look| {
         for ([_]PipelineVariants.Key{ own, plain }) |like| if (pipelines.getPtr(look).findFewerOverlays(look.keyFor(like))) |fewer| return fewer;
     }
     return null;
+}
+
+/// As `surfaceDesc`, for a key that may be `raised`.
+fn overlaidDesc(shaders: *const Shaders, desc: Shader.Desc, which: SurfacePipeline, key: PipelineVariants.Key) Pipeline.Desc {
+    var result = surfaceDesc(desc, which, key);
+    if (key.raised) {
+        result.raising = .{ .spirv = shaders.raised_spirv.?, .vertex_entry = "raisedVertex", .control_entry = "raisedCuts", .evaluation_entry = "raisedPoint" };
+        result.push_constant_stages = WorldPass.raised_push_constant_stages;
+    }
+    return result;
 }
 
 fn isUsable(shaders: *Shaders, shader: Shader, kind: Shader.Kind) bool {

@@ -230,7 +230,7 @@ pub fn createShader(recorder: *FrameRecorder, desc: Shader.Desc) Shaders.Error!S
 
 /// Replaces the overlays; see `Renderer.setOverlays`.
 pub fn setOverlays(recorder: *FrameRecorder, overlays: ?Overlay.Shaders, submitted: u64, warm_up: *PipelineWarmUp) Shaders.Error!void {
-    return recorder.shaders.setOverlays(overlays, submitted, warm_up);
+    return recorder.shaders.setOverlays(overlays, recorder.gpu.context.gpu.tessellation, submitted, warm_up);
 }
 
 /// Adds every pipeline `frame` draws with to `warm_up`, but those for suns'

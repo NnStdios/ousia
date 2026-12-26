@@ -387,6 +387,12 @@ public float4 sampleImage(uint slot, float2 uv)
     return textures[NonUniformResourceIndex(slot & 0xfff)].Sample(material_samplers[slot >> 12], uv);
 }
 
+// The same at full size, in any stage.
+public float4 sampleImageAt(uint slot, float2 uv)
+{
+    return textures[NonUniformResourceIndex(slot & 0xfff)].SampleLevel(material_samplers[slot >> 12], uv, 0.0);
+}
+
 // The last image a material's numbers were read from, as most share one.
 struct ImageCache
 {

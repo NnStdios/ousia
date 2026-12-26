@@ -17,6 +17,7 @@ const SurfaceDrawing = @import("SurfaceDrawing.zig");
 const Textures = @import("Textures.zig");
 const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
+const Mesh = @import("../Mesh.zig");
 const Texture = @import("../Texture.zig");
 const Material = @import("../Material.zig");
 const GlassTargets = @import("GlassTargets.zig");
@@ -234,6 +235,22 @@ const Recording = struct {
     bound: ?vk.Pipeline = null,
     /// Null culls as each surface's material says.
     cull: ?vk.CullModeFlags = null,
+    /// Whether `mesh` is drawn with pipelines that raise it, which take the constants in more stages.
+    raised: bool = false,
+
+    /// Goes on with `mesh`, of the world's two.
+    fn use(r: *Recording, mesh: Meshes.Drawable, raised: bool) void {
+        if (r.raised == raised) return;
+        r.mesh = mesh;
+        r.raised = raised;
+        r.bindIndices();
+        // Their layouts differ, so the set is bound again too.
+        r.bound = null;
+    }
+
+    fn bindIndices(r: *const Recording) void {
+        r.vkd.cmdBindIndexBuffer(r.command_buffer, r.mesh.buffer, r.mesh.index_offset, .uint32);
+    }
 };
 
 /// Records `world`'s surfaces that `frustum`, seen from `eye`, may see, but the
@@ -258,10 +275,20 @@ pub fn record(
 ) SurfaceDrawing.Error!void {
     vkd.cmdSetViewport(command_buffer, 0, &.{viewport});
     vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
-    var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world, scene, frustum) orelse return;
-    try pass.findOrder(surfaces.builder.gpa, world.surfaces, pipelines, surfaces, frustum, eye);
+    var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world.mesh, scene, frustum) orelse return;
+    try pass.findOrder(surfaces.builder.gpa, world, pipelines, surfaces, frustum, eye);
+    const flat_mesh = recording.mesh;
+    const raised_mesh = if (world.raised) |raised| pass.drawable(meshes, raised.mesh) else null;
     for (pass.order.items) |place| {
-        const index: u32 = @truncate(place);
+        const index = placeIndex(place);
+        if (isRaised(place)) {
+            const surface = &world.raised.?.surfaces[index];
+            const own = try surfaces.raisedPipeline(surface.material, surface.overlays) orelse continue;
+            recording.use(raised_mesh orelse continue, true);
+            try pass.recordSurface(&recording, own, surface);
+            continue;
+        }
+        recording.use(flat_mesh, false);
         const surface = &world.surfaces[index];
         if (try leaves(surfaces, pipelines, surface.material, index)) continue;
         const own = if (hasOwn(surface, surfaces)) try surfaces.pipeline(surface.material, surface.overlays, .world, .front) else null;
@@ -272,16 +299,33 @@ pub fn record(
 /// Fills `order` with the surfaces to draw that `frustum` may see: the near
 /// before the far, as what they hide is then not shaded, and of those about as
 /// near the ones drawn alike together, as changing pipelines costs.
-fn findOrder(pass: *WorldPass, gpa: std.mem.Allocator, world: []const DrawList.World.Surface, pipelines: Pipelines, surfaces: SurfaceDrawing, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
+fn findOrder(pass: *WorldPass, gpa: std.mem.Allocator, world: DrawList.World, pipelines: Pipelines, surfaces: SurfaceDrawing, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
+    const raised = if (world.raised) |of| of.surfaces else &.{};
     pass.order.clearRetainingCapacity();
-    try pass.order.ensureTotalCapacity(gpa, world.len);
-    for (world, 0..) |*surface, i| {
+    try pass.order.ensureTotalCapacity(gpa, world.surfaces.len + raised.len);
+    for (raised, 0..) |*surface, i| {
+        if (frustum.intersects(surface.bounds)) pass.order.appendAssumeCapacity(placeOf(surface.bounds, eye, 0, true, i));
+    }
+    for (world.surfaces, 0..) |*surface, i| {
         if (surface.material.isTransparent() or !frustum.intersects(surface.bounds)) continue;
-        const alike: u16 = if (hasOwn(surface, surfaces)) std.math.maxInt(u16) else @as(u16, @backingInt(pipelines.extraOf(surface.material))) << 8 | @backingInt(Variant.of(surface.material));
-        const band: u16 = @intFromFloat(@min(distanceTo(surface.bounds, eye) / band_width, std.math.maxInt(u16)));
-        pass.order.appendAssumeCapacity(@as(u64, band) << 48 | @as(u64, alike) << 32 | @as(u32, @intCast(i)));
+        const alike: u16 = if (hasOwn(surface, surfaces)) std.math.maxInt(u16) else 1 + (@as(u16, @backingInt(pipelines.extraOf(surface.material))) << 8 | @backingInt(Variant.of(surface.material)));
+        pass.order.appendAssumeCapacity(placeOf(surface.bounds, eye, alike, false, i));
     }
     std.mem.sortUnstable(u64, pass.order.items, {}, std.sort.asc(u64));
+}
+
+/// One of `order`: by distance, then `alike`, then the surface.
+fn placeOf(bounds: core.math.Aabb, eye: Vec3, alike: u16, is_raised: bool, index: usize) u64 {
+    const band: u16 = @intFromFloat(@min(distanceTo(bounds, eye) / band_width, std.math.maxInt(u16)));
+    return @as(u64, band) << 48 | @as(u64, alike) << 32 | @as(u64, @intFromBool(is_raised)) << 31 | @as(u31, @intCast(index));
+}
+
+fn isRaised(place: u64) bool {
+    return place >> 31 & 1 != 0;
+}
+
+fn placeIndex(place: u64) u31 {
+    return @truncate(place);
 }
 
 /// How much farther a surface may be than another and still count as about as near, m.
@@ -321,7 +365,7 @@ pub fn recordOne(
     index: u32,
     side: MeshParts.Side,
 ) SurfaceDrawing.Error!void {
-    var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world, scene, frustum) orelse return;
+    var recording = pass.begin(vkd, command_buffer, meshes, textures, surfaces, world.mesh, scene, frustum) orelse return;
     const surface = &world.surfaces[index];
     recording.cull = side.cullMode(surface.material);
     const pipeline = switch (side) {
@@ -334,21 +378,25 @@ pub fn recordOne(
     try pass.recordSurface(&recording, pipeline, surface);
 }
 
-/// Binds the world's indices; null for a destroyed mesh (logged once).
-fn begin(pass: *WorldPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, meshes: *const Meshes, textures: *const Textures, surfaces: SurfaceDrawing, world: DrawList.World, scene: vk.DeviceAddress, frustum: Frustum) ?Recording {
-    const mesh = meshes.get(world.mesh) orelse {
-        warnOnce(&pass.warned_stale_mesh, "a draw list's world used a destroyed mesh; skipping it (logged once)");
-        return null;
-    };
-    vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
-    return .{
+/// Binds the indices of `mesh`; null for a destroyed one (logged once).
+fn begin(pass: *WorldPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, meshes: *const Meshes, textures: *const Textures, surfaces: SurfaceDrawing, mesh: Mesh, scene: vk.DeviceAddress, frustum: Frustum) ?Recording {
+    const recording: Recording = .{
         .vkd = vkd,
         .command_buffer = command_buffer,
-        .mesh = mesh,
+        .mesh = pass.drawable(meshes, mesh) orelse return null,
         .textures = textures,
         .surfaces = surfaces,
         .scene = scene,
         .frustum = frustum,
+    };
+    recording.bindIndices();
+    return recording;
+}
+
+fn drawable(pass: *WorldPass, meshes: *const Meshes, mesh: Mesh) ?Meshes.Drawable {
+    return meshes.get(mesh) orelse {
+        warnOnce(&pass.warned_stale_mesh, "a draw list's world used a destroyed mesh; skipping it (logged once)");
+        return null;
     };
 }
 
@@ -377,7 +425,7 @@ fn recordSurface(pass: *WorldPass, r: *Recording, pipeline: Pipeline, surface: *
     };
     if (stale) warnOnce(&pass.warned_stale_texture, "a world surface used a destroyed texture; drawing without it (logged once)");
     r.vkd.cmdSetCullMode(r.command_buffer, r.cull orelse MaterialConstants.cullMode(surface.material));
-    r.vkd.cmdPushConstants(r.command_buffer, pipeline.layout, push_constant_stages, 0, @sizeOf(DrawConstants), &constants);
+    r.vkd.cmdPushConstants(r.command_buffer, pipeline.layout, if (r.raised) raised_push_constant_stages else push_constant_stages, 0, @sizeOf(DrawConstants), &constants);
     r.vkd.cmdDrawIndexed(r.command_buffer, surface.index_count, 1, surface.first_index, 0, 0);
 }
 
@@ -409,6 +457,8 @@ pub const LightmapSlots = struct {
 
 /// The fragment stage reads the scene's dynamic lights.
 const push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true, .fragment = true };
+/// Of pipelines that raise; those of `Shaders.overlaidDesc`.
+pub const raised_push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true, .tessellation_control = true, .tessellation_evaluation = true, .fragment = true };
 
 fn warnOnce(warned: *bool, comptime message: []const u8) void {
     if (warned.*) return;

@@ -63,6 +63,14 @@ public interface ISurfaceShader
 public interface IOverlay
 {
     public static void apply(SurfaceInput input, inout Surface surface);
+
+    // How far it lifts the surfaces of `DrawList.World.raised` at a point, m,
+    // the points round it being `spacing` m away; no detail smaller than that shows.
+    // Runs before there are pixels: read with `readImageAt` and `noisePairAt`.
+    public static float raise(SurfaceInput input, float spacing)
+    {
+        return 0.0;
+    }
 }
 
 // What a surface shader makes of an overlay on it: `before`, what it was without, and
@@ -89,6 +97,14 @@ public void overlaid<O : IOverlay, R : IReaction>(SurfaceInput input, uint index
     own.data = input.overlays + input.overlays[index];
     O.apply(own, surface);
     surface = R.covered(input, index, before, surface);
+}
+
+// For the engine: how far overlay `index`, which is `O`, lifts the surface.
+public float raised<O : IOverlay>(SurfaceInput input, uint index, float spacing)
+{
+    SurfaceInput own = input;
+    own.data = input.overlays + input.overlays[index];
+    return O.raise(own, spacing);
 }
 
 // Must match `SurfaceData` in src/renderer/vulkan/SurfaceDrawing.zig, which `params` follow.
@@ -135,6 +151,12 @@ public T readParams<T>(SurfaceInput input)
 public float4 readImage(SurfaceInput input, uint index, float2 uv)
 {
     return sampleImage((input.data[index >> 1] >> ((index & 1) * 16)) & 0xffff, uv);
+}
+
+// `readImage` at full size, for where there are no pixels to pick a smaller one by.
+public float4 readImageAt(SurfaceInput input, uint index, float2 uv)
+{
+    return sampleImageAt((input.data[index >> 1] >> ((index & 1) * 16)) & 0xffff, uv);
 }
 
 // 0 where the surface faces the camera, 1 at its edges; a higher `power`

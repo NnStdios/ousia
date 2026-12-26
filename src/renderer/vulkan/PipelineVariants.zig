@@ -35,6 +35,8 @@ pub const Key = struct {
     split: bool = false,
     /// The game's overlays on the surface; only for its own shaders and `Shaders.overlaid`.
     overlays: Overlay.Set = .empty,
+    /// Whether the overlays lift the surface; whose `Pipeline.Desc` then has `raising`.
+    raised: bool = false,
 
     /// Whether what is drawn is only marked.
     pub fn isMask(key: Key) bool {
@@ -92,6 +94,13 @@ pub const Key = struct {
     pub fn under(key: Key, overlays: Overlay.Set) Key {
         var result = key;
         result.overlays = if (key.isMask()) .empty else overlays;
+        return result;
+    }
+
+    /// As surfaces lifted by their overlays are drawn into it.
+    pub fn raising(key: Key) Key {
+        var result = key;
+        result.raised = true;
         return result;
     }
 

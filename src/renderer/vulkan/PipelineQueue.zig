@@ -166,7 +166,7 @@ fn sameCode(a: Desc, b: Desc) bool {
 
 fn sameStages(a: Pipeline.Desc, b: Pipeline.Desc) bool {
     return a.spirv.ptr == b.spirv.ptr and a.sun_shadows == b.sun_shadows and std.meta.eql(a.fragment_spirv, b.fragment_spirv) and
-        std.mem.eql(u8, a.vertex_entry, b.vertex_entry) and
+        (a.raising == null) == (b.raising == null) and std.mem.eql(u8, a.vertex_entry, b.vertex_entry) and
         std.mem.eql(u8, a.fragment_entry orelse "", b.fragment_entry orelse "");
 }
 

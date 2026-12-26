@@ -42,6 +42,8 @@ pub const Candidate = struct {
     swapchain: bool,
     /// See `PhysicalDevice.ray_queries`.
     ray_queries: bool,
+    /// See `PhysicalDevice.tessellation`.
+    tessellation: bool,
     families: []const Family,
 
     /// What one queue family can do.
@@ -95,6 +97,9 @@ queues: QueueFamilies,
 /// Whether shaders can trace rays (`ray_query_extensions` and their
 /// features), which `Device` then enables; nothing may depend on it.
 ray_queries: bool,
+/// Whether it can cut triangles finer, for surfaces that are raised, which
+/// `Device` then enables; nothing else may depend on it.
+tessellation: bool,
 
 /// What tracing rays in any shader stage takes.
 pub const ray_query_extensions = [_][*:0]const u8{
@@ -136,6 +141,7 @@ pub fn select(gpa: std.mem.Allocator, instance: *const Instance, library: *const
         .properties = properties[index],
         .queues = evaluate(candidates[index]).usable,
         .ray_queries = candidates[index].ray_queries,
+        .tessellation = candidates[index].tessellation,
     };
 }
 
@@ -232,6 +238,7 @@ fn describe(
         .dual_source_blend = features.features.dual_src_blend == .true,
         .swapchain = hasExtensions(extensions, &.{vk.device_extensions.khr_swapchain.name}),
         .ray_queries = traces and acceleration_structure.acceleration_structure == .true and ray_query.ray_query == .true,
+        .tessellation = features.features.tessellation_shader == .true,
         .families = families,
     };
 }
@@ -286,6 +293,7 @@ fn testCandidate(kind: vk.PhysicalDeviceType, families: []const Candidate.Family
         .dual_source_blend = true,
         .swapchain = true,
         .ray_queries = true,
+        .tessellation = true,
         .families = families,
     };
 }

@@ -86,6 +86,15 @@ pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, overlays: Ov
     return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (side == .front_tinted) usual.tinted() else usual, drawing.keyOf(material), .now);
 }
 
+/// What `material`, lifted by `overlays`, is drawn with; null while that is
+/// not compiled, and where it cannot be.
+pub fn raisedPipeline(drawing: SurfaceDrawing, material: *const Material, overlays: Overlay.Set) Error!?Pipeline {
+    if (!drawing.reaches(overlays) or material.isTransparent() or material.alpha_cutoff > 0) return null;
+    const traces = drawing.key.traced and (material.shader != null or material.canMirror(drawing.roughness_max));
+    const key = drawing.keyOf(material).tracing(traces).under(overlays.intersectWith(drawing.overlays)).raising();
+    return drawing.shaders.overlaidPipeline(drawing.builder, if (material.shader) |surface| surface.shader else null, .usual(.world, material), key);
+}
+
 /// Whether any of `overlays` changes what is drawn.
 pub fn reaches(drawing: SurfaceDrawing, overlays: Overlay.Set) bool {
     return overlays.intersectWith(drawing.overlays).count() > 0 and !drawing.key.isMask();

@@ -30,6 +30,8 @@ pub const Shaders = struct {
     /// `material_surface_traced`, for overlays on materials that mirror what
     /// moves; see `Shader.Desc.traced_spirv`.
     traced_spirv: ?[]align(4) const u8 = null,
+    /// `raised_surface`, for `DrawList.World.raised`; null raises nothing.
+    raised_spirv: ?[]align(4) const u8 = null,
     /// Those that set a coat or the like, which shows on nothing else; see `Shader.Desc.detailed`.
     detailed: Set = .empty,
 };
