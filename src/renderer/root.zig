@@ -164,6 +164,7 @@ test {
     _ = @import("vulkan/GlassPass.zig");
     _ = @import("SubsurfaceScattering.zig");
     _ = @import("vulkan/SubsurfaceBlur.zig");
+    _ = @import("openpbr_tables.zig");
     _ = @import("vulkan/SubsurfacePass.zig");
     _ = @import("vulkan/SubsurfaceTargets.zig");
     _ = @import("vulkan/PixelRect.zig");

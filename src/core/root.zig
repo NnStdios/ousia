@@ -62,6 +62,7 @@ pub const openness_format = @import("openness_format.zig");
 
 test {
     _ = &log;
+    _ = &FrameProfile;
     _ = &math;
     _ = &BitWriter;
     _ = &BitReader;
