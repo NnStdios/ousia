@@ -59,7 +59,9 @@ public interface ISurfaceShader
 // imports this module and defines `public struct WetMoss : IOverlay`, and
 // `ContentTools.addOverlays` puts it on every surface shader. It changes `surface`,
 // which the ones before it already did; `readParams` and `readImage` give what is its
-// own (`Overlay` in src/renderer/Overlay.zig). It cannot cut holes.
+// own (`Overlay` in src/renderer/Overlay.zig). It cannot cut holes. `overlay_names` has
+// whether each of a game's overlays is on the surface too, such as `wet_moss_on`, known
+// when compiling: so one can leave costly parts out where a second one does not ask for them.
 public interface IOverlay
 {
     public static void apply(SurfaceInput input, inout Surface surface);
@@ -145,6 +147,12 @@ public Surface defaultSurface(SurfaceInput input)
 public T readParams<T>(SurfaceInput input)
 {
     return *(T*)(input.data + params_offset);
+}
+
+// Where those lie, to read only some of a large struct.
+public T* pointToParams<T>(SurfaceInput input)
+{
+    return (T*)(input.data + params_offset);
 }
 
 // Image `index` (0 to 3) of `SurfaceShader.images`; white without one.

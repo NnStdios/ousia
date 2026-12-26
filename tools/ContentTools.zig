@@ -122,23 +122,21 @@ pub const Overlays = struct {
 pub fn addOverlays(tools: ContentTools, folder: []const u8, names: []const []const u8) Overlays {
     const b = tools.project;
     if (names.len > overlays_max) std.debug.panic("{d} overlays, but at most {d} fit", .{ names.len, overlays_max });
-    var imports: []const u8 = "import ousia_surface;\n";
-    var constants: []const u8 = "";
+    var imports: []const u8 = "import ousia_surface;\nimport overlay_names;\n";
     var body: []const u8 = "";
     var raises: []const u8 = "";
-    var indices: []const u8 = "";
+    var of_names: []const u8 = "";
     for (names, 0..) |name, i| {
         imports = b.fmt("{s}import {s};\n", .{ imports, name });
-        constants = b.fmt("{s}[vk::constant_id({d})]\nconst bool {s}_on = false;\n", .{ constants, first_overlay_constant + i, name });
         body = b.fmt("{s}    if ({s}_on)\n        overlaid<{s}, R>(input, {d}, surface);\n", .{ body, name, pascalCase(b, name), i });
         raises = b.fmt("{s}    if ({s}_on)\n        height += raised<{s}>(input, {d}, spacing);\n", .{ raises, name, pascalCase(b, name), i });
-        indices = b.fmt("{s}public static const uint overlay_{s} = {d};\n", .{ indices, name, i });
+        of_names = b.fmt("{s}public static const uint overlay_{s} = {d};\n[vk::constant_id({d})]\npublic const bool {s}_on = false;\n", .{ of_names, name, i, first_overlay_constant + i, name });
     }
     const files = b.addWriteFiles();
-    _ = files.add("overlay_names.slang", indices);
+    _ = files.add("overlay_names.slang", of_names);
     _ = files.add("game_overlays.slang", b.fmt(
-        "{s}\n{s}\npublic void applyOverlays<R : IReaction>(SurfaceInput input, inout Surface surface)\n{{\n{s}}}\n\npublic float raiseOverlays(SurfaceInput input, float spacing)\n{{\n    float height = 0.0;\n{s}    return height;\n}}\n",
-        .{ imports, constants, body, raises },
+        "{s}\npublic void applyOverlays<R : IReaction>(SurfaceInput input, inout Surface surface)\n{{\n{s}}}\n\npublic float raiseOverlays(SurfaceInput input, float spacing)\n{{\n    float height = 0.0;\n{s}    return height;\n}}\n",
+        .{ imports, body, raises },
     ));
     const folders = [_]std.Build.LazyPath{ files.getDirectory(), b.path(folder) };
     const of_engine: ContentTools = .{ .project = tools.engine, .engine = tools.engine };
