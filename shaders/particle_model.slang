@@ -74,7 +74,8 @@ public struct ParticleKind
     public float fade_exponent;
     // How far before a wall it stops, of its width.
     public float standoff;
-    public uint padding;
+    // The share of its life over which it comes into sight.
+    public float appear_share;
 };
 
 // Particles to be born; ranges are the least and the most. Must match
@@ -247,7 +248,11 @@ public float3 particleMiddle(ParticleState particle)
 
 public float4 particleColor(ParticleState particle, ParticleKind kind)
 {
-    return lerp(kind.color_start, kind.color_end, particle.age / particle.lifetime);
+    float lived = particle.age / particle.lifetime;
+    float4 color = lerp(kind.color_start, kind.color_end, lived);
+    if (kind.appear_share > 0.0)
+        color.a *= smoothstep(0.0, kind.appear_share, lived);
+    return color;
 }
 
 // How far a particle turned any way reaches from its middle.

@@ -57,6 +57,8 @@ size_start: Range,
 size_end: Range,
 color_start: DrawList.Color,
 color_end: DrawList.Color,
+/// The share of its life over which it comes into sight, 0 to 1, as large ones would pop up at once with 0.
+appear_share: f32 = 0,
 /// m/s^2 pulling down; negative floats up.
 gravity: f32 = 0,
 /// How fast air slows it: speed falls by e every `1 / drag` seconds.

@@ -41,7 +41,7 @@ pub const GpuKind = extern struct {
     fade_reach: f32,
     fade_exponent: f32,
     standoff: f32,
-    padding: u32 = 0,
+    appear_share: f32,
 };
 
 /// What only the particles of weather need, and may change while they live.
@@ -71,6 +71,7 @@ const Look = struct {
     blend: DrawList.Sprite.Blend,
     color_start: DrawList.Color,
     color_end: DrawList.Color,
+    appear_share: f32,
     gravity: f32,
     drag: f32,
     collision: ?ParticleEmitter.Collision,
@@ -85,6 +86,7 @@ const Look = struct {
             .blend = emitter.blend,
             .color_start = emitter.color_start,
             .color_end = emitter.color_end,
+            .appear_share = emitter.appear_share,
             .gravity = emitter.gravity,
             .drag = emitter.drag,
             .collision = emitter.collision,
@@ -213,6 +215,7 @@ pub fn write(kinds: *ParticleKinds, out: []GpuKind, textures: *const Textures) v
             .fade_reach = if (look.fade) |fade| fade.reach else 0,
             .fade_exponent = if (look.fade) |fade| fade.exponent else 1,
             .standoff = collision.standoff,
+            .appear_share = look.appear_share,
         };
     }
 }
