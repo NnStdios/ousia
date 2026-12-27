@@ -328,6 +328,13 @@ bool touchedIn(uint* touched, uint slot, float2 cell)
     return touched[slot * uint(blocks_per_side * blocks_per_side) + uint(block.y * blocks_per_side + block.x)] != 0;
 }
 
+// `slot`, or none where that cannot be one: what is read through it past the
+// end of a buffer stops the graphics card.
+uint checkedSlot(uint slot)
+{
+    return slot < uint(slots_per_row * slots_per_row) ? slot : no_slot;
+}
+
 // The tiles over `local`, m from the corner of a sheet whose slots start at `slots`, the camera being at `eye`.
 public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 local, float2 eye)
 {
@@ -349,11 +356,11 @@ public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 lo
     }
     int2 part = clamp(int2(floor(local / ground.part_size)), 0, int(ground.parts) - 1);
     if (at.share > 0.0)
-        at.fine = ground.slots[slots + 1 + uint(part.y) * ground.parts + uint(part.x)];
+        at.fine = checkedSlot(ground.slots[slots + 1 + uint(part.y) * ground.parts + uint(part.x)]);
     // Where nothing was pressed in, or there was no room for more.
     if (at.fine == no_slot)
         at.share = 0.0;
-    at.coarse = ground.slots[slots];
+    at.coarse = checkedSlot(ground.slots[slots]);
     float2 cell = local / ground.size * float(tile_cells);
     if (at.coarse != no_slot && at.share < 1.0)
     {

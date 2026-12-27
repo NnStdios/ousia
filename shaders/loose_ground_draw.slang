@@ -54,9 +54,14 @@ LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : S
     // As far apart as its corners are once they have moved, which patches of two sizes agree on where they meet.
     LooseSpot shown = spot.onMesh(spacing * (1.0 + moved));
     float height = meshHeight(shown, max(shown.depth + (tiles.touched ? tiles.readDrawn(ground, spot.depth, false).x : 0.0), 0.0));
-    // Not to be seen from under a ledge; beside a wall it is as deep as anywhere.
+    // Not to be seen from under a ledge, which a thin roof does not hide: from the last corner before
+    // one it would go on below the floor to the first past it. Beside a wall it is as deep as anywhere.
     if (any(corner != inside))
-        height = max(height - min(min(strip_depth * spacing, strip_most), max(spot.ledge, 0.0)), -strip_into_floor);
+    {
+        float before_ledge = max(spot.ledge - 1.5 * spacing * (1.0 + moved), 0.0);
+        height -= min(min(strip_depth * spacing, strip_most), before_ledge);
+        height = max(height, before_ledge > 0.0 ? -strip_into_floor : height);
+    }
 
     float apart = clamp(spacing, slope_step, ground.bed.spacing);
     float2 slope = float2(
