@@ -89,6 +89,9 @@ layout: ui.Ui,
 /// Off until `setEnabled`, which may be called only between `endFrame` and `beginFrame`.
 profile: core.FrameProfile,
 ui_input: UiInput,
+/// Lays the game out in this many pixels, in place of what the `content_*` cvars say, fitted into the
+/// window with bars. For a game shown somewhere other than the window, whose shape then says nothing.
+content_size: ?renderer.scaling.Size,
 /// What happened since the last frame, until the next `beginFrame`.
 events: std.ArrayList(platform.InputEvent),
 /// Starts with the first frame, so the game's own loading is no part of it.
@@ -117,6 +120,7 @@ pub fn init(app: *App, gpa: std.mem.Allocator, io: std.Io, config: Config) InitE
     app.config = config;
     app.profile = .{};
     app.ui_input = .{};
+    app.content_size = null;
     app.events = .empty;
     app.frame = .{ .elapsed_ns = 0, .dt = 0 };
     app.clock = null;
@@ -233,7 +237,7 @@ pub fn runBinds(app: *App, event: platform.InputEvent) void {
 /// here until `endFrame`.
 pub fn beginUi(app: *App) std.mem.Allocator.Error!void {
     app.syncInput();
-    video_cvars.apply(&app.cvars, &app.window, &app.gfx);
+    video_cvars.apply(&app.cvars, &app.window, &app.gfx, app.content_size);
     app.fonts.update(&app.layout);
     const probe = app.profile.probe();
     const update_started = probe.start();

@@ -2,7 +2,8 @@
 //! in front of the player, and one eye's view in the window.
 //!
 //! The headset comes first and the session last, so a game goes
-//! `Headset.init`, `App.init` with `host`, `AppVr.init`, `App.start`. Each
+//! `Headset.init`, `App.init` with `host`, `registerCvars`, `AppVr.init`,
+//! `App.start`. Each
 //! frame it calls `beginFrame` before `App.beginFrame`, `draw` before
 //! `App.endFrame`, and `endFrame` after it. While `beginFrame` gives null the
 //! game is played in its window as any other.
@@ -24,7 +25,7 @@ const Vec3 = core.math.Vec3;
 /// Must not move after `init`. Main thread only.
 pub const AppVr = @This();
 
-pub const InitError = core.CvarRegistry.Error || Session.Error || renderer.Renderer.DrawError;
+pub const InitError = Session.Error || renderer.Renderer.DrawError;
 
 /// What can end the game; a headset that stops is no error, only logged.
 pub const DrawError = renderer.Frame.Error || renderer.Renderer.DrawError;
@@ -54,6 +55,9 @@ cameras: [Session.eye_count]EyeView.Camera = undefined,
 ui_pictures: ?Pictures = null,
 /// Where the UI's panel stands in play space.
 ui_pose: ?Pose = null,
+/// The UI stays before the player's eyes wherever they look, as a HUD should,
+/// in place of standing still where it was first shown, as a menu should.
+ui_follows: bool = false,
 refresh_rate: i64 = 0,
 
 /// Lets `headset` make what the renderer draws with, as it must to show it;
@@ -77,10 +81,9 @@ fn createDevice(ctx: *anyopaque, gpu: usize, create_info: *const anyopaque, devi
     return headset.createVulkanDevice(gpu, create_info, device);
 }
 
-/// Starts showing `app`, made with `host(headset)`, and registers the VR
-/// cvars. Call between `App.init` and `App.start`.
+/// Starts showing `app`, made with `host(headset)` and with `registerCvars`
+/// done. Call between `App.init` and `App.start`.
 pub fn init(shown: *AppVr, app: *App, headset: *const vr.Headset) InitError!void {
-    try registerCvars(&app.cvars);
     const handles = app.gfx.vulkanHandles();
     shown.* = .{
         .app = app,
@@ -93,6 +96,7 @@ pub fn init(shown: *AppVr, app: *App, headset: *const vr.Headset) InitError!void
     shown.controllers = try .init(session);
     errdefer shown.controllers.deinit();
     shown.hands = try .init(session);
+    app.content_size = ui_size;
 }
 
 /// Stops showing it. Call before `App.deinit`.
@@ -100,7 +104,8 @@ pub fn deinit(shown: *AppVr) void {
     shown.close();
 }
 
-/// The cvars `init` adds, for checking a game's whole set without a headset.
+/// Registers the VR cvars, which a game may do without a headset too, so that
+/// their settings are kept.
 pub fn registerCvars(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
     _ = try cvars.register(.{
         .name = "vr_resolution_scale",
@@ -155,6 +160,11 @@ fn begin(shown: *AppVr, session: *Session) !void {
     const frame = shown.frame orelse return;
     try shown.controllers.update(frame);
     if (shown.hands) |*hands| try hands.update(frame);
+    if (shown.ui_follows) {
+        const kept = if (shown.ui_pose != null) @exp(-frame.period_seconds / ui_follow_seconds) else 0;
+        const before = (shown.ui_pose orelse Pose{}).rotation;
+        shown.ui_pose = inFront(frame.head, facing(frame.head).slerp(before, kept), shown.floating("vr_ui_distance"));
+    }
     const wanted_rate = shown.app.cvars.integer("vr_refresh_rate");
     if (wanted_rate != shown.refresh_rate) {
         shown.refresh_rate = wanted_rate;
@@ -227,6 +237,7 @@ fn close(shown: *AppVr) void {
     shown.hands = null;
     shown.session = null;
     shown.frame = null;
+    shown.app.content_size = null;
 }
 
 fn addPasses(shown: *AppVr, session: *Session, frame: Session.Frame, view: View) (DrawError || Session.Error)!void {
@@ -278,6 +289,31 @@ fn addUi(shown: *AppVr, session: *Session, frame: Session.Frame) (DrawError || S
 pub fn recenterUi(shown: *AppVr) void {
     shown.ui_pose = null;
 }
+
+/// The content pixel of the UI's panel that `aim`, in play space, points at
+/// along its +Z; null beside the panel and from behind it. For `UiInput.pointer`.
+pub fn uiPointer(shown: *const AppVr, aim: Pose) ?[2]f32 {
+    const pictures = if (shown.ui_pictures) |*pictures| pictures else return null;
+    const panel = shown.uiPanel(pictures);
+    const at = meets(panel, aim) orelse return null;
+    return .{ at[0] * @as(f32, @floatFromInt(pictures.size.width)), at[1] * @as(f32, @floatFromInt(pictures.size.height)) };
+}
+
+/// Where `aim` meets `panel`, 0 to 1 from its left and top.
+fn meets(panel: Session.Panel, aim: Pose) ?[2]f32 {
+    const from = panel.pose.unapply(aim.position);
+    const along = panel.pose.rotation.conjugate().rotate(aim.rotation.rotate(.{ .x = 0, .y = 0, .z = 1 }));
+    if (from.z >= 0 or along.z < 1e-4) return null;
+    const point = from.add(along.scale(-from.z / along.z));
+    const at: [2]f32 = .{ 0.5 + point.x / panel.width, 0.5 - point.y / panel.height };
+    return if (@min(at[0], at[1]) >= 0 and @max(at[0], at[1]) <= 1) at else null;
+}
+
+/// Pixels of the UI, whatever the window: about as sharp as a Quest 2 shows at the default distance and width.
+const ui_size: renderer.scaling.Size = .{ .width = 1280, .height = 960 };
+
+/// How long the UI takes to come most of the way after the head.
+const ui_follow_seconds = 0.12;
 
 /// Smaller windows show no UI in the headset, pixels.
 const ui_size_min = 16;
@@ -333,8 +369,20 @@ fn standInFront(head: Pose, distance: f32) Pose {
     const ahead = head.rotation.rotate(.{ .x = 0, .y = 0, .z = 1 });
     // Looking straight up or down gives no way ahead, so any will do.
     const yaw = if (@abs(ahead.x) + @abs(ahead.z) < 1e-3) 0 else std.math.atan2(ahead.x, ahead.z);
-    const level: Vec3 = .{ .x = @sin(yaw), .y = 0, .z = @cos(yaw) };
-    return .{ .position = head.position.add(level.scale(distance)), .rotation = .fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, yaw) };
+    return inFront(head, .fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, yaw), distance);
+}
+
+/// `distance` from `head` the way `facing_away` turns +Z.
+fn inFront(head: Pose, facing_away: core.math.Quat, distance: f32) Pose {
+    return .{ .position = head.position.add(facing_away.rotate(.{ .x = 0, .y = 0, .z = distance })), .rotation = facing_away };
+}
+
+/// Where `head` looks, without its tilt to a side.
+fn facing(head: Pose) core.math.Quat {
+    const ahead = head.rotation.rotate(.{ .x = 0, .y = 0, .z = 1 });
+    const yaw = std.math.atan2(ahead.x, ahead.z);
+    const pitch = std.math.asin(std.math.clamp(ahead.y, -1, 1));
+    return core.math.Quat.fromAxisAngle(.{ .x = 1, .y = 0, .z = 0 }, -pitch).mul(.fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, yaw)).normalized();
 }
 
 const testing = std.testing;
@@ -350,6 +398,30 @@ test "the UI stands level before the player, whatever way they look" {
     const pose = standInFront(.{ .position = .{ .x = 1, .y = 1.7, .z = 0 }, .rotation = up_right }, 2);
     try expectNear(.{ .x = 3, .y = 1.7, .z = 0 }, pose.position);
     try expectNear(.{ .x = 1, .y = 0, .z = 0 }, pose.rotation.rotate(.{ .x = 0, .y = 0, .z = 1 }));
+}
+
+test "a UI that follows is where the head looks, and not tilted with it" {
+    const tilted = core.math.Quat.fromAxisAngle(.{ .x = 0, .y = 0, .z = 1 }, 0.4).mul(.fromAxisAngle(.{ .x = 1, .y = 0, .z = 0 }, -0.5)).mul(.fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, 2));
+    const turned = facing(.{ .rotation = tilted });
+    try expectNear(tilted.rotate(.{ .x = 0, .y = 0, .z = 1 }), turned.rotate(.{ .x = 0, .y = 0, .z = 1 }));
+    try testing.expectApproxEqAbs(0, turned.rotate(.{ .x = 1, .y = 0, .z = 0 }).y, 1e-5);
+}
+
+test "a controller points at the pixel of the UI it is held toward, and at none beside or behind it" {
+    const panel: Session.Panel = .{
+        .pictures = undefined, // not looked at
+        .pose = standInFront(.{ .position = .{ .x = 0, .y = 1.5, .z = 0 }, .rotation = .fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, std.math.pi / 2.0) }, 2),
+        .width = 2,
+        .height = 1,
+    };
+    // Looking along +X the panel's right is at -Z, and 0.25 m up is a quarter of its height over its middle.
+    const aim: Pose = .{ .position = .{ .x = 0.5, .y = 1.75, .z = -0.5 }, .rotation = .fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, std.math.pi / 2.0) };
+    const at = meets(panel, aim).?;
+    try testing.expectApproxEqAbs(0.75, at[0], 1e-5);
+    try testing.expectApproxEqAbs(0.25, at[1], 1e-5);
+    try testing.expectEqual(null, meets(panel, .{ .position = .{ .x = 0.5, .y = 1.5, .z = 1.2 }, .rotation = aim.rotation }));
+    try testing.expectEqual(null, meets(panel, .{ .position = .{ .x = 3, .y = 1.5, .z = 0 }, .rotation = aim.rotation }));
+    try testing.expectEqual(null, meets(panel, .{ .position = aim.position }));
 }
 
 test "each pixel of an eye's picture shows what the headset takes it to" {

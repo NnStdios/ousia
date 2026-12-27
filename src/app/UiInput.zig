@@ -18,6 +18,9 @@ const max_keys = 32;
 
 /// Last cursor position in window coordinates; null before the first motion.
 cursor: ?[2]f32 = null,
+/// Content pixels something other than the mouse points at, such as a
+/// headset's controller; goes before the mouse's cursor until it is null again.
+pointer: ?[2]f32 = null,
 down: bool = false,
 /// mouse1 went down this frame; a click released within the same frame
 /// still reaches the UI as one frame held.
@@ -67,7 +70,7 @@ pub fn handleKeyboard(input: *UiInput, event: platform.InputEvent) void {
 /// This frame's UI input; its text and keys are valid until `clear`.
 pub fn frame(input: *const UiInput, window: *const platform.Window, gfx: *const renderer.Renderer, dt: f32) ui.Ui.Input {
     return .{
-        .pointer = if (window.relative_mouse) null else contentPointer(input.cursor, window, gfx),
+        .pointer = input.pointer orelse if (window.relative_mouse) null else contentPointer(input.cursor, window, gfx),
         .pointer_down = input.held(),
         .wheel = input.wheel,
         .text = input.text_buffer[0..input.text_len],

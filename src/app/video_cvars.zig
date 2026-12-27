@@ -159,10 +159,11 @@ pub fn register(cvars: *core.CvarRegistry, defaults: Defaults) core.CvarRegistry
     });
 }
 
-/// Applies them, where they differ from what is in effect. Cheap enough for every frame.
-pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *renderer.Renderer) void {
+/// Applies them, where they differ from what is in effect. Cheap enough for
+/// every frame. `content_size` goes before the `content_*` cvars when given.
+pub fn apply(cvars: *const core.CvarRegistry, window: *platform.Window, gfx: *renderer.Renderer, content_size: ?renderer.scaling.Size) void {
     syncWindowMode(window, cvars);
-    gfx.setScaling(scalingFromCvars(cvars));
+    gfx.setScaling(if (content_size) |size| .{ .content_size = size, .mode = .fit } else scalingFromCvars(cvars));
     gfx.setVsync(cvars.boolean("render_vsync"));
     gfx.setDynamicLightsMax(@intCast(cvars.integer("render_dynamic_lights_max")));
     gfx.setGlassRefraction(cvars.boolean("render_glass_refraction"));

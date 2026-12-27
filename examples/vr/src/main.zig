@@ -32,6 +32,7 @@ pub fn main(init: std.process.Init) !void {
         .vulkan_host = if (headset) |*found| AppVr.host(found) else null,
     });
     defer app.deinit();
+    try AppVr.registerCvars(&app.cvars);
     var shown: ?AppVr = null;
     defer if (shown) |*app_vr| app_vr.deinit();
     if (headset) |*found| {
