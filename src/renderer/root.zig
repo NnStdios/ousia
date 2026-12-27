@@ -138,6 +138,7 @@ test {
     _ = @import("LooseGroundTiles.zig");
     _ = @import("LooseGroundPatches.zig");
     _ = @import("LooseGroundOutline.zig");
+    _ = @import("LooseGroundLedges.zig");
     _ = @import("ParticleBursts.zig");
     _ = @import("ParticleShapes.zig");
     std.testing.refAllDecls(ParticleWorld);

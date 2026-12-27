@@ -24,6 +24,8 @@ sheets: []const Sheet,
 samples: []const Sample,
 /// `Outline.of` each of `sheets`, which takes long for those of a whole map.
 outlines: []const Outline,
+/// Where floors end at ledges, by sheet; see `Sheet.first_ledge`.
+ledges: []const Ledge = &.{},
 /// How many times finer cells are near the camera than elsewhere, where a
 /// sheet has 32 along each side: a power of 2.
 fine_parts: u32 = 4,
@@ -55,6 +57,9 @@ pub const Sheet = struct {
     base: f32,
     /// The sheets it goes on into, by `neighbors`, or `none`. Each must name the other.
     links: [8]u32 = @splat(none),
+    /// Its own among the ground's `ledges`, and how many.
+    first_ledge: u32 = 0,
+    ledge_count: u32 = 0,
 
     pub const none = std.math.maxInt(u32);
     /// Along x and z, in the order of `links`. Must match `neighbors` in `shaders/loose_ground_sim.slang`.
@@ -78,6 +83,27 @@ pub const Sample = extern struct {
     drop: f16,
     /// Where the spot is in the images of its baked light, 65535 for 1.
     light: [2]u16,
+};
+
+/// A straight piece of where a floor ends at a ledge. The ground is rounded off
+/// toward it and hangs a little over it, with a mesh of its own (`LooseGroundLedges`).
+/// Places are m from the corner of its sheet, with the floor on the left of the way
+/// from `from` to `to` as seen from above, x to the right and z down. A sheet needs those of the
+/// sheets beside it, too, whose `room` reaches into it. Must match
+/// `LooseLedge` in `shaders/loose_ground.slang`.
+pub const Ledge = extern struct {
+    from: [2]f32,
+    to: [2]f32,
+    /// Into the floor at either end: 1 m that way is 1 m farther from the
+    /// ledge. The same for pieces that meet there, or there is a gap between them.
+    inward_from: [2]f32,
+    inward_to: [2]f32,
+    /// How far that goes at either end before another ledge is nearer, or the floor ends, m.
+    room: [2]f32,
+    /// How deep it drops at either end, m.
+    drop: [2]f32,
+    /// 1 in the sheet it lies in, 0 in those it only reaches into.
+    is_own: u32 = 1,
 };
 
 /// How it lies now; see `Renderer.stepLooseGround`.
@@ -157,7 +183,7 @@ pub const presses_max = 4096;
 /// Something pressed into it once.
 pub const Press = struct {
     /// Its middle, on the floor. It reaches floors that are higher or lower by
-    /// no more than a walkable slope would make them.
+    /// no more than a walkable slope would make them, unless it is a `ball`.
     at: Vec3,
     half_width: f32,
     half_length: f32,
@@ -173,6 +199,9 @@ pub const Press = struct {
     laid: f32 = 0,
     /// Which of the shapes.
     shape: u32 = 0,
+    /// Whether it goes as far up and down as to its sides, such as a blast: `at`
+    /// may be over the floor then, and what lies lower than it reaches stays.
+    ball: bool = false,
 
     /// Whether every value can be drawn.
     pub fn isValid(press: *const Press) bool {
@@ -183,6 +212,11 @@ pub const Press = struct {
     }
 
     const half_max = 16;
+
+    /// How far up and down it is a ball for, m.
+    pub fn radius(press: *const Press) f32 {
+        return @min(press.half_width, press.half_length);
+    }
 
     /// How far from its middle it changes anything, m.
     pub fn reachOut(press: *const Press) f32 {
@@ -213,6 +247,7 @@ pub fn validate(ground: *const LooseGround) Error!void {
     if (ground.sheets.len > sheets_max or ground.samples.len != ground.sheets.len * samples_per_sheet or ground.outlines.len != ground.sheets.len) return error.InvalidLooseGround;
     for (ground.sheets, 0..) |*sheet, i| {
         if (!std.math.isFinite(sheet.base)) return error.InvalidLooseGround;
+        if (@as(u64, sheet.first_ledge) + sheet.ledge_count > ground.ledges.len) return error.InvalidLooseGround;
         for (sheet.links, Sheet.neighbors, 0..) |link, to, side| {
             if (link == Sheet.none) continue;
             if (link >= ground.sheets.len) return error.InvalidLooseGround;

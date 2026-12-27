@@ -55,6 +55,7 @@ const GpuPress = extern struct {
     rim: f32,
     laid: f32,
     shape: u32,
+    ball: u32,
 
     fn of(one: *const LooseGround.Press) GpuPress {
         return .{
@@ -67,6 +68,7 @@ const GpuPress = extern struct {
             .rim = one.rim,
             .laid = one.laid,
             .shape = one.shape,
+            .ball = @intFromBool(one.ball),
         };
     }
 };
@@ -130,6 +132,8 @@ pub const GpuGround = extern struct {
     drawn: u32,
     even: u32,
     odd: u32,
+    strips: vk.DeviceAddress = 0,
+    ledges: vk.DeviceAddress,
 };
 
 /// A list of tiles as the GPU has it this frame.
@@ -142,6 +146,8 @@ const Made = struct {
     sheets: GpuBuffer,
     samples: GpuBuffer,
     shares: GpuBuffer,
+    /// Of `LooseGround.Ledge`s; null without any.
+    ledges: ?GpuBuffer,
     /// Whether the images were ever used.
     ready: bool = false,
 
@@ -151,6 +157,7 @@ const Made = struct {
         made.sheets.deinit(context, allocator);
         made.samples.deinit(context, allocator);
         made.shares.deinit(context, allocator);
+        if (made.ledges) |*ledges| ledges.deinit(context, allocator);
     }
 };
 
@@ -226,7 +233,7 @@ pub fn set(sim: *LooseGroundSim, ground: ?LooseGround, submitted: u64) (LooseGro
         try sim.shares.resize(sim.gpa, wanted.samples.len);
         var tiles: LooseGroundTiles = try .init(sim.gpa, wanted.*);
         errdefer tiles.deinit();
-        break :new .{ .tiles = tiles, .patches = .{ .gpa = sim.gpa } };
+        break :new .{ .tiles = tiles, .patches = .init(sim.gpa) };
     } else null;
     // None lies anywhere until it is said how much.
     @memset(sim.shares.items, 0);
@@ -397,6 +404,7 @@ pub fn gpuGround(sim: *const LooseGroundSim) ?GpuGround {
         .drawn = images.descriptor(.drawn),
         .even = images.descriptor(.even),
         .odd = images.descriptor(.odd),
+        .ledges = if (sim.made.?.ledges) |*ledges| ledges.address else 0,
     };
 }
 
@@ -429,13 +437,16 @@ fn make(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllocator,
     // Read four at a time.
     var shares: GpuBuffer = try .init(context, allocator, std.mem.alignForward(usize, ground.samples.len, 4), .device_local, "loose ground shares");
     errdefer shares.deinit(context, allocator);
+    var ledges: ?GpuBuffer = if (ground.ledges.len > 0) try .init(context, allocator, ground.ledges.len * @sizeOf(LooseGround.Ledge), .device_local, "loose ground ledges") else null;
+    errdefer if (ledges) |*buffer| buffer.deinit(context, allocator);
+    if (ledges) |*buffer| try uploads.write(buffer.handle, 0, std.mem.sliceAsBytes(ground.ledges));
     const placed = try sim.gpa.alloc(GpuSheet, ground.sheets.len);
     defer sim.gpa.free(placed);
     for (placed, ground.sheets) |*to, *sheet| to.* = .{ .corner = ground.cornerOf(sheet), .base = sheet.base };
     try uploads.write(sheets.handle, 0, std.mem.sliceAsBytes(placed));
     try uploads.write(samples.handle, 0, std.mem.sliceAsBytes(ground.samples));
     sim.shares_changed = true;
-    return .{ .images = images, .sheets = sheets, .samples = samples, .shares = shares };
+    return .{ .images = images, .sheets = sheets, .samples = samples, .shares = shares, .ledges = ledges };
 }
 
 fn freeSlots(sim: *const LooseGroundSim) ?[slots_per_ground]u32 {
@@ -537,7 +548,7 @@ const Recording = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(GpuPress) == 48 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 12);
+    std.debug.assert(@sizeOf(GpuPress) == 52 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 12);
     std.debug.assert(@sizeOf(GpuBed) == 48 and @offsetOf(Step, "samples") == 72 and @sizeOf(Step) == 136);
-    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 72 and @sizeOf(GpuGround) == 120);
+    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 72 and @offsetOf(GpuGround, "strips") == 120 and @sizeOf(GpuGround) == 136);
 }

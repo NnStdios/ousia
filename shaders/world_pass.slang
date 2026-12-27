@@ -270,9 +270,14 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v)
     if (tiles.touched)
         drawn = tiles.read(ground.drawn, smoothly);
     // Where it ends is found per pixel, not where the mesh does, so that it is round and stays in place.
-    // Where it ends is found per pixel, not where the mesh does, so that it is round and stays in place.
     float depth = v.color.a + drawn.x;
-    if (depth < loose_near_thin * loose_thin)
+    // A strip along a ledge knows how much lies past what is rounded off, and is thin at its end.
+    if (v.color.b >= 0.0)
+    {
+        if (v.color.b < loose_thin)
+            discard;
+    }
+    else if (depth < loose_near_thin * loose_thin)
     {
         depth = untouchedAt(ground.bed, sheet, local, float2(1.0)).depth + drawn.x;
         if (depth < loose_thin)

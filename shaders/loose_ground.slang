@@ -66,6 +66,26 @@ public struct LoosePatch
     public float morph_to;
 };
 
+// Must match `Ledge` in src/renderer/LooseGround.zig.
+public struct LooseLedge
+{
+    public float2 from;
+    public float2 to;
+    public float2 inward_from;
+    public float2 inward_to;
+    public float2 room;
+    public float2 drop;
+    public uint is_own;
+};
+
+// Must match `Strip` in src/renderer/LooseGroundLedges.zig.
+public struct LooseStrip
+{
+    public uint ledge;
+    public uint sheet;
+    public uint slots;
+};
+
 // Must match `GpuGround` in src/renderer/vulkan/LooseGroundSim.zig.
 public struct LooseGround
 {
@@ -92,6 +112,8 @@ public struct LooseGround
     // Sines of how high the ground stands around, as `Relief` has them.
     public uint even;
     public uint odd;
+    public LooseStrip* strips;
+    public LooseLedge* ledges;
 };
 
 // Ground thinner than this, m, is not drawn: what is painted on the floor shows instead.
@@ -105,31 +127,24 @@ public static const float loose_near_thin = 4.0;
 // How far from a ledge it starts to get thin, in its depth there.
 static const float ledge_round = 1.3;
 static const float ledge_least = 0.02;
-static const float ledge_near = 0.03;
 // How far it hangs over a ledge, m, and at most, in its depth, so that the ledge's rim is under it.
 static const float ledge_over = 0.015;
 static const float ledge_over_most = 0.3;
-// How far it comes down there at most, in how far it hangs over: nobody is to see in under it from below.
-static const float ledge_curl = 2.0;
-// The share of how far it could before the rim shows through.
-static const float ledge_curl_safe = 0.6;
-// How much farther than a floor's end a ledge is that this end is not.
-static const float ledge_apart = 0.03;
 
 // How a spot of a floor lies: heights are over the sheet's base, m.
 public struct LooseSpot
 {
     public float floor;
-    // Of what lies there untouched, and what would if a spot this near a ledge was right at it.
+    // Of what lies there untouched.
     public float depth;
-    public float at_ledge;
     // Below 0 where there is none, as the floor has ended.
     public float inside;
-    // How far it hangs over a ledge that ends the floor here, m.
-    public float hanging;
-    // How much would lie there far from a ledge, and how deep that is, m.
-    float full;
-    float drop;
+    // How far the next ledge is and how deep, how much would lie there far from it,
+    // and how far it hangs over it, m.
+    public float ledge;
+    public float drop;
+    public float full;
+    public float over;
 };
 
 // Where a spot of `sheet` is in the images of the sheets, `local` m from its corner.
@@ -146,10 +161,16 @@ public float2 unevenLeft(float away)
     return 1.0 - smoothstep(float2(8.0, 2.5), float2(24.0, 7.0), float2(away));
 }
 
-// How much lies `ledge` m from where it ends at a ledge as deep as `drop`, `full` lying far from it.
-float depthBy(float ledge, float full, float drop)
+// How far from a ledge as deep as `drop` the ground is rounded off, `full` lying far from it, m.
+public float roundedOver(float full, float drop)
 {
-    float past = 1.0 - saturate(max(ledge, 0.0) / (ledge_least + ledge_round * min(full, drop)));
+    return ledge_least + ledge_round * min(full, drop);
+}
+
+// How much lies `ledge` m from where it ends at a ledge as deep as `drop`, `full` lying far from it.
+public float depthBy(float ledge, float full, float drop)
+{
+    float past = 1.0 - saturate(max(ledge, 0.0) / roundedOver(full, drop));
     return lerp(max(full - drop, 0.0), full, sqrt(max(1.0 - past * past, 0.0)));
 }
 
@@ -172,16 +193,15 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
         full = max(full - bed.bare_depth * patchesAt(world, bed.bare_share, bed.bare_seed, 0.0), 0.0);
     // At a ledge it is as thin as makes it meet what lies on the floor below.
     float drop = floor_.w;
-    float least = max(full - drop, 0.0);
     float over = min(ledge_over, ledge_over_most * full);
     LooseSpot spot;
     spot.floor = floor_.x;
     spot.depth = depthBy(floor_.z + over, full, drop);
-    spot.at_ledge = floor_.z < ledge_near ? least : spot.depth;
-    spot.hanging = over * saturate(1.0 - (floor_.z - floor_.y) / ledge_apart);
-    spot.inside = floor_.y + spot.hanging;
-    spot.full = full;
+    spot.inside = floor_.y;
+    spot.ledge = floor_.z;
     spot.drop = drop;
+    spot.full = full;
+    spot.over = over;
     return spot;
 }
 
@@ -301,13 +321,4 @@ public float raisedSlope(float depth)
 {
     float flat = loose_rise / (max(depth - loose_thin, 0.0) + loose_rise);
     return 1.0 - flat * flat;
-}
-
-// How far down over a ledge the ground reaches at its very end, m, where the mesh's
-// squares are `spacing` wide: with one straight side from there up to the next corner,
-// the ledge's rim has to stay under it.
-public float curlAt(LooseSpot spot, float spacing)
-{
-    float next = raisedBy(depthBy(spacing, spot.full, spot.drop));
-    return min(min(ledge_curl * spot.hanging, spot.drop), ledge_curl_safe * spot.hanging * next / spacing);
 }

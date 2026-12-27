@@ -39,6 +39,8 @@ struct Press
     float rim;
     float laid;
     uint shape;
+    // 1 for what goes as far up and down as to its sides.
+    uint ball;
 };
 
 // Must match `Sample` in src/renderer/LooseGround.zig.
@@ -234,6 +236,8 @@ static const float press_reach = 0.06;
 static const float press_slope = 0.9;
 // Must match `press_height` in src/renderer/LooseGroundTiles.zig.
 static const float press_height = 0.6;
+// Where a ball is less wide than this share of its width, it does nothing.
+static const float ball_least = 0.05;
 // What was laid on top hides that what is under it was packed, m.
 static const float packed_under = 0.03;
 
@@ -266,20 +270,33 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         Press press = step.presses[step.press_indices[job.first_press + i]];
         float3 from = at - press.at;
         float2 place = float2(from.x * press.along.y - from.z * press.along.x, dot(from.xz, press.along)) / float2(press.half_width, press.half_length);
-        if (any(abs(place) >= shape_reach))
-            continue;
+        // How much of its width it has at the height of what lies here, and what is too low for it, m.
+        float wide = 1.0;
+        float under = 0.0;
+        if (press.ball != 0)
+        {
+            float radius = min(press.half_width, press.half_length);
+            float off = from.y < 0.0 ? max(-from.y - untouched, 0.0) : from.y;
+            wide = sqrt(saturate(1.0 - off * off / (radius * radius)));
+            if (wide < ball_least)
+                continue;
+            place /= wide;
+            under = max(-from.y - sqrt(max(radius * radius - dot(from.xz, from.xz), 0.0)), 0.0);
+        }
         // Floors above and below are not pressed.
-        if (abs(from.y) > min(press_reach + press_slope * length(from.xz), press_height))
+        else if (abs(from.y) > min(press_reach + press_slope * length(from.xz), press_height))
+            continue;
+        if (any(abs(place) >= shape_reach))
             continue;
         // Where the snow is gone, none is thrown up again.
         float left = saturate(1.0 + min(height, 0.0) / max(untouched, 1e-4));
         float then = min(1.0, press.depth / max(step.bed.depth, 1e-4));
         float hole = max(press.share * untouched * then - (step.laid - press.laid), 0.0);
         float2 shape = readShape(press.shape, place);
-        float to = -hole * shape.x;
+        float to = max(-hole * shape.x, under - untouched);
         if (shape.x > 0.0)
             height = min(height, lerp(height, to, saturate(shape.x * 8.0)));
-        float raised = min(height, 0.0) + hole * press.rim * shape.y * left;
+        float raised = min(height, 0.0) + hole * wide * press.rim * shape.y * left;
         height = max(height, min(raised, rim_most * untouched));
         packed = max(packed, max(shape.x, rim_packs * shape.y) * saturate(hole / 0.01));
     }

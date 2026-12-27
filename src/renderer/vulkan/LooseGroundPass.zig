@@ -1,6 +1,6 @@
-//! Draws loose ground: patches of one small mesh (`LooseGroundPatches`), whose
-//! corners `shaders/loose_ground_draw.slang` lifts, shaded by the game's
-//! surface shader.
+//! Draws loose ground: patches of one small mesh (`LooseGroundPatches`) and
+//! strips along ledges (`LooseGroundLedges`), whose corners
+//! `shaders/loose_ground_draw.slang` lifts, shaded by the game's surface shader.
 
 const std = @import("std");
 const core = @import("core");
@@ -17,6 +17,7 @@ const Textures = @import("Textures.zig");
 const WorldPass = @import("WorldPass.zig");
 const Frustum = @import("../Frustum.zig");
 const LooseGround = @import("../LooseGround.zig");
+const LooseGroundLedges = @import("../LooseGroundLedges.zig");
 const patches_ = @import("../LooseGroundPatches.zig").LooseGroundPatches;
 
 const Vec3 = core.math.Vec3;
@@ -37,7 +38,7 @@ fn indexCount(step_index: usize) u32 {
     return across * across * 6;
 }
 
-/// The corners of a patch's triangles, made with the first ground.
+/// The corners of a patch's triangles and then of a strip's, made with the first ground.
 indices: ?GpuBuffer = null,
 warned: bool = false,
 
@@ -47,6 +48,8 @@ pub const Prepared = struct {
     ground: vk.DeviceAddress,
     /// By step.
     patch_counts: [patches_.step_count]u32,
+    /// By level.
+    strip_counts: [LooseGroundLedges.levels.len]u32,
 };
 
 pub fn deinit(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAllocator) void {
@@ -56,10 +59,11 @@ pub fn deinit(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAl
 /// Makes what every ground is drawn with. Call before the first is shown.
 pub fn ready(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAllocator, uploads: *BufferUploads) (GpuBuffer.Error || std.mem.Allocator.Error)!void {
     if (pass.indices != null) return;
-    var buffer: GpuBuffer = try .initFor(context, allocator, index_count * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
+    var buffer: GpuBuffer = try .initFor(context, allocator, (index_count + LooseGroundLedges.indices.len) * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
     errdefer buffer.deinit(context, allocator);
     const indices = patchIndices();
     try uploads.write(buffer.handle, 0, std.mem.sliceAsBytes(&indices));
+    try uploads.write(buffer.handle, @sizeOf(@TypeOf(indices)), std.mem.sliceAsBytes(&LooseGroundLedges.indices));
     pass.indices = buffer;
 }
 
@@ -108,16 +112,27 @@ pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim,
         total += list.items.len;
     }
     if (total == 0) return null;
-    const piece = try arena.alloc(total * @sizeOf(patches_.Patch));
-    ground.patches = piece.address;
+    ground.patches = try writeLists(arena, patches_.Patch, &plan.patches.by_step);
+    ground.strips = try writeLists(arena, LooseGroundLedges.Strip, &plan.patches.ledges.by_level);
+    var strip_counts: [LooseGroundLedges.levels.len]u32 = undefined;
+    for (&strip_counts, &plan.patches.ledges.by_level) |*count, *list| count.* = @intCast(list.items.len);
+    if (plan.patches.slots.items.len > 0) ground.slots = (try arena.write(std.mem.sliceAsBytes(plan.patches.slots.items))).address;
+    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_counts = counts, .strip_counts = strip_counts };
+}
+
+/// All of `lists`, one after the other; 0 without any.
+fn writeLists(arena: *FrameArena, comptime T: type, lists: []const std.ArrayList(T)) FrameArena.Error!vk.DeviceAddress {
+    var total: usize = 0;
+    for (lists) |*list| total += list.items.len;
+    if (total == 0) return 0;
+    const piece = try arena.alloc(total * @sizeOf(T));
     var at: usize = 0;
-    for (&plan.patches.by_step) |*list| {
+    for (lists) |*list| {
         const bytes = std.mem.sliceAsBytes(list.items);
         @memcpy(piece.bytes[at..][0..bytes.len], bytes);
         at += bytes.len;
     }
-    if (plan.patches.slots.items.len > 0) ground.slots = (try arena.write(std.mem.sliceAsBytes(plan.patches.slots.items))).address;
-    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_counts = counts };
+    return piece.address;
 }
 
 /// Has what draws `draw` compiled in the background, so that it is there once the ground is.
@@ -157,6 +172,12 @@ pub fn record(pass: *LooseGroundPass, surfaces: SurfaceDrawing, vkd: vk.DevicePr
         if (count > 0) vkd.cmdDrawIndexed(command_buffer, indexCount(i), count, first_index, 0, first_patch);
         first_index += indexCount(i);
         first_patch += count;
+    }
+    var first_strip: u32 = 0;
+    for (prepared.strip_counts, LooseGroundLedges.levels, 1..) |count, level, number| {
+        if (count > 0) vkd.cmdDrawIndexed(command_buffer, level.indexCount(), count, first_index, @intCast(number * LooseGroundLedges.corners_apart), first_strip);
+        first_index += level.indexCount();
+        first_strip += count;
     }
 }
 

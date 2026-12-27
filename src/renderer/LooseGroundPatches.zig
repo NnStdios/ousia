@@ -10,6 +10,7 @@ const std = @import("std");
 const core = @import("core");
 const Frustum = @import("Frustum.zig");
 const LooseGround = @import("LooseGround.zig");
+const LooseGroundLedges = @import("LooseGroundLedges.zig");
 const LooseGroundOutline = @import("LooseGroundOutline.zig");
 const LooseGroundTiles = @import("LooseGroundTiles.zig");
 
@@ -61,6 +62,8 @@ by_step: [step_count]std.ArrayList(Patch) = @splat(.empty),
 /// For each sheet in those with tiles, the slot of its coarse one and those of
 /// its fine ones, row by row.
 slots: std.ArrayList(u32) = .empty,
+/// The strips along the ledges of the same sheets.
+ledges: LooseGroundLedges,
 /// Reused to go over the sheets from the nearest.
 near: std.ArrayList(Near) = .empty,
 
@@ -73,7 +76,12 @@ const Near = struct {
     }
 };
 
+pub fn init(gpa: std.mem.Allocator) LooseGroundPatches {
+    return .{ .gpa = gpa, .ledges = .{ .gpa = gpa } };
+}
+
 pub fn deinit(patches: *LooseGroundPatches) void {
+    patches.ledges.deinit();
     for (&patches.by_step) |*list| list.deinit(patches.gpa);
     patches.slots.deinit(patches.gpa);
     patches.near.deinit(patches.gpa);
@@ -82,6 +90,7 @@ pub fn deinit(patches: *LooseGroundPatches) void {
 /// Lists the patches that `frustum` may see from `eye`, the ground lying up to `depth` deep.
 pub fn select(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, tiles: *const LooseGroundTiles, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
     for (&patches.by_step) |*list| list.clearRetainingCapacity();
+    patches.ledges.clear();
     patches.slots.clearRetainingCapacity();
     patches.near.clearRetainingCapacity();
     const size = ground.sheetSize();
@@ -112,6 +121,7 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
         try patches.slots.append(patches.gpa, coarse);
         for (0..ground.fine_parts * ground.fine_parts) |part| try patches.slots.append(patches.gpa, tiles.slotOf(near.sheet, part));
     }
+    try patches.ledges.add(ground, tiles, eye, near.sheet, near.distance, slots);
     const outline = &ground.outlines[near.sheet];
     const selection: Selection = .{
         .patches = patches,
@@ -243,7 +253,7 @@ const Scene = struct {
         const outlines = try gpa.alloc(LooseGroundOutline, sheets.len);
         for (outlines, 0..) |*outline, i| outline.* = .of(&ground, i);
         ground.outlines = outlines;
-        var scene: Scene = .{ .ground = ground, .tiles = try .init(gpa, ground), .patches = .{ .gpa = gpa } };
+        var scene: Scene = .{ .ground = ground, .tiles = try .init(gpa, ground), .patches = .init(gpa) };
         try scene.tiles.plan(&.{press}, 0, .{ .eye = eye, .steps = 0 });
         try scene.patches.select(&ground, 0.2, &scene.tiles, open, eye);
         return scene;

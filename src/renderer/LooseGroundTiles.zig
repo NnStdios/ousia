@@ -273,7 +273,9 @@ fn take(tiles: *LooseGroundTiles, press: *const Press, index: u32, moment: *cons
             var sheet = tiles.places.get(.{ x, z }) orelse none;
             while (sheet != none) : (sheet = tiles.next_there[sheet]) {
                 const bound = tiles.bounds[sheet];
-                if (press.at.y < bound[0] - press_height or press.at.y > bound[1] + press_height) continue;
+                const down = if (press.ball) press.radius() + moment.depth else press_height;
+                const up = if (press.ball) press.radius() else press_height;
+                if (press.at.y < bound[0] - up or press.at.y > bound[1] + down) continue;
                 const entry = try tiles.pressed.getOrPutValue(tiles.gpa, sheet, .empty);
                 try entry.value_ptr.append(tiles.gpa, index);
                 try tiles.ensure(.{ .sheet = sheet, .part = 0 }, moment);
