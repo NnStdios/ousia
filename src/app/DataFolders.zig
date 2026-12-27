@@ -10,6 +10,10 @@ const user_config = @import("user_config.zig");
 /// Must not move after `init`, as `vfs` points into it. Free with `deinit`.
 const DataFolders = @This();
 
+/// What is logged, and what the last run logged, in the player's own folder.
+const log_path = "log.txt";
+const last_log_path = "log_last.txt";
+
 pub const Error = core.Vfs.Error || std.Io.Dir.OpenError;
 
 io: std.Io,
@@ -19,6 +23,7 @@ game: std.Io.Dir,
 built: ?std.Io.Dir,
 /// For caches and settings; null (logged) when the game has to run without one.
 user: ?std.Io.Dir,
+log_file: ?std.Io.File,
 vfs: core.Vfs,
 game_source: core.Vfs.DirSource,
 built_source: core.Vfs.DirSource,
@@ -32,6 +37,7 @@ pub fn init(folders: *DataFolders, gpa: std.mem.Allocator, io: std.Io, game: pla
         return err;
     };
     folders.user = openUserData(gpa, io, game);
+    folders.log_file = if (folders.user) |dir| startLog(io, dir) else null;
     folders.built = core.built_data.open(gpa, io);
     folders.vfs = .init(gpa);
     errdefer folders.deinit();
@@ -45,6 +51,10 @@ pub fn init(folders: *DataFolders, gpa: std.mem.Allocator, io: std.Io, game: pla
 pub fn deinit(folders: *DataFolders) void {
     folders.vfs.deinit();
     if (folders.built) |*dir| dir.close(folders.io);
+    if (folders.log_file) |file| {
+        core.log.setFile(null);
+        file.close(folders.io);
+    }
     if (folders.user) |*dir| dir.close(folders.io);
     folders.game.close(folders.io);
 }
@@ -60,6 +70,20 @@ fn mount(folders: *DataFolders) core.Vfs.Error!void {
         folders.user_source = .{ .io = folders.io, .dir = dir, .writable = true, .max_read_bytes = core.built_data.file_bytes_max };
         try folders.vfs.mount(user_config.mount_point, folders.user_source.source());
     }
+}
+
+/// Keeps the last run's log, which may say why it ended, and logs to a new file from here on.
+fn startLog(io: std.Io, dir: std.Io.Dir) ?std.Io.File {
+    dir.rename(log_path, dir, last_log_path, io) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => core.log.warn(.app, "cannot keep the last log: {t}", .{err}),
+    };
+    const file = dir.createFile(io, log_path, .{}) catch |err| {
+        core.log.warn(.app, "cannot write {s}: {t}", .{ log_path, err });
+        return null;
+    };
+    core.log.setFile(file);
+    return file;
 }
 
 fn openUserData(gpa: std.mem.Allocator, io: std.Io, game: platform.paths.App) ?std.Io.Dir {

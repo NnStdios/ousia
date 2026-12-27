@@ -1,5 +1,5 @@
-//! Levelled, scoped logging to stderr, with an optional structured sink for
-//! the future in-game console.
+//! Levelled, scoped logging to stderr and a file, with an optional structured
+//! sink for the in-game console.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -50,6 +50,8 @@ const truncation_marker = "...(log message truncated)";
 var min_level = std.atomic.Value(Level).init(default_min_level);
 var sink_min_level = std.atomic.Value(Level).init(Level.debug);
 var sink = std.atomic.Value(?*const Sink).init(null);
+/// Read and set only with the stderr lock held.
+var file: ?std.Io.File = null;
 var io: std.Io = std.Options.debug_io;
 var start_ms: i64 = 0;
 
@@ -61,7 +63,7 @@ pub fn init(engine_io: std.Io) void {
     start_ms = std.Io.Timestamp.now(io, .awake).toMilliseconds();
 }
 
-/// Sets the minimum level written to stderr. Any thread.
+/// Sets the minimum level written to stderr and to the file. Any thread.
 pub fn setLevel(level: Level) void {
     min_level.store(level, .release);
 }
@@ -76,6 +78,15 @@ pub fn setSinkLevel(level: Level) void {
 /// its context must stay valid until removed. Any thread.
 pub fn setSink(new_sink: ?*const Sink) void {
     sink.store(new_sink, .release);
+}
+
+/// Writes to `new_file` too what goes to stderr, or no longer when null. It
+/// must stay open until replaced. Any thread.
+pub fn setFile(new_file: ?std.Io.File) void {
+    var buffer: [1]u8 = undefined;
+    _ = lockStderr(&buffer);
+    defer io.unlockStderr();
+    file = new_file;
 }
 
 /// Logs at debug level; release builds drop it from stderr unless a sink wants it.
@@ -104,10 +115,10 @@ fn log(level: Level, scope: Scope, comptime fmt: []const u8, args: anytype) void
     const sink_min = @backingInt(sink_min_level.load(.acquire));
     const active_sink = sink.load(.acquire);
     const sink_wants = active_sink != null and lv >= sink_min;
-    const stderr_wants = writes_stderr and lv >= min;
+    const is_written = lv >= min;
     // In release builds min_level sits above debug, so this also saves the
     // formatting work of debug calls when no sink wants them.
-    if (!sink_wants and !stderr_wants) return;
+    if (!sink_wants and !is_written) return;
 
     var msg_buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&msg_buf);
@@ -127,11 +138,12 @@ fn log(level: Level, scope: Scope, comptime fmt: []const u8, args: anytype) void
     // The sink runs under the stderr lock so entries stay ordered and sink
     // calls are serialised without the sink needing its own lock.
     if (sink_wants) active_sink.?.write(active_sink.?.ctx, level, scope, elapsed, message);
-    if (stderr_wants) {
+    if (is_written) {
         var line_buf: [msg_buf.len + 64]u8 = undefined;
         const line = formatLine(&line_buf, elapsed, level, scope, message);
-        // Best effort: a failing stderr write must never take the caller down.
-        stderr.file_writer.interface.writeAll(line) catch {};
+        // Best effort: a failing write must never take the caller down.
+        if (writes_stderr) stderr.file_writer.interface.writeAll(line) catch {};
+        if (file) |to| writeUncanceled(to, line) catch {};
     }
     io.unlockStderr();
 }
@@ -143,6 +155,12 @@ fn lockStderr(buffer: []u8) std.Io.LockedStderr {
     return io.lockStderr(buffer, null) catch |e| switch (e) {
         error.Canceled => unreachable, // cancel protection is on
     };
+}
+
+fn writeUncanceled(to: std.Io.File, line: []const u8) !void {
+    const previous = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(previous);
+    try to.writeStreamingAll(io, line);
 }
 
 fn formatLine(buf: []u8, elapsed_ms: u64, level: Level, scope: Scope, message: []const u8) []const u8 {
@@ -269,4 +287,24 @@ test "line prefix formatting across second and millisecond rollover" {
         "[    12.345] [warn] [ui] hi\n",
         formatLine(&buf, 12345, .warn, .ui, "hi"),
     );
+}
+
+test "the file gets the entries that are written, until it is taken away" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const to = try tmp.dir.createFile(testing.io, "log.txt", .{});
+    defer to.close(testing.io);
+    setLevel(.warn);
+    defer setLevel(default_min_level);
+
+    setFile(to);
+    info(.sim, "too low", .{});
+    err(.render, "the GPU {s}", .{"stopped"});
+    setFile(null);
+    err(.render, "too late", .{});
+
+    var buffer: [256]u8 = undefined;
+    const text = try tmp.dir.readFile(testing.io, "log.txt", &buffer);
+    try testing.expect(std.mem.endsWith(u8, text, "[err] [render] the GPU stopped\n"));
+    try testing.expectEqual(1, std.mem.count(u8, text, "\n"));
 }
