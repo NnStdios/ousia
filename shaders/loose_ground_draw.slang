@@ -11,8 +11,8 @@ static const int quads = 8;
 static const int corners_per_side = quads + 3;
 // How far that hangs, in the sides of the patch's squares, and at most, m; less by a
 // floor's end, not to be seen from below it.
-static const float strip_depth = 0.3;
-static const float strip_most = 0.1;
+static const float strip_depth = 2.0;
+static const float strip_most = 0.4;
 // How far apart, m, heights are compared for the way the surface faces, at
 // least; at most as far as samples are, as a sheet knows no more beside it.
 static const float slope_step = 0.02;
@@ -52,8 +52,9 @@ LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : S
     // As far apart as its corners are once they have moved, which patches of two sizes agree on where they meet.
     LooseSpot shown = spot.onMesh(spacing * (1.0 + moved));
     float height = meshHeight(shown, max(shown.depth + (tiles.touched ? tiles.readDrawn(ground, spot.depth, false).x : 0.0), 0.0));
+    // Not to be seen from under a ledge; beside a wall it is as deep as anywhere.
     if (any(corner != inside))
-        height -= min(min(strip_depth * spacing, strip_most), max(spot.inside, 0.0));
+        height -= min(min(strip_depth * spacing, strip_most), max(spot.ledge, 0.0));
 
     float apart = clamp(spacing, slope_step, ground.bed.spacing);
     float2 slope = float2(

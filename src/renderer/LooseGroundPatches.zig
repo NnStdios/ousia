@@ -126,7 +126,7 @@ fn order(patches: *LooseGroundPatches) std.mem.Allocator.Error!void {
 /// How many times as high as it lies it can be piled up, about.
 const rise_most = 2;
 /// How far the strips hang down at most, m.
-const strip_most = 0.2;
+const strip_most = 0.4;
 
 fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, tiles: *const LooseGroundTiles, frustum: Frustum, eye: Vec3, near: Near) std.mem.Allocator.Error!void {
     const coarse = tiles.slotOf(near.sheet, null);

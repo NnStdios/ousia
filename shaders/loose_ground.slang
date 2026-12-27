@@ -135,7 +135,7 @@ public struct LooseSpot
     public float share;
     // That share right at the ledge, and how far off the ledge is, below 0 past it, m.
     float least;
-    float ledge;
+    public float ledge;
 
     // As a mesh with corners `spacing` m apart can show it: down to its least right where the floor ends.
     public LooseSpot onMesh(float spacing)
