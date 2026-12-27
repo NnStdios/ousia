@@ -78,7 +78,8 @@ const GpuBurst = extern struct {
     size_start: [2]f32,
     size_end: [2]f32,
     spin: [2]f32,
-    padding: [4]f32 = @splat(0),
+    velocity: [3]f32,
+    padding: f32 = 0,
 };
 
 /// Must match `ParticleCounters` in `shaders/particle_model.slang`.
@@ -396,8 +397,10 @@ fn writeBursts(bursts: *const ParticleBursts, out: []GpuBurst) u32 {
     for (bursts.pending.items, out) |pending, *gpu| {
         const emitter = pending.burst.emitter;
         const origin = pending.burst.origin;
+        const velocity = pending.burst.velocity;
         gpu.* = .{
             .origin = .{ origin.x, origin.y, origin.z },
+            .velocity = .{ velocity.x, velocity.y, velocity.z },
             .first = requested,
             .count = emitter.count,
             .kind = pending.kind,

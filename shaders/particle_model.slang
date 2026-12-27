@@ -89,7 +89,9 @@ public struct ParticleBurst
     public float2 size_start;
     public float2 size_end;
     public float2 spin;
-    public float2 padding[2];
+    // What all of them start with besides.
+    public float3 velocity;
+    public float padding;
 };
 
 // How the pool is filled. Must match `Counters` in src/renderer/vulkan/ParticlePool.zig.
@@ -179,7 +181,7 @@ public ParticleState bornParticle(ParticleBurst burst, uint index)
     particle.age = 0.0;
     particle.position = burst.origin + direction * random.pick(burst.start_radius);
     float spin = random.pick(burst.spin);
-    particle.velocity = direction * random.pick(burst.speed);
+    particle.velocity = burst.velocity + direction * random.pick(burst.speed);
     particle.lifetime = random.pick(burst.lifetime);
     float size_start = random.pick(burst.size_start);
     float size_end = random.pick(burst.size_end);

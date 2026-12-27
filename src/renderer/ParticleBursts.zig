@@ -260,7 +260,7 @@ fn cloud(bursts: *const ParticleBursts, played: Played) Aabb {
         const box = Weather.box(emitter, bursts.weather_center);
         return .{ .min = box.min.sub(every_side), .max = box.max.add(every_side) };
     }
-    var radius = largest(emitter.start_radius) + largest(emitter.speed) * seconds + margin;
+    var radius = largest(emitter.start_radius) + (largest(emitter.speed) + played.burst.velocity.length()) * seconds + margin;
     const fall: f32 = @floatCast(emitter.gravity * bursts.fallenNow(played));
     if (emitter.collision) |collision| {
         // Any surface may turn it any way, and a moving one send it on faster.
@@ -377,12 +377,13 @@ test "clouds hold the fastest and largest particles, however uneven the steps" {
         emitter.start_radius = .{ .min = 0, .max = random.float(f32) };
         emitter.size_end = .exactly(random.float(f32) * 2);
         emitter.gravity = random.float(f32) * 40 - 20;
+        burst.velocity = .{ .x = random.float(f32) * 6 - 3, .y = random.float(f32) * 2, .z = 0 };
         try bursts.play(burst, 0);
         const angle = random.float(f32) * std.math.tau;
         const direction: Vec3 = .{ .x = 0, .y = @cos(angle), .z = @sin(angle) };
         const speed = if (random.boolean()) emitter.speed.min else emitter.speed.max;
         var position = direction.scale(emitter.start_radius.max);
-        var velocity = direction.scale(speed);
+        var velocity = direction.scale(speed).add(burst.velocity);
         while (bursts.clock < 2.9) {
             const seconds = 0.001 + random.float(f32) * 0.3;
             bursts.step(seconds);
