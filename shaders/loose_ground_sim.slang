@@ -271,13 +271,16 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         // Floors above and below are not pressed.
         if (abs(from.y) > min(press_reach + press_slope * length(from.xz), press_height))
             continue;
+        // Where the snow is gone, none is thrown up again.
+        float left = saturate(1.0 + min(height, 0.0) / max(untouched, 1e-4));
         float then = min(1.0, press.depth / max(step.bed.depth, 1e-4));
         float hole = max(press.share * untouched * then - (step.laid - press.laid), 0.0);
         float2 shape = readShape(press.shape, place);
         float to = -hole * shape.x;
         if (shape.x > 0.0)
             height = min(height, lerp(height, to, saturate(shape.x * 8.0)));
-        height = min(height + hole * press.rim * shape.y, max(height, rim_most * untouched));
+        float raised = min(height, 0.0) + hole * press.rim * shape.y * left;
+        height = max(height, min(raised, rim_most * untouched));
         packed = max(packed, max(shape.x, rim_packs * shape.y) * saturate(hole / 0.01));
     }
     step.cells[placeOf(job, cell)] = cellOf(int(round(max(height, -untouched) * units_per_meter)), packed);
