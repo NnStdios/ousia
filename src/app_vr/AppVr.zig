@@ -69,6 +69,8 @@ ui_pose: ?Pose = null,
 /// The UI stays before the player's eyes wherever they look, as a HUD should,
 /// in place of standing still where it was first shown, as a menu should.
 ui_follows: bool = false,
+/// For this much longer, s, it does so in any case, as who puts a headset on looks round at first.
+ui_settles_seconds: f32 = ui_settle_seconds,
 /// How much of the edges of sight is dark: 0 none, 1 all but the middle. More
 /// while the player moves and their body does not makes fewer people sick, so
 /// ease it in and out over a few frames. The UI stays whole.
@@ -187,16 +189,28 @@ fn begin(shown: *AppVr, session: *Session) !void {
     const frame = shown.frame orelse return;
     try shown.controllers.update(frame);
     if (shown.hands) |*hands| try hands.update(frame);
-    if (shown.ui_follows) {
-        const kept = if (shown.ui_pose != null) @exp(-frame.period_seconds / ui_follow_seconds) else 0;
-        const before = (shown.ui_pose orelse Pose{}).rotation;
-        shown.ui_pose = inFront(frame.head, facing(frame.head).slerp(before, kept), shown.floating("vr_ui_distance"));
-    }
+    shown.placeUi(frame);
     const wanted_rate = shown.app.cvars.integer("vr_refresh_rate");
     if (wanted_rate != shown.refresh_rate) {
         shown.refresh_rate = wanted_rate;
         session.requestRefreshRate(@floatFromInt(wanted_rate));
     }
+}
+
+fn placeUi(shown: *AppVr, frame: Session.Frame) void {
+    if (!frame.visible) shown.ui_settles_seconds = ui_settle_seconds;
+    if (frame.recentered) shown.recenterUi();
+    const distance = shown.floating("vr_ui_distance");
+    const before = shown.ui_pose orelse {
+        shown.ui_pose = standInFront(frame.head, distance);
+        return;
+    };
+    const settles = shown.ui_settles_seconds > 0;
+    if (shown.ui_follows or settles) {
+        const wanted = if (shown.ui_follows) facing(frame.head) else standInFront(frame.head, distance).rotation;
+        shown.ui_pose = inFront(frame.head, wanted.slerp(before.rotation, @exp(-frame.period_seconds / ui_follow_seconds)), distance);
+    } else shown.ui_pose = broughtAlong(before, frame.head.position, distance);
+    if (frame.visible) shown.ui_settles_seconds -= frame.period_seconds;
 }
 
 /// The camera of the head in the world, for sound, the UI, and choosing what to draw.
@@ -315,7 +329,7 @@ fn addPasses(shown: *AppVr, session: *Session, frame: Session.Frame, view: View)
         try passes.show(.{ .from = picture, .into = .{ .handle = image, .layer = @intCast(layer), .size = pixels }, .label = "headset" });
         if (layer == 0) seen_in_window = picture;
     }
-    try shown.addUi(session, frame);
+    try shown.addUi(session);
 
     const content = gfx.contentSize();
     var window: renderer.passes.CoverPass = .{ .from = seen_in_window, .from_size = pixels, .into = .screen, .into_size = content, .label = "window" };
@@ -412,19 +426,18 @@ fn forgetHidden(shown: *AppVr) void {
 }
 
 /// The app's 2D, on a panel that stays where it was first shown.
-fn addUi(shown: *AppVr, session: *Session, frame: Session.Frame) (DrawError || Session.Error)!void {
+fn addUi(shown: *AppVr, session: *Session) (DrawError || Session.Error)!void {
     const passes = &shown.app.passes;
     const content = shown.app.gfx.contentSize();
     // A minimised window has no size, and the UI none either.
     if (content.width < ui_size_min or content.height < ui_size_min) return;
     const pictures = try shown.readyPictures(session, &shown.ui_pictures, .{ .width = content.width, .height = content.height }, 1);
-    if (shown.ui_pose == null) shown.ui_pose = standInFront(frame.head, shown.floating("vr_ui_distance"));
     const picture = try passes.target(.{ .format = .color, .size = .{ .pixels = content } });
     try passes.quads(.{ .list = &shown.app.draw_list, .into = picture, .label = "headset_ui" });
     try passes.show(.{ .from = picture, .into = .{ .handle = try pictures.borrow(), .size = content }, .label = "headset_ui" });
 }
 
-/// Puts the UI's panel in front of the player anew, as after they turned round.
+/// Puts the UI's panel in front of the player anew at the next frame, as after they turned round.
 pub fn recenterUi(shown: *AppVr) void {
     shown.ui_pose = null;
 }
@@ -453,6 +466,12 @@ const ui_size: renderer.scaling.Size = .{ .width = 1280, .height = 960 };
 
 /// How long the UI takes to come most of the way after the head.
 const ui_follow_seconds = 0.12;
+
+/// How long after the headset was put on the UI still comes along.
+const ui_settle_seconds = 2;
+
+/// How far the head may go from where it was in front of the UI before that comes along, m.
+const ui_apart_max = 0.25;
 
 /// Smaller windows show no UI in the headset, pixels.
 const ui_size_min = 16;
@@ -511,6 +530,15 @@ fn standInFront(head: Pose, distance: f32) Pose {
     return inFront(head, .fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, yaw), distance);
 }
 
+/// `panel`, which stood `distance` in front of a head, moved with `head` as far as that went too far away, but not turned.
+fn broughtAlong(panel: Pose, head: Vec3, distance: f32) Pose {
+    const stood = panel.position.sub(panel.rotation.rotate(.{ .x = 0, .y = 0, .z = distance }));
+    const away = head.sub(stood);
+    const apart = away.length();
+    if (apart <= ui_apart_max) return panel;
+    return .{ .position = panel.position.add(away.scale((apart - ui_apart_max) / apart)), .rotation = panel.rotation };
+}
+
 /// `distance` from `head` the way `facing_away` turns +Z.
 fn inFront(head: Pose, facing_away: core.math.Quat, distance: f32) Pose {
     return .{ .position = head.position.add(facing_away.rotate(.{ .x = 0, .y = 0, .z = distance })), .rotation = facing_away };
@@ -537,6 +565,15 @@ test "the UI stands level before the player, whatever way they look" {
     const pose = standInFront(.{ .position = .{ .x = 1, .y = 1.7, .z = 0 }, .rotation = up_right }, 2);
     try expectNear(.{ .x = 3, .y = 1.7, .z = 0 }, pose.position);
     try expectNear(.{ .x = 1, .y = 0, .z = 0 }, pose.rotation.rotate(.{ .x = 0, .y = 0, .z = 1 }));
+}
+
+test "the UI comes along with who walks off, and stays while they only lean" {
+    const head: Pose = .{ .position = .{ .x = 1, .y = 1.7, .z = 0 }, .rotation = .fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, std.math.pi / 2.0) };
+    const panel = standInFront(head, 2);
+    try testing.expectEqual(panel, broughtAlong(panel, .{ .x = 1.1, .y = 1.6, .z = 0.1 }, 2));
+    const along = broughtAlong(panel, .{ .x = 1, .y = 1.7, .z = -1 }, 2);
+    try expectNear(.{ .x = 3, .y = 1.7, .z = -1 + ui_apart_max }, along.position);
+    try testing.expectEqual(panel.rotation, along.rotation);
 }
 
 test "a UI that follows is where the head looks, and not tilted with it" {

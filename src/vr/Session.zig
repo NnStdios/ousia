@@ -46,6 +46,9 @@ pub const Frame = struct {
     period_seconds: f32,
     /// Whether anything of it will be seen; when not, skip drawing but still end it.
     visible: bool,
+    /// The player had the headset take where they are as the middle of play space since the last
+    /// frame, so whatever was placed there by where they were is to be placed anew.
+    recentered: bool,
     /// Between the eyes, in play space.
     head: Pose,
     /// Left, then right.
@@ -77,6 +80,9 @@ headset: *const Headset,
 handle: c.XrSession,
 /// The game's play space: on the floor where the player started, facing +Z.
 space: c.XrSpace,
+space_kind: c.XrReferenceSpaceType,
+/// From when on play space is where the player had it put; null while it stays.
+recenters_at: ?i64 = null,
 /// The runtime wants frames.
 running: bool = false,
 /// The player sees the game and it gets their input.
@@ -110,10 +116,12 @@ pub fn init(headset: *const Headset, vulkan: Vulkan) Error!Session {
     var views: [eye_count]c.XrViewConfigurationView = @splat(.{ .type = c.XR_TYPE_VIEW_CONFIGURATION_VIEW });
     var count: u32 = 0;
     try xr.check(instance, "asking how large the eyes' pictures are", c.xrEnumerateViewConfigurationViews(instance, headset.system, view_type, eye_count, &count, &views));
+    const space_kind = try spaceKind(instance, handle);
     const session: Session = .{
         .headset = headset,
         .handle = handle,
-        .space = try createSpace(instance, handle),
+        .space = try createSpace(instance, handle, space_kind),
+        .space_kind = space_kind,
         .wanted_size = .{ .width = views[0].recommendedImageRectWidth, .height = views[0].recommendedImageRectHeight },
         .max_size = .{ .width = views[0].maxImageRectWidth, .height = views[0].maxImageRectHeight },
     };
@@ -144,10 +152,16 @@ pub fn beginFrame(session: *Session) Error!?Frame {
     try xr.check(instance, "xrBeginFrame", c.xrBeginFrame(session.handle, null));
     if (try session.locateEyes(state.predictedDisplayTime)) |eyes| session.last_eyes = eyes;
     const eyes = session.last_eyes orelse unseen;
+    const recentered = if (session.recenters_at) |time| state.predictedDisplayTime >= time else false;
+    if (recentered) {
+        session.recenters_at = null;
+        log.info(.vr, "the headset was recentered", .{});
+    }
     return .{
         .time = state.predictedDisplayTime,
         .period_seconds = @floatCast(@as(f64, @floatFromInt(state.predictedDisplayPeriod)) / std.time.ns_per_s),
         .visible = state.shouldRender == c.XR_TRUE and session.last_eyes != null,
+        .recentered = recentered,
         .head = between(eyes[0].pose, eyes[1].pose),
         .eyes = eyes,
     };
@@ -266,6 +280,10 @@ fn pollEvents(session: *Session) Error!void {
                 log.warn(.vr, "the headset's software is stopping", .{});
                 session.end();
             },
+            c.XR_TYPE_EVENT_DATA_REFERENCE_SPACE_CHANGE_PENDING => {
+                const change: *const c.XrEventDataReferenceSpaceChangePending = @ptrCast(&event);
+                if (change.referenceSpaceType == session.space_kind) session.recenters_at = change.changeTime;
+            },
             c.XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR => session.masks_changed +%= 1,
             else => {},
         }
@@ -297,19 +315,23 @@ fn end(session: *Session) void {
     session.ended = true;
 }
 
-/// Play space on the floor, as well as the runtime knows it.
-fn createSpace(instance: c.XrInstance, session: c.XrSession) xr.Error!c.XrSpace {
+/// Of what the runtime has, what play space is best made of.
+fn spaceKind(instance: c.XrInstance, session: c.XrSession) xr.Error!c.XrReferenceSpaceType {
     var kinds: [32]c.XrReferenceSpaceType = undefined;
     var count: u32 = 0;
     try xr.check(instance, "listing the headset's spaces", c.xrEnumerateReferenceSpaces(session, kinds.len, &count, &kinds));
-    var origin: Pose = .{};
-    const kind: c.XrReferenceSpaceType = for ([_]c.XrReferenceSpaceType{ c.XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR, c.XR_REFERENCE_SPACE_TYPE_STAGE }) |wanted| {
+    return for ([_]c.XrReferenceSpaceType{ c.XR_REFERENCE_SPACE_TYPE_LOCAL_FLOOR, c.XR_REFERENCE_SPACE_TYPE_STAGE }) |wanted| {
         if (std.mem.indexOfScalar(c.XrReferenceSpaceType, kinds[0..count], wanted) != null) break wanted;
-    } else blk: {
+    } else c.XR_REFERENCE_SPACE_TYPE_LOCAL;
+}
+
+/// Play space on the floor, as well as the runtime knows it.
+fn createSpace(instance: c.XrInstance, session: c.XrSession, kind: c.XrReferenceSpaceType) xr.Error!c.XrSpace {
+    var origin: Pose = .{};
+    if (kind == c.XR_REFERENCE_SPACE_TYPE_LOCAL) {
         origin.position.y = -eye_height_guess;
         log.warn(.vr, "the headset does not know where the floor is; taking it to be {d} m below the eyes", .{eye_height_guess});
-        break :blk c.XR_REFERENCE_SPACE_TYPE_LOCAL;
-    };
+    }
     var space: c.XrSpace = null;
     try xr.check(instance, "xrCreateReferenceSpace", c.xrCreateReferenceSpace(session, &c.XrReferenceSpaceCreateInfo{
         .type = c.XR_TYPE_REFERENCE_SPACE_CREATE_INFO,
