@@ -381,7 +381,7 @@ pub fn prepareScenes(recorder: *FrameRecorder, frame: *const Frame, view: frame_
         prepared.* = .{ .scene = scene };
     }
     if (recorder.scenes.rays) |rays| try rays.readyScratch(gpu.context, gpu.allocator, submitted);
-    try recorder.targets.ready(gpu.context, gpu.allocator, gpu.textures, recorder.plan.images.items, recorder.screen_format, recorder.ground_fog.prepared != null, submitted);
+    try recorder.targets.ready(gpu.context, gpu.allocator, gpu.textures, recorder.plan.images.items, recorder.screen_format, submitted);
 }
 
 /// Readies what the frame does to the particles, if a scene shows them. The

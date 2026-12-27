@@ -110,8 +110,8 @@ pub fn deinit(targets: *Targets, context: *const Context, allocator: *GpuAllocat
 }
 
 /// Finds or makes an image for each of `wanted`, in order, and frees those
-/// long unused. Those of depth can be read by shaders, private or not, if
-/// `samples_depth`. Call after waiting for the fence of the frame about to
+/// long unused. Those of depth can be read by shaders, private or not, as
+/// particles and fog fade by it. Call after waiting for the fence of the frame about to
 /// record, `submitted` frames in.
 pub fn ready(
     targets: *Targets,
@@ -120,14 +120,13 @@ pub fn ready(
     textures: *const Textures,
     wanted: []const frame_plan.ImageDesc,
     screen_format: vk.Format,
-    samples_depth: bool,
     submitted: u64,
 ) (Error || std.mem.Allocator.Error)!void {
     targets.freeUnused(context, allocator, submitted);
     targets.current.clearRetainingCapacity();
     try targets.current.ensureTotalCapacity(targets.gpa, wanted.len);
     for (wanted) |desc| {
-        const sampled = !desc.private or (samples_depth and desc.format == .depth);
+        const sampled = !desc.private or desc.format == .depth;
         const index = targets.find(desc, vulkanFormat(desc.format, screen_format), sampled) orelse try targets.create(context, allocator, textures, desc, screen_format, sampled);
         targets.images.items[index].used_at = submitted;
         targets.current.appendAssumeCapacity(index);
