@@ -10,7 +10,6 @@ const std = @import("std");
 const core = @import("core");
 const Frustum = @import("Frustum.zig");
 const LooseGround = @import("LooseGround.zig");
-const LooseGroundLedges = @import("LooseGroundLedges.zig");
 const LooseGroundOutline = @import("LooseGroundOutline.zig");
 const LooseGroundTiles = @import("LooseGroundTiles.zig");
 
@@ -62,8 +61,6 @@ by_step: [step_count]std.ArrayList(Patch) = @splat(.empty),
 /// For each sheet in those with tiles, the slot of its coarse one and those of
 /// its fine ones, row by row.
 slots: std.ArrayList(u32) = .empty,
-/// The strips along the ledges of the same sheets.
-ledges: LooseGroundLedges,
 /// Reused to go over the sheets from the nearest.
 near: std.ArrayList(Near) = .empty,
 
@@ -76,12 +73,7 @@ const Near = struct {
     }
 };
 
-pub fn init(gpa: std.mem.Allocator) LooseGroundPatches {
-    return .{ .gpa = gpa, .ledges = .{ .gpa = gpa } };
-}
-
 pub fn deinit(patches: *LooseGroundPatches) void {
-    patches.ledges.deinit();
     for (&patches.by_step) |*list| list.deinit(patches.gpa);
     patches.slots.deinit(patches.gpa);
     patches.near.deinit(patches.gpa);
@@ -90,7 +82,6 @@ pub fn deinit(patches: *LooseGroundPatches) void {
 /// Lists the patches that `frustum` may see from `eye`, the ground lying up to `depth` deep.
 pub fn select(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, tiles: *const LooseGroundTiles, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
     for (&patches.by_step) |*list| list.clearRetainingCapacity();
-    patches.ledges.clear();
     patches.slots.clearRetainingCapacity();
     patches.near.clearRetainingCapacity();
     const size = ground.sheetSize();
@@ -121,12 +112,11 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
         try patches.slots.append(patches.gpa, coarse);
         for (0..ground.fine_parts * ground.fine_parts) |part| try patches.slots.append(patches.gpa, tiles.slotOf(near.sheet, part));
     }
-    try patches.ledges.add(ground, tiles, eye, near.sheet, near.distance, slots);
     const outline = &ground.outlines[near.sheet];
     const selection: Selection = .{
         .patches = patches,
         .ground = ground,
-        .tiles = tiles,
+        .touched_parts = if (slots == LooseGroundTiles.none) 0 else tiles.touchedParts(near.sheet),
         .frustum = frustum,
         .eye = eye,
         .sheet = near.sheet,
@@ -144,6 +134,13 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
     return selection.visit(.{ 0, 0 }, whole);
 }
 
+/// How far patches of each size go where the floor is even, m. Made once, as powers are slow for thousands of sheets a frame.
+const reaches_even: [size_max + 1]f32 = made: {
+    var reaches: [size_max + 1]f32 = undefined;
+    for (&reaches, 0..) |*reach, size| reach.* = reach_min * std.math.pow(f32, reach_growth, size);
+    break :made reaches;
+};
+
 /// How far from the camera patches of each size go.
 fn reachesOf(outline: *const LooseGroundOutline, scale: f32) [size_max + 1]f32 {
     var reaches: [size_max + 1]f32 = undefined;
@@ -151,7 +148,7 @@ fn reachesOf(outline: *const LooseGroundOutline, scale: f32) [size_max + 1]f32 {
     for (&reaches, 0..) |*reach, size| {
         // With every sample, a patch is one size below the first that leaves some out.
         const err = if (size + 1 >= whole and size + 1 - whole < outline.errors.len) outline.errors[size + 1 - whole] else 0;
-        reach.* = @max(scale * reach_min * std.math.pow(f32, reach_growth, @floatFromInt(size)), err * reach_per_error, least * 1.3);
+        reach.* = @max(scale * reaches_even[size], err * reach_per_error, least * 1.3);
         least = reach.*;
     }
     return reaches;
@@ -160,7 +157,8 @@ fn reachesOf(outline: *const LooseGroundOutline, scale: f32) [size_max + 1]f32 {
 const Selection = struct {
     patches: *LooseGroundPatches,
     ground: *const LooseGround,
-    tiles: *const LooseGroundTiles,
+    /// As `LooseGroundTiles.touchedParts` has them.
+    touched_parts: u64,
     frustum: Frustum,
     eye: Vec3,
     sheet: u32,
@@ -185,13 +183,18 @@ const Selection = struct {
             .max = .{ .x = s.corner[0] + at[0] + side, .y = s.high, .z = s.corner[1] + at[1] + side },
         };
         if (size < whole and !s.frustum.intersects(box)) return;
-        const touched = s.slots != LooseGroundTiles.none and s.tiles.isTouched(s.sheet, at, .{ at[0] + side, at[1] + side });
+        const touched = s.touched_parts != 0 and s.touched_parts & s.partsUnder(at, side) != 0;
         const reaches = if (touched) &s.touched else &s.plain;
         if (size == 0 or distanceTo(box, s.eye) >= reaches[size - 1]) return s.append(at, size, reaches);
         const half = side / 2;
         for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |quarter| {
             try s.visit(.{ at[0] + half * quarter[0], at[1] + half * quarter[1] }, size - 1);
         }
+    }
+
+    fn partsUnder(s: Selection, at: [2]f32, side: f32) u64 {
+        const parts = s.ground.fine_parts;
+        return LooseGroundTiles.partsIn(at, .{ at[0] + side, at[1] + side }, s.ground.sheetSize() / @as(f32, @floatFromInt(parts)), parts);
     }
 
     fn append(s: Selection, at: [2]f32, size: u5, reaches: *const [size_max + 1]f32) std.mem.Allocator.Error!void {
@@ -253,7 +256,7 @@ const Scene = struct {
         const outlines = try gpa.alloc(LooseGroundOutline, sheets.len);
         for (outlines, 0..) |*outline, i| outline.* = .of(&ground, i);
         ground.outlines = outlines;
-        var scene: Scene = .{ .ground = ground, .tiles = try .init(gpa, ground), .patches = .init(gpa) };
+        var scene: Scene = .{ .ground = ground, .tiles = try .init(gpa, ground), .patches = .{ .gpa = gpa } };
         try scene.tiles.plan(&.{press}, 0, .{ .eye = eye, .steps = 0 });
         try scene.patches.select(&ground, 0.2, &scene.tiles, open, eye);
         return scene;

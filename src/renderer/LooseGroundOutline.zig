@@ -18,6 +18,14 @@ covered: u64,
 /// Those squares along each side of a sheet.
 pub const blocks = LooseGround.sheet_quads / 2;
 
+/// How far off a mesh is where the floor ends within a square, of its side.
+const end_error = 0.1;
+/// This near a ledge ground about 0.2 m deep bends, m, and how far off a mesh is
+/// there: by this times its squares' side squared, m, and at most.
+const ledge_reach = 0.5;
+const ledge_bend = 0.2;
+const ledge_error_most = 0.06;
+
 /// Works out that of the sheet `index` of `ground`, whose `outlines` it does not read.
 pub fn of(ground: *const LooseGround, index: usize) LooseGroundOutline {
     const sheet = &ground.sheets[index];
@@ -55,11 +63,10 @@ fn errorOf(ground: *const LooseGround, samples: *const [LooseGround.samples_per_
         const v = @as(f32, @floatFromInt(z - from_z)) / @as(f32, @floatFromInt(step));
         const height = std.math.lerp(std.math.lerp(@as(f32, corners[0].height), corners[1].height, u), std.math.lerp(@as(f32, corners[2].height), corners[3].height, u), v);
         if (sample.inside > 0) most = @max(most, @abs(height - sample.height));
-        // Where it is cut off, and gets thin before that.
-        for (corners) |corner| {
-            if ((corner.inside > 0) != (sample.inside > 0)) most = @max(most, 0.3 * length);
-            if (sample.inside > 0 and sample.ledge < length) most = @max(most, 0.15 * length);
-        }
+        for (corners) |corner| if ((corner.inside > 0) != (sample.inside > 0)) {
+            most = @max(most, end_error * length);
+        };
+        if (sample.inside > 0 and sample.ledge < ledge_reach) most = @max(most, @min(ledge_bend * length * length, ledge_error_most));
     };
     return most;
 }

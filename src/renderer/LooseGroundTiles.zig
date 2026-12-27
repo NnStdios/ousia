@@ -188,23 +188,26 @@ pub fn slotOf(tiles: *const LooseGroundTiles, sheet: u32, part: ?usize) u32 {
     return tiles.slots.get(.{ .sheet = sheet, .part = if (part) |index| @intCast(index + 1) else 0 }) orelse none;
 }
 
-/// Whether anything was pressed into the part of `sheet` from `low` to `high`, m from its corner, or slid there.
-pub fn isTouched(tiles: *const LooseGroundTiles, sheet: u32, low: [2]f32, high: [2]f32) bool {
-    if (tiles.slotOf(sheet, null) == none) return false;
-    const parts = tiles.ground.fine_parts;
-    const size = tiles.ground.sheetSize() / @as(f32, @floatFromInt(parts));
+/// The fine parts of `sheet`, a bit each, row by row, into which anything was pressed
+/// or slid; all of them where it is known only for the whole sheet, as that is too far away for fine ones.
+pub fn touchedParts(tiles: *const LooseGroundTiles, sheet: u32) u64 {
+    if (tiles.slotOf(sheet, null) == none) return 0;
+    var touched: u64 = 0;
+    for (0..tiles.ground.fine_parts * tiles.ground.fine_parts) |part| {
+        if (tiles.slotOf(sheet, part) != none) touched |= @as(u64, 1) << @intCast(part);
+    }
+    return if (touched == 0) std.math.maxInt(u64) else touched;
+}
+
+/// Those of a sheet's `parts` by `parts` parts, each `size` m long, that lie from `low` to `high`, m from its corner; as `touchedParts` has them.
+pub fn partsIn(low: [2]f32, high: [2]f32, size: f32, parts: u32) u64 {
     const from = [2]usize{ partAt(low[0], size, parts), partAt(low[1], size, parts) };
     const to = [2]usize{ partAt(high[0] - size * 0.01, size, parts), partAt(high[1] - size * 0.01, size, parts) };
-    var any_fine = false;
-    for (0..parts * parts) |part| {
-        if (tiles.slotOf(sheet, part) == none) continue;
-        any_fine = true;
-        const x = part % parts;
-        const z = part / parts;
-        if (x >= from[0] and x <= to[0] and z >= from[1] and z <= to[1]) return true;
-    }
-    // Too far away for fine ones.
-    return !any_fine;
+    var found: u64 = 0;
+    for (from[1]..to[1] + 1) |z| for (from[0]..to[0] + 1) |x| {
+        found |= @as(u64, 1) << @intCast(z * parts + x);
+    };
+    return found;
 }
 
 fn partAt(along: f32, size: f32, parts: u32) usize {

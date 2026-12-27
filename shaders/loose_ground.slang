@@ -66,26 +66,6 @@ public struct LoosePatch
     public float morph_to;
 };
 
-// Must match `Ledge` in src/renderer/LooseGround.zig.
-public struct LooseLedge
-{
-    public float2 from;
-    public float2 to;
-    public float2 inward_from;
-    public float2 inward_to;
-    public float2 room;
-    public float2 drop;
-    public uint is_own;
-};
-
-// Must match `Strip` in src/renderer/LooseGroundLedges.zig.
-public struct LooseStrip
-{
-    public uint ledge;
-    public uint sheet;
-    public uint slots;
-};
-
 // Must match `GpuGround` in src/renderer/vulkan/LooseGroundSim.zig.
 public struct LooseGround
 {
@@ -112,8 +92,6 @@ public struct LooseGround
     // Sines of how high the ground stands around, as `Relief` has them.
     public uint even;
     public uint odd;
-    public LooseStrip* strips;
-    public LooseLedge* ledges;
 };
 
 // Ground thinner than this, m, is not drawn: what is painted on the floor shows instead.
@@ -124,12 +102,14 @@ static const float loose_lift = 0.002;
 static const float loose_rise = 0.012;
 // Under this many times `loose_thin` pixels look for themselves whether it is that thin.
 public static const float loose_near_thin = 4.0;
-// How far from a ledge it starts to get thin, in its depth there.
-static const float ledge_round = 1.3;
+// Thinner than `loose_thin` it goes down under the floor, this many times as fast as it gets
+// thin, so that it ends where it meets the floor and has no side to look in under.
+static const float loose_dive = 3.0;
+// How far from a ledge it starts to get thin, in its depth there and at most, m: it
+// piles up toward the middle, and slides off next to a ledge.
+static const float ledge_slope = 2.5;
 static const float ledge_least = 0.02;
-// How far it hangs over a ledge, m, and at most, in its depth, so that the ledge's rim is under it.
-static const float ledge_over = 0.015;
-static const float ledge_over_most = 0.3;
+static const float ledge_most = 0.7;
 
 // How a spot of a floor lies: heights are over the sheet's base, m.
 public struct LooseSpot
@@ -139,12 +119,8 @@ public struct LooseSpot
     public float depth;
     // Below 0 where there is none, as the floor has ended.
     public float inside;
-    // How far the next ledge is and how deep, how much would lie there far from it,
-    // and how far it hangs over it, m.
+    // How far the next ledge is, m; below 0 past it.
     public float ledge;
-    public float drop;
-    public float full;
-    public float over;
 };
 
 // Where a spot of `sheet` is in the images of the sheets, `local` m from its corner.
@@ -161,17 +137,11 @@ public float2 unevenLeft(float away)
     return 1.0 - smoothstep(float2(8.0, 2.5), float2(24.0, 7.0), float2(away));
 }
 
-// How far from a ledge as deep as `drop` the ground is rounded off, `full` lying far from it, m.
-public float roundedOver(float full, float drop)
-{
-    return ledge_least + ledge_round * min(full, drop);
-}
-
 // How much lies `ledge` m from where it ends at a ledge as deep as `drop`, `full` lying far from it.
-public float depthBy(float ledge, float full, float drop)
+float depthBy(float ledge, float full, float drop)
 {
-    float past = 1.0 - saturate(max(ledge, 0.0) / roundedOver(full, drop));
-    return lerp(max(full - drop, 0.0), full, sqrt(max(1.0 - past * past, 0.0)));
+    float past = 1.0 - saturate(max(ledge, 0.0) / min(ledge_least + ledge_slope * min(full, drop), ledge_most));
+    return lerp(max(full - drop, 0.0), full, 1.0 - past * past);
 }
 
 // `uneven_left` is as `unevenLeft` has it, 1 for all there is.
@@ -192,16 +162,11 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
     if (bed.bare_depth > 0.0 && full > 0.0)
         full = max(full - bed.bare_depth * patchesAt(world, bed.bare_share, bed.bare_seed, 0.0), 0.0);
     // At a ledge it is as thin as makes it meet what lies on the floor below.
-    float drop = floor_.w;
-    float over = min(ledge_over, ledge_over_most * full);
     LooseSpot spot;
     spot.floor = floor_.x;
-    spot.depth = depthBy(floor_.z + over, full, drop);
+    spot.depth = depthBy(floor_.z, full, floor_.w);
     spot.inside = floor_.y;
     spot.ledge = floor_.z;
-    spot.drop = drop;
-    spot.full = full;
-    spot.over = over;
     return spot;
 }
 
@@ -314,6 +279,15 @@ public float raisedBy(float depth)
 {
     float more = max(depth - loose_thin, 0.0);
     return loose_lift + more * more / (more + loose_rise);
+}
+
+// `raisedBy` for the mesh, `ledge` m from a ledge: under the floor where it is too thin to
+// be drawn, and the more the farther past a ledge.
+public float meshHeight(float depth, float ledge)
+{
+    if (depth >= loose_thin)
+        return raisedBy(depth);
+    return loose_lift - loose_dive * (loose_thin - depth) + min(ledge, 0.0);
 }
 
 // How much steeper than the depth's own slope that is, 0 to 1.

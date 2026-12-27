@@ -102,6 +102,7 @@ test {
     _ = &Mesh;
     _ = @import("vulkan/Meshes.zig");
     _ = @import("vulkan/WorldPass.zig");
+    _ = @import("vulkan/GpuCheckpoints.zig");
     _ = @import("vulkan/GpuTimers.zig");
     _ = @import("vulkan/SpritePass.zig");
     _ = @import("vulkan/BufferUploads.zig");
@@ -138,7 +139,6 @@ test {
     _ = @import("LooseGroundTiles.zig");
     _ = @import("LooseGroundPatches.zig");
     _ = @import("LooseGroundOutline.zig");
-    _ = @import("LooseGroundLedges.zig");
     _ = @import("ParticleBursts.zig");
     _ = @import("ParticleShapes.zig");
     std.testing.refAllDecls(ParticleWorld);
