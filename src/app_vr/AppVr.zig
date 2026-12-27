@@ -351,7 +351,10 @@ fn findHidden(shown: *AppVr, session: *const Session, fovs: [Session.eye_count]E
     }
     shown.forgetHidden();
     for (&shown.hidden, fovs, 0..) |*hidden, fov, i| {
-        var mask: LensMask = try .init(gpa, session, @intCast(i));
+        var mask = LensMask.init(gpa, session, @intCast(i)) catch |err| switch (err) {
+            error.OpenXrFailed => continue, // logged, and only costs speed
+            else => |fatal| return fatal,
+        };
         defer mask.deinit();
         const rects = try mask.hiddenRects(gpa, .identity, fov, EyeView.init(.{}, fov).cameraFor(size), size);
         defer gpa.free(rects);

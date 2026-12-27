@@ -50,7 +50,7 @@ pub fn init(gpa: std.mem.Allocator, session: *const Session, eye: u32) Error!Len
     for (indices) |index| if (index >= vertices.len) return error.OpenXrFailed;
     const points = try gpa.alloc([2]f32, vertices.len);
     for (points, vertices) |*point, vertex| point.* = .{ vertex.x, vertex.y };
-    return .{ .gpa = gpa, .points = points, .indices = indices[0 .. indices.len - indices.len % 3] };
+    return .{ .gpa = gpa, .points = points, .indices = indices };
 }
 
 pub fn deinit(mask: *LensMask) void {
@@ -128,7 +128,7 @@ fn hides(mask: *const LensMask, fov: EyeView.Fov, at: [2]f32) bool {
         std.math.clamp(at[1], @tan(fov.down) + rim, @tan(fov.up) - rim),
     };
     var i: usize = 0;
-    while (i < mask.indices.len) : (i += 3) {
+    while (i + 3 <= mask.indices.len) : (i += 3) {
         const corners = [3][2]f32{ mask.points[mask.indices[i]], mask.points[mask.indices[i + 1]], mask.points[mask.indices[i + 2]] };
         if (inside(corners, point)) return true;
     }
