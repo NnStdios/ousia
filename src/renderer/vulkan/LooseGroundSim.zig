@@ -42,8 +42,10 @@ const step_seconds: f32 = 1.0 / 60.0;
 const steps_max = 4;
 /// The share of the way to its edge at which the fine level starts to fade out.
 const fine_fades_from = 0.7;
+/// How long what is shown takes for about two thirds of the way to what the cells hold, s: as fast as snow gives way.
+const ease_seconds: f32 = 0.035;
 /// The entry points of the shader.
-const Entry = enum { lay, stamp, slide, keep, mark, publish, shadow, markShaded };
+const Entry = enum { lay, stamp, slide, keep, ease, mark, publish, shadow, markShaded };
 
 /// Must match `Press` in `shaders/loose_ground_sim.slang`.
 const GpuPress = extern struct {
@@ -60,6 +62,7 @@ const GpuPress = extern struct {
     /// 1 more than `LooseGround.Press.Spread.place`, or 0.
     spread: u32,
     spread_cell: f32,
+    over: [2]f32,
 
     fn of(one: *const LooseGround.Press) GpuPress {
         return .{
@@ -75,6 +78,7 @@ const GpuPress = extern struct {
             .ball = @intFromBool(one.ball),
             .spread = if (one.spread) |spread| spread.place + 1 else 0,
             .spread_cell = if (one.spread) |spread| spread.cell_size else 1,
+            .over = one.over,
         };
     }
 };
@@ -108,11 +112,13 @@ const Step = extern struct {
     sky_direction: u32,
     /// Slot of the image of `LooseGround.SpreadImage`; 0 without.
     spreads: u32,
-    padding: u32 = 0,
+    /// How much of the way to what the cells hold is gone this frame, 0 to 1.
+    eased: f32,
     samples: vk.DeviceAddress,
     sample_shares: vk.DeviceAddress,
     cells: vk.DeviceAddress,
     next_cells: vk.DeviceAddress,
+    shown: vk.DeviceAddress,
     presses: vk.DeviceAddress,
     press_indices: vk.DeviceAddress,
     shapes: vk.DeviceAddress,
@@ -189,6 +195,8 @@ spreads: ?Texture = null,
 /// Of `presses`, how many are in the cells.
 pressed_count: usize = 0,
 seconds: f32 = 0,
+/// Since the last frame that was drawn.
+frame_seconds: f32 = 0,
 plan: ?Plan = null,
 /// Per sample, how much of the ground it gets, 255 for `LooseGround.share_most`.
 shares: std.ArrayList(u8) = .empty,
@@ -305,7 +313,10 @@ pub fn smooth(sim: *LooseGroundSim) void {
 
 /// See `Renderer.stepLooseGround`.
 pub fn step(sim: *LooseGroundSim, seconds: f32, state: LooseGround.State) void {
-    if (seconds > 0) sim.seconds += seconds;
+    if (seconds > 0) {
+        sim.seconds += seconds;
+        sim.frame_seconds += seconds;
+    }
     const old = sim.state;
     sim.state = state.clamped();
     const now = &sim.state;
@@ -344,6 +355,7 @@ pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAll
     try tiles.plan(sim.presses.items, @intCast(sim.pressed_count), .{
         .eye = from,
         .steps = if (sim.state.settles) due else 0,
+        .seconds = sim.frame_seconds,
         .fine = sim.state.fine,
         .laid = laid,
         .depth = sim.state.depth,
@@ -358,10 +370,12 @@ pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAll
         .sky_color = lightmaps.sky_lightmaps & 0xffff,
         .sky_direction = lightmaps.sky_lightmaps >> 16,
         .spreads = textures.descriptorIndex(sim.spreads) orelse 0,
+        .eased = 1 - @exp(-sim.frame_seconds / ease_seconds),
         .samples = made.samples.address,
         .sample_shares = made.shares.address,
         .cells = made.images.cells.address,
         .next_cells = made.images.next_cells.address,
+        .shown = made.images.shown.address,
         .presses = if (tiles.press_indices.items.len == 0) 0 else try sim.writePresses(arena),
         .press_indices = if (tiles.press_indices.items.len == 0) 0 else (try arena.write(std.mem.sliceAsBytes(tiles.press_indices.items))).address,
         .shapes = sim.shapes.?.address,
@@ -485,6 +499,7 @@ fn writeJobs(arena: *FrameArena, jobs: []const LooseGroundTiles.Job) Error!Jobs 
 pub fn record(sim: *LooseGroundSim, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, textures: *const Textures, timers: *GpuTimers) void {
     const prepared = sim.prepared orelse return;
     sim.seconds = if (sim.seconds >= steps_max * step_seconds) 0 else @max(sim.seconds - @as(f32, @floatFromInt(prepared.due)) * step_seconds, 0);
+    sim.frame_seconds = 0;
     const made = &sim.made.?;
     if (!made.ready) made.images.readyLayouts(vkd, command_buffer);
     made.ready = true;
@@ -507,6 +522,7 @@ pub fn record(sim: *LooseGroundSim, vkd: vk.DeviceProxy, command_buffer: vk.Comm
         r.run(.keep, prepared.sliding, groups_per_tile);
     };
     timers.mark(vkd, command_buffer, "loose_ground", "slide");
+    r.run(.ease, prepared.changed, groups_per_tile);
     r.run(.mark, prepared.changed, groups_per_tile);
     r.run(.publish, prepared.changed, groups_per_slot * groups_per_slot);
     timers.mark(vkd, command_buffer, "loose_ground", "publish");
@@ -555,7 +571,7 @@ const Recording = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(GpuPress) == 60 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 12);
-    std.debug.assert(@sizeOf(GpuBed) == 48 and @offsetOf(Step, "samples") == 80 and @sizeOf(Step) == 144);
+    std.debug.assert(@sizeOf(GpuPress) == 68 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 12);
+    std.debug.assert(@sizeOf(GpuBed) == 48 and @offsetOf(Step, "samples") == 80 and @sizeOf(Step) == 152);
     std.debug.assert(@offsetOf(GpuGround, "fine_from") == 80 and @offsetOf(GpuGround, "laid") == 128);
 }

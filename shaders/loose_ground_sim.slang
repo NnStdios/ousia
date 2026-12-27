@@ -23,7 +23,8 @@ struct Job
     uint around[8];
     uint sliding;
     float fill;
-    uint2 padding;
+    uint jumps;
+    uint arrives;
 };
 
 // Must match `GpuPress` in src/renderer/vulkan/LooseGroundSim.zig.
@@ -45,6 +46,8 @@ struct Press
     // 1 more than its place in `Step.spreads`, or 0, and how large the cells there are, m.
     uint spread;
     float spread_cell;
+    // How far over `at` its underside is at its back and front end, m.
+    float2 over;
 };
 
 // Must match `Sample` in src/renderer/LooseGround.zig.
@@ -71,12 +74,15 @@ struct Step
     uint sky_direction;
     // Slot in `textures` of what is in the way of balls; 0 for none.
     uint spreads;
-    uint padding;
+    // How much of the way to what the cells hold is gone this frame.
+    float eased;
     Sample* samples;
     // Four to a number, 255 for `share_most`.
     uint* sample_shares;
     uint* cells;
     uint* next_cells;
+    // What is drawn of them.
+    uint* shown;
     Press* presses;
     uint* press_indices;
     uint* shapes;
@@ -167,6 +173,12 @@ uint load(Job job, int2 cell)
 {
     uint place = placeOf(job, cell);
     return place == no_slot ? 0 : constants.step.cells[place];
+}
+
+uint loadShown(Job job, int2 cell)
+{
+    uint place = placeOf(job, cell);
+    return place == no_slot ? 0 : constants.step.shown[place];
 }
 
 // Dispatched with a tile per group along x and its parts along y. The cell of this thread in its tile.
@@ -288,6 +300,9 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     uint before = job.reset != 0 ? 0 : load(job, cell);
     if (job.fill > 0.0 && before != 0)
         before = filled(before, job.fill * reaches);
+    uint seen = job.reset != 0 ? 0 : loadShown(job, cell);
+    if (job.fill > 0.0 && seen != 0)
+        seen = filled(seen, job.fill * reaches);
     float height = heightOf(before);
     float packed = packedOf(before);
     float3 at = float3(step.bed.sheets[job.sheet].corner + local, step.bed.sheets[job.sheet].base + spot.floor).xzy;
@@ -321,10 +336,13 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         // Where the snow is gone, none is thrown up again.
         float left = saturate(1.0 + min(height, 0.0) / max(untouched, 1e-4));
         float then = min(1.0, press.depth / max(step.bed.depth, 1e-4));
-        float hole = max(press.share * untouched * then - (step.laid - press.laid) * reaches, 0.0);
+        float goes = press.share * untouched * then;
+        if (any(press.over != 0.0))
+            goes = min(goes, untouched - (lerp(press.over.x, press.over.y, saturate(place.y * 0.5 + 0.5)) - from.y));
+        float hole = max(goes - (step.laid - press.laid) * reaches, 0.0);
         float2 shape = readShape(press.shape, place);
         float to = max(-hole * shape.x, under - untouched);
-        if (shape.x > 0.0)
+        if (shape.x > 0.0 && hole > 0.0)
             height = min(height, lerp(height, to, saturate(shape.x * 8.0)));
         // Nor where there is too little for a rim, which would only make it look deeper.
         left *= saturate((untouched - loose_thin) / (2.0 * loose_thin));
@@ -332,7 +350,10 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         height = max(height, min(raised, rim_most * untouched));
         packed = max(packed, max(shape.x, rim_packs * shape.y) * saturate(hole / 0.01));
     }
-    step.cells[placeOf(job, cell)] = cellOf(int(round(max(height, -untouched) * units_per_meter)), packed);
+    uint after = cellOf(int(round(max(height, -untouched) * units_per_meter)), packed);
+    uint index = placeOf(job, cell);
+    step.cells[index] = after;
+    step.shown[index] = job.jumps != 0 ? after : seen;
 }
 
 // The share of what is too steep that goes to each cell beside, a step.
@@ -393,6 +414,23 @@ void keep(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     constants.step.cells[index] = constants.step.next_cells[index];
 }
 
+// What was there gives way to what the cells hold over a moment, as nothing in the world jumps.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void ease(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
+{
+    Job job;
+    int2 cell = cellOfThread(group, thread, job);
+    Step* step = constants.step;
+    uint index = placeOf(job, cell);
+    uint to = step.cells[index];
+    uint from = step.shown[index];
+    if (from == to)
+        return;
+    int went = int(round(float(heightUnits(to) - heightUnits(from)) * step.eased));
+    step.shown[index] = job.arrives != 0 ? to : cellOf(heightUnits(from) + went, lerp(packedOf(from), packedOf(to), step.eased));
+}
+
 groupshared uint any_touched;
 
 // Notes for the block of `cell`, a group's, whether any of its threads found something. All of its threads must call it.
@@ -423,7 +461,7 @@ void mark(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     // Of the cells next to the block, too, which are blended in at its edges.
     uint any = 0;
     for (int i = 0; i < 9; i++)
-        any |= load(job, cell + int2(i % 3 - 1, i / 3 - 1));
+        any |= load(job, cell + int2(i % 3 - 1, i / 3 - 1)) | loadShown(job, cell + int2(i % 3 - 1, i / 3 - 1));
     noteTouched(any != 0, job, cell, thread, true);
 }
 
@@ -451,11 +489,11 @@ void publish(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         return;
     float around[9];
     for (int i = 0; i < 9; i++)
-        around[i] = heightOf(load(job, cell + int2(i % 3 - 1, i / 3 - 1)));
+        around[i] = heightOf(loadShown(job, cell + int2(i % 3 - 1, i / 3 - 1)));
     float2 slope = float2(
         around[2] - around[0] + 2.0 * (around[5] - around[3]) + around[8] - around[6],
         around[6] - around[0] + 2.0 * (around[7] - around[1]) + around[8] - around[2]) / (8.0 * job.cell_size);
-    drawn[pixel] = float4(around[4], packedOf(load(job, cell)), slope);
+    drawn[pixel] = float4(around[4], packedOf(loadShown(job, cell)), slope);
 }
 
 // How far away, in cells, what may stand in the light is looked for: at most as far as the tiles beside it go.
@@ -469,7 +507,7 @@ float horizonAlong(Job job, int2 cell, int2 direction, float height)
     float steepest = 0.0;
     float apart = all(direction != 0) ? 1.41421356 : 1.0;
     for (int i = 0; i < 8; i++)
-        steepest = max(steepest, (heightOf(load(job, cell + direction * looks[i])) - height) / (float(looks[i]) * apart));
+        steepest = max(steepest, (heightOf(loadShown(job, cell + direction * looks[i])) - height) / (float(looks[i]) * apart));
     steepest /= job.cell_size;
     return steepest / sqrt(1.0 + steepest * steepest);
 }
@@ -483,7 +521,7 @@ void shadow(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     int2 pixel;
     if (!cellOfPlace(group, thread, job, cell, pixel))
         return;
-    float height = heightOf(load(job, cell));
+    float height = heightOf(loadShown(job, cell));
     even_horizons[pixel] = float4(
         horizonAlong(job, cell, int2(1, 0), height), horizonAlong(job, cell, int2(0, 1), height),
         horizonAlong(job, cell, int2(-1, 0), height), horizonAlong(job, cell, int2(0, -1), height));

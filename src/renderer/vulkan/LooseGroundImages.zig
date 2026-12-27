@@ -80,6 +80,8 @@ rows: u32,
 /// The heights of the tiles' cells, and those of the next step.
 cells: GpuBuffer,
 next_cells: GpuBuffer,
+/// What the cells are drawn as, on their way to what they hold.
+shown: GpuBuffer,
 /// Per block of cells, whether anything but untouched ground is in it.
 touched: GpuBuffer,
 pool: vk.DescriptorPool,
@@ -110,6 +112,8 @@ pub fn init(context: *const Context, allocator: *GpuAllocator, textures: *const 
     errdefer cells.deinit(context, allocator);
     var next_cells: GpuBuffer = try .init(context, allocator, cell_count * @sizeOf(u32), .device_local, "loose ground's next cells");
     errdefer next_cells.deinit(context, allocator);
+    var shown: GpuBuffer = try .init(context, allocator, cell_count * @sizeOf(u32), .device_local, "loose ground's shown cells");
+    errdefer shown.deinit(context, allocator);
     var touched: GpuBuffer = try .init(context, allocator, LooseGroundTiles.slots_max * blocks_per_tile * @sizeOf(u32), .device_local, "loose ground's touched blocks");
     errdefer touched.deinit(context, allocator);
     const pool_sizes = [_]vk.DescriptorPoolSize{.{ .type = .storage_image, .descriptor_count = image_count }};
@@ -118,7 +122,7 @@ pub fn init(context: *const Context, allocator: *GpuAllocator, textures: *const 
     var set: vk.DescriptorSet = .null;
     vkd.allocateDescriptorSets(&.{ .descriptor_pool = pool, .descriptor_set_count = 1, .p_set_layouts = &.{layout} }, (&set)[0..1]) catch |err| return failed("allocating a descriptor set", err);
 
-    const result: LooseGroundImages = .{ .images = images, .rows = rows, .cells = cells, .next_cells = next_cells, .touched = touched, .pool = pool, .set = set };
+    const result: LooseGroundImages = .{ .images = images, .rows = rows, .cells = cells, .next_cells = next_cells, .shown = shown, .touched = touched, .pool = pool, .set = set };
     result.writeSet(vkd);
     for (&result.images.values) |*image| textures.writePassImage(vkd, Textures.looseGroundDescriptor(image.slot), image.view, .general);
     log.debug(.render, "loose ground of {d} sheets", .{sheet_count});
@@ -129,6 +133,7 @@ pub fn deinit(all: *LooseGroundImages, context: *const Context, allocator: *GpuA
     context.device.api().destroyDescriptorPool(all.pool, null);
     all.cells.deinit(context, allocator);
     all.next_cells.deinit(context, allocator);
+    all.shown.deinit(context, allocator);
     all.touched.deinit(context, allocator);
     for (&all.images.values) |*image| image.deinit(context, allocator);
 }
