@@ -252,12 +252,21 @@ static const float loose_cell_pixels_min = 0.7;
 // Cells larger than this, in pixels, are blended smoothly.
 static const float loose_smooth_pixels = 3.0;
 
+// Whose patch a pixel of loose ground is of. Never blended, not even between equal corners: seen from the
+// edge up close that divides by next to nothing, and what is read by such an index lies outside of all memory.
+public struct LoosePlace
+{
+    public nointerpolation uint sheet : TEXCOORD2;
+    // As `LoosePatch.slots`.
+    public nointerpolation uint slots : TEXCOORD3;
+};
+
 // Loose ground as a game's shader draws it, which is given how it lies.
-public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v)
+public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace place)
 {
     LooseGround* ground = worldLooseGround();
-    uint sheet = uint(v.color.r + 0.5);
-    uint slots = v.color.g < 0.0 ? no_slot : uint(v.color.g + 0.5);
+    uint sheet = place.sheet;
+    uint slots = place.slots;
     float2 local = clamp(v.world.xz - ground.bed.sheets[sheet].corner, 0.0, ground.size);
     LooseTiles tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz);
     float2 right = ddx(v.world.xz);

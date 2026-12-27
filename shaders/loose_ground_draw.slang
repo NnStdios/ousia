@@ -20,6 +20,7 @@ static const float slope_step = 0.02;
 struct LooseVertex
 {
     WorldVertex surface;
+    LoosePlace place;
     // The ground is cut off where the floor ends, to the pixel.
     float inside : SV_ClipDistance;
 };
@@ -69,11 +70,11 @@ LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : S
     // Not yet with the slopes of what was pressed, which `looseMain` reads per pixel.
     surface.normal = float3(-slope.x, 1.0, -slope.y);
     surface.tangent = float4(1.0, 0.0, 0.0, 1.0);
-    // The first two are the same at all corners of a patch, so blending keeps them whole.
-    surface.color = float4(float(patch.sheet), patch.slots == no_slot ? -1.0 : float(patch.slots), 0.0, spot.depth);
+    surface.color = float4(0.0, 0.0, 0.0, spot.depth);
     surface.uv = surface.world.xz;
     surface.lightmap_uv = sheetPlace(ground.bed, patch.sheet, local);
     output.surface = surface;
+    output.place = { patch.sheet, patch.slots };
     output.inside = spot.inside;
     return output;
 }
