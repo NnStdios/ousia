@@ -37,6 +37,7 @@ pub const Shaders = struct {
     reflection_filter: Shader,
     panel: Shader,
     cover: Shader,
+    tunnel: Shader,
 
     /// They are freed with `gfx`.
     pub fn create(gfx: *Renderer) Renderer.ShaderError!Shaders {
@@ -47,6 +48,7 @@ pub const Shaders = struct {
             .reflection_filter = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.reflection_filter, .name = "reflection_filter" }),
             .panel = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.panel, .name = "panel" }),
             .cover = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.cover, .name = "cover" }),
+            .tunnel = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.tunnel, .name = "tunnel" }),
         };
     }
 };
@@ -143,6 +145,41 @@ const CoverParams = extern struct {
 pub fn cover(frame: *Frame, gfx: *const Renderer, pass: CoverPass) Frame.Error!void {
     const params: CoverParams = .{ .seen = pass.seen() };
     try frame.fullscreen(.{ .shader = gfx.shaders.cover, .read = &.{pass.from}, .into = pass.into, .params = std.mem.asBytes(&params), .label = pass.label });
+}
+
+/// Darkens a finished picture away from one direction, as eases motion sickness in a headset.
+pub const TunnelPass = struct {
+    into: Frame.Target,
+    /// The middle of what stays clear, in the space of the camera the picture
+    /// was drawn with, of length one.
+    middle: Vec3 = .{ .x = 0, .y = 0, .z = 1 },
+    /// What the camera sees to each side and up, as tangents.
+    tangents: [2]f32,
+    /// Degrees from the middle to where it starts to darken.
+    clear_degrees: f32,
+    /// Degrees from there to black; over 0.
+    edge_degrees: f32 = 12,
+    /// For the profile; must outlive the renderer, so use a literal.
+    label: []const u8 = "tunnel",
+};
+
+/// Must match `Params` in `shaders/tunnel.slang`.
+const TunnelParams = extern struct {
+    middle: [3]f32,
+    clear: f32,
+    tangents: [2]f32,
+    edge: f32,
+};
+
+/// Adds a pass that leaves only what is around `pass.middle` to be seen.
+pub fn tunnel(frame: *Frame, gfx: *const Renderer, pass: TunnelPass) Frame.Error!void {
+    const params: TunnelParams = .{
+        .middle = .{ pass.middle.x, pass.middle.y, pass.middle.z },
+        .clear = std.math.degreesToRadians(pass.clear_degrees),
+        .tangents = pass.tangents,
+        .edge = std.math.degreesToRadians(pass.edge_degrees),
+    };
+    try frame.fullscreen(.{ .shader = gfx.shaders.tunnel, .into = pass.into, .params = std.mem.asBytes(&params), .blend = .over, .label = pass.label });
 }
 
 /// The share of a picture's width and height left when it covers `into`.

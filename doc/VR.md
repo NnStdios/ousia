@@ -22,6 +22,7 @@ You stand in a room with a table and a white stick 1 m high, to judge the scale 
 - Each eye is a scene pass of the same `renderer.Frame` into a target of its own. `Frame.show` copies the finished picture into an image of the headset's. The second eye reuses the shadow maps, the sky, simulations, and the poses of the first.
 - The UI is a layer of its own that the headset places in the room (an OpenXR quad layer), so its text is resampled once and stays sharp. It is laid out in 1280x960 pixels whatever the window (`App.content_size`), and stands still, or stays before the eyes with `AppVr.ui_follows`. `AppVr.uiPointer` says which pixel a controller points at, for `UiInput.pointer`. The window shows the left eye with the UI over it, with bars at its sides.
 - Nothing is drawn where the lenses never show it (`vr.LensMask`): the runtime says what they hide (`XR_KHR_visibility_mask`), and those parts of the depth are set to the nearest there is before anything else is drawn (`Frame.ScenePass.unseen`). The window looks past them.
+- `AppVr.narrowed` darkens the edges of sight (`passes.tunnel`), for a game to raise while the player moves and their body does not. It is off unless a game sets it.
 - A frame shown elsewhere never waits for the window: vsync is off while it is, and when the window has no image ready or is minimised, only the headset's part is drawn.
 - When the runtime or the headset goes away, the game plays on in the window.
 

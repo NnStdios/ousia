@@ -63,6 +63,10 @@ ui_pose: ?Pose = null,
 /// The UI stays before the player's eyes wherever they look, as a HUD should,
 /// in place of standing still where it was first shown, as a menu should.
 ui_follows: bool = false,
+/// How much of the edges of sight is dark: 0 none, 1 all but the middle. More
+/// while the player moves and their body does not makes fewer people sick, so
+/// ease it in and out over a few frames. The UI stays whole.
+narrowed: f32 = 0,
 refresh_rate: i64 = 0,
 
 /// Lets `headset` make what the renderer draws with, as it must to show it;
@@ -282,6 +286,13 @@ fn addPasses(shown: *AppVr, session: *Session, frame: Session.Frame, view: View)
             .brightness = brightness,
         });
         try renderer.passes.panels(passes, gfx, .{ .list = list, .depth = depth, .into = picture, .brightness = brightness, .camera = camera, .size = pixels });
+        if (shown.narrowed > 0) try renderer.passes.tunnel(passes, gfx, .{
+            .into = picture,
+            // Straight ahead of the head, so that both eyes darken at the same places.
+            .middle = eye_camera.pose.rotation.conjugate().rotate(frame.head.rotation.rotate(.{ .x = 0, .y = 0, .z = 1 })),
+            .tangents = .{ eye_camera.tan_half_width, eye_camera.tan_half_height },
+            .clear_degrees = std.math.lerp(clear_degrees_max, clear_degrees_min, @min(shown.narrowed, 1)),
+        });
         try passes.show(.{ .from = picture, .into = .{ .handle = image, .layer = @intCast(layer), .size = pixels }, .label = "headset" });
         if (layer == 0) seen_in_window = picture;
     }
@@ -334,6 +345,10 @@ fn zoomPast(hidden: []const renderer.scaling.Rect, window: renderer.passes.Cover
 }
 
 const window_zoom_max = 1.6;
+/// How far from the middle stays clear with `narrowed` just over 0, about
+/// what a headset shows, and at 1.
+const clear_degrees_max = 50;
+const clear_degrees_min = 20;
 
 fn forgetHidden(shown: *AppVr) void {
     for (&shown.hidden) |*hidden| {
