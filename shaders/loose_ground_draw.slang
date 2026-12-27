@@ -49,7 +49,7 @@ LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : S
     local -= frac(grid * 0.5 / float(patch.step)) * 2.0 * spacing * moved;
     LooseSpot spot = untouchedAt(ground.bed, patch.sheet, local, uneven_left);
     LooseTiles tiles = tilesAt(ground, patch.sheet, patch.slots, local, eye.xz);
-    float height = meshHeight(spot, max(spot.depth + (tiles.touched ? tiles.read(ground.drawn, false).x : 0.0), 0.0));
+    float height = meshHeight(spot, max(spot.depth + (tiles.touched ? tiles.readDrawn(ground, spot.depth, false).x : 0.0), 0.0));
     if (any(corner != inside))
         height -= min(min(strip_depth * spacing, strip_most), max(spot.inside, 0.0));
 

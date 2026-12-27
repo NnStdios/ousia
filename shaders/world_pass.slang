@@ -268,7 +268,7 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v)
     // Most of it is untouched as a rule, and costs no more than a floor there.
     float4 drawn = float4(0.0);
     if (tiles.touched)
-        drawn = tiles.read(ground.drawn, smoothly);
+        drawn = tiles.readDrawn(ground, v.color.a, smoothly);
     // Where it ends is found per pixel, not where the mesh does, so that it is round and stays in place.
     float depth = v.color.a + drawn.x;
     float share = 1.0;

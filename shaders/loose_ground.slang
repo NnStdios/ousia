@@ -75,6 +75,8 @@ public struct LooseGround
     uint* slots;
     // Per block of a tile's cells, whether it has anything but untouched ground.
     uint* touched;
+    // By slot, `laid` as the tile's cells have it.
+    float* laid_by_tile;
     // Between these distances from the camera, seen from above, the fine cells fade out; 0 without any.
     public float fine_from;
     public float fine_to;
@@ -92,6 +94,8 @@ public struct LooseGround
     // Sines of how high the ground stands around, as `Relief` has them.
     public uint even;
     public uint odd;
+    // `State.laid` in src/renderer/LooseGround.zig.
+    float laid;
 };
 
 // Ground thinner than this, m, is not drawn: what is painted on the floor shows instead.
@@ -202,6 +206,37 @@ float4 readLooseSmoothly(uint image, float2 texel)
         + g1.y * (g0.x * readLoose(image, float2(h0.x, h1.y)) + g1.x * readLoose(image, h1));
 }
 
+// What was laid on top hides that what is under it was packed, m.
+static const float packed_under = 0.03;
+// Lower than this over or under untouched, m, the slopes of what was pressed fade out.
+static const float slope_ends = 0.001;
+
+// How much of what is laid in the open gets to a spot with `depth` of it, untouched: a hole
+// there is as much shallower, so that all of them are full at the same time.
+public float laidShare(LooseBed bed, float depth)
+{
+    return depth / max(bed.depth, 1e-4);
+}
+
+// What `height` over untouched is once `fill` more was laid: holes fill in and rims sink.
+public float heightUnder(float height, float fill)
+{
+    return height < 0.0 ? min(height + fill, 0.0) : max(height - fill, 0.0);
+}
+
+// How much of how packed it was still shows under `fill`.
+public float packedUnder(float fill)
+{
+    return exp(-fill / packed_under);
+}
+
+// What `LooseGround.drawn` has, under `fill` more.
+float4 laidOver(float4 drawn, float fill)
+{
+    float height = heightUnder(drawn.x, fill);
+    return float4(height, drawn.y * packedUnder(fill), drawn.zw * saturate(abs(height) / slope_ends));
+}
+
 // A spot in the tiles over it.
 public struct LooseTiles
 {
@@ -214,6 +249,22 @@ public struct LooseTiles
     float2 fine_at;
     // Whether either has anything but untouched ground there.
     public bool touched;
+    // How much was laid since on what lies in the open, m.
+    float coarse_since;
+    float fine_since;
+
+    // `LooseGround.drawn` with what was laid since, `depth` being how much lies
+    // there untouched: only now and then do the cells themselves get that.
+    public float4 readDrawn(LooseGround* ground, float depth, bool smoothly)
+    {
+        float reaches = laidShare(ground.bed, depth);
+        float4 found = float4(0.0);
+        if (coarse != no_slot && share < 1.0)
+            found = laidOver(readLoose(ground.drawn, coarse_at), coarse_since * reaches) * (1.0 - share);
+        if (fine != no_slot && share > 0.0)
+            found += laidOver(smoothly ? readLooseSmoothly(ground.drawn, fine_at) : readLoose(ground.drawn, fine_at), fine_since * reaches) * share;
+        return found;
+    }
 
     public float4 read(uint image, bool smoothly)
     {
@@ -247,6 +298,8 @@ public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 lo
     at.coarse_at = float2(0.0);
     at.fine_at = float2(0.0);
     at.touched = false;
+    at.coarse_since = 0.0;
+    at.fine_since = 0.0;
     if (slots == no_slot)
         return at;
     if (ground.fine_to > 0.0)
@@ -260,6 +313,7 @@ public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 lo
     {
         at.coarse_at = slotPlace(at.coarse, cell);
         at.touched = touchedIn(ground.touched, at.coarse, cell);
+        at.coarse_since = max(ground.laid - ground.laid_by_tile[at.coarse], 0.0);
     }
     if (at.share <= 0.0)
         return at;
@@ -270,6 +324,7 @@ public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 lo
     cell = (local / ground.part_size - float2(part)) * float(tile_cells);
     at.fine_at = slotPlace(at.fine, cell);
     at.touched = at.touched || touchedIn(ground.touched, at.fine, cell);
+    at.fine_since = max(ground.laid - ground.laid_by_tile[at.fine], 0.0);
     return at;
 }
 

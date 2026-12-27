@@ -247,15 +247,11 @@ static const float press_slope = 0.9;
 static const float press_height = 0.6;
 // Where a ball is less wide than this share of its width, it does nothing.
 static const float ball_least = 0.05;
-// What was laid on top hides that what is under it was packed, m.
-static const float packed_under = 0.03;
 
-// What `cell` is once `fill` more was laid all over: holes fill in and rims sink.
+// What `cell` is once `fill` more was laid on it.
 uint filled(uint cell, float fill)
 {
-    float height = heightOf(cell);
-    height = height < 0.0 ? min(height + fill, 0.0) : max(height - fill, 0.0);
-    return cellOf(int(round(height * units_per_meter)), packedOf(cell) * saturate(1.0 - fill / packed_under));
+    return cellOf(int(round(heightUnder(heightOf(cell), fill) * units_per_meter)), packedOf(cell) * packedUnder(fill));
 }
 
 [shader("compute")]
@@ -265,14 +261,15 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     Job job;
     int2 cell = cellOfThread(group, thread, job);
     Step* step = constants.step;
-    uint before = job.reset != 0 ? 0 : load(job, cell);
-    if (job.fill > 0.0 && before != 0)
-        before = filled(before, job.fill);
-    float height = heightOf(before);
-    float packed = packedOf(before);
     float2 local = localOf(job, cell);
     LooseSpot spot = untouchedAt(step.bed, job.sheet, local, float2(1.0));
     float untouched = spot.depth;
+    float reaches = laidShare(step.bed, untouched);
+    uint before = job.reset != 0 ? 0 : load(job, cell);
+    if (job.fill > 0.0 && before != 0)
+        before = filled(before, job.fill * reaches);
+    float height = heightOf(before);
+    float packed = packedOf(before);
     float3 at = float3(step.bed.sheets[job.sheet].corner + local, step.bed.sheets[job.sheet].base + spot.floor).xzy;
     for (uint i = 0; i < job.press_count; i++)
     {
@@ -300,7 +297,7 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         // Where the snow is gone, none is thrown up again.
         float left = saturate(1.0 + min(height, 0.0) / max(untouched, 1e-4));
         float then = min(1.0, press.depth / max(step.bed.depth, 1e-4));
-        float hole = max(press.share * untouched * then - (step.laid - press.laid), 0.0);
+        float hole = max(press.share * untouched * then - (step.laid - press.laid) * reaches, 0.0);
         float2 shape = readShape(press.shape, place);
         float to = max(-hole * shape.x, under - untouched);
         if (shape.x > 0.0)

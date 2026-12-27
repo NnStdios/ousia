@@ -116,7 +116,12 @@ pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim,
         @memcpy(piece.bytes[at..][0..bytes.len], bytes);
         at += bytes.len;
     }
-    if (plan.patches.slots.items.len > 0) ground.slots = (try arena.write(std.mem.sliceAsBytes(plan.patches.slots.items))).address;
+    if (plan.patches.slots.items.len > 0) {
+        ground.slots = (try arena.write(std.mem.sliceAsBytes(plan.patches.slots.items))).address;
+        const by_tile = try arena.alloc(plan.tiles.tiles.len * @sizeOf(f32));
+        plan.tiles.writeLaid(@alignCast(std.mem.bytesAsSlice(f32, by_tile.bytes)));
+        ground.laid_by_tile = by_tile.address;
+    }
     return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_counts = counts };
 }
 

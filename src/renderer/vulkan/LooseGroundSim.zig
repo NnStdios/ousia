@@ -120,6 +120,7 @@ pub const GpuGround = extern struct {
     patches: vk.DeviceAddress = 0,
     slots: vk.DeviceAddress = 0,
     touched: vk.DeviceAddress,
+    laid_by_tile: vk.DeviceAddress = 0,
     fine_from: f32,
     fine_to: f32,
     parts: u32,
@@ -132,6 +133,7 @@ pub const GpuGround = extern struct {
     drawn: u32,
     even: u32,
     odd: u32,
+    laid: f32,
 };
 
 /// A list of tiles as the GPU has it this frame.
@@ -325,19 +327,20 @@ pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAll
     sim.lightmaps = lightmaps;
     const due: u32 = @intFromFloat(@min(sim.seconds / step_seconds + 1e-3, steps_max));
     const tiles = &sim.plan.?.tiles;
+    const laid = LooseGroundTiles.laidInCells(sim.state.laid);
     // What was planned and not written would be lost.
     errdefer tiles.restart();
     try tiles.plan(sim.presses.items, @intCast(sim.pressed_count), .{
         .eye = from,
         .steps = if (sim.state.settles) due else 0,
         .fine = sim.state.fine,
-        .laid = sim.state.laid,
+        .laid = laid,
         .depth = sim.state.depth,
     });
     sim.pressed_count = sim.presses.items.len;
     const written: Step = .{
         .bed = sim.gpuBed(),
-        .laid = sim.state.laid,
+        .laid = laid,
         .slide = @tan(std.math.degreesToRadians(sim.state.slide_degrees)),
         .packed_slide = @tan(std.math.degreesToRadians(sim.state.packed_slide_degrees)),
         .light = lightmaps.lightmap,
@@ -377,7 +380,7 @@ fn gpuBed(sim: *const LooseGroundSim) GpuBed {
     };
 }
 
-/// What scenes read, but for the patches; null when nothing is to be seen.
+/// What scenes read, but for the patches and what is by tile; null when nothing is to be seen.
 pub fn gpuGround(sim: *const LooseGroundSim) ?GpuGround {
     if (sim.prepared == null) return null;
     const images = &sim.made.?.images;
@@ -399,6 +402,7 @@ pub fn gpuGround(sim: *const LooseGroundSim) ?GpuGround {
         .drawn = images.descriptor(.drawn),
         .even = images.descriptor(.even),
         .odd = images.descriptor(.odd),
+        .laid = sim.state.laid,
     };
 }
 
@@ -541,5 +545,5 @@ const Recording = struct {
 comptime {
     std.debug.assert(@sizeOf(GpuPress) == 52 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 12);
     std.debug.assert(@sizeOf(GpuBed) == 48 and @offsetOf(Step, "samples") == 72 and @sizeOf(Step) == 136);
-    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 72 and @sizeOf(GpuGround) == 120);
+    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 80 and @offsetOf(GpuGround, "laid") == 128);
 }

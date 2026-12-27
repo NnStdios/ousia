@@ -84,7 +84,8 @@ pub const Sample = extern struct {
 pub const State = struct {
     /// How deep it is where nothing touched it, m. Nothing is drawn at 0.
     depth: f32 = 0,
-    /// How much was ever added on top, m; what was pressed fills in as it grows.
+    /// How much was ever added on top of what lies in the open, m, best growing a little every
+    /// frame. What was pressed fills in by it, slower where less of the ground lies.
     laid: f32 = 0,
     /// The share of `depth` by which it is thinner in places, 0 to 1.
     unevenness: f32 = 0.3,

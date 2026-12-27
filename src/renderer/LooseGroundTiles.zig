@@ -22,8 +22,12 @@ pub const slots_max = 2704;
 const settle_steps = 60;
 /// How far floors may be higher or lower than a press and still take it, m. Must match `press_height` in `shaders/loose_ground_sim.slang`.
 const press_height = 0.6;
-/// How much has to be laid on top, or the depth has to change, m, before tiles are given it, and how many are a frame.
-const change_least = 0.001;
+/// Tiles are given what was laid on top in steps of this, m, all the same ones, or edges would
+/// show between them; what is drawn has the rest added (`LooseTiles.readDrawn` in `shaders/loose_ground.slang`).
+const laid_step = 0.002;
+/// How much the depth has to change, m, before tiles are given it.
+const depth_step = 0.002;
+/// How many tiles are given either in a frame.
 const changed_per_frame = 192;
 
 /// No tile.
@@ -64,7 +68,7 @@ const Tile = struct {
     steps: u8 = 0,
     /// Its place in `stamped` while planning.
     job: u32 = none,
-    /// `State.laid` and `depth` as its cells have them.
+    /// `Moment.laid` and `depth` as its cells have them.
     laid: f32 = 0,
     depth: f32 = 0,
 };
@@ -149,6 +153,16 @@ pub fn smooth(tiles: *LooseGroundTiles) void {
     tiles.clear();
 }
 
+/// How much of `State.laid` the cells of tiles are given by then.
+pub fn laidInCells(laid: f32) f32 {
+    return @floor(laid / laid_step) * laid_step;
+}
+
+/// Writes by slot how much the cells of its tile were given, into as many as there are slots.
+pub fn writeLaid(tiles: *const LooseGroundTiles, out: []f32) void {
+    for (tiles.tiles, out) |*slot, *laid| laid.* = if (slot.*) |*tile| tile.laid else 0;
+}
+
 /// Has every tile made again, as when it is to slide in another way.
 pub fn restart(tiles: *LooseGroundTiles) void {
     for (tiles.tiles) |*slot| if (slot.*) |*tile| {
@@ -221,6 +235,7 @@ pub const Moment = struct {
     steps: u32,
     /// Whether there are finer cells near the camera.
     fine: bool = true,
+    /// By `laidInCells`.
     laid: f32 = 0,
     depth: f32 = 0,
 };
@@ -471,7 +486,7 @@ fn listChanged(tiles: *LooseGroundTiles, moment: *const Moment) void {
         const slot = (tiles.change_next + i) % tiles.tiles.len;
         const tile = &(tiles.tiles[slot] orelse continue);
         if (tile.job != none) continue;
-        if (@abs(moment.laid - tile.laid) < change_least and @abs(moment.depth - tile.depth) < change_least) continue;
+        if (moment.laid == tile.laid and @abs(moment.depth - tile.depth) < depth_step) continue;
         tiles.listFor(@intCast(slot), moment, 0, 0);
         left -= 1;
         if (left > 0) continue;
@@ -610,6 +625,23 @@ test "what is laid on top reaches every tile once, and presses nothing in again"
     }
     try tiles.plan(&presses, 1, .{ .eye = far, .steps = 0, .laid = 0.004 });
     try testing.expectEqual(0, tiles.changed.items.len);
+}
+
+test "tiles are given what is laid in the same steps, whenever they were made" {
+    const ground = try testGround();
+    defer freeGround(&ground);
+    var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
+    defer tiles.deinit();
+    const presses = [_]Press{ testPress(0.2, 0), testPress(4.1, 0) };
+    try tiles.plan(presses[0..1], 0, .{ .eye = far, .steps = 0, .laid = laidInCells(0.0101) });
+    try tiles.plan(&presses, 1, .{ .eye = far, .steps = 0, .laid = laidInCells(0.0119) });
+    var laid: [slots_max]f32 = undefined;
+    tiles.writeLaid(&laid);
+    for (tiles.tiles, laid) |slot, given| try testing.expectApproxEqAbs(if (slot != null) @as(f32, 0.01) else 0, given, 1e-6);
+    try tiles.plan(&presses, 2, .{ .eye = far, .steps = 0, .laid = laidInCells(0.0119) });
+    try testing.expectEqual(0, tiles.changed.items.len);
+    try tiles.plan(&presses, 2, .{ .eye = far, .steps = 0, .laid = laidInCells(0.0121) });
+    try testing.expect(tiles.changed.items.len > 0);
 }
 
 test "forgotten presses leave the others in their places" {
