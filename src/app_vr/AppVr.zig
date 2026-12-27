@@ -45,6 +45,9 @@ session: ?Session,
 controllers: vr.Controllers,
 /// Null when the headset cannot see hands.
 hands: ?vr.Hands,
+/// The GPU stopped, for which the headset's software waits for ever, also in
+/// being let go: end the program without freeing anything more of it.
+gpu_lost: bool = false,
 /// The frame begun and not yet ended.
 frame: ?Session.Frame = null,
 /// An eye per layer; made for the first frame seen.
@@ -249,8 +252,13 @@ fn uiPanel(shown: *const AppVr, pictures: *const Pictures) Session.Panel {
 
 fn close(shown: *AppVr) void {
     const session = if (shown.session) |*session| session else return;
-    // A lost GPU ends the game at its next frame, and here nothing more can be done about it.
-    shown.app.gfx.waitIdle() catch {};
+    // Freeing anything of the headset would hang now, and the game ends at its next frame.
+    shown.app.gfx.waitIdle() catch {
+        shown.gpu_lost = true;
+        shown.session = null;
+        shown.frame = null;
+        return;
+    };
     if (shown.eye_pictures) |*pictures| pictures.deinit();
     if (shown.ui_pictures) |*pictures| pictures.deinit();
     shown.forgetHidden();
