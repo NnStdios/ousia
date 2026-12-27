@@ -58,6 +58,12 @@ const Key = struct {
     sheet: u32,
     /// 0 for all of the sheet, else 1 more than the part's index, row by row.
     part: u32,
+
+    const per_sheet = LooseGround.fine_parts_max * LooseGround.fine_parts_max + 1;
+
+    fn index(key: Key) usize {
+        return @as(usize, key.sheet) * per_sheet + key.part;
+    }
 };
 
 const Tile = struct {
@@ -82,12 +88,18 @@ places: std.AutoHashMapUnmanaged([2]i32, u32) = .empty,
 next_there: []u32,
 /// By slot; null where none is.
 tiles: []?Tile,
-slots: std.AutoHashMapUnmanaged(Key, u32) = .empty,
+/// The slot of every tile there may be, by `Key.index`, or `none`. A hash map gets
+/// slower with every tile that goes, until asking for one it lacks looks through all of it.
+slots: []u32,
+/// The slots by how far their tiles are, the farthest last; made for a frame once there is no room, else empty.
+by_distance: std.ArrayList(u32) = .empty,
 free: std.ArrayList(u32) = .empty,
 /// By sheet, what was pressed into it, the oldest first, as indices of presses.
 pressed: std.AutoArrayHashMapUnmanaged(u32, std.ArrayList(u32)) = .empty,
 /// Where the camera was when the tiles near it were last looked for.
 looked_from: ?Vec3 = null,
+/// Of the last `Moment`.
+eye: Vec3 = .zero,
 /// Where to go on giving tiles what was laid.
 change_next: usize = 0,
 /// What the last `plan` found: the tiles to press into, those that slide,
@@ -107,7 +119,12 @@ pub fn init(gpa: std.mem.Allocator, ground: LooseGround) std.mem.Allocator.Error
     const tiles = try gpa.alloc(?Tile, slots_max);
     errdefer gpa.free(tiles);
     @memset(tiles, null);
-    var result: LooseGroundTiles = .{ .gpa = gpa, .ground = ground, .bounds = bounds, .next_there = next_there, .tiles = tiles };
+    const slots = try gpa.alloc(u32, ground.sheets.len * Key.per_sheet);
+    errdefer gpa.free(slots);
+    @memset(slots, none);
+    var result: LooseGroundTiles = .{ .gpa = gpa, .ground = ground, .bounds = bounds, .next_there = next_there, .tiles = tiles, .slots = slots };
+    errdefer result.by_distance.deinit(gpa);
+    try result.by_distance.ensureTotalCapacity(gpa, slots_max);
     errdefer result.places.deinit(gpa);
     errdefer result.free.deinit(gpa);
     try result.places.ensureTotalCapacity(gpa, @intCast(ground.sheets.len));
@@ -138,7 +155,8 @@ pub fn deinit(tiles: *LooseGroundTiles) void {
     gpa.free(tiles.next_there);
     gpa.free(tiles.tiles);
     tiles.places.deinit(gpa);
-    tiles.slots.deinit(gpa);
+    gpa.free(tiles.slots);
+    tiles.by_distance.deinit(gpa);
     tiles.free.deinit(gpa);
     tiles.stamped.deinit(gpa);
     tiles.sliding.deinit(gpa);
@@ -199,7 +217,11 @@ fn order(wanted: u32, index: u32) std.math.Order {
 
 /// The slot of the tile for all of `sheet`, or of its fine `part`; `none` without one.
 pub fn slotOf(tiles: *const LooseGroundTiles, sheet: u32, part: ?usize) u32 {
-    return tiles.slots.get(.{ .sheet = sheet, .part = if (part) |index| @intCast(index + 1) else 0 }) orelse none;
+    return tiles.slotAt(.{ .sheet = sheet, .part = if (part) |index| @intCast(index + 1) else 0 });
+}
+
+fn slotAt(tiles: *const LooseGroundTiles, key: Key) u32 {
+    return tiles.slots[key.index()];
 }
 
 /// The fine parts of `sheet`, a bit each, row by row, into which anything was pressed
@@ -249,6 +271,8 @@ pub fn plan(tiles: *LooseGroundTiles, presses: []const Press, new_first: u32, mo
         try list.ensureTotalCapacity(gpa, tiles.tiles.len);
     }
     tiles.press_indices.clearRetainingCapacity();
+    tiles.by_distance.clearRetainingCapacity();
+    tiles.eye = moment.eye;
     for (tiles.tiles) |*slot| if (slot.*) |*tile| {
         tile.job = none;
     };
@@ -296,7 +320,7 @@ fn take(tiles: *LooseGroundTiles, press: *const Press, index: u32, moment: *cons
                 if (press.at.y < bound[0] - up or press.at.y > bound[1] + down) continue;
                 const entry = try tiles.pressed.getOrPutValue(tiles.gpa, sheet, .empty);
                 try entry.value_ptr.append(tiles.gpa, index);
-                try tiles.ensure(.{ .sheet = sheet, .part = 0 }, moment);
+                try tiles.ensure(.{ .sheet = sheet, .part = 0 });
                 if (moment.fine) try tiles.ensureParts(sheet, press, moment);
             }
         }
@@ -312,7 +336,7 @@ fn placeAt(along: f32, size: f32) i32 {
 fn ensureParts(tiles: *LooseGroundTiles, sheet: u32, press: *const Press, moment: *const Moment) std.mem.Allocator.Error!void {
     for (0..tiles.ground.fine_parts * tiles.ground.fine_parts) |part| {
         const key: Key = .{ .sheet = sheet, .part = @intCast(part + 1) };
-        if (tiles.isNear(key, moment.eye, 0) and tiles.reaches(press, key)) try tiles.ensure(key, moment);
+        if (tiles.isNear(key, moment.eye, 0) and tiles.reaches(press, key)) try tiles.ensure(key);
     }
 }
 
@@ -324,6 +348,8 @@ fn followEye(tiles: *LooseGroundTiles, presses: []const Press, moment: *const Mo
     for (tiles.tiles, 0..) |slot, i| if (slot) |tile| {
         if (tile.key.part != 0 and (!moment.fine or !tiles.isNear(tile.key, moment.eye, tiles.partSize()))) tiles.drop(@intCast(i));
     };
+    // It may list some of those.
+    tiles.by_distance.clearRetainingCapacity();
     if (!moment.fine) return;
     const reach = tiles.ground.fine_reach + tiles.ground.sheetSize();
     for (tiles.pressed.keys(), tiles.pressed.values()) |sheet, list| {
@@ -368,36 +394,52 @@ fn reaches(tiles: *const LooseGroundTiles, press: *const Press, key: Key) bool {
 }
 
 /// Makes the tile unless it is there, or there is no room and it is farther away than all others.
-fn ensure(tiles: *LooseGroundTiles, key: Key, moment: *const Moment) std.mem.Allocator.Error!void {
-    if (tiles.slots.contains(key)) return;
-    if (tiles.free.items.len == 0) tiles.makeRoom(key, moment.eye);
+fn ensure(tiles: *LooseGroundTiles, key: Key) std.mem.Allocator.Error!void {
+    if (tiles.slotAt(key) != none) return;
+    if (tiles.free.items.len == 0) tiles.makeRoom(key);
     if (tiles.free.items.len == 0) return;
-    try tiles.slots.ensureUnusedCapacity(tiles.gpa, 1);
     const slot = tiles.free.pop().?;
     tiles.tiles[slot] = .{ .key = key };
-    tiles.slots.putAssumeCapacity(key, slot);
+    tiles.slots[key.index()] = slot;
+    if (tiles.by_distance.items.len == 0) return;
+    const place = std.sort.upperBound(u32, tiles.by_distance.items, Distance{ .tiles = tiles, .of = tiles.distanceTo(key) }, Distance.order);
+    tiles.by_distance.insertAssumeCapacity(place, slot);
 }
 
-/// Drops the tile farthest from `eye`, if `wanted` is nearer.
-fn makeRoom(tiles: *LooseGroundTiles, wanted: Key, eye: Vec3) void {
-    var farthest = tiles.distanceTo(wanted, eye);
-    var found: ?u32 = null;
-    for (tiles.tiles, 0..) |slot, i| if (slot) |tile| {
-        const distance = tiles.distanceTo(tile.key, eye);
-        if (distance <= farthest) continue;
-        farthest = distance;
-        found = @intCast(i);
-    };
-    if (found) |slot| tiles.drop(slot);
+const Distance = struct {
+    tiles: *const LooseGroundTiles,
+    of: f32,
+
+    fn order(wanted: Distance, slot: u32) std.math.Order {
+        return std.math.order(wanted.of, wanted.tiles.distanceTo(wanted.tiles.tiles[slot].?.key));
+    }
+};
+
+/// Drops the tile farthest from the eye, if `wanted` is nearer.
+fn makeRoom(tiles: *LooseGroundTiles, wanted: Key) void {
+    if (tiles.by_distance.items.len == 0) {
+        for (tiles.tiles, 0..) |slot, i| if (slot != null) tiles.by_distance.appendAssumeCapacity(@intCast(i));
+        std.mem.sortUnstable(u32, tiles.by_distance.items, tiles, isNearer);
+    }
+    const farthest = tiles.by_distance.getLast();
+    if (tiles.distanceTo(tiles.tiles[farthest].?.key) <= tiles.distanceTo(wanted)) return;
+    _ = tiles.by_distance.pop();
+    tiles.drop(farthest);
 }
 
-fn distanceTo(tiles: *const LooseGroundTiles, key: Key, eye: Vec3) f32 {
+fn isNearer(tiles: *const LooseGroundTiles, a: u32, b: u32) bool {
+    return tiles.distanceTo(tiles.tiles[a].?.key) < tiles.distanceTo(tiles.tiles[b].?.key);
+}
+
+/// From where `plan` was last told the eye is.
+fn distanceTo(tiles: *const LooseGroundTiles, key: Key) f32 {
+    const eye = tiles.eye;
     const corner, const size = tiles.squareOf(key);
     return std.math.hypot(corner[0] + size / 2 - eye.x, corner[1] + size / 2 - eye.z);
 }
 
 fn drop(tiles: *LooseGroundTiles, slot: u32) void {
-    _ = tiles.slots.remove(tiles.tiles[slot].?.key);
+    tiles.slots[tiles.tiles[slot].?.key.index()] = none;
     tiles.tiles[slot] = null;
     tiles.free.appendAssumeCapacity(slot);
 }
@@ -417,16 +459,18 @@ fn isPressedInto(tiles: *const LooseGroundTiles, tile: Tile, presses: []const Pr
 
 /// Has the tile and those around it slide for a while.
 fn wake(tiles: *LooseGroundTiles, key: Key, moment: *const Moment) std.mem.Allocator.Error!void {
-    if (tiles.slots.get(key)) |slot| tiles.tiles[slot].?.steps = settle_steps;
+    const own = tiles.slotAt(key);
+    if (own != none) tiles.tiles[own].?.steps = settle_steps;
     for (0..Sheet.neighbors.len) |side| {
         const beside = tiles.keyBeside(key, side) orelse continue;
         if (beside.part != 0) {
             if (!tiles.isNear(beside, moment.eye, 0)) continue;
             // What is drawn finely is found by its coarse tile.
-            try tiles.ensure(.{ .sheet = beside.sheet, .part = 0 }, moment);
+            try tiles.ensure(.{ .sheet = beside.sheet, .part = 0 });
         }
-        try tiles.ensure(beside, moment);
-        if (tiles.slots.get(beside)) |slot| tiles.tiles[slot].?.steps = settle_steps;
+        try tiles.ensure(beside);
+        const slot = tiles.slotAt(beside);
+        if (slot != none) tiles.tiles[slot].?.steps = settle_steps;
     }
 }
 
@@ -498,7 +542,7 @@ fn listChanged(tiles: *LooseGroundTiles, moment: *const Moment) void {
 fn jobOf(tiles: *const LooseGroundTiles, slot: u32) Job {
     const key = tiles.tiles[slot].?.key;
     var around: [Sheet.neighbors.len]u32 = undefined;
-    for (&around, 0..) |*beside, side| beside.* = if (tiles.keyBeside(key, side)) |other| tiles.slots.get(other) orelse none else none;
+    for (&around, 0..) |*beside, side| beside.* = if (tiles.keyBeside(key, side)) |other| tiles.slotAt(other) else none;
     _, const size = tiles.squareOf(key);
     return .{ .sheet = key.sheet, .slot = slot, .part = tiles.partOf(key), .cell_size = size / tile_cells, .around = around };
 }
@@ -508,8 +552,8 @@ fn isBesideStamped(tiles: *const LooseGroundTiles, key: Key) bool {
     if (tiles.stamped.items.len == 0) return false;
     for (0..Sheet.neighbors.len) |side| {
         const beside = tiles.keyBeside(key, side) orelse continue;
-        const slot = tiles.slots.get(beside) orelse continue;
-        if (tiles.tiles[slot].?.job != none) return true;
+        const slot = tiles.slotAt(beside);
+        if (slot != none and tiles.tiles[slot].?.job != none) return true;
     }
     return false;
 }
@@ -657,4 +701,40 @@ test "forgotten presses leave the others in their places" {
     var count: u32 = 0;
     for (tiles.stamped.items) |job| count += job.press_count;
     try testing.expectEqual(1, count);
+}
+
+test "once there is no room for more, those nearest to the eye have it, and each is found by its place" {
+    const across = 60;
+    const gpa = testing.allocator;
+    const sheets = try gpa.alloc(Sheet, across * across);
+    defer gpa.free(sheets);
+    for (sheets, 0..) |*sheet, i| sheet.* = .{ .at = .{ @intCast(i % across), @intCast(i / across) }, .base = 0 };
+    const samples = try gpa.alloc(LooseGround.Sample, sheets.len * LooseGround.samples_per_sheet);
+    defer gpa.free(samples);
+    @memset(samples, .{ .height = 0, .inside = 1, .ledge = 1, .drop = 0, .light = .{ 0, 0 } });
+    const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = sheets, .samples = samples, .outlines = &.{} };
+    var tiles: LooseGroundTiles = try .init(gpa, ground);
+    defer tiles.deinit();
+    const size = ground.sheetSize();
+    const presses = try gpa.alloc(Press, sheets.len);
+    defer gpa.free(presses);
+    // The farthest first, so that nearer ones have to take their room.
+    for (presses, 0..) |*press, i| {
+        const sheet = sheets[sheets.len - 1 - i];
+        press.* = testPress((@as(f32, @floatFromInt(sheet.at[0])) + 0.5) * size, 0);
+        press.at.z = (@as(f32, @floatFromInt(sheet.at[1])) + 0.5) * size;
+    }
+    try tiles.plan(presses, 0, .{ .eye = .zero, .steps = 0, .fine = false });
+    try testing.expectEqual(0, tiles.free.items.len);
+    var farthest: f32 = 0;
+    var nearest_left: f32 = std.math.floatMax(f32);
+    for (0..sheets.len) |i| {
+        const key: Key = .{ .sheet = @intCast(i), .part = 0 };
+        const slot = tiles.slotAt(key);
+        if (slot == none) nearest_left = @min(nearest_left, tiles.distanceTo(key)) else {
+            try testing.expectEqual(key, tiles.tiles[slot].?.key);
+            farthest = @max(farthest, tiles.distanceTo(key));
+        }
+    }
+    try testing.expect(farthest <= nearest_left);
 }
