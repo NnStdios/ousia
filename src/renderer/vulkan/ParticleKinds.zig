@@ -40,7 +40,8 @@ pub const GpuKind = extern struct {
     has_light: u32,
     fade_reach: f32,
     fade_exponent: f32,
-    padding: [2]u32 = @splat(0),
+    standoff: f32,
+    padding: u32 = 0,
 };
 
 /// What only the particles of weather need, and may change while they live.
@@ -211,6 +212,7 @@ pub fn write(kinds: *ParticleKinds, out: []GpuKind, textures: *const Textures) v
             .has_light = @intFromBool(baked_light != null),
             .fade_reach = if (look.fade) |fade| fade.reach else 0,
             .fade_exponent = if (look.fade) |fade| fade.exponent else 1,
+            .standoff = collision.standoff,
         };
     }
 }

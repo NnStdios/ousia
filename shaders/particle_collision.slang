@@ -321,6 +321,43 @@ float3 meetShape(inout float3 position, inout float3 normal, ParticleWorld world
     return left > 1e-6 ? (last.apply(at) - now.apply(at)) / left : float3(0.0);
 }
 
+// Steeper than this, as how much it faces up or down, a surface is a wall.
+static const float wall_level = 0.6;
+
+// As `traceGrid`, for a particle that stops `off` metres before walls.
+PathEnd traceBefore(CollisionGrid map, float3 from, float3 path, float off)
+{
+    PathEnd end = traceGrid(map, from, path);
+    float far = length(path);
+    if (off <= 0.0 || far <= 0.0)
+        return end;
+    float3 ahead = path * (1.0 + off / far);
+    PathEnd wall = traceGrid(map, from, ahead);
+    float share = max(wall.share * (1.0 + off / far) - off / far, 0.0);
+    if (!wall.hit || abs(wall.normal.y) > wall_level || share >= end.share)
+        return end;
+    return { share, true, wall.normal, 0.0 };
+}
+
+// Has a particle just born at `origin` start no farther out than what is solid lets it.
+public void startBefore(inout ParticleState particle, ParticleWorld world, float3 origin)
+{
+    float3 out_ = particle.position - origin;
+    if (dot(out_, out_) <= 0.0)
+        return;
+    float share = traceGrid(world.grids[0], origin, out_).share;
+    for (uint i = 0; i < world.shape_count; i++)
+    {
+        CollisionShape shape = world.shapes[i];
+        if (!nearsShape(shape, origin, out_))
+            continue;
+        ShapePose pose = poseAt(shape, 1.0);
+        float3 from = pose.unapply(origin);
+        share = min(share, traceShape(world.grids, shape, from, pose.unapply(particle.position) - from).share);
+    }
+    particle.position = origin + out_ * share;
+}
+
 // Steps a particle of a kind that collides, by `seconds`, up to when the
 // shapes of `world` are at their end, in air that moves at `air`. One that
 // the map holds as hard as it is pushed lies still, unturned, until a shape
@@ -345,7 +382,7 @@ public void stepCollidingParticle(inout ParticleState particle, ParticleKind kin
         float3 path = particle.velocity * left;
         PathEnd end = freePath();
         if (dot(path, path) > 0.0)
-            end = traceGrid(map, particle.position, path);
+            end = traceBefore(map, particle.position, path, kind.standoff * particleSize(particle));
         float shapes_share = world.seconds > 0.0 ? saturate(1.0 - left / world.seconds) : 1.0;
         uint hit_shape = world.shape_count;
         for (uint j = 0; j < world.shape_count; j++)

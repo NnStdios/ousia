@@ -19,13 +19,17 @@ pub const Range = struct {
 };
 
 /// What happens where particles meet the world: `Renderer.setParticleWorld`
-/// and `Renderer.setParticleShapes`. They collide as points, whatever their size.
+/// and `Renderer.setParticleShapes`. They collide as points, but for `standoff`, and start no farther out than what is
+/// solid lets them.
 pub const Collision = struct {
     /// Share of its speed into a surface a particle leaves it with, 0 to 1:
     /// 0 lands dead.
     bounce: f32 = 0.3,
     /// Grip while sliding: 0 is ice, and at 1 it stays put on slopes up to 45 deg.
     friction: f32 = 0.5,
+    /// How far before a wall of the world they stop, of their width at the time: large soft ones would else
+    /// show on its other side.
+    standoff: f32 = 0,
 };
 
 /// How particles fade where they get near something solid, which else cuts them off along a line.

@@ -125,7 +125,11 @@ void spawnOne<let Colliding : bool>(uint index)
     if (Colliding && kind.weather != 0)
         startWeatherParticle(particle, kind, *pool.world, burst.seed, index - burst.first);
     else
+    {
+        if (Colliding && kind.collides != 0)
+            startBefore(particle, *pool.world, burst.origin);
         move<Colliding>(particle, kind, burst.seconds);
+    }
     uint slot = pool.dead[pool.counters.dead_base - 1 - index];
     pool.particles[slot] = particle;
     pool.alive[pool.counters.alive_base + index] = slot;

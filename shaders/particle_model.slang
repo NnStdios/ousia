@@ -72,7 +72,9 @@ public struct ParticleKind
     // Before what is solid it fades over this, metres, or not with 0, by this exponent.
     public float fade_reach;
     public float fade_exponent;
-    public uint padding[2];
+    // How far before a wall it stops, of its width.
+    public float standoff;
+    public uint padding;
 };
 
 // Particles to be born; ranges are the least and the most. Must match

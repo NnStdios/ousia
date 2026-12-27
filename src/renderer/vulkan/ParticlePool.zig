@@ -244,7 +244,7 @@ pub fn deinit(pool: *ParticlePool, context: *const Context, allocator: *GpuAlloc
 /// Has `burst` born with the next frame showing particles; see `Renderer.playParticles`.
 pub fn play(pool: *ParticlePool, burst: ParticleBurst) std.mem.Allocator.Error!void {
     std.debug.assert(burst.emitter.lifetime_seconds.min > 0);
-    if (burst.emitter.collision) |collision| std.debug.assert(collision.bounce >= 0 and collision.bounce <= 1 and collision.friction >= 0);
+    if (burst.emitter.collision) |collision| std.debug.assert(collision.bounce >= 0 and collision.bounce <= 1 and collision.friction >= 0 and collision.standoff >= 0);
     if (burst.emitter.fade) |fade| std.debug.assert(fade.reach > 0 and fade.exponent > 0);
     if (pool.alive_max == 0 or burst.emitter.count == 0) return;
     const kind = try pool.kinds.take(burst.emitter, pool.bursts.clock, pool.bursts.endOf(burst.emitter)) orelse return;
