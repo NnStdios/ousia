@@ -56,6 +56,7 @@ const caret_width = 2;
 const screen_fraction = 0.5;
 
 const lines_id = "console_lines";
+const line_id = "console_line";
 const input_id = "console_input";
 const input_text_id = "console_input_text";
 
@@ -84,6 +85,13 @@ skips_text: bool = false,
 content_height: f32 = 0,
 view_height: f32 = 0,
 line_height: f32 = font_size,
+/// How high each kept line is, by its number, and the first number that has none yet: about, until it was laid out.
+heights: [scrollback_lines]f32 = undefined,
+heights_end: u64 = 0,
+/// What they are for, pixels.
+heights_width: f32 = 0,
+/// The numbers of the lines laid out last, and the one after them.
+shown: [2]u64 = .{ 0, 0 },
 message_buffer: [LogQueue.max_message_len]u8 = undefined,
 line_buffer: [LogQueue.max_message_len + 32]u8 = undefined,
 
@@ -282,8 +290,9 @@ fn addOutput(console: *Console, kind: Scrollback.Kind, text: []const u8) std.mem
 /// between `ui.begin` and `ui.end`, after the screen it covers.
 pub fn declare(console: *Console, ui: *Ui, face: FontSet.FaceId) void {
     if (!console.is_open) return;
-    console.followContent();
-    console.line_height = ui.measure.measure(face, font_size, prompt).height;
+    const measured = ui.measure.measure(face, font_size, "0");
+    console.line_height = measured.height;
+    console.followContent(measured.width);
     const font = Ui.fontId(face);
     zclay.UI()(.{
         .id = .ID("console"),
@@ -305,42 +314,108 @@ pub fn declare(console: *Console, ui: *Ui, face: FontSet.FaceId) void {
 
 /// Keeps the shown lines in place when lines arrive while scrolled up,
 /// using the previous layout's sizes.
-fn followContent(console: *Console) void {
+fn followContent(console: *Console, character_width: f32) void {
     const data = zclay.getScrollContainerData(.ID(lines_id));
     if (!data.found) return;
-    const height = data.content_dimensions.h;
-    if (console.scroll.target > 0) console.scroll.shift(height - console.content_height);
-    console.content_height = height;
+    const lines = &console.scrollback;
+    var under: f32 = 0;
+    var number = lines.dropped + lines.count;
+    while (number > @max(console.shown[0], lines.dropped)) {
+        number -= 1;
+        if (number >= console.heights_end) continue;
+        const height = &console.heights[@intCast(number % scrollback_lines)];
+        const line = zclay.getElementData(.IDI(line_id, @truncate(number)));
+        if (number < console.shown[1] and line.found) {
+            // What lies under the view does not move it.
+            if (under + height.* <= console.scroll.position) console.scroll.shift(line.bounding_box.height - height.*);
+            height.* = line.bounding_box.height;
+        }
+        under += height.*;
+    }
+    const width = data.scroll_container_dimensions.w;
+    const is_wider = width != console.heights_width;
+    if (is_wider) console.heights_end = 0;
+    console.heights_width = width;
+    var arrived: f32 = 0;
+    for (@max(console.heights_end, lines.dropped)..lines.dropped + lines.count) |new| {
+        const text = lines.get(@intCast(new - lines.dropped)).text;
+        const rows = @ceil(@as(f32, @floatFromInt(text.len)) * character_width / @max(width, 1));
+        const height = @max(rows, 1) * console.line_height;
+        console.heights[@intCast(new % scrollback_lines)] = height;
+        arrived += height;
+    }
+    console.heights_end = lines.dropped + lines.count;
+    if (console.scroll.target > 0 and !is_wider) console.scroll.shift(arrived);
+    console.content_height = 0;
+    for (0..lines.count) |i| console.content_height += console.heightOf(i);
     console.view_height = data.scroll_container_dimensions.h;
     console.scroll.clamp(console.content_height - console.view_height);
 }
 
-fn declareLines(console: *const Console, ui: *Ui, font: u16) void {
+/// Of the `index`th line, pixels.
+fn heightOf(console: *const Console, index: usize) f32 {
+    return console.heights[@intCast((console.scrollback.dropped + index) % scrollback_lines)];
+}
+
+/// The lines to lay out, by index, and how high the ones before and after them are. All of them would be more
+/// words than Clay has room for, and slow.
+const Window = struct { first: usize, end: usize, over: f32 = 0, under: f32 = 0 };
+
+fn window(console: *const Console) Window {
+    const count = console.scrollback.count;
+    // Not known yet how much fits: the newest.
+    if (console.view_height <= 0) return .{ .first = count -| first_lines, .end = count };
+    var found: Window = .{ .first = count, .end = count };
+    // As much again as is seen on both sides, for what is not as high as it was taken to be.
+    const low = console.scroll.position - console.view_height;
+    const high = console.scroll.position + 2 * console.view_height;
+    var at: f32 = 0;
+    while (found.first > 0 and at < high) {
+        found.first -= 1;
+        at += console.heightOf(found.first);
+        if (at >= low) continue;
+        found.end = found.first;
+        found.under = at;
+    }
+    for (0..found.first) |i| found.over += console.heightOf(i);
+    return found;
+}
+
+/// Lines laid out in the first frame.
+const first_lines = 64;
+
+fn spacer(height: f32) void {
+    if (height > 0) zclay.UI()(.{ .layout = .{ .sizing = .{ .w = .grow, .h = .fixed(height) } } })({});
+}
+
+fn declareLines(console: *Console, ui: *Ui, font: u16) void {
     _ = ui.press(.ID(lines_id));
-    // Pinned to the newest line, bottom alignment shows new lines in the
-    // frame they arrive; scrolled up, the view is anchored to the top
-    // instead, so arriving lines do not move it.
-    const pinned = console.scroll.position == 0;
-    const limit = console.content_height - console.view_height;
+    const lines = &console.scrollback;
+    const shown = console.window();
+    console.shown = .{ lines.dropped + shown.first, lines.dropped + shown.end };
     zclay.UI()(.{
         .id = .ID(lines_id),
         .layout = .{
             .direction = .top_to_bottom,
             .sizing = .grow,
-            .child_alignment = .{ .y = if (pinned) .bottom else .top },
+            .child_alignment = .{ .y = .bottom },
         },
         .clip = .{
             .horizontal = true,
             .vertical = true,
             // Whole pixels, so the lines do not shimmer as they ease.
-            .child_offset = .{ .x = 0, .y = if (pinned) 0 else @round(console.scroll.position - limit) },
+            .child_offset = .{ .x = 0, .y = @round(console.scroll.position) },
         },
     })({
-        for (0..console.scrollback.count) |i| {
-            const line = console.scrollback.get(i);
-            ui.highlight(null, console.selection.inLine(&console.scrollback, i));
-            zclay.text(line.text, .{ .font_id = font, .font_size = font_size, .color = colorOf(&ui.theme, line.kind) });
+        spacer(shown.over);
+        for (shown.first..shown.end) |i| {
+            const line = lines.get(i);
+            ui.highlight(null, console.selection.inLine(lines, i));
+            zclay.UI()(.{ .id = .IDI(line_id, @truncate(lines.dropped + i)), .layout = .{ .sizing = .{ .w = .grow, .h = .fit } } })({
+                zclay.text(line.text, .{ .font_id = font, .font_size = font_size, .color = colorOf(&ui.theme, line.kind) });
+            });
         }
+        spacer(shown.under);
     });
 }
 
@@ -525,6 +600,37 @@ test "log lines are selected with the pointer, past the right edge to their hidd
     try t.key(.select_all);
     try t.key(.copy);
     try testing.expectEqualStrings("first \u{3b1}\u{3b2}\n\nsecond line\n" ++ long, t.clipboard.text());
+}
+
+test "only lines near the view are laid out, and those in it stay in place while others arrive" {
+    var t: TestConsole = undefined;
+    try t.init();
+    defer t.deinit();
+    var buffer: [400]u8 = undefined;
+    for (0..scrollback_lines + 40) |i| try t.console.scrollback.append(.output, try std.fmt.bufPrint(&buffer, "line {d} {s}", .{ i, repeated_words[0 .. i % 7 * 40] }));
+    for (0..3) |_| t.frame(.{ .dt = 1 });
+    _ = try t.pointIn("line 551 ", 0);
+    try testing.expectError(error.TextNotShown, t.pointIn("line 300 ", 0));
+    try testing.expect(!t.fixture.ui.text_full);
+    // Up to about the middle.
+    for (0..8) |_| {
+        t.console.handleWheel(20);
+        t.console.scroll.update(1);
+        t.frame(.{ .dt = 1 });
+    }
+    for (0..4) |_| t.frame(.{ .dt = 1 });
+    const view = zclay.getElementData(.ID(lines_id)).bounding_box;
+    const seen = for (0..scrollback_lines + 40) |i| {
+        const point = t.pointIn(try std.fmt.bufPrint(&buffer, "line {d} ", .{i}), 0) catch continue;
+        if (point[1] > view.y + view.height / 2) break .{ i, point[1] };
+    } else return error.TestUnexpectedResult;
+    try testing.expect(seen[0] > 60 and seen[0] < 500);
+    for (0..5) |_| {
+        try t.console.scrollback.append(.output, "more");
+        t.frame(.{ .dt = 1 });
+    }
+    t.frame(.{ .dt = 1 });
+    try testing.expectApproxEqAbs(seen[1], (try t.pointIn(try std.fmt.bufPrint(&buffer, "line {d} ", .{seen[0]}), 0))[1], 1);
 }
 
 test "typing goes back to the input line, whose selection and the log's exclude each other" {
