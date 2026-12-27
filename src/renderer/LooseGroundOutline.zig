@@ -18,13 +18,8 @@ covered: u64,
 /// Those squares along each side of a sheet.
 pub const blocks = LooseGround.sheet_quads / 2;
 
-/// How far off a mesh is where the floor ends within a square, of its side.
-const end_error = 0.1;
-/// This near a ledge ground about 0.2 m deep bends, m, and how far off a mesh is
-/// there: by this times its squares' side to the power of 1.5, m. Less than squared, as
-/// `onMesh` in `shaders/loose_ground.slang` has it meet the ledge in any case.
-const ledge_reach = 0.5;
-const ledge_bend = 0.11;
+/// How deep the ground is taken to lie, m, for how much a mesh has to bend at ledges.
+const depth_usual = 0.3;
 
 /// Works out that of the sheet `index` of `ground`, whose `outlines` it does not read.
 pub fn of(ground: *const LooseGround, index: usize) LooseGroundOutline {
@@ -49,7 +44,7 @@ pub fn of(ground: *const LooseGround, index: usize) LooseGroundOutline {
     return outline;
 }
 
-/// How far off a mesh of every `step`th sample is, m.
+/// How far off a mesh of every `step`th sample is, m: in height, and in where it ends.
 fn errorOf(ground: *const LooseGround, samples: *const [LooseGround.samples_per_sheet]LooseGround.Sample, step: usize) f32 {
     const length = @as(f32, @floatFromInt(step)) * ground.spacing;
     var most: f32 = 0;
@@ -57,19 +52,49 @@ fn errorOf(ground: *const LooseGround, samples: *const [LooseGround.samples_per_
         const sample = &samples[LooseGround.sampleIndex(@intCast(x), @intCast(z))];
         const from_x = @min(x / step * step, LooseGround.sheet_quads - step);
         const from_z = @min(z / step * step, LooseGround.sheet_quads - step);
-        var corners: [4]*const LooseGround.Sample = undefined;
-        for (&corners, 0..) |*corner, i| corner.* = &samples[LooseGround.sampleIndex(@intCast(from_x + (i & 1) * step), @intCast(from_z + (i >> 1) * step))];
         const u = @as(f32, @floatFromInt(x - from_x)) / @as(f32, @floatFromInt(step));
         const v = @as(f32, @floatFromInt(z - from_z)) / @as(f32, @floatFromInt(step));
-        const height = std.math.lerp(std.math.lerp(@as(f32, corners[0].height), corners[1].height, u), std.math.lerp(@as(f32, corners[2].height), corners[3].height, u), v);
-        if (sample.inside > 0) most = @max(most, @abs(height - sample.height));
-        for (corners) |corner| if ((corner.inside > 0) != (sample.inside > 0)) {
-            most = @max(most, end_error * length);
-        };
-        if (sample.inside > 0 and sample.ledge < ledge_reach) most = @max(most, ledge_bend * length * @sqrt(length));
+        // As the two triangles of a square are, see `patchIndices` in vulkan/LooseGroundPass.zig.
+        const shares = if (u + v < 1) [4]f32{ 1 - u - v, u, v, 0 } else [4]f32{ 0, 1 - v, 1 - u, u + v - 1 };
+        var height: f32 = 0;
+        var inside: f32 = 0;
+        for (shares, 0..) |share, i| {
+            if (share == 0) continue;
+            const corner = &samples[LooseGround.sampleIndex(@intCast(from_x + (i & 1) * step), @intCast(from_z + (i >> 1) * step))];
+            height += share * surfaceOf(corner, length);
+            inside += share * corner.inside;
+        }
+        if ((inside > 0) != (sample.inside > 0)) {
+            most = @max(most, @min(@abs(sample.inside), length));
+        } else if (inside > 0) {
+            most = @max(most, @abs(height - surfaceOf(sample, 0)));
+        }
     };
     return most;
 }
+
+/// How high the ground's surface is over the sheet's base, m, drawn with corners `length` apart, or as it is for 0.
+/// As `shareBy` and `LooseSpot.onMesh` in `shaders/loose_ground.slang` have it.
+fn surfaceOf(sample: *const LooseGround.Sample, length: f32) f32 {
+    const away = @abs(@as(f32, sample.ledge));
+    const least = std.math.clamp(1 - @as(f32, sample.drop) / depth_usual, 0, 1);
+    const reach = @min(ledge_least + ledge_slope * @min(depth_usual, @as(f32, sample.drop)), ledge_most);
+    const past = 1 - @min(away / reach, 1);
+    const side: f32 = if (sample.ledge < 0) -1 else 1;
+    var share = least + (1 - least) * (1 - past * past) * side;
+    if (length > 0) {
+        const most = (1 - least) * away / @min(ledge_squares * length, ledge_known);
+        share = least + std.math.clamp(share - least, -most, most);
+    }
+    return sample.height + depth_usual * share;
+}
+
+/// These must match those in `shaders/loose_ground.slang`.
+const ledge_slope = 2.5;
+const ledge_least = 0.02;
+const ledge_most = 0.7;
+const ledge_squares = 1.2;
+const ledge_known = 0.72;
 
 const testing = std.testing;
 
@@ -78,7 +103,7 @@ test "where the floor bends or ends, the mesh stays fine farther away, and has n
     const sheets = [_]LooseGround.Sheet{.{ .at = .{ 0, 0 }, .base = 0 }};
     const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &.{} };
     const flat = LooseGroundOutline.of(&ground, 0);
-    try testing.expectEqual(0, flat.errors[3]);
+    try testing.expect(flat.errors[3] < 1e-5);
     try testing.expectEqual(std.math.maxInt(u64), flat.covered);
     // Only the first quarter along x is floor.
     for (&samples, 0..) |*sample, i| {
@@ -91,4 +116,25 @@ test "where the floor bends or ends, the mesh stays fine farther away, and has n
     try testing.expectEqual(1, ended.covered & 1);
     for (&samples, 0..) |*sample, i| sample.* = .{ .height = if (i % LooseGround.sheet_side == 6) 0.05 else 0, .inside = 5, .ledge = 5, .drop = 0, .light = .{ 0, 0 } };
     try testing.expect(LooseGroundOutline.of(&ground, 0).errors[0] > 0.02);
+}
+
+test "the mesh is finer at a corner of a ledge than along a straight one" {
+    const straight = ledgesError(false);
+    const corner = ledgesError(true);
+    try testing.expect(corner > 0.02);
+    try testing.expect(straight < corner / 2);
+}
+
+/// Of every fourth sample, of a floor that ends in a ledge along x, and along z too if `both`.
+fn ledgesError(both: bool) f32 {
+    var samples: [LooseGround.samples_per_sheet]LooseGround.Sample = undefined;
+    for (&samples, 0..) |*sample, i| {
+        const x: f32 = @floatFromInt(i % LooseGround.sheet_side);
+        const z: f32 = @floatFromInt(i / LooseGround.sheet_side);
+        const away = 0.08 * if (both) @min(10.5 - x, 10.5 - z) else 10.5 - x;
+        sample.* = .{ .height = 0, .inside = @floatCast(away), .ledge = @floatCast(away), .drop = 2, .light = .{ 0, 0 } };
+    }
+    const sheets = [_]LooseGround.Sheet{.{ .at = .{ 0, 0 }, .base = 0 }};
+    const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &.{} };
+    return errorOf(&ground, &samples, 4);
 }
