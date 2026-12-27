@@ -33,6 +33,7 @@ const layers = [_]LayerSpec{
     .{ .name = "audio", .below = &.{"core"}, .wire = wireAudio },
     .{ .name = "steam_audio", .below = &.{ "core", "audio" }, .wire = wireSteamAudio },
     .{ .name = "app_audio", .below = &.{ "core", "platform", "audio", "app" } },
+    .{ .name = "vr", .below = &.{"core"}, .wire = wireVr },
 };
 
 /// What wiring a layer's libraries needs to know.
@@ -248,6 +249,22 @@ fn wireUi(wiring: Wiring, ui: *Build.Module) Error!void {
     ui.addImport("bundled_font", embedFile(b, bundled_font));
     // Only Linux finds system fonts through fontconfig; `ui` never imports it elsewhere.
     if (target.result.os.tag == .linux) ui.addImport("fontconfig", fontconfigModule(b, target, wiring.optimize));
+}
+
+/// OpenXR's C API, translated to Zig, and its loader, which finds the headset's
+/// software. Both are the system's, as that software is; Linux distributions
+/// name the package `openxr` or `libopenxr-dev`.
+fn wireVr(wiring: Wiring, vr: *Build.Module) Error!void {
+    const b = wiring.b;
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.path("src/vr/openxr_c.h"),
+        .target = wiring.target,
+        .optimize = wiring.optimize,
+        .link_libc = true,
+    });
+    translate.addIncludePath((try b.dependencyLazy("vulkan_headers", .{})).path("include"));
+    translate.linkSystemLibrary("openxr", .{});
+    vr.addImport("openxr_c", translate.createModule());
 }
 
 fn wireAudio(wiring: Wiring, audio: *Build.Module) Error!void {
