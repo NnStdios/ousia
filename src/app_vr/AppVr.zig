@@ -1,0 +1,377 @@
+//! Shows an app in a headset: its scene drawn once per eye, its UI on a panel
+//! in front of the player, and one eye's view in the window.
+//!
+//! The headset comes first and the session last, so a game goes
+//! `Headset.init`, `App.init` with `host`, `AppVr.init`, `App.start`. Each
+//! frame it calls `beginFrame` before `App.beginFrame`, `draw` before
+//! `App.endFrame`, and `endFrame` after it. While `beginFrame` gives null the
+//! game is played in its window as any other.
+
+const std = @import("std");
+const core = @import("core");
+const renderer = @import("renderer");
+const vr = @import("vr");
+const App = @import("app").App;
+
+const log = core.log;
+const DrawList = renderer.DrawList;
+const EyeView = vr.EyeView;
+const Pictures = vr.Pictures;
+const Pose = core.math.Pose;
+const Session = vr.Session;
+const Vec3 = core.math.Vec3;
+
+/// Must not move after `init`. Main thread only.
+pub const AppVr = @This();
+
+pub const InitError = core.CvarRegistry.Error || Session.Error || renderer.Renderer.DrawError;
+
+/// What can end the game; a headset that stops is no error, only logged.
+pub const DrawError = renderer.Frame.Error || renderer.Renderer.DrawError;
+
+/// What to show this frame.
+pub const View = struct {
+    /// Where play space is in the world: its floor, and which way the player faced at the start.
+    origin: Pose = .{},
+    /// Nothing nearer is drawn, m.
+    near: f32 = 0.05,
+};
+
+app: *App,
+/// Null once the headset has stopped.
+session: ?Session,
+controllers: vr.Controllers,
+/// Null when the headset cannot see hands.
+hands: ?vr.Hands,
+/// The frame begun and not yet ended.
+frame: ?Session.Frame = null,
+/// An eye per layer; made for the first frame seen.
+eye_pictures: ?Pictures = null,
+/// The size the headset was wanted to show at when they were made.
+eyes_made_for: EyeView.Size = .{ .width = 0, .height = 0 },
+/// The cameras the last pictures of the eyes were drawn with.
+cameras: [Session.eye_count]EyeView.Camera = undefined,
+ui_pictures: ?Pictures = null,
+/// Where the UI's panel stands in play space.
+ui_pose: ?Pose = null,
+refresh_rate: i64 = 0,
+
+/// Lets `headset` make what the renderer draws with, as it must to show it;
+/// give this to `App.Config.vulkan_host`. It must not move while the app lives.
+pub fn host(headset: *vr.Headset) renderer.VulkanHost {
+    return .{ .ctx = headset, .createInstance = createInstance, .chooseGpu = chooseGpu, .createDevice = createDevice };
+}
+
+fn createInstance(ctx: *anyopaque, get_instance_proc_addr: *const anyopaque, create_info: *const anyopaque, instance: *usize) i32 {
+    const headset: *vr.Headset = @ptrCast(@alignCast(ctx));
+    return headset.createVulkanInstance(get_instance_proc_addr, create_info, instance);
+}
+
+fn chooseGpu(ctx: *anyopaque, instance: usize) ?usize {
+    const headset: *vr.Headset = @ptrCast(@alignCast(ctx));
+    return headset.vulkanGpu(instance) catch null; // logged
+}
+
+fn createDevice(ctx: *anyopaque, gpu: usize, create_info: *const anyopaque, device: *usize) i32 {
+    const headset: *vr.Headset = @ptrCast(@alignCast(ctx));
+    return headset.createVulkanDevice(gpu, create_info, device);
+}
+
+/// Starts showing `app`, made with `host(headset)`, and registers the VR
+/// cvars. Call between `App.init` and `App.start`.
+pub fn init(shown: *AppVr, app: *App, headset: *const vr.Headset) InitError!void {
+    try registerCvars(&app.cvars);
+    const handles = app.gfx.vulkanHandles();
+    shown.* = .{
+        .app = app,
+        .session = try .init(headset, .{ .instance = handles.instance, .gpu = handles.gpu, .device = handles.device, .queue_family = handles.queue_family }),
+        .controllers = undefined,
+        .hands = null,
+    };
+    const session = &shown.session.?;
+    errdefer session.deinit();
+    shown.controllers = try .init(session);
+    errdefer shown.controllers.deinit();
+    shown.hands = try .init(session);
+}
+
+/// Stops showing it. Call before `App.deinit`.
+pub fn deinit(shown: *AppVr) void {
+    shown.close();
+}
+
+/// The cvars `init` adds, for checking a game's whole set without a headset.
+pub fn registerCvars(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
+    _ = try cvars.register(.{
+        .name = "vr_resolution_scale",
+        .description = "Pixels drawn for the headset, across and down, as a share of what it asks for",
+        .default = .{ .floating = 1 },
+        .min = 0.3,
+        .max = 2,
+    });
+    _ = try cvars.register(.{
+        .name = "vr_refresh_rate",
+        .description = "Frames per second the headset should show; 0 leaves it to the headset",
+        .default = .{ .integer = 0 },
+        .min = 0,
+        .max = 500,
+    });
+    _ = try cvars.register(.{
+        .name = "vr_ui_distance",
+        .description = "How far in front of the player the UI stands",
+        .default = .{ .floating = 2 },
+        .min = 0.5,
+        .max = 10,
+    });
+    _ = try cvars.register(.{
+        .name = "vr_ui_width",
+        .description = "How wide the UI is",
+        .default = .{ .floating = 2.4 },
+        .min = 0.2,
+        .max = 10,
+    });
+}
+
+/// Waits until the headset wants the next frame, and reads where the head and
+/// hands will be when it is seen. Null while it shows nothing, as when it is
+/// not worn, and once it has stopped.
+pub fn beginFrame(shown: *AppVr) renderer.Renderer.DrawError!?Session.Frame {
+    const session = if (shown.session) |*session| session else return null;
+    shown.begin(session) catch {
+        log.warn(.vr, "the headset stopped working; playing on in the window", .{});
+        shown.close();
+        return null;
+    };
+    if (session.ended) {
+        log.info(.vr, "the headset is done; playing on in the window", .{});
+        shown.close();
+        return null;
+    }
+    return shown.frame;
+}
+
+fn begin(shown: *AppVr, session: *Session) !void {
+    shown.frame = try session.beginFrame();
+    const frame = shown.frame orelse return;
+    try shown.controllers.update(frame);
+    if (shown.hands) |*hands| try hands.update(frame);
+    const wanted_rate = shown.app.cvars.integer("vr_refresh_rate");
+    if (wanted_rate != shown.refresh_rate) {
+        shown.refresh_rate = wanted_rate;
+        session.requestRefreshRate(@floatFromInt(wanted_rate));
+    }
+}
+
+/// The camera of the head in the world, for sound, the UI, and choosing what to draw.
+pub fn headCamera(shown: *const AppVr, frame: Session.Frame, view: View) DrawList.Camera {
+    _ = shown;
+    const seen: EyeView = .init(frame.head, frame.eyes[0].fov);
+    return cameraAt(frame.head, 2 * std.math.atan(seen.tan_half_height), view);
+}
+
+/// Adds the passes that show the app's draw list in the headset to its frame,
+/// in place of `passes.standard`. Call between `App.beginUi` and
+/// `App.endFrame`, with `frame` from `beginFrame`; the list's camera is left
+/// alone, and each eye sees through its own.
+pub fn draw(shown: *AppVr, frame: Session.Frame, view: View) DrawError!void {
+    const app = shown.app;
+    if (!frame.visible or shown.session == null) return renderer.passes.standard(&app.passes, &app.gfx, &app.draw_list);
+    shown.addPasses(&shown.session.?, frame, view) catch |err| switch (err) {
+        error.OpenXrFailed, error.Unsupported => {
+            log.warn(.vr, "nothing can be drawn for the headset; playing on in the window", .{});
+            app.passes.reset(app.config.clear_color);
+            shown.close();
+            return renderer.passes.standard(&app.passes, &app.gfx, &app.draw_list);
+        },
+        else => |fatal| return fatal,
+    };
+}
+
+/// Shows what was drawn. Call after `App.endFrame`, whether there was a frame or not.
+pub fn endFrame(shown: *AppVr) void {
+    const frame = shown.frame orelse return;
+    const session = if (shown.session) |*session| session else return;
+    shown.frame = null;
+    shown.end(session, frame) catch {
+        log.warn(.vr, "the headset stopped working; playing on in the window", .{});
+        shown.close();
+    };
+}
+
+fn end(shown: *AppVr, session: *Session, frame: Session.Frame) !void {
+    if (shown.eye_pictures) |*pictures| try pictures.giveBack();
+    if (shown.ui_pictures) |*pictures| try pictures.giveBack();
+    try session.endFrame(frame, .{
+        .scene = if (shown.eye_pictures) |*pictures| .{ .pictures = pictures, .cameras = shown.cameras } else null,
+        .panel = if (shown.ui_pictures) |*pictures| shown.uiPanel(pictures) else null,
+    });
+}
+
+fn uiPanel(shown: *const AppVr, pictures: *const Pictures) Session.Panel {
+    const width = shown.floating("vr_ui_width");
+    const height = width * @as(f32, @floatFromInt(pictures.size.height)) / @as(f32, @floatFromInt(pictures.size.width));
+    return .{ .pictures = pictures, .pose = shown.ui_pose orelse .{}, .width = width, .height = height };
+}
+
+fn close(shown: *AppVr) void {
+    const session = if (shown.session) |*session| session else return;
+    // A lost GPU ends the game at its next frame, and here nothing more can be done about it.
+    shown.app.gfx.waitIdle() catch {};
+    if (shown.eye_pictures) |*pictures| pictures.deinit();
+    if (shown.ui_pictures) |*pictures| pictures.deinit();
+    if (shown.hands) |*hands| hands.deinit();
+    shown.controllers.deinit();
+    session.deinit();
+    shown.eye_pictures = null;
+    shown.ui_pictures = null;
+    shown.hands = null;
+    shown.session = null;
+    shown.frame = null;
+}
+
+fn addPasses(shown: *AppVr, session: *Session, frame: Session.Frame, view: View) (DrawError || Session.Error)!void {
+    const app = shown.app;
+    const gfx = &app.gfx;
+    const passes = &app.passes;
+    const list = &app.draw_list;
+
+    const size = shown.eyeSize(session, frame);
+    const pictures = try shown.readyPictures(session, &shown.eye_pictures, size, Session.eye_count);
+    const image = try pictures.borrow();
+    const pixels: renderer.scaling.Size = .{ .width = size.width, .height = size.height };
+    const brightness = list.sceneBrightness();
+    var seen_in_window: renderer.Frame.Target = undefined;
+    for (frame.eyes, &shown.cameras, 0..) |eye, *eye_camera, layer| {
+        eye_camera.* = EyeView.init(eye.pose, eye.fov).cameraFor(size);
+        const camera = cameraAt(eye_camera.pose, eye_camera.fovY(), view);
+        const light = try passes.target(.{ .format = .hdr, .size = .{ .pixels = pixels }, .clear = list.clear_color });
+        const depth = try passes.target(.{ .format = .depth, .size = .{ .pixels = pixels } });
+        const picture = try passes.target(.{ .format = .color, .size = .{ .pixels = pixels } });
+        const label = if (layer == 0) "left_eye" else "right_eye";
+        try passes.scene(.{ .list = list, .color = light, .depth = depth, .camera = camera, .dim = false, .label = label });
+        try renderer.passes.toneMap(passes, gfx, .{ .from = light, .into = picture, .curve = gfx.look.tone_mapping, .brightness = brightness });
+        try renderer.passes.panels(passes, gfx, .{ .list = list, .depth = depth, .into = picture, .brightness = brightness, .camera = camera, .size = pixels });
+        try passes.show(.{ .from = picture, .into = .{ .handle = image, .layer = @intCast(layer), .size = pixels }, .label = "headset" });
+        if (layer == 0) seen_in_window = picture;
+    }
+    try shown.addUi(session, frame);
+
+    const content = gfx.contentSize();
+    try renderer.passes.cover(passes, gfx, .{ .from = seen_in_window, .from_size = pixels, .into = .screen, .into_size = content, .label = "window" });
+    try passes.quads(.{ .list = list, .into = .screen });
+}
+
+/// The app's 2D, on a panel that stays where it was first shown.
+fn addUi(shown: *AppVr, session: *Session, frame: Session.Frame) (DrawError || Session.Error)!void {
+    const passes = &shown.app.passes;
+    const content = shown.app.gfx.contentSize();
+    // A minimised window has no size, and the UI none either.
+    if (content.width < ui_size_min or content.height < ui_size_min) return;
+    const pictures = try shown.readyPictures(session, &shown.ui_pictures, .{ .width = content.width, .height = content.height }, 1);
+    if (shown.ui_pose == null) shown.ui_pose = standInFront(frame.head, shown.floating("vr_ui_distance"));
+    const picture = try passes.target(.{ .format = .color, .size = .{ .pixels = content } });
+    try passes.quads(.{ .list = &shown.app.draw_list, .into = picture, .label = "headset_ui" });
+    try passes.show(.{ .from = picture, .into = .{ .handle = try pictures.borrow(), .size = content }, .label = "headset_ui" });
+}
+
+/// Puts the UI's panel in front of the player anew, as after they turned round.
+pub fn recenterUi(shown: *AppVr) void {
+    shown.ui_pose = null;
+}
+
+/// Smaller windows show no UI in the headset, pixels.
+const ui_size_min = 16;
+
+/// `place` holding pictures of `size`, made anew when it held others.
+fn readyPictures(shown: *AppVr, session: *Session, place: *?Pictures, size: EyeView.Size, layers: u32) (DrawError || Session.Error)!*Pictures {
+    if (place.*) |*pictures| {
+        if (std.meta.eql(pictures.size, size)) return pictures;
+        // Rare, so waiting for the frames still using them costs nothing that matters.
+        try shown.app.gfx.waitIdle();
+        pictures.deinit();
+        place.* = null;
+    }
+    place.* = try session.createPictures(size, layers);
+    return &place.*.?;
+}
+
+/// As large as both eyes need, which share one set of images.
+fn eyeSize(shown: *AppVr, session: *const Session, frame: Session.Frame) EyeView.Size {
+    const scale = shown.floating("vr_resolution_scale");
+    const wanted: EyeView.Size = .{ .width = scaled(session.wanted_size.width, scale), .height = scaled(session.wanted_size.height, scale) };
+    // Tracking moves the lenses' views by less than this shows, and new images are costly.
+    if (shown.eye_pictures) |*pictures| if (std.meta.eql(shown.eyes_made_for, wanted)) return pictures.size;
+    var size: EyeView.Size = .{ .width = 0, .height = 0 };
+    for (frame.eyes) |eye| {
+        const own = EyeView.init(eye.pose, eye.fov).pictureSize(eye.fov, wanted, session.max_size);
+        size = .{ .width = @max(size.width, own.width), .height = @max(size.height, own.height) };
+    }
+    shown.eyes_made_for = wanted;
+    return size;
+}
+
+fn scaled(pixels: u32, scale: f32) u32 {
+    return @max(1, @as(u32, @intFromFloat(@round(@as(f32, @floatFromInt(pixels)) * scale))));
+}
+
+fn floating(shown: *const AppVr, name: []const u8) f32 {
+    return @floatCast(shown.app.cvars.get(name).?.value.floating);
+}
+
+/// The camera at `pose` in play space, seen from the world.
+fn cameraAt(pose: Pose, fov_y: f32, view: View) DrawList.Camera {
+    const turn = pose.rotation.mul(view.origin.rotation);
+    return .{
+        .view = .lookTo(view.origin.apply(pose.position), turn.rotate(.{ .x = 0, .y = 0, .z = 1 }), turn.rotate(.{ .x = 0, .y = 1, .z = 0 })),
+        .fov_y = fov_y,
+        .near = view.near,
+    };
+}
+
+/// Upright, at the height of the eyes, `distance` ahead of where `head` looks, and turned away from it.
+fn standInFront(head: Pose, distance: f32) Pose {
+    const ahead = head.rotation.rotate(.{ .x = 0, .y = 0, .z = 1 });
+    // Looking straight up or down gives no way ahead, so any will do.
+    const yaw = if (@abs(ahead.x) + @abs(ahead.z) < 1e-3) 0 else std.math.atan2(ahead.x, ahead.z);
+    const level: Vec3 = .{ .x = @sin(yaw), .y = 0, .z = @cos(yaw) };
+    return .{ .position = head.position.add(level.scale(distance)), .rotation = .fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, yaw) };
+}
+
+const testing = std.testing;
+
+fn expectNear(expected: Vec3, actual: Vec3) !void {
+    try testing.expectApproxEqAbs(expected.x, actual.x, 1e-5);
+    try testing.expectApproxEqAbs(expected.y, actual.y, 1e-5);
+    try testing.expectApproxEqAbs(expected.z, actual.z, 1e-5);
+}
+
+test "the UI stands level before the player, whatever way they look" {
+    const up_right = core.math.Quat.fromAxisAngle(.{ .x = 1, .y = 0, .z = 0 }, -0.5).mul(.fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, std.math.pi / 2.0));
+    const pose = standInFront(.{ .position = .{ .x = 1, .y = 1.7, .z = 0 }, .rotation = up_right }, 2);
+    try expectNear(.{ .x = 3, .y = 1.7, .z = 0 }, pose.position);
+    try expectNear(.{ .x = 1, .y = 0, .z = 0 }, pose.rotation.rotate(.{ .x = 0, .y = 0, .z = 1 }));
+}
+
+test "each pixel of an eye's picture shows what the headset takes it to" {
+    const size: EyeView.Size = .{ .width = 1800, .height = 1900 };
+    const eye: Pose = .{ .position = .{ .x = 0.3, .y = 1.6, .z = -0.2 }, .rotation = core.math.Quat.fromAxisAngle(.{ .x = 0.4, .y = 1, .z = -0.2 }, 0.7).normalized() };
+    const seen = EyeView.init(eye, .{ .left = -0.907, .right = 0.733, .up = 0.768, .down = -0.873 }).cameraFor(size);
+    const camera = cameraAt(seen.pose, seen.fovY(), .{});
+    const aspect = @as(f32, @floatFromInt(size.width)) / @as(f32, @floatFromInt(size.height));
+    const projection: core.math.Mat4 = .perspective(camera.fov_y, aspect, camera.near);
+    // The headset is told the pose and how far it sees; the renderer draws by its own matrices.
+    for ([_][2]f32{ .{ -1, -1 }, .{ 0.25, 0.75 }, .{ 1, 0 } }) |at| {
+        const ray = seen.pose.rotation.rotate(.{ .x = at[0] * seen.tan_half_width, .y = at[1] * seen.tan_half_height, .z = 1 });
+        const drawn = camera.view.mul(projection).transformPoint4(eye.position.add(ray.scale(3)));
+        try testing.expectApproxEqAbs(at[0], drawn[0] / drawn[3], 1e-4);
+        try testing.expectApproxEqAbs(at[1], drawn[1] / drawn[3], 1e-4);
+    }
+}
+
+test "an eye is where play space was put in the world, turned with it" {
+    const origin: Pose = .{ .position = .{ .x = 10, .y = 0, .z = 5 }, .rotation = .fromAxisAngle(.{ .x = 0, .y = 1, .z = 0 }, std.math.pi / 2.0) };
+    const camera = cameraAt(.{ .position = .{ .x = 0, .y = 1.7, .z = 1 } }, 1, .{ .origin = origin });
+    // A metre ahead in play space is a metre along +X, which is where it looks.
+    try expectNear(.zero, camera.view.transformPoint(.{ .x = 11, .y = 1.7, .z = 5 }));
+    try expectNear(.{ .x = 0, .y = 0, .z = 3 }, camera.view.transformPoint(.{ .x = 14, .y = 1.7, .z = 5 }));
+}

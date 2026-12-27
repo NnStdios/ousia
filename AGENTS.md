@@ -166,5 +166,6 @@ When a file degrades mid-session - fragmented edits, stale compiler errors, read
 | `doc/CVARS.md` | The engine's cvars and commands, and the naming scheme. |
 | `doc/MAPS.md`, `doc/MODELS.md` | Making maps and models in Blender. |
 | `doc/TOUR.md` | A walk through `core`. |
+| `doc/VR.md` | Headsets: how they work here, trying one, and open choices. |
 | `doc/ZIG_NOTES.md` | Zig 0.17 gotchas. Read before coding, append when you learn something. |
 | `UPSTREAM.md` | Bugs found in dependencies, to report to their projects. |

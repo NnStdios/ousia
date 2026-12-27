@@ -34,6 +34,7 @@ const layers = [_]LayerSpec{
     .{ .name = "steam_audio", .below = &.{ "core", "audio" }, .wire = wireSteamAudio },
     .{ .name = "app_audio", .below = &.{ "core", "platform", "audio", "app" } },
     .{ .name = "vr", .below = &.{"core"}, .wire = wireVr },
+    .{ .name = "app_vr", .below = &.{ "core", "renderer", "app", "vr" } },
 };
 
 /// What wiring a layer's libraries needs to know.

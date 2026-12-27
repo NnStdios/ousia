@@ -134,6 +134,15 @@ A connection keeps the values it started with. The `net_fake_` cvars test a bad 
 | `audio_pathing` | true | Sounds behind walls come round the corners they reach you by, up to two ways at once |
 | `audio_period_frames` | 128 | Frames in each block of audio, 64 to 4096, lower for less delay; applies on restart |
 
+## Virtual reality (`app_vr`)
+
+| Cvar | Default | Meaning |
+|---|---|---|
+| `vr_resolution_scale` | 1 | Pixels drawn for the headset, across and down, as a share of what it asks for, 0.3 to 2 |
+| `vr_refresh_rate` | 0 | Frames per second the headset should show; 0 leaves it to the headset |
+| `vr_ui_distance` | 2 | How far in front of the player the UI stands |
+| `vr_ui_width` | 2.4 | How wide the UI is |
+
 ## Commands
 
 | Command | Meaning |
