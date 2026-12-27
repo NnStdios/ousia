@@ -73,6 +73,16 @@ RaytracingAccelerationStructure structureOf(uint2 address)
     return spirv_asm { result:$$RaytracingAccelerationStructure = OpConvertUToAccelerationStructureKHR $address; };
 }
 
+// A ray that is safe to trace. One that starts or points nowhere, as a surface shader's
+// bad normal makes, can hang the GPU: that one is so short that it meets nothing.
+RayDesc rayOf(float3 origin, float nearest, float3 direction, float farthest)
+{
+    bool is_ray = all(isfinite(origin)) && all(isfinite(direction)) && dot(direction, direction) > 1e-8 && farthest >= nearest;
+    if (!is_ray)
+        return { float3(0.0), 0.0, float3(0.0, 1.0, 0.0), 0.0 };
+    return { origin, nearest, direction, farthest };
+}
+
 public struct RayHit
 {
     public float distance;
@@ -91,7 +101,7 @@ RayHit nearestThing(TracedScene* t, float3 origin, float3 direction, float sprea
 {
     crosses_glass = false;
     RayHit hit = { t.distance_max, 0, 0, 0, float2(0.0), false };
-    RayDesc ray = { origin, 0.0, direction, t.distance_max };
+    RayDesc ray = rayOf(origin, 0.0, direction, t.distance_max);
     RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
     query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, mask_moving | glass_masks | (t.masks & mask_map), ray);
     while (query.Proceed())
@@ -145,7 +155,7 @@ float uvPerMetre(Vertex a, Vertex b, Vertex c, float twice_area)
 
 bool isBlocked(TracedScene* t, float3 origin, float3 direction, float distance)
 {
-    RayDesc ray = { origin, 0.0, direction, distance };
+    RayDesc ray = rayOf(origin, 0.0, direction, distance);
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
     query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, mask_blocker, ray);
     query.Proceed();
@@ -155,7 +165,7 @@ bool isBlocked(TracedScene* t, float3 origin, float3 direction, float distance)
 // How far the nearest wall is, or the ray's reach. Not with the map there to be met.
 float wallDistance(TracedScene* t, float3 origin, float3 direction)
 {
-    RayDesc ray = { origin, 0.0, direction, t.distance_max };
+    RayDesc ray = rayOf(origin, 0.0, direction, t.distance_max);
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> query;
     query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, mask_blocker, ray);
     query.Proceed();
@@ -186,7 +196,7 @@ public float3 glassTint(TracedScene* t, float3 origin, float3 direction, float d
     float3 absorbed = float3(0.0);
     // What the glass it entered and has not left takes, per metre.
     float3 still_in = float3(0.0);
-    RayDesc ray = { origin, 0.0, direction, distance };
+    RayDesc ray = rayOf(origin, 0.0, direction, distance);
     RayQuery<RAY_FLAG_CULL_OPAQUE> query;
     query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, masks, ray);
     while (query.Proceed())
@@ -236,7 +246,7 @@ float3 tracedShadow(TracedScene* t, Light light, float3 world, float3 face, floa
     if (distance <= 0.0)
         return float3(1.0);
     float3 origin = world + face * (dot(face, direction) < 0.0 ? -ray_offset : ray_offset);
-    RayDesc ray = { origin, 0.0, direction, distance };
+    RayDesc ray = rayOf(origin, 0.0, direction, distance);
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> query;
     query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, mask_moving | mask_map, ray);
     while (query.Proceed())

@@ -21,7 +21,7 @@ public bool glassExit(Scene* scene, float3 origin, float3 direction, out float d
     TracedScene* t = scene.traced;
     distance = 0.0;
     normal = direction;
-    RayDesc ray = { origin, glass_ray_start, direction, t.distance_max };
+    RayDesc ray = rayOf(origin, glass_ray_start, direction, t.distance_max);
     RayQuery<RAY_FLAG_CULL_FRONT_FACING_TRIANGLES> query;
     query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, mask_moving_glass | mask_map_glass, ray);
     while (query.Proceed())
@@ -64,7 +64,7 @@ public static const uint no_glass = ~0u;
 public uint glassNear(Scene* scene, float3 point, float3 direction, float distance)
 {
     TracedScene* t = scene.traced;
-    RayDesc ray = { point, 0.0, direction, distance };
+    RayDesc ray = rayOf(point, 0.0, direction, distance);
     RayQuery<RAY_FLAG_CULL_OPAQUE> query;
     query.TraceRayInline(structureOf(t.structure), RAY_FLAG_NONE, mask_moving_glass | mask_map_glass, ray);
     while (query.Proceed())
