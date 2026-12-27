@@ -399,6 +399,11 @@ pub fn setLooseGroundShapes(backend: *Backend, shapes: []const LooseGround.Shape
     return backend.recorder.loose_ground.setShapes(backend.context, &backend.gpu_allocator, &backend.meshes.uploads, shapes);
 }
 
+/// Sets what is in the way of what presses into it; see `Renderer.setLooseGroundSpreads`.
+pub fn setLooseGroundSpreads(backend: *Backend, image: ?Texture) void {
+    backend.recorder.loose_ground.spreads = image;
+}
+
 /// Presses into it; see `Renderer.pressLooseGround`.
 pub fn pressLooseGround(backend: *Backend, press: LooseGround.Press) std.mem.Allocator.Error!void {
     return backend.recorder.loose_ground.press(press);

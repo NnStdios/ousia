@@ -177,12 +177,23 @@ pub const Press = struct {
     /// Whether it goes as far up and down as to its sides, such as a blast: `at`
     /// may be over the floor then, and what lies lower than it reaches stays.
     ball: bool = false,
+    /// What is in a ball's way; null for nothing.
+    spread: ?Spread = null,
+
+    /// What `physics.Spread` found from `at`, in the image of `Renderer.setLooseGroundSpreads`.
+    pub const Spread = struct {
+        /// Which of the image's places.
+        place: u32,
+        /// m.
+        cell_size: f32,
+    };
 
     /// Whether every value can be drawn.
     pub fn isValid(press: *const Press) bool {
         for ([_]f32{ press.at.x, press.at.y, press.at.z, press.turn, press.laid }) |value| if (!std.math.isFinite(value)) return false;
         for ([_]f32{ press.half_width, press.half_length }) |half| if (!(half > 0 and half <= half_max)) return false;
         for ([_]f32{ press.share, press.rim }) |value| if (!(value >= 0 and value <= 1)) return false;
+        if (press.spread) |spread| if (!(spread.cell_size > 0) or spread.place >= SpreadImage.places) return false;
         return press.depth >= 0 and press.depth <= depth_max and press.shape < shapes_max;
     }
 
@@ -196,6 +207,34 @@ pub const Press = struct {
     /// How far from its middle it changes anything, m.
     pub fn reachOut(press: *const Press) f32 {
         return std.math.hypot(press.half_width, press.half_length) * Shape.reach;
+    }
+};
+
+/// How the image of what is in the way of balls is laid out: an
+/// `r8_coverage` texture with a square for each, in which the slices of its cells,
+/// by height, are five to a row. Must match `shaders/ousia_spread.slang`.
+pub const SpreadImage = struct {
+    /// Along each side of the grid.
+    pub const cells = 25;
+    const slices_across = 5;
+    /// Texels along each side of one.
+    pub const place_side = cells * slices_across;
+    pub const places_across = 16;
+    pub const places = places_across * places_across;
+    /// Texels along each side of the image.
+    pub const side = places_across * place_side;
+    /// The longest way round that is told apart, in cells.
+    const detour_most = 16;
+
+    /// Where the cell at x, y, and z is, among the texels of a place.
+    pub fn texelOf(at: [3]usize) usize {
+        const row = at[1] / slices_across * cells + at[2];
+        return row * place_side + at[1] % slices_across * cells + at[0];
+    }
+
+    /// The texel for a way round `detour` cells longer than straight through; null for no way.
+    pub fn valueOf(detour: ?f32) u8 {
+        return @intFromFloat(@round(std.math.clamp((detour orelse detour_most) / detour_most, 0, 1) * 255));
     }
 };
 

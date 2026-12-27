@@ -5,6 +5,7 @@
 
 import scene;
 import loose_ground;
+import ousia_spread;
 
 static const int group_cells = block_cells;
 
@@ -41,6 +42,9 @@ struct Press
     uint shape;
     // 1 for what goes as far up and down as to its sides.
     uint ball;
+    // 1 more than its place in `Step.spreads`, or 0, and how large the cells there are, m.
+    uint spread;
+    float spread_cell;
 };
 
 // Must match `Sample` in src/renderer/LooseGround.zig.
@@ -65,6 +69,9 @@ struct Step
     uint light;
     uint sky_color;
     uint sky_direction;
+    // Slot in `textures` of what is in the way of balls; 0 for none.
+    uint spreads;
+    uint padding;
     Sample* samples;
     // Four to a number, 255 for `share_most`.
     uint* sample_shares;
@@ -248,6 +255,19 @@ static const float press_height = 0.6;
 // Where a ball is less wide than this share of its width, it does nothing.
 static const float ball_least = 0.05;
 
+// How much narrower `press`, a ball, is for a spot of a floor `from` its middle, m, by how far round it is to there.
+float leftOfBall(Press press, float3 from)
+{
+    Step* step = constants.step;
+    if (press.spread == 0 || step.spreads == 0)
+        return 1.0;
+    float away = length(from) / press.spread_cell;
+    // Over the floor, as what is in it has nothing to say.
+    SpreadAt at = spreadAt(press.spread - 1, from / press.spread_cell + float3(0.0, 1.0, 0.0));
+    Texture2D image = textures[step.spreads];
+    return spreadLeft(at, image.SampleLevel(clamp_sampler, at.below, 0.0).a, image.SampleLevel(clamp_sampler, at.above, 0.0).a, away);
+}
+
 // What `cell` is once `fill` more was laid on it.
 uint filled(uint cell, float fill)
 {
@@ -281,7 +301,11 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         float under = 0.0;
         if (press.ball != 0)
         {
-            float radius = min(press.half_width, press.half_length);
+            float narrowed = leftOfBall(press, from);
+            float radius = min(press.half_width, press.half_length) * narrowed;
+            if (radius < 1e-3)
+                continue;
+            place /= narrowed;
             float off = from.y < 0.0 ? max(-from.y - untouched, 0.0) : from.y;
             wide = sqrt(saturate(1.0 - off * off / (radius * radius)));
             if (wide < ball_least)

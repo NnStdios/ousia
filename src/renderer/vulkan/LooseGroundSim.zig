@@ -21,6 +21,7 @@ const PipelineVariants = @import("PipelineVariants.zig");
 const Retired = @import("Retired.zig").Retired;
 const Textures = @import("Textures.zig");
 const LooseGround = @import("../LooseGround.zig");
+const Texture = @import("../Texture.zig");
 const LooseGroundPatches = @import("../LooseGroundPatches.zig");
 const LooseGroundTiles = @import("../LooseGroundTiles.zig");
 const WorldPass = @import("WorldPass.zig");
@@ -56,6 +57,9 @@ const GpuPress = extern struct {
     laid: f32,
     shape: u32,
     ball: u32,
+    /// 1 more than `LooseGround.Press.Spread.place`, or 0.
+    spread: u32,
+    spread_cell: f32,
 
     fn of(one: *const LooseGround.Press) GpuPress {
         return .{
@@ -69,6 +73,8 @@ const GpuPress = extern struct {
             .laid = one.laid,
             .shape = one.shape,
             .ball = @intFromBool(one.ball),
+            .spread = if (one.spread) |spread| spread.place + 1 else 0,
+            .spread_cell = if (one.spread) |spread| spread.cell_size else 1,
         };
     }
 };
@@ -100,6 +106,9 @@ const Step = extern struct {
     light: u32,
     sky_color: u32,
     sky_direction: u32,
+    /// Slot of the image of `LooseGround.SpreadImage`; 0 without.
+    spreads: u32,
+    padding: u32 = 0,
     samples: vk.DeviceAddress,
     sample_shares: vk.DeviceAddress,
     cells: vk.DeviceAddress,
@@ -175,6 +184,8 @@ gpa: std.mem.Allocator,
 ground: ?LooseGround = null,
 state: LooseGround.State = .{},
 presses: std.ArrayList(LooseGround.Press) = .empty,
+/// What `LooseGround.Press.spread` is in.
+spreads: ?Texture = null,
 /// Of `presses`, how many are in the cells.
 pressed_count: usize = 0,
 seconds: f32 = 0,
@@ -346,6 +357,7 @@ pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAll
         .light = lightmaps.lightmap,
         .sky_color = lightmaps.sky_lightmaps & 0xffff,
         .sky_direction = lightmaps.sky_lightmaps >> 16,
+        .spreads = textures.descriptorIndex(sim.spreads) orelse 0,
         .samples = made.samples.address,
         .sample_shares = made.shares.address,
         .cells = made.images.cells.address,
@@ -543,7 +555,7 @@ const Recording = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(GpuPress) == 52 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 12);
-    std.debug.assert(@sizeOf(GpuBed) == 48 and @offsetOf(Step, "samples") == 72 and @sizeOf(Step) == 136);
+    std.debug.assert(@sizeOf(GpuPress) == 60 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 12);
+    std.debug.assert(@sizeOf(GpuBed) == 48 and @offsetOf(Step, "samples") == 80 and @sizeOf(Step) == 144);
     std.debug.assert(@offsetOf(GpuGround, "fine_from") == 80 and @offsetOf(GpuGround, "laid") == 128);
 }

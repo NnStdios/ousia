@@ -10,9 +10,13 @@ pub const CollisionWorld = @import("CollisionWorld.zig");
 /// A rigid-body world: static and dynamic bodies stepped at a fixed rate.
 pub const PhysicsWorld = @import("PhysicsWorld.zig");
 
+/// How far it is through the open from a point to all around it, for blasts, fire, and smoke.
+pub const Spread = @import("Spread.zig");
+
 test {
     _ = &CollisionWorld;
     _ = &PhysicsWorld;
+    _ = &Spread;
 }
 
 test "Box3D bindings compile on this Zig version" {

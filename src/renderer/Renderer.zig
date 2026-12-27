@@ -438,6 +438,12 @@ pub fn setLooseGroundShapes(renderer: *Renderer, shapes: []const LooseGround.Sha
     return renderer.backend.setLooseGroundShapes(shapes);
 }
 
+/// Sets the image that `LooseGround.Press.spread` is in, laid out as
+/// `LooseGround.SpreadImage` says; null for none. It must stay until another is set.
+pub fn setLooseGroundSpreads(renderer: *Renderer, image: ?Texture) void {
+    renderer.backend.setLooseGroundSpreads(image);
+}
+
 /// Presses into the loose ground once, over what was pressed before. An
 /// invalid press does nothing. The last `LooseGround.presses_max` are kept,
 /// for when the camera comes back to them.
