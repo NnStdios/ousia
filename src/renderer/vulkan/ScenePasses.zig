@@ -229,8 +229,10 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
     const clouds: []const core.math.Aabb = if (passes.particle_view) |view| (if (list.particles) view.cloudsNow() else &.{}) else &.{};
     const transparent = try passes.transparent_pass.prepare(passes.gpa, list, clouds, camera.view, view_projection, frustum, DynamicLights.Projection.fromPerspective(projection).scale_y);
     const sun_shadows: SunShadowPass.ForScene = if (passes.sun_shadows) |shadows| shadows.forScene(list, light) else .{};
-    const draws = try MeshPass.prepare(arena, list);
-    const skinned = try SkinnedPass.prepare(arena, list);
+    // Another eye sees the same things, so they are written once.
+    const same = passes.find(list);
+    const draws = if (same) |scene| scene.draws else try MeshPass.prepare(arena, list);
+    const skinned = if (same) |scene| scene.skinned else try SkinnedPass.prepare(arena, list);
     const traced: vk.DeviceAddress = if (passes.rays) |rays| (if (light == .all) try rays.prepareScene(context, allocator, arena, meshes, textures, .{
         .list = list,
         .draws = draws,

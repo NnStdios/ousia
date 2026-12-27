@@ -146,13 +146,24 @@ fn retire(deformed: *DeformedMeshes, index: usize, submitted: u64) std.mem.Alloc
 
 /// `ranges` of `mesh`, whole triangles inside it, whose data is `drawable`
 /// with skin weights, posed this frame by the joint matrices at `joints`.
-/// Each call in a frame gives another copy, written by the next `recordPosing`.
+/// Each pose of a frame gets a copy of its own, written by the next
+/// `recordPosing`; asking for one again, as for another eye, gives the same.
 pub fn get(deformed: *DeformedMeshes, context: *const Context, allocator: *GpuAllocator, mesh: Mesh, drawable: Meshes.Drawable, ranges: []const TriangleBuilds.Range, joints: vk.DeviceAddress) Error!Posed {
+    if (deformed.posed(mesh, ranges, joints)) |copy| return .{ .structure = copy.structure.address, .vertices = copy.vertices.address };
     const copy = deformed.unused(mesh, ranges) orelse try deformed.create(context, allocator, mesh, drawable, ranges);
     copy.used_at = deformed.frame;
     copy.posing.joints = joints;
     copy.mode = if (copy.refits == null) .build else .refit;
     return .{ .structure = copy.structure.address, .vertices = copy.vertices.address };
+}
+
+/// The copy this frame already poses so.
+fn posed(deformed: *DeformedMeshes, mesh: Mesh, ranges: []const TriangleBuilds.Range, joints: vk.DeviceAddress) ?*Copy {
+    for (deformed.copies.items) |*copy| {
+        if (copy.used_at != deformed.frame or copy.posing.joints != joints or copy.mesh.handle.id != mesh.handle.id) continue;
+        if (TriangleBuilds.Range.eql(copy.triangles.ranges, ranges)) return copy;
+    }
+    return null;
 }
 
 /// A copy no draw of this frame has yet.
@@ -287,6 +298,17 @@ test "draws of a mesh get its copies in turn, each once a frame" {
     // The next frame begins anew.
     deformed.frame = 6;
     try testing.expectEqual(&copies[0], deformed.unused(a, &.{}).?);
+}
+
+test "a pose asked for again in a frame is the copy that has it" {
+    var copies = [_]Copy{ testCopy(1, 5, 0), testCopy(1, 5, 0), testCopy(1, 4, 0) };
+    for (&copies, [_]vk.DeviceAddress{ 64, 128, 192 }) |*copy, joints| copy.posing.joints = joints;
+    var deformed = testMeshes(&copies, 5);
+    const a: Mesh = .{ .handle = .{ .id = 1 } };
+    try testing.expectEqual(&copies[1], deformed.posed(a, &.{}, 128).?);
+    try testing.expectEqual(null, deformed.posed(.{ .handle = .{ .id = 2 } }, &.{}, 128));
+    // That one is the last frame's, whose memory is used again.
+    try testing.expectEqual(null, deformed.posed(a, &.{}, 192));
 }
 
 test "a frame builds anew only the drawn copy refitted most" {
