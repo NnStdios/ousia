@@ -251,7 +251,7 @@ listener_ahead: [3]std.atomic.Value(f32) = .{ .init(0), .init(0), .init(1) },
 enabled: std.atomic.Value(bool) = .init(true),
 interval_ns: std.atomic.Value(u64),
 quit: std.atomic.Value(bool) = .init(false),
-/// Guards `pending_poses`, and keeps a scene commit off `settler`'s run.
+/// Guards `pending_poses` and what slots are told, and keeps a scene commit off `settler`'s run.
 mutex: std.Io.Mutex = .init,
 /// Per body: the newest pose asked for, until the thread takes it.
 pending_poses: []?Pose,
@@ -537,6 +537,9 @@ fn runDirect(simulation: *SteamAudioSimulation) void {
         phonon.iplSourceSetInputs(slot.source, phonon.IPL_SIMULATIONFLAGS_DIRECT, &inputs);
     }
     phonon.iplSimulatorRunDirect(simulation.simulator);
+    // Held from the check to the end of publishing, or a sound settled in between would get its old result back.
+    simulation.mutex.lockUncancelable(simulation.io);
+    defer simulation.mutex.unlock(simulation.io);
     for (&simulation.slots, generations) |*slot, generation| {
         if (!slot.in_use.load(.monotonic) or slot.generation.load(.monotonic) != generation) continue;
         slot.publish(slot.source);
@@ -557,6 +560,8 @@ fn followPaths(simulation: *SteamAudioSimulation) void {
         count += 1;
     }
     std.mem.sort(SlotWays, found[0..count], {}, SlotWays.louderFirst);
+    simulation.mutex.lockUncancelable(simulation.io);
+    defer simulation.mutex.unlock(simulation.io);
     for (found[0..count], 0..) |*entry, rank| {
         if (entry.slot.generation.load(.monotonic) != entry.generation) continue;
         entry.slot.publishWays(entry.ways[0..if (rank < second_ways_max) entry.count else @min(entry.count, 1)]);
@@ -945,6 +950,24 @@ test "the simulation thread follows a sound and leaves a slot nobody holds alone
     slot.clear();
     try world.waitForRuns();
     try testing.expectEqual(1, slot.occlusion.load(.monotonic));
+}
+
+test "a sound that has settled never gets back what the thread found where it was before" {
+    var world: TestWorld = try .init(wall_map, false);
+    defer world.deinit();
+    world.simulation.interval_ns.store(1, .monotonic); // as often as it can
+    const slot = world.simulation.takeSlot().?;
+    defer world.simulation.giveSlot(slot);
+    const started = std.Io.Timestamp.now(testing.io, .awake);
+    var is_open = false;
+    while (world.simulation.nsSince(started) < 400 * std.time.ns_per_ms) : (is_open = !is_open) {
+        slot.place(.{ .x = if (is_open) -4 else 4, .y = 0, .z = 0 });
+        world.simulation.settle(slot);
+        for (0..200) |_| {
+            try testing.expectEqual(@as(f32, if (is_open) 1 else 0), slot.occlusion.load(.monotonic));
+            std.atomic.spinLoopHint();
+        }
+    }
 }
 
 test "a door blocks where it is, and not once it has moved aside or broken" {
