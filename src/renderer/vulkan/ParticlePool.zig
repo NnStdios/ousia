@@ -79,7 +79,7 @@ const GpuBurst = extern struct {
     size_end: [2]f32,
     spin: [2]f32,
     velocity: [3]f32,
-    padding: f32 = 0,
+    flatness: f32,
 };
 
 /// Must match `ParticleCounters` in `shaders/particle_model.slang`.
@@ -245,6 +245,7 @@ pub fn deinit(pool: *ParticlePool, context: *const Context, allocator: *GpuAlloc
 pub fn play(pool: *ParticlePool, burst: ParticleBurst) std.mem.Allocator.Error!void {
     std.debug.assert(burst.emitter.lifetime_seconds.min > 0);
     if (burst.emitter.collision) |collision| std.debug.assert(collision.bounce >= 0 and collision.bounce <= 1 and collision.friction >= 0);
+    if (burst.emitter.fade) |fade| std.debug.assert(fade.reach > 0 and fade.exponent > 0);
     if (pool.alive_max == 0 or burst.emitter.count == 0) return;
     const kind = try pool.kinds.take(burst.emitter, pool.bursts.clock, pool.bursts.endOf(burst.emitter)) orelse return;
     try pool.bursts.play(burst, kind);
@@ -401,6 +402,7 @@ fn writeBursts(bursts: *const ParticleBursts, out: []GpuBurst) u32 {
         gpu.* = .{
             .origin = .{ origin.x, origin.y, origin.z },
             .velocity = .{ velocity.x, velocity.y, velocity.z },
+            .flatness = emitter.flatness,
             .first = requested,
             .count = emitter.count,
             .kind = pending.kind,

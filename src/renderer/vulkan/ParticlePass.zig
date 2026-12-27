@@ -26,6 +26,8 @@ const Constants = extern struct {
     peel_farther: u32,
     peel_nearer: u32,
     saturates: u32,
+    solid_depth: u32,
+    solid_scale: f32,
     padding: u32 = 0,
 };
 
@@ -62,6 +64,11 @@ pub const Drawing = struct {
     pipeline: Pipeline,
     ordered: ParticleView.Ordered,
     saturates: bool,
+    /// Null for none of them to fade before solids.
+    solids: ?Solids = null,
+
+    /// The depth of what is solid, among the bindless textures, and what divided by it is m.
+    pub const Solids = struct { depth: u32, scale: f32 };
 
     /// Records those in gap `gap` (before boundary `gap` of
     /// `ordered.boundaries`, or from `ordered.gapIn`), with the scene at
@@ -77,6 +84,8 @@ pub const Drawing = struct {
             .peel_farther = between.farther,
             .peel_nearer = between.nearer,
             .saturates = @intFromBool(drawing.saturates),
+            .solid_depth = if (drawing.solids) |solids| solids.depth else 0,
+            .solid_scale = if (drawing.solids) |solids| solids.scale else 0,
         };
         vkd.cmdBindPipeline(command_buffer, .graphics, drawing.pipeline.handle);
         vkd.cmdBindDescriptorSets(command_buffer, .graphics, layout, 0, &.{textures.set}, null);

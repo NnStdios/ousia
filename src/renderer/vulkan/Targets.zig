@@ -44,10 +44,16 @@ pub const State = struct {
         .layout = .depth_attachment_optimal,
         .writes = true,
     };
+    /// Tested against and read by shaders at once, but not written.
+    pub const depth_shared: State = .{
+        .stage = .{ .early_fragment_tests = true, .late_fragment_tests = true, .fragment_shader = true },
+        .access = .{ .depth_stencil_attachment_read = true, .shader_sampled_read = true },
+        .layout = .read_only_optimal,
+    };
     pub const sampled: State = .{
         .stage = .{ .fragment_shader = true },
         .access = .{ .shader_sampled_read = true },
-        .layout = .shader_read_only_optimal,
+        .layout = .read_only_optimal,
     };
     pub const copy_from: State = .{
         .stage = .{ .all_transfer = true },

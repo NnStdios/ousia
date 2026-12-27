@@ -305,7 +305,7 @@ pub fn prepareParticles(passes: *ScenePasses, context: *const Context, allocator
 pub fn mayPause(passes: *const ScenePasses, index: u32) bool {
     const scene = &passes.scenes.items[index];
     const apart = passes.subsurface.settings.drawsApart() and scene.light == .all and scene.scattering.any();
-    return apart or scene.ground_fog != null or passes.transparent_pass.mayPause(scene.transparent);
+    return apart or scene.ground_fog != null or scene.particles != null or passes.transparent_pass.mayPause(scene.transparent);
 }
 
 /// What `record` draws with and into.
@@ -370,7 +370,7 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
     if (apart) |a| try passes.recordSubsurface(a, pipelines, surfaces, scene, .scene, viewport, scissor, r);
     if (r.parts.world) try passes.recordSky(builder, key, scene, scene_viewport, scissor, r);
     if (r.parts.world) try passes.recordGroundFog(builder, scene, scene_viewport, scissor, r);
-    try passes.recordTransparent(pipelines, surfaces, scene, particles, .scene, viewport, scissor, r);
+    try passes.recordAmongParticles(pipelines, surfaces, scene, particles, viewport, scissor, r);
     if (r.parts.held) {
         try passes.recordSolids(pipelines, surfaces, scene, .only_held, viewport, scissor, r);
         if (apart) |a| try passes.recordSubsurface(a, pipelines, surfaces, scene, .held, viewport, scissor, r);
@@ -525,6 +525,25 @@ fn recordSolids(passes: *ScenePasses, pipelines: Pipelines, surfaces: SurfaceDra
     r.timers.mark(r.vkd, r.command_buffer, r.label, "meshes");
     try passes.skinned_pass.record(pipelines.skinned, surfaces, r.vkd, r.command_buffer, r.meshes, r.textures, scene.list, parts, scene.skinned, scene.constants, viewport, scissor);
     r.timers.mark(r.vkd, r.command_buffer, r.label, "skinned");
+}
+
+/// Records the transparent things of the scene and `particles`, which read its depth to fade before what is solid.
+fn recordAmongParticles(passes: *ScenePasses, pipelines: Pipelines, surfaces: SurfaceDrawing, scene: *const Scene, particles: ?ParticlePass.Drawing, viewport: vk.Viewport, scissor: vk.Rect2D, r: Recording) Error!void {
+    var fading = particles;
+    var rendering = r.rendering orelse return passes.recordTransparent(pipelines, surfaces, scene, particles, .scene, viewport, scissor, r);
+    const read = rendering.depth.descriptor;
+    if (fading == null or read == null) return passes.recordTransparent(pipelines, surfaces, scene, particles, .scene, viewport, scissor, r);
+    // Reverse depth: the near plane is stored as the layer's farthest end.
+    fading.?.solids = .{ .depth = read.?, .scale = scene.camera.near * depth.layerRange(.scene).max };
+    rendering.shares_depth = true;
+    r.glass.shareDepth(true);
+    rendering.pause(r.vkd, r.command_buffer);
+    rendering.proceed(r.vkd, r.command_buffer);
+    try passes.recordTransparent(pipelines, surfaces, scene, fading, .scene, viewport, scissor, r);
+    rendering.shares_depth = false;
+    r.glass.shareDepth(false);
+    rendering.pause(r.vkd, r.command_buffer);
+    rendering.proceed(r.vkd, r.command_buffer);
 }
 
 /// Records the transparent things and sprites of `layer`, and `particles` among them.

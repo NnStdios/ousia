@@ -28,6 +28,14 @@ pub const Collision = struct {
     friction: f32 = 0.5,
 };
 
+/// How particles fade where they get near something solid, which else cuts them off along a line.
+pub const Fade = struct {
+    /// How far before it that starts, m. Over 0.
+    reach: f32,
+    /// 1 fades evenly; more is fainter near it, less stronger. Over 0.
+    exponent: f32 = 1,
+};
+
 count: u32,
 /// Must stay alive while its particles do; null draws solid colour.
 texture: ?Texture,
@@ -38,6 +46,8 @@ lifetime_seconds: Range,
 speed: Range = .exactly(0),
 /// How far from the origin each one starts, m.
 start_radius: Range = .exactly(0),
+/// How much less they start and fly up and down than to the sides: 0 is all round, 1 level.
+flatness: f32 = 0,
 /// Width and height at birth and at death, m.
 size_start: Range,
 size_end: Range,
@@ -51,6 +61,8 @@ drag: f32 = 0,
 spin: Range = .exactly(0),
 /// Null flies through everything, which is cheaper.
 collision: ?Collision = null,
+/// Null for as strong everywhere, as is best for small ones.
+fade: ?Fade = null,
 /// How long it lies where it landed, s, fading all the while; 0 for the rest
 /// of its life. Only as `Weather`.
 landed_seconds: f32 = 0,

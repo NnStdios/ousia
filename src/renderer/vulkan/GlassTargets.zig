@@ -169,7 +169,7 @@ fn create(targets: *const GlassTargets, context: *const Context, allocator: *Gpu
     };
     for (images(&set)) |image| {
         // `GlassChain` writes the copy behind while it is sampled in between, so it and its coverage stay in one layout.
-        const layout: vk.ImageLayout = if (image == &set.behind or image == &set.coverage) .general else .shader_read_only_optimal;
+        const layout: vk.ImageLayout = if (image == &set.behind or image == &set.coverage) .general else .read_only_optimal;
         textures.writePassImage(vkd, Textures.glassDescriptor(image.slot), image.view, layout);
     }
     log.debug(.render, "glass images {d}x{d}", .{ extent.width, extent.height });

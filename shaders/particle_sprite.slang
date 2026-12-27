@@ -8,6 +8,7 @@ import ground_fog;
 import ground_fogs;
 import particle_model;
 import particle_weather;
+import soft_edge;
 
 // Must match `Constants` in src/renderer/vulkan/ParticlePass.zig.
 struct ParticleDrawConstants
@@ -23,6 +24,10 @@ struct ParticleDrawConstants
     uint peel_nearer;
     // 1 when the target holds nothing over 1.
     uint saturates;
+    // Slot in `textures` of the depth of what is solid, or 0, and what divided by it is metres.
+    uint solid_depth;
+    float solid_scale;
+    uint padding;
 };
 
 [[vk::push_constant]]
@@ -35,6 +40,7 @@ struct VertexOutput
     float2 uv : TEXCOORD0;
     nointerpolation uint texture : TEXCOORD1;
     nointerpolation uint additive : TEXCOORD2;
+    nointerpolation float2 fade : TEXCOORD3;
     float3 world : POSITION0;
 };
 
@@ -98,12 +104,20 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
     output.uv = float2(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
     output.texture = kind.texture;
     output.additive = kind.additive;
+    output.fade = float2(kind.fade_reach, kind.fade_exponent);
     return output;
 }
 
 float4 particleSample(VertexOutput input)
 {
-    return textures[NonUniformResourceIndex(input.texture)].Sample(clamp_sampler, input.uv) * input.color;
+    float4 color = textures[NonUniformResourceIndex(input.texture)].Sample(clamp_sampler, input.uv) * input.color;
+    if (draw.solid_depth == 0 || input.fade.x <= 0.0)
+        return color;
+    float solid = textures[NonUniformResourceIndex(draw.solid_depth)].Load(int3(int2(input.position.xy), 0)).x;
+    // Nothing is behind it where that is 0.
+    if (solid > 0.0)
+        color.a *= softEdge(draw.solid_scale / solid, draw.solid_scale / input.position.z, input.fade.x, input.fade.y);
+    return color;
 }
 
 [shader("fragment")]

@@ -38,6 +38,9 @@ pub const GpuKind = extern struct {
     landed_seconds: f32,
     light: [3]f32,
     has_light: u32,
+    fade_reach: f32,
+    fade_exponent: f32,
+    padding: [2]u32 = @splat(0),
 };
 
 /// What only the particles of weather need, and may change while they live.
@@ -71,6 +74,7 @@ const Look = struct {
     drag: f32,
     collision: ?ParticleEmitter.Collision,
     landed_seconds: f32,
+    fade: ?ParticleEmitter.Fade,
     /// Another number for each weather, which shares its kind with nothing; 0 for bursts.
     weather: u32 = 0,
 
@@ -84,6 +88,7 @@ const Look = struct {
             .drag = emitter.drag,
             .collision = emitter.collision,
             .landed_seconds = emitter.landed_seconds,
+            .fade = emitter.fade,
         };
     }
 };
@@ -204,6 +209,8 @@ pub fn write(kinds: *ParticleKinds, out: []GpuKind, textures: *const Textures) v
             .landed_seconds = look.landed_seconds,
             .light = baked_light orelse @splat(0),
             .has_light = @intFromBool(baked_light != null),
+            .fade_reach = if (look.fade) |fade| fade.reach else 0,
+            .fade_exponent = if (look.fade) |fade| fade.exponent else 1,
         };
     }
 }
@@ -215,7 +222,7 @@ fn warnStaleTexture(kinds: *ParticleKinds) void {
 }
 
 comptime {
-    std.debug.assert(@offsetOf(GpuKind, "gravity") == 32 and @sizeOf(GpuKind) == 112);
+    std.debug.assert(@offsetOf(GpuKind, "gravity") == 32 and @sizeOf(GpuKind) == 128);
     std.debug.assert(@offsetOf(GpuKind, "center") == 64 and @offsetOf(GpuKind, "wind") == 80 and @offsetOf(GpuKind, "light") == 96);
 }
 

@@ -159,7 +159,7 @@ pub fn record(queue: *UploadQueue, context: *const Context, allocator: *GpuAlloc
             .src_stage_mask = .{ .fragment_shader = true },
             .dst_stage_mask = .{ .copy = true },
             .dst_access_mask = .{ .transfer_write = true },
-            .old_layout = .shader_read_only_optimal,
+            .old_layout = .read_only_optimal,
             .new_layout = .transfer_dst_optimal,
             .level_count = upload.level_count,
         });
@@ -177,7 +177,7 @@ pub fn record(queue: *UploadQueue, context: *const Context, allocator: *GpuAlloc
             .dst_stage_mask = .{ .fragment_shader = true },
             .dst_access_mask = .{ .shader_sampled_read = true },
             .old_layout = .transfer_dst_optimal,
-            .new_layout = .shader_read_only_optimal,
+            .new_layout = .read_only_optimal,
             .level_count = upload.level_count,
         });
     }

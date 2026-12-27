@@ -107,7 +107,7 @@ const sampled: struct { stage: vk.PipelineStageFlags2, access: vk.AccessFlags2, 
     // Compute too, for `GroundFogSim` finding what of the fog a light reaches.
     .stage = .{ .fragment_shader = true, .compute_shader = true },
     .access = .{ .shader_sampled_read = true },
-    .layout = .shader_read_only_optimal,
+    .layout = .read_only_optimal,
 };
 const drawn_stages: vk.PipelineStageFlags2 = .{ .early_fragment_tests = true, .late_fragment_tests = true };
 

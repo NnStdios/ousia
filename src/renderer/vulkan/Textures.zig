@@ -538,7 +538,7 @@ fn writeDescriptor(textures: *const Textures, vkd: vk.DeviceProxy, index: u32, v
 }
 
 fn writeDescriptorAt(textures: *const Textures, vkd: vk.DeviceProxy, binding: u32, index: u32, view: vk.ImageView) void {
-    textures.writeDescriptorIn(vkd, binding, index, view, .shader_read_only_optimal);
+    textures.writeDescriptorIn(vkd, binding, index, view, .read_only_optimal);
 }
 
 fn writeDescriptorIn(textures: *const Textures, vkd: vk.DeviceProxy, binding: u32, index: u32, view: vk.ImageView, layout: vk.ImageLayout) void {

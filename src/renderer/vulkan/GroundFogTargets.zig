@@ -102,7 +102,7 @@ fn create(context: *const Context, allocator: *GpuAllocator, textures: *const Te
         .slot = slot,
         .pass = "ground fog",
     });
-    textures.writePassImage(context.device.api(), Textures.groundFogHalfDescriptor(slot), image.view, .shader_read_only_optimal);
+    textures.writePassImage(context.device.api(), Textures.groundFogHalfDescriptor(slot), image.view, .read_only_optimal);
     return image;
 }
 

@@ -69,6 +69,10 @@ public struct ParticleKind
     public float3 light;
     // 1 where anything is baked, suns that cast no shadows included.
     public uint has_light;
+    // Before what is solid it fades over this, metres, or not with 0, by this exponent.
+    public float fade_reach;
+    public float fade_exponent;
+    public uint padding[2];
 };
 
 // Particles to be born; ranges are the least and the most. Must match
@@ -91,7 +95,8 @@ public struct ParticleBurst
     public float2 spin;
     // What all of them start with besides.
     public float3 velocity;
-    public float padding;
+    // 0 goes as far up and down as to the sides, 1 only to the sides.
+    public float flatness;
 };
 
 // How the pool is filled. Must match `Counters` in src/renderer/vulkan/ParticlePool.zig.
@@ -176,7 +181,7 @@ public ParticleState bornParticle(ParticleBurst burst, uint index)
     float y = random.next() * 2.0 - 1.0;
     float angle = random.next() * tau;
     float ring = sqrt(max(1.0 - y * y, 0.0));
-    float3 direction = float3(ring * cos(angle), y, ring * sin(angle));
+    float3 direction = float3(ring * cos(angle), y * (1.0 - burst.flatness), ring * sin(angle));
     ParticleState particle;
     particle.age = 0.0;
     particle.position = burst.origin + direction * random.pick(burst.start_radius);

@@ -768,7 +768,7 @@ fn recordKeep(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) v
         .src_access_mask = .{ .transfer_write = true },
         .dst_stage_mask = .{ .all_transfer = true },
         .dst_access_mask = .{ .transfer_write = true, .transfer_read = true },
-        .old_layout = if (cube.written.*) .shader_read_only_optimal else .undefined,
+        .old_layout = if (cube.written.*) .read_only_optimal else .undefined,
         .new_layout = .transfer_dst_optimal,
         .level_count = all_levels,
         .layer_count = 6,
@@ -809,7 +809,7 @@ fn recordKeep(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) v
         .dst_stage_mask = .{ .fragment_shader = true },
         .dst_access_mask = .{ .shader_sampled_read = true },
         .old_layout = .transfer_dst_optimal,
-        .new_layout = .shader_read_only_optimal,
+        .new_layout = .read_only_optimal,
         .level_count = all_levels,
         .layer_count = 6,
     });

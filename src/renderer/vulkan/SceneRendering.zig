@@ -24,6 +24,8 @@ pub const Attachment = struct {
 color: Attachment,
 depth: Attachment,
 extent: vk.Extent2D,
+/// Whether it goes on without writing any depth, which shaders may then read.
+shares_depth: bool = false,
 
 /// Pauses the scene's drawing.
 pub fn pause(_: SceneRendering, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer) void {
@@ -39,11 +41,11 @@ pub fn proceed(rendering: SceneRendering, vkd: vk.DeviceProxy, command_buffer: v
 /// the scene's colour. Ends as `pause` does.
 pub fn proceedWith(rendering: SceneRendering, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, more: []const vk.RenderingAttachmentInfo, area: vk.Rect2D) void {
     use(vkd, command_buffer, rendering.color.image, rendering.color.state, .{ .color = true }, State.color, 1);
-    use(vkd, command_buffer, rendering.depth.image, rendering.depth.state, .{ .depth = true }, State.depth, 1);
+    use(vkd, command_buffer, rendering.depth.image, rendering.depth.state, .{ .depth = true }, if (rendering.shares_depth) State.depth_shared else State.depth, 1);
     var colors: [colors_max]vk.RenderingAttachmentInfo = undefined;
     colors[0] = attachment(rendering.color.view, .color_attachment_optimal);
     @memcpy(colors[1..][0..more.len], more);
-    begin(vkd, command_buffer, area, colors[0 .. 1 + more.len], &attachment(rendering.depth.view, .depth_attachment_optimal));
+    begin(vkd, command_buffer, area, colors[0 .. 1 + more.len], &attachment(rendering.depth.view, if (rendering.shares_depth) State.depth_shared.layout else State.depth.layout));
 }
 
 /// The most colour images every GPU can draw into at once.

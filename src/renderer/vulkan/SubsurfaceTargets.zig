@@ -160,7 +160,7 @@ fn create(targets: *const SubsurfaceTargets, context: *const Context, allocator:
             .pass = "subsurface",
         });
         count += 1;
-        if (desc.usage.sampled) textures.writePassImage(context.device.api(), Textures.subsurfaceDescriptor(slot), image.view, .shader_read_only_optimal);
+        if (desc.usage.sampled) textures.writePassImage(context.device.api(), Textures.subsurfaceDescriptor(slot), image.view, .read_only_optimal);
     }
     log.debug(.render, "{d} subsurface images {d}x{d}", .{ descs.len, extent.width, extent.height });
     return made;

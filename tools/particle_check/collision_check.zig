@@ -32,6 +32,9 @@ pub const Kind = extern struct {
     landed_seconds: f32 = 0,
     light: [3]f32 = @splat(0),
     has_light: u32 = 0,
+    fade_reach: f32 = 0,
+    fade_exponent: f32 = 1,
+    padding: [2]u32 = @splat(0),
 };
 
 /// Must match `CollisionGrid` in `shaders/particle_collision.slang`.

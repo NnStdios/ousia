@@ -107,6 +107,11 @@ pub fn drewSolids(pass: *GlassPass) void {
     scene.depth_copied = false;
 }
 
+/// Whether the scene goes on without writing depth from now on (`SceneRendering.shares_depth`).
+pub fn shareDepth(pass: *GlassPass, shared: bool) void {
+    if (pass.scene) |*scene| scene.rendering.shares_depth = shared;
+}
+
 /// Pauses the scene's drawing, making the glass images if they are the
 /// first. Then `refresh`, peel layers with `beginPeel`, draw back faces with
 /// `beginBack`, and go on with `proceed`.
@@ -290,13 +295,13 @@ const chain_sampled: State = .{
 const depth_sampled: State = .{
     .stage = .{ .compute_shader = true, .fragment_shader = true },
     .access = .{ .shader_sampled_read = true },
-    .layout = .shader_read_only_optimal,
+    .layout = .read_only_optimal,
 };
 /// The scene's colour as `GlassChain` copies it.
 const copied_from: State = .{
     .stage = .{ .compute_shader = true },
     .access = .{ .shader_sampled_read = true },
-    .layout = .shader_read_only_optimal,
+    .layout = .read_only_optimal,
 };
 
 /// Copies `dirty` of the scene into the copy behind and remakes its
