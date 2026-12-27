@@ -21,10 +21,10 @@ pub const blocks = LooseGround.sheet_quads / 2;
 /// How far off a mesh is where the floor ends within a square, of its side.
 const end_error = 0.1;
 /// This near a ledge ground about 0.2 m deep bends, m, and how far off a mesh is
-/// there: by this times its squares' side squared, m, and at most.
+/// there: by this times its squares' side to the power of 1.5, m. Less than squared, as
+/// `onMesh` in `shaders/loose_ground.slang` has it meet the ledge in any case.
 const ledge_reach = 0.5;
-const ledge_bend = 0.2;
-const ledge_error_most = 0.06;
+const ledge_bend = 0.11;
 
 /// Works out that of the sheet `index` of `ground`, whose `outlines` it does not read.
 pub fn of(ground: *const LooseGround, index: usize) LooseGroundOutline {
@@ -66,7 +66,7 @@ fn errorOf(ground: *const LooseGround, samples: *const [LooseGround.samples_per_
         for (corners) |corner| if ((corner.inside > 0) != (sample.inside > 0)) {
             most = @max(most, end_error * length);
         };
-        if (sample.inside > 0 and sample.ledge < ledge_reach) most = @max(most, @min(ledge_bend * length * length, ledge_error_most));
+        if (sample.inside > 0 and sample.ledge < ledge_reach) most = @max(most, ledge_bend * length * @sqrt(length));
     };
     return most;
 }

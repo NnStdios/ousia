@@ -116,6 +116,10 @@ static const float ledge_dive = 0.003;
 static const float ledge_slope = 2.5;
 static const float ledge_least = 0.02;
 static const float ledge_most = 0.7;
+// Over how many of the mesh's squares it gets thin there at least, or their straight lines
+// would still be over the floor where it ends; and as far off as ledges are surely known, m.
+static const float ledge_squares = 1.2;
+static const float ledge_known = 0.72;
 
 // How a spot of a floor lies: heights are over the sheet's base, m.
 public struct LooseSpot
@@ -129,6 +133,19 @@ public struct LooseSpot
     // ledge that goes on down as steeply, to below 0.
     public float full;
     public float share;
+    // That share right at the ledge, and how far off the ledge is, below 0 past it, m.
+    float least;
+    float ledge;
+
+    // As a mesh with corners `spacing` m apart can show it: down to its least right where the floor ends.
+    public LooseSpot onMesh(float spacing)
+    {
+        float most = (1.0 - least) * abs(ledge) / min(ledge_squares * spacing, ledge_known);
+        LooseSpot spot = this;
+        spot.share = least + clamp(share - least, -most, most);
+        spot.depth = full * max(spot.share, 0.0);
+        return spot;
+    }
 };
 
 // Where a spot of `sheet` is in the images of the sheets, `local` m from its corner.
@@ -145,11 +162,10 @@ public float2 unevenLeft(float away)
     return 1.0 - smoothstep(float2(8.0, 2.5), float2(24.0, 7.0), float2(away));
 }
 
-// The share of `full` that lies `ledge` m from where it ends at a ledge as deep as `drop`.
-float shareBy(float ledge, float full, float drop)
+// The share of `full` that lies `ledge` m from where it ends at a ledge as deep as `drop`, `least` right there.
+float shareBy(float ledge, float full, float drop, float least)
 {
     float past = 1.0 - saturate(abs(ledge) / min(ledge_least + ledge_slope * min(full, drop), ledge_most));
-    float least = saturate(1.0 - drop / max(full, 1e-4));
     return least + (1.0 - least) * (1.0 - past * past) * (ledge < 0.0 ? -1.0 : 1.0);
 }
 
@@ -174,7 +190,9 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
     LooseSpot spot;
     spot.floor = floor_.x;
     spot.full = full;
-    spot.share = shareBy(floor_.z, full, floor_.w);
+    spot.least = saturate(1.0 - floor_.w / max(full, 1e-4));
+    spot.ledge = floor_.z;
+    spot.share = shareBy(floor_.z, full, floor_.w, spot.least);
     spot.depth = full * max(spot.share, 0.0);
     spot.inside = floor_.y;
     return spot;
