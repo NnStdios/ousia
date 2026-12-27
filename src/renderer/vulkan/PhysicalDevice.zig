@@ -47,6 +47,8 @@ pub const Candidate = struct {
     ray_queries: bool,
     /// See `PhysicalDevice.checkpoints`.
     checkpoints: bool,
+    /// See `PhysicalDevice.faults`.
+    faults: bool,
     families: []const Family,
 
     /// What one queue family can do.
@@ -107,6 +109,8 @@ ray_queries: bool,
 
 /// Whether the driver can say where the GPU hung; see `GpuCheckpoints`.
 checkpoints: bool,
+/// Whether it can say why; see `gpu_fault`.
+faults: bool,
 
 /// What tracing rays in any shader stage takes.
 pub const ray_query_extensions = [_][*:0]const u8{
@@ -149,6 +153,7 @@ pub fn select(gpa: std.mem.Allocator, instance: *const Instance, library: *const
         .queues = evaluate(candidates[index]).usable,
         .ray_queries = candidates[index].ray_queries,
         .checkpoints = candidates[index].checkpoints,
+        .faults = candidates[index].faults,
     };
 }
 
@@ -250,6 +255,7 @@ fn describe(
         .swapchain = hasExtensions(extensions, &.{vk.device_extensions.khr_swapchain.name}),
         .ray_queries = traces and acceleration_structure.acceleration_structure == .true and ray_query.ray_query == .true,
         .checkpoints = hasExtensions(extensions, &.{vk.device_extensions.nv_device_diagnostic_checkpoints.name}),
+        .faults = hasExtensions(extensions, &.{vk.device_extensions.ext_device_fault.name}),
         .families = families,
     };
 }
@@ -307,6 +313,7 @@ fn testCandidate(kind: vk.PhysicalDeviceType, families: []const Candidate.Family
         .swapchain = true,
         .ray_queries = true,
         .checkpoints = true,
+        .faults = true,
         .families = families,
     };
 }

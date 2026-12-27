@@ -36,16 +36,18 @@ pub fn init(instance: *const Instance, gpu: *const PhysicalDevice) Error!Device 
 
     var acceleration_structure: vk.PhysicalDeviceAccelerationStructureFeaturesKHR = .{ .acceleration_structure = .true };
     var ray_query: vk.PhysicalDeviceRayQueryFeaturesKHR = .{ .p_next = &acceleration_structure, .ray_query = .true };
-    var vulkan13: vk.PhysicalDeviceVulkan13Features = .{ .p_next = if (gpu.ray_queries) &ray_query else null, .dynamic_rendering = .true, .synchronization_2 = .true };
+    var faults: vk.PhysicalDeviceFaultFeaturesEXT = .{ .p_next = if (gpu.ray_queries) &ray_query else null, .device_fault = .true };
+    var vulkan13: vk.PhysicalDeviceVulkan13Features = .{ .p_next = if (gpu.faults) &faults else faults.p_next, .dynamic_rendering = .true, .synchronization_2 = .true };
     var buffer_device_address: vk.PhysicalDeviceBufferDeviceAddressFeatures = .{ .p_next = &vulkan13, .buffer_device_address = .true };
     var descriptor_indexing = PhysicalDevice.bindless_features;
     descriptor_indexing.p_next = &buffer_device_address;
     const features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &descriptor_indexing, .features = .{ .texture_compression_bc = .true, .shader_clip_distance = .true, .shader_storage_image_extended_formats = .true, .sampler_anisotropy = .true, .dual_src_blend = .true, .shader_sampled_image_array_dynamic_indexing = .true } };
-    var extensions_buffer: [2 + PhysicalDevice.ray_query_extensions.len][*:0]const u8 = undefined;
+    var extensions_buffer: [3 + PhysicalDevice.ray_query_extensions.len][*:0]const u8 = undefined;
     var extensions: std.ArrayList([*:0]const u8) = .initBuffer(&extensions_buffer);
     extensions.appendAssumeCapacity(vk.device_extensions.khr_swapchain.name);
     if (gpu.ray_queries) extensions.appendSliceAssumeCapacity(&PhysicalDevice.ray_query_extensions);
     if (gpu.checkpoints) extensions.appendAssumeCapacity(vk.device_extensions.nv_device_diagnostic_checkpoints.name);
+    if (gpu.faults) extensions.appendAssumeCapacity(vk.device_extensions.ext_device_fault.name);
 
     const handle = instance.api().createDevice(gpu.handle, &.{
         .p_next = &features,

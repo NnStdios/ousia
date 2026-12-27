@@ -43,6 +43,7 @@ const ParticleBurst = @import("../ParticleBurst.zig");
 const ParticleCounts = @import("../ParticleCounts.zig");
 const ParticleShape = @import("../ParticleShape.zig");
 const GroundFog = @import("../GroundFog.zig");
+const gpu_fault = @import("gpu_fault.zig");
 const LooseGround = @import("../LooseGround.zig");
 const GroundFogQuality = @import("../GroundFogQuality.zig");
 const Overlay = @import("../Overlay.zig");
@@ -624,7 +625,11 @@ fn recordFrame(backend: *Backend, sync: *const FrameSync.Frame, frame: *const Fr
 
 /// `gpuFailed` for where a lost device shows, with what the GPU was doing.
 fn frameFailed(backend: *const Backend, what: []const u8, err: anyerror) DrawError {
-    if (err == error.DeviceLost) backend.gpu_timers.checkpoints.report(backend.context.device.api(), backend.context.device.graphics_queue);
+    if (err == error.DeviceLost) {
+        const device = &backend.context.device;
+        backend.gpu_timers.checkpoints.report(device.api(), device.graphics_queue);
+        if (backend.context.gpu.faults) gpu_fault.report(device.api());
+    }
     return gpuFailed(what, err);
 }
 

@@ -103,6 +103,7 @@ test {
     _ = @import("vulkan/Meshes.zig");
     _ = @import("vulkan/WorldPass.zig");
     _ = @import("vulkan/GpuCheckpoints.zig");
+    _ = @import("vulkan/gpu_fault.zig");
     _ = @import("vulkan/GpuTimers.zig");
     _ = @import("vulkan/SpritePass.zig");
     _ = @import("vulkan/BufferUploads.zig");
