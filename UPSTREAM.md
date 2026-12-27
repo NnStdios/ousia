@@ -9,6 +9,7 @@ Bugs found in dependencies, to report to their projects. Tick an item once it is
 ## Clay (nicbarker/clay)
 
 - [ ] With culling on, an off-screen clip element skips its `scissor_start` but still emits its `scissor_end`, so nested clips come out unbalanced. Workaround: `Ui.init` turns Clay's culling off and `clay_render` culls against its own clip stack.
+- [ ] `Clay__MeasureTextCached` loses the cache item of a text when `measuredWords` is full: it takes one, returns the default before linking it, and never frees it, so texts that change every frame use up all items for good (`elements_capacity_exceeded`, texts laid out on top of each other). Workaround: `Ui` resets the cache every 16384 frames and after any error.
 - [ ] Room for scroll containers is hard-coded to 10 (`Clay__InitializePersistentMemory`), whatever the configured element count, so an 11th clip element a frame logs `internal_error: Clay attempted to make an out of bounds array access` and clipping breaks. Workaround: Clay clips only for scroll areas; text cut at its box edge is a `ui.ClippedText` custom element.
 
 ## zmesh (zig-gamedev/zmesh)

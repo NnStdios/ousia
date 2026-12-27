@@ -81,6 +81,9 @@ const clipped_texts_max = 512;
 const highlights_max = 1024;
 
 /// Where the pointer is put when there is none, so nothing is hovered.
+/// Measuring all texts anew costs one frame a little, so not often; it takes far longer to run out of room.
+const text_frames_max = 1 << 14;
+
 const no_pointer: zclay.Vector2 = .{ .x = -1e9, .y = -1e9 };
 
 gpa: std.mem.Allocator,
@@ -123,6 +126,9 @@ focus_request_text: LineEdit = .{},
 edit: LineEdit = .{},
 /// The selection in text that is not a field, such as a label.
 selected: TextSelection = .{},
+/// Frames since the text sizes Clay keeps were forgotten, and whether it had no room for one.
+text_frames: u32 = 0,
+text_full: bool = false,
 /// The last finished layout; valid from `endLayout` until the next `begin`.
 commands: []const zclay.RenderCommand = &.{},
 /// The drop-down whose list is open.
@@ -155,7 +161,7 @@ pub fn init(ui: *Ui, gpa: std.mem.Allocator, shaper: *Shaper, face: FontSet.Face
     ui.* = .{
         .gpa = gpa,
         .memory = memory,
-        .context = zclay.initialize(.init(memory), .{ .w = 0, .h = 0 }, .{ .error_handler_function = logClayError }),
+        .context = zclay.initialize(.init(memory), .{ .w = 0, .h = 0 }, .{ .error_handler_function = noteClayError, .user_data = ui }),
         .measure = .{ .shaper = shaper },
         .face = face,
     };
@@ -217,7 +223,18 @@ pub fn begin(ui: *Ui, size: renderer.scaling.Size, input: Input) void {
     zclay.setPointerState(pointer, input.pointer_down and input.pointer != null);
     // Scroll areas ease the wheel themselves (`widgets.scrollArea`), so Clay gets none.
     zclay.updateScrollContainers(false, .{ .x = 0, .y = 0 }, input.dt);
+    ui.forgetOldTexts();
     zclay.beginLayout();
+}
+
+/// Clay keeps the size of every text and loses track of some that are gone, so with texts that change
+/// every frame it runs out of room after a while, and then lays out what it cannot measure as nothing.
+fn forgetOldTexts(ui: *Ui) void {
+    ui.text_frames += 1;
+    if (!ui.text_full and ui.text_frames < text_frames_max) return;
+    zclay.resetMeasureTextCache();
+    ui.text_frames = 0;
+    ui.text_full = false;
 }
 
 /// Tells a double click from two presses, by their time and distance.
@@ -364,7 +381,9 @@ fn measureText(utf8: []const u8, config: *zclay.TextElementConfig, ui: *Ui) zcla
     return .{ .w = size.width, .h = size.height };
 }
 
-fn logClayError(data: zclay.ErrorData) callconv(.c) void {
+fn noteClayError(data: zclay.ErrorData) callconv(.c) void {
+    const ui: *Ui = @ptrCast(@alignCast(data.user_data.?)); // `init` gives it
+    ui.text_full = true;
     const message = data.error_text.chars[0..@intCast(data.error_text.length)];
     log.warn(.ui, "layout: {t}: {s}", .{ data.error_type, message });
 }
@@ -392,4 +411,23 @@ test "a frame of another instance fits inside a frame, each with its own presses
     }
     try std.testing.expectEqual(1, inner_clicks);
     try std.testing.expectEqual(0, outer_clicks);
+}
+
+test "texts that change every frame never run it out of room" {
+    const TestUi = @import("widgets/TestUi.zig");
+    var fixture: TestUi = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const ui = &fixture.ui;
+    var texts: [400][24]u8 = undefined;
+    for (0..200) |frame| {
+        ui.begin(.{ .width = 400, .height = 300 }, .{});
+        for (&texts, 0..) |*text, i| {
+            zclay.text(std.fmt.bufPrint(text, "{d} of {d}", .{ frame * texts.len + i, frame }) catch unreachable, .{ .font_id = fontId(ui.face), .font_size = 16, .wrap_mode = .none }); // both fit
+        }
+        const commands = ui.endLayout();
+        try std.testing.expectEqual(texts.len, commands.len);
+        // Whatever ran out in this frame is there again in the next.
+        for (commands) |command| if (!ui.text_full) try std.testing.expect(command.bounding_box.width > 0);
+    }
 }
