@@ -52,7 +52,7 @@ pub fn init(gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllo
 /// Frees every buffer.
 pub fn deinit(arena: *FrameArena) void {
     for (&arena.slots) |*chunks| {
-        for (chunks.items) |*chunk| chunk.buffer.deinit(arena.context, arena.allocator);
+        for (chunks.items) |*chunk| arena.free(chunk);
         chunks.deinit(arena.gpa);
     }
 }
@@ -65,7 +65,7 @@ pub fn reset(arena: *FrameArena, slot: usize) Error!void {
         var total: usize = 0;
         for (chunks.items) |*chunk| {
             total += chunk.mapped.len;
-            chunk.buffer.deinit(arena.context, arena.allocator);
+            arena.free(chunk);
         }
         chunks.clearRetainingCapacity();
         try arena.addChunk(total);
@@ -93,6 +93,11 @@ pub fn write(arena: *FrameArena, bytes: []const u8) Error!Piece {
     return piece;
 }
 
+fn free(arena: *FrameArena, chunk: *Chunk) void {
+    arena.allocator.addresses.remove(chunk.address);
+    chunk.buffer.deinit(arena.context, arena.allocator);
+}
+
 fn room(chunk: Chunk) usize {
     return chunk.mapped.len - chunk.used;
 }
@@ -106,10 +111,13 @@ fn addChunk(arena: *FrameArena, size: usize) Error!void {
         .shader_device_address = true,
         .acceleration_structure_build_input_read_only_khr = arena.context.gpu.ray_queries,
     });
+    errdefer buffer.deinit(arena.context, arena.allocator);
     const mapped = try buffer.reserve(arena.context, arena.allocator, size);
+    const address = arena.context.device.api().getBufferDeviceAddress(&.{ .buffer = buffer.handle });
+    try arena.allocator.addresses.add(arena.gpa, "frame memory", address, mapped.len);
     chunks.appendAssumeCapacity(.{
         .buffer = buffer,
         .mapped = mapped,
-        .address = arena.context.device.api().getBufferDeviceAddress(&.{ .buffer = buffer.handle }),
+        .address = address,
     });
 }

@@ -4,6 +4,7 @@
 const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
+const GpuAddresses = @import("GpuAddresses.zig");
 const Instance = @import("Instance.zig");
 
 const log = core.log;
@@ -11,13 +12,13 @@ const log = core.log;
 /// The most of each kind that are logged.
 const found_max = 8;
 
-/// Logs what the driver knows. Call only once the device is lost, and only
+/// Logs what the driver knows, and what lies at the addresses. Call only once the device is lost, and only
 /// with `PhysicalDevice.faults`.
-pub fn report(vkd: vk.DeviceProxy) void {
-    reportFound(vkd) catch |err| log.err(.render, "asking the driver why the GPU stopped failed: {t}", .{err});
+pub fn report(vkd: vk.DeviceProxy, addresses: *const GpuAddresses) void {
+    reportFound(vkd, addresses) catch |err| log.err(.render, "asking the driver why the GPU stopped failed: {t}", .{err});
 }
 
-fn reportFound(vkd: vk.DeviceProxy) !void {
+fn reportFound(vkd: vk.DeviceProxy, known: *const GpuAddresses) !void {
     var counts: vk.DeviceFaultCountsEXT = .{};
     _ = try vkd.getDeviceFaultInfoEXT(&counts, null);
     counts.address_info_count = @min(counts.address_info_count, found_max);
@@ -30,6 +31,8 @@ fn reportFound(vkd: vk.DeviceProxy) !void {
     log.err(.render, "why the GPU stopped: '{s}'", .{Instance.cName(&info.description)});
     for (addresses[0..counts.address_info_count]) |*address| {
         log.err(.render, "at address 0x{x} (to within 0x{x}): {t}", .{ address.reported_address, address.address_precision, address.address_type });
+        if (address.address_type == .read_invalid_khr or address.address_type == .write_invalid_khr)
+            log.err(.render, "that is {f}", .{known.find(address.reported_address)});
     }
     for (vendors[0..counts.vendor_info_count]) |*vendor| {
         log.err(.render, "the driver adds: '{s}' (code 0x{x}, data 0x{x})", .{ Instance.cName(&vendor.description), vendor.vendor_fault_code, vendor.vendor_fault_data });

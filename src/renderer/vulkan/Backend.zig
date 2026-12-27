@@ -633,7 +633,7 @@ fn frameFailed(backend: *const Backend, what: []const u8, err: anyerror) DrawErr
     if (err == error.DeviceLost) {
         const device = &backend.context.device;
         backend.gpu_timers.checkpoints.report(device.api(), device.graphics_queue);
-        if (backend.context.gpu.faults) gpu_fault.report(device.api());
+        if (backend.context.gpu.faults) gpu_fault.report(device.api(), &backend.gpu_allocator.addresses);
     }
     return gpuFailed(what, err);
 }

@@ -19,7 +19,7 @@ allocation: GpuAllocator.Allocation,
 address: vk.DeviceAddress,
 
 /// `size` bytes of `memory`, for shaders, copies both ways, and indirect
-/// draws and dispatches, holding nothing yet. `name` is for the log.
+/// draws and dispatches, holding nothing yet. `name` is for the log, and lives as long as the program.
 pub fn init(context: *const Context, allocator: *GpuAllocator, size: u64, memory: GpuAllocator.Usage, name: []const u8) Error!GpuBuffer {
     return .initFor(context, allocator, size, memory, .{}, name);
 }
@@ -37,10 +37,13 @@ pub fn initFor(context: *const Context, allocator: *GpuAllocator, size: u64, mem
     const allocation = try allocator.alloc(vkd.getBufferMemoryRequirements(handle), memory);
     errdefer allocator.free(allocation);
     vkd.bindBufferMemory(handle, allocation.memory, allocation.offset) catch |err| return failed("binding the memory of", name, err);
-    return .{ .handle = handle, .allocation = allocation, .address = vkd.getBufferDeviceAddress(&.{ .buffer = handle }) };
+    const address = vkd.getBufferDeviceAddress(&.{ .buffer = handle });
+    try allocator.addresses.add(allocator.gpa, name, address, size);
+    return .{ .handle = handle, .allocation = allocation, .address = address };
 }
 
 pub fn deinit(buffer: *GpuBuffer, context: *const Context, allocator: *GpuAllocator) void {
+    allocator.addresses.remove(buffer.address);
     context.device.api().destroyBuffer(buffer.handle, null);
     allocator.free(buffer.allocation);
 }

@@ -8,6 +8,7 @@ const std = @import("std");
 const core = @import("core");
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
+const GpuAddresses = @import("GpuAddresses.zig");
 const RangeAllocator = @import("RangeAllocator.zig");
 
 const log = core.log;
@@ -58,6 +59,8 @@ memory_properties: vk.PhysicalDeviceMemoryProperties,
 granularity: u64,
 /// Blocks are kept once created; an index into this list stays valid.
 blocks: std.ArrayList(Block) = .empty,
+/// Where the buffers that shaders reach by address lie.
+addresses: GpuAddresses = .{},
 
 /// An allocator with no blocks yet. `context` must outlive it.
 pub fn init(gpa: std.mem.Allocator, context: *const Context) GpuAllocator {
@@ -79,6 +82,7 @@ pub fn deinit(allocator: *GpuAllocator) void {
         vkd.freeMemory(block.memory, null);
     }
     allocator.blocks.deinit(allocator.gpa);
+    allocator.addresses.deinit(allocator.gpa);
 }
 
 /// Memory meeting `requirements` (from vkGet*MemoryRequirements) for `usage`.
