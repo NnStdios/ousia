@@ -40,6 +40,8 @@ pub const DrawData = extern struct {
     /// 0 lights the mesh with the open sky, or a fixed sun and sky, instead of `ambient`.
     has_ambient: u32,
     padding: [3]u32 = @splat(0),
+    /// `MeshDraw.values`.
+    values: [4]f32 = @splat(0),
 };
 
 /// Must match `DrawConstants` in `shaders/mesh_pass.slang`.
@@ -102,7 +104,7 @@ pub fn prepare(arena: *FrameArena, list: *const DrawList) FrameArena.Error!vk.De
 
 /// `draw`'s transform and light as the shaders read them.
 pub fn drawData(draw: DrawList.MeshDraw) DrawData {
-    var data: DrawData = .{ .model = draw.transform, .ambient = @splat(@splat(0)), .sky_color = undefined, .sky_direction = undefined, .has_ambient = 0 };
+    var data: DrawData = .{ .model = draw.transform, .ambient = @splat(@splat(0)), .sky_color = undefined, .sky_direction = undefined, .has_ambient = 0, .values = draw.values };
     if (draw.ambient) |cube| {
         for (&data.ambient, cube) |*out, face| out.* = .{ face[0], face[1], face[2], 0 };
         data.has_ambient = 1;
@@ -202,5 +204,5 @@ const push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true, .fragment =
 
 comptime {
     std.debug.assert(@offsetOf(DrawConstants, "draw") == @sizeOf(MaterialConstants));
-    std.debug.assert(@offsetOf(DrawData, "ambient") == 64 and @offsetOf(DrawData, "sky_color") == 160 and @offsetOf(DrawData, "has_ambient") == 352 and @sizeOf(DrawData) == 368);
+    std.debug.assert(@offsetOf(DrawData, "ambient") == 64 and @offsetOf(DrawData, "sky_color") == 160 and @offsetOf(DrawData, "has_ambient") == 352 and @offsetOf(DrawData, "values") == 368 and @sizeOf(DrawData) == 384);
 }

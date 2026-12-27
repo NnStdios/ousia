@@ -235,7 +235,7 @@ public float4 worldMask(WorldVertex v)
 
 public SurfaceInput worldInput<let detailed : bool>(WorldVertex v, bool front_face)
 {
-    return surfaceInput(draw.material, draw.sections, draw.scene, draw.shader_data, v.world, v.world, v.uv, v.lightmap_uv, v.color, v.normal, v.tangent, front_face, detailed);
+    return surfaceInput(draw.material, draw.sections, draw.scene, draw.shader_data, v.world, v.world, v.uv, v.lightmap_uv, float4(0.0), v.color, v.normal, v.tangent, front_face, detailed);
 }
 
 // The world as a game's shader draws it.

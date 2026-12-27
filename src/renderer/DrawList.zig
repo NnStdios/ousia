@@ -231,6 +231,9 @@ pub const MeshDraw = struct {
     layer: Layer = .scene,
     /// Which of the list's `overlays` reach it.
     overlays: Overlay.Set = .empty,
+    /// What its shaders and overlays read as `SurfaceInput.values`, such as how much snow is on
+    /// it: it has no baked light, by whose place they could look that up as for the world.
+    values: [4]f32 = @splat(0),
 };
 
 /// One skinned mesh to draw in the 3D scene.

@@ -165,7 +165,7 @@ public ShadedSkinnedVertex shadedSkinnedVertex(uint vertex_index)
 
 SurfaceInput skinnedInput<let detailed : bool>(ShadedSkinnedVertex v, bool front_face)
 {
-    return surfaceInput(draw.material, draw.sections, draw.scene, draw.shader_data, v.base.world, v.object_position, v.base.uv, float2(0.0), v.base.color, v.base.normal, v.base.tangent, front_face, detailed);
+    return surfaceInput(draw.material, draw.sections, draw.scene, draw.shader_data, v.base.world, v.object_position, v.base.uv, float2(0.0), draw.data.values, v.base.color, v.base.normal, v.base.tangent, front_face, detailed);
 }
 
 // The mesh as a game's shader draws it.

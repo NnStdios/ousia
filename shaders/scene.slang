@@ -55,6 +55,9 @@ public struct DrawData
     public float4 sky_direction[6];
     // 0 lights the mesh with the open sky instead (or the fixed sun and sky).
     public uint has_ambient;
+    uint3 padding;
+    // `MeshDraw.values`.
+    public float4 values;
 };
 
 // Must match `DynamicLights.GpuLight` in src/renderer/DynamicLights.zig.

@@ -41,6 +41,8 @@ public struct SurfaceInput
     public float2 uv;
     // Unique to each spot of the world, for images laid out like its baked light; 0 for meshes.
     public float2 lightmap_uv;
+    // What the game says of the mesh (`MeshDraw.values`); 0 for the world.
+    public float4 values;
     // Linear, and opacity.
     public float4 vertex_color;
     // The mesh's, with no normal map, on the side being seen. Unit length, world space.
@@ -201,13 +203,14 @@ public void dissolve(inout Surface surface, float pattern, float amount, float e
 }
 
 // For the engine.
-public SurfaceInput surfaceInput(Material material, Sections* sections, Scene* scene, uint* data, float3 world, float3 object_position, float2 uv, float2 lightmap_uv, float4 vertex_color, float3 normal, float4 tangent, bool front_face, bool detailed)
+public SurfaceInput surfaceInput(Material material, Sections* sections, Scene* scene, uint* data, float3 world, float3 object_position, float2 uv, float2 lightmap_uv, float4 values, float4 vertex_color, float3 normal, float4 tangent, bool front_face, bool detailed)
 {
     SurfaceInput input;
     input.position = world;
     input.object_position = object_position;
     input.uv = uv;
     input.lightmap_uv = lightmap_uv;
+    input.values = values;
     input.vertex_color = vertex_color;
     input.normal = front_face ? normalize(normal) : -normalize(normal);
     input.view = normalize(scene.camera.xyz - world);
