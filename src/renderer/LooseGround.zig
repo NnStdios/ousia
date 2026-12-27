@@ -152,8 +152,12 @@ pub const Shape = struct {
 
 /// The most shapes there can be.
 pub const shapes_max = 16;
-/// The most presses that are kept; the oldest go first.
-pub const presses_max = 4096;
+/// The most presses that are kept, each in a place of its own that the caller gives it.
+pub const presses_max = 8192;
+/// The most in a frame that are not (`Renderer.pressLooseGroundNow`).
+pub const passing_max = 256;
+/// Of both.
+pub const places_max = presses_max + passing_max;
 
 /// Something pressed into it once.
 pub const Press = struct {

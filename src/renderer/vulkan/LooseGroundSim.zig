@@ -43,7 +43,7 @@ const steps_max = 4;
 /// The share of the way to its edge at which the fine level starts to fade out.
 const fine_fades_from = 0.7;
 /// How long what is shown takes for about two thirds of the way to what the cells hold, s: as fast as snow gives way.
-const ease_seconds: f32 = 0.05;
+const ease_seconds: f32 = 0.02;
 /// The entry points of the shader.
 const Entry = enum { lay, stamp, slide, keep, ease, mark, publish, shadow, markShaded };
 
@@ -189,11 +189,17 @@ const slots_per_ground = LooseGroundImages.image_count;
 gpa: std.mem.Allocator,
 ground: ?LooseGround = null,
 state: LooseGround.State = .{},
-presses: std.ArrayList(LooseGround.Press) = .empty,
+/// By place, `LooseGround.places_max` of them once there is any, and which of them hold one.
+presses: []LooseGround.Press = &.{},
+held: std.StaticBitSet(LooseGround.places_max) = .empty,
+/// The places of those not in the cells yet, as they came, each once; the passing ones are the last places.
+fresh: std.ArrayList(u32) = .empty,
+is_fresh: std.StaticBitSet(LooseGround.places_max) = .empty,
+passing_count: u32 = 0,
+/// By place, where a press is among those written this frame, or `LooseGroundTiles.none`.
+written_at: []u32 = &.{},
 /// What `LooseGround.Press.spread` is in.
 spreads: ?Texture = null,
-/// Of `presses`, how many are in the cells.
-pressed_count: usize = 0,
 seconds: f32 = 0,
 /// Since the last frame that was drawn.
 frame_seconds: f32 = 0,
@@ -238,7 +244,9 @@ pub fn deinit(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllo
     sim.programs.deinit(&context.device);
     if (sim.layout) |layout| vkd.destroyDescriptorSetLayout(layout, null);
     if (sim.set_layouts) |layouts| sim.gpa.destroy(layouts);
-    sim.presses.deinit(sim.gpa);
+    sim.gpa.free(sim.presses);
+    sim.gpa.free(sim.written_at);
+    sim.fresh.deinit(sim.gpa);
 }
 
 /// See `Renderer.setLooseGround`.
@@ -259,8 +267,7 @@ pub fn set(sim: *LooseGroundSim, ground: ?LooseGround, submitted: u64) (LooseGro
     sim.made = null;
     sim.ground = ground;
     sim.unlaid = true;
-    sim.presses.clearRetainingCapacity();
-    sim.pressed_count = 0;
+    sim.forgetPresses();
 }
 
 /// See `Renderer.setLooseGroundShares`.
@@ -276,9 +283,14 @@ pub fn setFineness(sim: *LooseGroundSim, parts: u32) void {
     const ground = if (sim.ground) |*ground| ground else return;
     if (ground.fine_parts == parts or !std.math.isPowerOfTwo(parts) or parts > LooseGround.fine_parts_max) return;
     ground.fine_parts = parts;
-    sim.plan.?.tiles.setFineParts(parts);
+    const tiles = &sim.plan.?.tiles;
+    tiles.setFineParts(parts);
     // All that was pressed in is taken anew.
-    sim.pressed_count = 0;
+    sim.fresh.clearRetainingCapacity();
+    var held = sim.held.iterator(.{});
+    while (held.next()) |place| sim.fresh.appendAssumeCapacity(@intCast(place));
+    std.mem.sortUnstable(u32, sim.fresh.items, tiles.sequences, isOlder);
+    sim.is_fresh = sim.held;
 }
 
 /// See `Renderer.setLooseGroundShapes`.
@@ -290,24 +302,60 @@ pub fn setShapes(sim: *LooseGroundSim, context: *const Context, allocator: *GpuA
     }
 }
 
+fn isOlder(sequences: []u32, a: u32, b: u32) bool {
+    return sequences[a] < sequences[b];
+}
+
 /// See `Renderer.pressLooseGround`.
-pub fn press(sim: *LooseGroundSim, one: LooseGround.Press) std.mem.Allocator.Error!void {
-    if (sim.ground == null or !one.isValid()) return;
-    if (sim.presses.items.len == LooseGround.presses_max) {
-        // What they left stays in the cells until those are made anew.
-        const dropped = LooseGround.presses_max / 8;
-        sim.presses.replaceRangeAssumeCapacity(0, dropped, &.{});
-        // Those that no tile has yet are not known to them either.
-        if (sim.pressed_count > 0) sim.plan.?.tiles.forget(dropped);
-        sim.pressed_count -|= dropped;
+pub fn press(sim: *LooseGroundSim, place: u32, one: LooseGround.Press) std.mem.Allocator.Error!void {
+    if (sim.ground == null or place >= LooseGround.presses_max or !one.isValid()) return;
+    try sim.put(place, one);
+}
+
+/// See `Renderer.pressLooseGroundNow`.
+pub fn pressNow(sim: *LooseGroundSim, one: LooseGround.Press) std.mem.Allocator.Error!void {
+    if (sim.ground == null or sim.passing_count == LooseGround.passing_max or !one.isValid()) return;
+    try sim.put(LooseGround.presses_max + sim.passing_count, one);
+    sim.passing_count += 1;
+}
+
+fn put(sim: *LooseGroundSim, place: u32, one: LooseGround.Press) std.mem.Allocator.Error!void {
+    if (sim.presses.len == 0) {
+        try sim.fresh.ensureTotalCapacity(sim.gpa, LooseGround.places_max);
+        sim.written_at = try sim.gpa.alloc(u32, LooseGround.places_max);
+        errdefer {
+            sim.gpa.free(sim.written_at);
+            sim.written_at = &.{};
+        }
+        sim.presses = try sim.gpa.alloc(LooseGround.Press, LooseGround.places_max);
+        @memset(sim.written_at, LooseGroundTiles.none);
     }
-    try sim.presses.append(sim.gpa, one);
+    // One that is still fresh is in no tile yet.
+    if (sim.held.isSet(place) and !sim.is_fresh.isSet(place)) sim.plan.?.tiles.leave(&sim.presses[place], place, &one);
+    sim.presses[place] = one;
+    sim.held.set(place);
+    if (!sim.is_fresh.isSet(place)) sim.fresh.appendAssumeCapacity(place);
+    sim.is_fresh.set(place);
+}
+
+/// Those that are fresh are in the cells now, and the passing ones gone.
+fn settlePresses(sim: *LooseGroundSim) void {
+    for (sim.fresh.items) |place| {
+        sim.is_fresh.unset(place);
+        if (place >= LooseGround.presses_max) sim.held.unset(place);
+    }
+    sim.fresh.clearRetainingCapacity();
+    sim.passing_count = 0;
+}
+
+fn forgetPresses(sim: *LooseGroundSim) void {
+    sim.settlePresses();
+    sim.held = .empty;
 }
 
 /// See `Renderer.smoothLooseGround`.
 pub fn smooth(sim: *LooseGroundSim) void {
-    sim.presses.clearRetainingCapacity();
-    sim.pressed_count = 0;
+    sim.forgetPresses();
     if (sim.plan) |*plan| plan.tiles.smooth();
 }
 
@@ -352,7 +400,7 @@ pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAll
     const laid = LooseGroundTiles.laidInCells(sim.state.laid);
     // What was planned and not written would be lost.
     errdefer tiles.restart();
-    try tiles.plan(sim.presses.items, @intCast(sim.pressed_count), .{
+    try tiles.plan(sim.presses, sim.fresh.items, .{
         .eye = from,
         .steps = if (sim.state.settles) due else 0,
         .seconds = sim.frame_seconds,
@@ -360,7 +408,7 @@ pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAll
         .laid = laid,
         .depth = sim.state.depth,
     });
-    sim.pressed_count = sim.presses.items.len;
+    sim.settlePresses();
     const written: Step = .{
         .bed = sim.gpuBed(),
         .laid = laid,
@@ -482,11 +530,22 @@ fn freeSlots(sim: *const LooseGroundSim) ?[slots_per_ground]u32 {
     return free;
 }
 
-/// All of them, as any may be pressed in anew.
+/// Those that a tile takes this frame, and has `press_indices` say where they are among them.
 fn writePresses(sim: *const LooseGroundSim, arena: *FrameArena) Error!vk.DeviceAddress {
-    const piece = try arena.alloc(sim.presses.items.len * @sizeOf(GpuPress));
+    const indices = sim.plan.?.tiles.press_indices.items;
+    var count: u32 = 0;
+    for (indices) |place| if (sim.written_at[place] == LooseGroundTiles.none) {
+        sim.written_at[place] = count;
+        count += 1;
+    };
+    defer @memset(sim.written_at, LooseGroundTiles.none);
+    const piece = try arena.alloc(count * @sizeOf(GpuPress));
     const written: []GpuPress = @alignCast(std.mem.bytesAsSlice(GpuPress, piece.bytes));
-    for (written, sim.presses.items) |*to, *one| to.* = .of(one);
+    for (indices) |*index| {
+        const at = sim.written_at[index.*];
+        written[at] = .of(&sim.presses[index.*]);
+        index.* = at;
+    }
     return piece.address;
 }
 

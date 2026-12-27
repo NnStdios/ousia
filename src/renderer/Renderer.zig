@@ -444,11 +444,17 @@ pub fn setLooseGroundSpreads(renderer: *Renderer, image: ?Texture) void {
     renderer.backend.setLooseGroundSpreads(image);
 }
 
-/// Presses into the loose ground once, over what was pressed before. An
-/// invalid press does nothing. The last `LooseGround.presses_max` are kept,
-/// for when the camera comes back to them.
-pub fn pressLooseGround(renderer: *Renderer, press: LooseGround.Press) std.mem.Allocator.Error!void {
-    return renderer.backend.pressLooseGround(press);
+/// Presses into the loose ground once, over what was pressed before, and keeps it for when the camera comes
+/// back to it, in `place`, below `LooseGround.presses_max`, in place of what was there: what this does not hide
+/// of that is gone. An invalid press does nothing.
+pub fn pressLooseGround(renderer: *Renderer, place: u32, press: LooseGround.Press) std.mem.Allocator.Error!void {
+    return renderer.backend.pressLooseGround(place, press);
+}
+
+/// As `pressLooseGround`, but for the next frame only, and not kept, at most `LooseGround.passing_max` a frame:
+/// for what moves through it right now, before whoever keeps account of it says so.
+pub fn pressLooseGroundNow(renderer: *Renderer, press: LooseGround.Press) std.mem.Allocator.Error!void {
+    return renderer.backend.pressLooseGroundNow(press);
 }
 
 /// Takes back everything pressed into the loose ground.

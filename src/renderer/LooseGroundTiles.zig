@@ -16,8 +16,8 @@ pub const LooseGroundTiles = @This();
 
 /// Cells along each side of a tile. Must match `tile_cells` in `shaders/loose_ground.slang`.
 pub const tile_cells = 32;
-/// The most tiles there can be; those farthest away go first.
-pub const slots_max = 2704;
+/// The most tiles there can be; see `Rank` for which go first.
+pub const slots_max = 4096;
 /// How many steps a tile goes on sliding after something was pressed into it or beside it.
 const settle_steps = 60;
 /// How long after its last change a tile is still moved toward what its cells hold, s. By then nothing is left to see of it.
@@ -106,8 +106,11 @@ slots: []u32,
 /// The slots by how far their tiles are, the farthest last; made for a frame once there is no room, else empty.
 by_distance: std.ArrayList(u32) = .empty,
 free: std.ArrayList(u32) = .empty,
-/// By sheet, what was pressed into it, the oldest first, as indices of presses.
+/// By sheet, the places of the presses that reach it, the oldest first.
 pressed: std.AutoArrayHashMapUnmanaged(u32, std.ArrayList(u32)) = .empty,
+/// By place of a press, which one it is of all there ever were.
+sequences: []u32,
+newest: u32 = 0,
 /// Where the camera was when the tiles near it were last looked for.
 looked_from: ?Vec3 = null,
 /// Of the last `Moment`.
@@ -119,7 +122,7 @@ change_next: usize = 0,
 stamped: std.ArrayList(Job) = .empty,
 sliding: std.ArrayList(Job) = .empty,
 changed: std.ArrayList(Job) = .empty,
-/// Indices of presses, which `Job.first_press` is an index into.
+/// Places of presses, which `Job.first_press` is an index into.
 press_indices: std.ArrayList(u32) = .empty,
 
 /// None pressed yet. `ground` must be valid.
@@ -134,7 +137,10 @@ pub fn init(gpa: std.mem.Allocator, ground: LooseGround) std.mem.Allocator.Error
     const slots = try gpa.alloc(u32, ground.sheets.len * Key.per_sheet);
     errdefer gpa.free(slots);
     @memset(slots, none);
-    var result: LooseGroundTiles = .{ .gpa = gpa, .ground = ground, .bounds = bounds, .next_there = next_there, .tiles = tiles, .slots = slots };
+    const sequences = try gpa.alloc(u32, LooseGround.places_max);
+    errdefer gpa.free(sequences);
+    @memset(sequences, 0);
+    var result: LooseGroundTiles = .{ .gpa = gpa, .ground = ground, .bounds = bounds, .next_there = next_there, .tiles = tiles, .slots = slots, .sequences = sequences };
     errdefer result.by_distance.deinit(gpa);
     try result.by_distance.ensureTotalCapacity(gpa, slots_max);
     errdefer result.places.deinit(gpa);
@@ -168,6 +174,7 @@ pub fn deinit(tiles: *LooseGroundTiles) void {
     gpa.free(tiles.tiles);
     tiles.places.deinit(gpa);
     gpa.free(tiles.slots);
+    gpa.free(tiles.sequences);
     tiles.by_distance.deinit(gpa);
     tiles.free.deinit(gpa);
     tiles.stamped.deinit(gpa);
@@ -206,25 +213,45 @@ pub fn setFineParts(tiles: *LooseGroundTiles, parts: u32) void {
     tiles.ground.fine_parts = parts;
 }
 
-/// Forgets the first `count` presses. What they left stays until its tile is made anew.
-pub fn forget(tiles: *LooseGroundTiles, count: u32) void {
-    var i: usize = 0;
-    while (i < tiles.pressed.count()) {
-        const list = &tiles.pressed.values()[i];
-        const gone = std.sort.lowerBound(u32, list.items, count, order);
-        list.replaceRangeAssumeCapacity(0, gone, &.{});
-        for (list.items) |*index| index.* -= count;
-        if (list.items.len > 0) {
-            i += 1;
-            continue;
-        }
+/// Call before another press takes the place `index` of `old`, which is forgotten; without one that is more
+/// of it, null for none, tiles it reaches are made anew without it.
+pub fn leave(tiles: *LooseGroundTiles, old: *const Press, index: u32, more: ?*const Press) void {
+    const covered = if (more) |new| @max(@abs(new.at.x - old.at.x), @abs(new.at.z - old.at.z)) + @max(old.half_width, old.half_length) <= @max(new.half_width, new.half_length) + covered_slack else false;
+    // However deep it was when it was pressed in.
+    var under = tiles.sheetsUnder(old, LooseGround.depth_max);
+    while (under.next()) |sheet| {
+        const place = tiles.pressed.getIndex(sheet) orelse continue;
+        const list = &tiles.pressed.values()[place];
+        const found = std.mem.lastIndexOfScalar(u32, list.items, index) orelse continue;
+        _ = list.orderedRemove(found);
+        if (!covered) tiles.makeStale(sheet, old);
+        if (list.items.len > 0) continue;
         list.deinit(tiles.gpa);
-        tiles.pressed.swapRemoveAt(i);
+        tiles.pressed.swapRemoveAt(place);
     }
 }
 
-fn order(wanted: u32, index: u32) std.math.Order {
-    return std.math.order(wanted, index);
+/// How much farther than another a press may have reached and still be hidden by it, m.
+const covered_slack = 0.15;
+
+fn makeStale(tiles: *LooseGroundTiles, sheet: u32, press: *const Press) void {
+    for (0..tiles.ground.fine_parts * tiles.ground.fine_parts + 1) |part| {
+        const key: Key = .{ .sheet = sheet, .part = @intCast(part) };
+        const slot = tiles.slotAt(key);
+        if (slot != none and tiles.reaches(press, key)) tiles.tiles[slot].?.stale = true;
+    }
+}
+
+fn order(tiles: *const LooseGroundTiles, wanted: u32, index: u32) std.math.Order {
+    return std.math.order(wanted, tiles.sequences[index]);
+}
+
+/// Where in `list` those as new as `sequence` start.
+fn firstSince(tiles: *const LooseGroundTiles, list: []const u32, sequence: u32) usize {
+    var first = list.len;
+    // Few are new.
+    while (first > 0 and tiles.order(sequence, list[first - 1]) != .gt) first -= 1;
+    return first;
 }
 
 /// The slot of the tile for all of `sheet`, or of its fine `part`; `none` without one.
@@ -276,9 +303,10 @@ pub const Moment = struct {
     depth: f32 = 0,
 };
 
-/// Lists the work of a frame, `presses[new_first..]` having come since the
-/// last. Then notes it as done.
-pub fn plan(tiles: *LooseGroundTiles, presses: []const Press, new_first: u32, moment: Moment) std.mem.Allocator.Error!void {
+/// Lists the work of a frame, `fresh` being the places in `presses` of those that came since the last,
+/// each once and in that order. Then notes it as done. Those from `LooseGround.presses_max` on are pressed in
+/// and forgotten: a tile that is made later lacks them.
+pub fn plan(tiles: *LooseGroundTiles, presses: []const Press, fresh: []const u32, moment: Moment) std.mem.Allocator.Error!void {
     const gpa = tiles.gpa;
     for ([_]*std.ArrayList(Job){ &tiles.stamped, &tiles.sliding, &tiles.changed }) |list| {
         list.clearRetainingCapacity();
@@ -290,7 +318,13 @@ pub fn plan(tiles: *LooseGroundTiles, presses: []const Press, new_first: u32, mo
     for (tiles.tiles) |*slot| if (slot.*) |*tile| {
         tile.job = none;
     };
-    for (presses[new_first..], new_first..) |*press, i| try tiles.take(press, @intCast(i), &moment);
+    const new_first = tiles.newest + 1;
+    for (fresh) |index| {
+        tiles.newest += 1;
+        tiles.sequences[index] = tiles.newest;
+        try tiles.take(&presses[index], index, &moment);
+    }
+    defer for (fresh) |index| if (index >= LooseGround.presses_max) tiles.leave(&presses[index], index, &presses[index]);
     try tiles.followEye(presses, &moment);
     // Those woken may need tiles of their own, which must be there before any is listed.
     for (0..tiles.tiles.len) |slot| {
@@ -323,28 +357,59 @@ pub fn plan(tiles: *LooseGroundTiles, presses: []const Press, new_first: u32, mo
 
 /// Notes a new press for the sheets it reaches, and makes the tiles it needs.
 fn take(tiles: *LooseGroundTiles, press: *const Press, index: u32, moment: *const Moment) std.mem.Allocator.Error!void {
-    const out = press.reachOut();
-    const size = tiles.ground.sheetSize();
-    const low = [2]i32{ placeAt(press.at.x - out - tiles.ground.origin[0], size), placeAt(press.at.z - out - tiles.ground.origin[1], size) };
-    const high = [2]i32{ placeAt(press.at.x + out - tiles.ground.origin[0], size), placeAt(press.at.z + out - tiles.ground.origin[1], size) };
-    var z = low[1];
-    while (z <= high[1]) : (z += 1) {
-        var x = low[0];
-        while (x <= high[0]) : (x += 1) {
-            var sheet = tiles.places.get(.{ x, z }) orelse none;
-            while (sheet != none) : (sheet = tiles.next_there[sheet]) {
-                const bound = tiles.bounds[sheet];
-                const down = if (press.ball) press.radius() + moment.depth else press_height;
-                const up = if (press.ball) press.radius() else press_height;
-                if (press.at.y < bound[0] - up or press.at.y > bound[1] + down) continue;
-                const entry = try tiles.pressed.getOrPutValue(tiles.gpa, sheet, .empty);
-                try entry.value_ptr.append(tiles.gpa, index);
-                try tiles.ensure(.{ .sheet = sheet, .part = 0 });
-                if (moment.fine) try tiles.ensureParts(sheet, press, moment);
-            }
-        }
+    var under = tiles.sheetsUnder(press, moment.depth);
+    while (under.next()) |sheet| {
+        const entry = try tiles.pressed.getOrPutValue(tiles.gpa, sheet, .empty);
+        try entry.value_ptr.append(tiles.gpa, index);
+        try tiles.ensure(.{ .sheet = sheet, .part = 0 });
+        if (moment.fine) try tiles.ensureParts(sheet, press, moment);
     }
 }
+
+/// The sheets that `press` reaches in ground `depth` m deep.
+fn sheetsUnder(tiles: *const LooseGroundTiles, press: *const Press, depth: f32) SheetsUnder {
+    const out = press.reachOut();
+    const size = tiles.ground.sheetSize();
+    const origin = tiles.ground.origin;
+    const low = [2]i32{ placeAt(press.at.x - out - origin[0], size), placeAt(press.at.z - out - origin[1], size) };
+    return .{
+        .tiles = tiles,
+        .press = press,
+        .depth = depth,
+        .low = low,
+        .high = .{ placeAt(press.at.x + out - origin[0], size), placeAt(press.at.z + out - origin[1], size) },
+        .at = low,
+        .sheet = tiles.places.get(low) orelse none,
+    };
+}
+
+const SheetsUnder = struct {
+    tiles: *const LooseGroundTiles,
+    press: *const Press,
+    depth: f32,
+    low: [2]i32,
+    high: [2]i32,
+    at: [2]i32,
+    sheet: u32,
+
+    fn next(under: *SheetsUnder) ?u32 {
+        const press = under.press;
+        while (true) {
+            while (under.sheet != none) {
+                const sheet = under.sheet;
+                under.sheet = under.tiles.next_there[sheet];
+                const bound = under.tiles.bounds[sheet];
+                const down = if (press.ball) press.radius() + under.depth else press_height;
+                const up = if (press.ball) press.radius() else press_height;
+                if (press.at.y >= bound[0] - up and press.at.y <= bound[1] + down) return sheet;
+            }
+            under.at[0] += 1;
+            if (under.at[0] > under.high[0]) under.at = .{ under.low[0], under.at[1] + 1 };
+            if (under.at[1] > under.high[1]) return null;
+            under.sheet = under.tiles.places.get(under.at) orelse none;
+        }
+    }
+};
 
 fn placeAt(along: f32, size: f32) i32 {
     // Nothing is this far off.
@@ -372,6 +437,8 @@ fn followEye(tiles: *LooseGroundTiles, presses: []const Press, moment: *const Mo
     if (!moment.fine) return;
     const reach = tiles.ground.fine_reach + tiles.ground.sheetSize();
     for (tiles.pressed.keys(), tiles.pressed.values()) |sheet, list| {
+        // It may have had to go while farther away.
+        try tiles.ensure(.{ .sheet = sheet, .part = 0 });
         const corner = tiles.ground.cornerOf(&tiles.ground.sheets[sheet]);
         const half = tiles.ground.sheetSize() / 2;
         if (@abs(corner[0] + half - moment.eye.x) > reach + half or @abs(corner[1] + half - moment.eye.z) > reach + half) continue;
@@ -403,7 +470,15 @@ fn isNear(tiles: *const LooseGroundTiles, key: Key, eye: Vec3, slack: f32) bool 
     const reach = tiles.ground.fine_reach + slack;
     const x = @max(corner[0] - eye.x, eye.x - corner[0] - size);
     const z = @max(corner[1] - eye.z, eye.z - corner[1] - size);
-    return @max(x, z) <= reach;
+    return @max(x, z) <= reach and tiles.apartInHeight(key, eye) <= reach_height;
+}
+
+/// How far the floor of `key` may be under or over the camera for finer tiles, m: not that of the storey below.
+const reach_height = 3.5;
+
+fn apartInHeight(tiles: *const LooseGroundTiles, key: Key, eye: Vec3) f32 {
+    const bound = tiles.bounds[key.sheet];
+    return @max(bound[0] - eye.y, 0, eye.y - bound[1]);
 }
 
 fn reaches(tiles: *const LooseGroundTiles, press: *const Press, key: Key) bool {
@@ -412,7 +487,7 @@ fn reaches(tiles: *const LooseGroundTiles, press: *const Press, key: Key) bool {
     return press.at.x + out >= corner[0] and press.at.x - out <= corner[0] + size and press.at.z + out >= corner[1] and press.at.z - out <= corner[1] + size;
 }
 
-/// Makes the tile unless it is there, or there is no room and it is farther away than all others.
+/// Makes the tile unless it is there, or there is no room and all others go before it.
 fn ensure(tiles: *LooseGroundTiles, key: Key) std.mem.Allocator.Error!void {
     if (tiles.slotAt(key) != none) return;
     if (tiles.free.items.len == 0) tiles.makeRoom(key);
@@ -421,40 +496,48 @@ fn ensure(tiles: *LooseGroundTiles, key: Key) std.mem.Allocator.Error!void {
     tiles.tiles[slot] = .{ .key = key };
     tiles.slots[key.index()] = slot;
     if (tiles.by_distance.items.len == 0) return;
-    const place = std.sort.upperBound(u32, tiles.by_distance.items, Distance{ .tiles = tiles, .of = tiles.distanceTo(key) }, Distance.order);
+    const place = std.sort.upperBound(u32, tiles.by_distance.items, Rank{ .tiles = tiles, .of = tiles.rankOf(key) }, Rank.order);
     tiles.by_distance.insertAssumeCapacity(place, slot);
 }
 
-const Distance = struct {
+/// Which tiles are to go first when there is no room: the farthest, but fine ones long before those of
+/// whole sheets, without which nothing that was pressed into a sheet shows.
+const Rank = struct {
     tiles: *const LooseGroundTiles,
     of: f32,
 
-    fn order(wanted: Distance, slot: u32) std.math.Order {
-        return std.math.order(wanted.of, wanted.tiles.distanceTo(wanted.tiles.tiles[slot].?.key));
+    const fine = 8;
+
+    fn order(wanted: Rank, slot: u32) std.math.Order {
+        return std.math.order(wanted.of, wanted.tiles.rankOf(wanted.tiles.tiles[slot].?.key));
     }
 };
 
-/// Drops the tile farthest from the eye, if `wanted` is nearer.
+fn rankOf(tiles: *const LooseGroundTiles, key: Key) f32 {
+    return tiles.distanceTo(key) * @as(f32, if (key.part == 0) 1 else Rank.fine);
+}
+
+/// Drops the tile that is to go first, if `wanted` is to go after it.
 fn makeRoom(tiles: *LooseGroundTiles, wanted: Key) void {
     if (tiles.by_distance.items.len == 0) {
         for (tiles.tiles, 0..) |slot, i| if (slot != null) tiles.by_distance.appendAssumeCapacity(@intCast(i));
-        std.mem.sortUnstable(u32, tiles.by_distance.items, tiles, isNearer);
+        std.mem.sortUnstable(u32, tiles.by_distance.items, tiles, staysLonger);
     }
     const farthest = tiles.by_distance.getLast();
-    if (tiles.distanceTo(tiles.tiles[farthest].?.key) <= tiles.distanceTo(wanted)) return;
+    if (tiles.rankOf(tiles.tiles[farthest].?.key) <= tiles.rankOf(wanted)) return;
     _ = tiles.by_distance.pop();
     tiles.drop(farthest);
 }
 
-fn isNearer(tiles: *const LooseGroundTiles, a: u32, b: u32) bool {
-    return tiles.distanceTo(tiles.tiles[a].?.key) < tiles.distanceTo(tiles.tiles[b].?.key);
+fn staysLonger(tiles: *const LooseGroundTiles, a: u32, b: u32) bool {
+    return tiles.rankOf(tiles.tiles[a].?.key) < tiles.rankOf(tiles.tiles[b].?.key);
 }
 
 /// From where `plan` was last told the eye is.
 fn distanceTo(tiles: *const LooseGroundTiles, key: Key) f32 {
     const eye = tiles.eye;
     const corner, const size = tiles.squareOf(key);
-    return std.math.hypot(corner[0] + size / 2 - eye.x, corner[1] + size / 2 - eye.z);
+    return std.math.hypot(std.math.hypot(corner[0] + size / 2 - eye.x, corner[1] + size / 2 - eye.z), tiles.apartInHeight(key, eye));
 }
 
 fn drop(tiles: *LooseGroundTiles, slot: u32) void {
@@ -471,7 +554,7 @@ fn clear(tiles: *LooseGroundTiles) void {
 /// Whether a press that is new to `tile` reaches it.
 fn isPressedInto(tiles: *const LooseGroundTiles, tile: Tile, presses: []const Press, new_first: u32) bool {
     const list = tiles.pressed.getPtr(tile.key.sheet) orelse return false;
-    const from = if (tile.stale) 0 else std.sort.lowerBound(u32, list.items, new_first, order);
+    const from = if (tile.stale) 0 else tiles.firstSince(list.items, new_first);
     for (list.items[from..]) |index| if (tiles.reaches(&presses[index], tile.key)) return true;
     return false;
 }
@@ -518,14 +601,14 @@ fn listPresses(tiles: *LooseGroundTiles, slot: u32, presses: []const Press, new_
     const tile = &tiles.tiles[slot].?;
     const first: u32 = @intCast(tiles.press_indices.items.len);
     if (tiles.pressed.getPtr(tile.key.sheet)) |list| {
-        const from = if (tile.stale) 0 else std.sort.lowerBound(u32, list.items, new_first, order);
+        const from = if (tile.stale) 0 else tiles.firstSince(list.items, new_first);
         for (list.items[from..]) |index| {
             if (tiles.reaches(&presses[index], tile.key)) try tiles.press_indices.append(tiles.gpa, index);
         }
     }
     const count: u32 = @as(u32, @intCast(tiles.press_indices.items.len)) - first;
     if (count == 0 and !tile.stale) return;
-    const is_old = count > 0 and tiles.press_indices.items[first] < new_first;
+    const is_old = count > 0 and tiles.sequences[tiles.press_indices.items[first]] < new_first;
     tiles.listFor(slot, moment, first, count);
     tiles.stamped.items[tile.job].jumps = @intFromBool(is_old);
 }
@@ -610,6 +693,16 @@ fn testPress(x: f32, y: f32) Press {
     return .{ .at = .{ .x = x, .y = y, .z = 0.6 }, .half_width = 0.05, .half_length = 0.05, .share = 1 };
 }
 
+/// `count` places from `first` on.
+fn placesFrom(comptime first: u32, comptime count: u32) []const u32 {
+    const list = comptime made: {
+        var places_made: [count]u32 = undefined;
+        for (&places_made, first..) |*place, i| place.* = i;
+        break :made places_made;
+    };
+    return &list;
+}
+
 const far: Vec3 = .{ .x = 100, .y = 0, .z = 0 };
 const near: Vec3 = .{ .x = 2, .y = 1.7, .z = 0.6 };
 
@@ -618,22 +711,22 @@ test "nothing is kept until something is pressed in, which wakes its tile and th
     defer freeGround(&ground);
     var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
     defer tiles.deinit();
-    try tiles.plan(&.{}, 0, .{ .eye = far, .steps = 1, .seconds = 1 });
+    try tiles.plan(&.{}, &.{}, .{ .eye = far, .steps = 1, .seconds = 1 });
     try testing.expectEqual(0, tiles.changed.items.len);
     const presses = [_]Press{testPress(1.9, 0)};
-    try tiles.plan(&presses, 0, .{ .eye = far, .steps = 1, .seconds = 1 });
+    try tiles.plan(&presses, placesFrom(0, 1), .{ .eye = far, .steps = 1, .seconds = 1 });
     // Its own and both beside it, on its storey only.
     try testing.expectEqual(3, tiles.sliding.items.len);
     try testing.expectEqual(none, tiles.slotOf(4, null));
     for (1..settle_steps) |_| {
-        try tiles.plan(&presses, 1, .{ .eye = far, .steps = 1, .seconds = 1 });
+        try tiles.plan(&presses, &.{}, .{ .eye = far, .steps = 1, .seconds = 1 });
         try testing.expectEqual(0, tiles.stamped.items.len);
         try testing.expectEqual(3, tiles.sliding.items.len);
     }
-    try tiles.plan(&presses, 1, .{ .eye = far, .steps = 1, .seconds = 1 });
+    try tiles.plan(&presses, &.{}, .{ .eye = far, .steps = 1, .seconds = 1 });
     try testing.expectEqual(0, tiles.sliding.items.len);
     for (tiles.changed.items) |job| try testing.expectEqual(1, job.arrives);
-    try tiles.plan(&presses, 1, .{ .eye = far, .steps = 1, .seconds = 1 });
+    try tiles.plan(&presses, &.{}, .{ .eye = far, .steps = 1, .seconds = 1 });
     try testing.expectEqual(0, tiles.changed.items.len);
 }
 
@@ -642,7 +735,7 @@ test "sliding tiles know which of those around them slide, so that none is lost 
     defer freeGround(&ground);
     var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
     defer tiles.deinit();
-    try tiles.plan(&.{ testPress(1.3, 0), testPress(1.9, 3) }, 0, .{ .eye = near, .steps = 1, .seconds = 1 });
+    try tiles.plan(&.{ testPress(1.3, 0), testPress(1.9, 3) }, placesFrom(0, 2), .{ .eye = near, .steps = 1, .seconds = 1 });
     try testing.expect(tiles.sliding.items.len > 12);
     for (tiles.sliding.items) |job| for (job.around, 0..) |beside, side| {
         const slides = for (tiles.sliding.items) |other| {
@@ -661,10 +754,10 @@ test "fine tiles come with the camera, with every press in them in order, and go
     var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
     defer tiles.deinit();
     const presses = [_]Press{ testPress(1.9, 0), testPress(0.2, 0), testPress(1.91, 0) };
-    try tiles.plan(&presses, 0, .{ .eye = far, .steps = 0, .seconds = 1 });
+    try tiles.plan(&presses, placesFrom(0, 3), .{ .eye = far, .steps = 0, .seconds = 1 });
     const part = 1 * 4 + 1;
     try testing.expectEqual(none, tiles.slotOf(1, part));
-    try tiles.plan(&presses, 3, .{ .eye = near, .steps = 0, .seconds = 1 });
+    try tiles.plan(&presses, &.{}, .{ .eye = near, .steps = 0, .seconds = 1 });
     const slot = tiles.slotOf(1, part);
     const job = for (tiles.stamped.items) |job| {
         if (job.slot == slot) break job;
@@ -672,7 +765,7 @@ test "fine tiles come with the camera, with every press in them in order, and go
     try testing.expectEqual(1, job.reset);
     try testing.expectEqual([2]u32{ 1, 1 }, job.part);
     try testing.expectEqualSlices(u32, &.{ 0, 2 }, tiles.press_indices.items[job.first_press..][0..job.press_count]);
-    try tiles.plan(&presses, 3, .{ .eye = far, .steps = 0, .seconds = 1 });
+    try tiles.plan(&presses, &.{}, .{ .eye = far, .steps = 0, .seconds = 1 });
     try testing.expectEqual(none, tiles.slotOf(1, part));
     try testing.expect(tiles.slotOf(1, null) != none);
 }
@@ -683,15 +776,15 @@ test "what is laid on top reaches every tile once, and presses nothing in again"
     var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
     defer tiles.deinit();
     const presses = [_]Press{testPress(1.9, 0)};
-    try tiles.plan(&presses, 0, .{ .eye = far, .steps = 0, .seconds = 1 });
+    try tiles.plan(&presses, placesFrom(0, 1), .{ .eye = far, .steps = 0, .seconds = 1 });
     const before = tiles.stamped.items.len;
-    try tiles.plan(&presses, 1, .{ .eye = far, .steps = 0, .seconds = 1, .laid = 0.004 });
+    try tiles.plan(&presses, &.{}, .{ .eye = far, .steps = 0, .seconds = 1, .laid = 0.004 });
     try testing.expectEqual(before, tiles.stamped.items.len);
     for (tiles.stamped.items) |job| {
         try testing.expectEqual(0, job.reset + job.press_count);
         try testing.expectApproxEqAbs(0.004, job.fill, 1e-6);
     }
-    try tiles.plan(&presses, 1, .{ .eye = far, .steps = 0, .seconds = 1, .laid = 0.004 });
+    try tiles.plan(&presses, &.{}, .{ .eye = far, .steps = 0, .seconds = 1, .laid = 0.004 });
     try testing.expectEqual(0, tiles.changed.items.len);
 }
 
@@ -701,34 +794,78 @@ test "tiles are given what is laid in the same steps, whenever they were made" {
     var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
     defer tiles.deinit();
     const presses = [_]Press{ testPress(0.2, 0), testPress(4.1, 0) };
-    try tiles.plan(presses[0..1], 0, .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0101) });
-    try tiles.plan(&presses, 1, .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0119) });
+    try tiles.plan(&presses, placesFrom(0, 1), .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0101) });
+    try tiles.plan(&presses, placesFrom(1, 1), .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0119) });
     var laid: [slots_max]f32 = undefined;
     tiles.writeLaid(&laid);
     for (tiles.tiles, laid) |slot, given| try testing.expectApproxEqAbs(if (slot != null) @as(f32, 0.01) else 0, given, 1e-6);
-    try tiles.plan(&presses, 2, .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0119) });
+    try tiles.plan(&presses, &.{}, .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0119) });
     try testing.expectEqual(0, tiles.changed.items.len);
-    try tiles.plan(&presses, 2, .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0121) });
+    try tiles.plan(&presses, &.{}, .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0121) });
     try testing.expect(tiles.changed.items.len > 0);
 }
 
-test "forgotten presses leave the others in their places" {
+test "a press that takes another's place is pressed in last, and what it does not hide of that is made anew" {
     const ground = try testGround();
     defer freeGround(&ground);
     var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
     defer tiles.deinit();
-    const presses = [_]Press{ testPress(0.2, 0), testPress(1.9, 0), testPress(1.91, 0) };
-    try tiles.plan(&presses, 0, .{ .eye = far, .steps = 0, .seconds = 1 });
-    tiles.forget(2);
-    tiles.restart();
-    try tiles.plan(presses[2..], 1, .{ .eye = far, .steps = 0, .seconds = 1 });
-    var count: u32 = 0;
-    for (tiles.stamped.items) |job| count += job.press_count;
-    try testing.expectEqual(1, count);
+    var presses = [_]Press{ testPress(0.2, 0), testPress(0.25, 0) };
+    try tiles.plan(&presses, placesFrom(0, 2), .{ .eye = far, .steps = 0, .seconds = 1 });
+    // More of the first.
+    var more = presses[0];
+    more.half_length = 0.1;
+    tiles.leave(&presses[0], 0, &more);
+    presses[0] = more;
+    try tiles.plan(&presses, &.{0}, .{ .eye = far, .steps = 0, .seconds = 1 });
+    try testing.expectEqualSlices(u32, &.{0}, tiles.press_indices.items);
+    try testing.expectEqualSlices(u32, &.{ 1, 0 }, tiles.pressed.get(0).?.items);
+    // Another in its place, elsewhere.
+    const other = testPress(1.9, 0);
+    tiles.leave(&presses[0], 0, &other);
+    presses[0] = other;
+    try tiles.plan(&presses, &.{0}, .{ .eye = far, .steps = 0, .seconds = 1 });
+    const job = tiles.stamped.items[tiles.tiles[tiles.slotOf(0, null)].?.job];
+    try testing.expectEqual(1, job.reset);
+    try testing.expectEqualSlices(u32, &.{1}, tiles.press_indices.items[job.first_press..][0..job.press_count]);
+}
+
+test "what is only passing is pressed in once and not kept" {
+    const ground = try testGround();
+    defer freeGround(&ground);
+    var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
+    defer tiles.deinit();
+    const presses = try testing.allocator.alloc(Press, LooseGround.places_max);
+    defer testing.allocator.free(presses);
+    presses[LooseGround.presses_max] = testPress(1.9, 0);
+    try tiles.plan(presses, &.{LooseGround.presses_max}, .{ .eye = far, .steps = 0, .seconds = 1 });
+    try testing.expectEqualSlices(u32, &.{LooseGround.presses_max}, tiles.press_indices.items);
+    try testing.expectEqual(0, tiles.pressed.count());
+    try testing.expect(tiles.slotOf(1, null) != none);
+}
+
+test "a sheet keeps the tile for all of it however many fine ones want room, and gets it back when it had to go" {
+    const ground = try testGround();
+    defer freeGround(&ground);
+    var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
+    defer tiles.deinit();
+    // Room for three.
+    tiles.free.shrinkRetainingCapacity(3);
+    var wide = testPress(1.9, 0);
+    wide.half_width = 1;
+    wide.half_length = 1;
+    const presses = [_]Press{wide};
+    try tiles.plan(&presses, placesFrom(0, 1), .{ .eye = near, .steps = 0, .seconds = 1 });
+    for (0..3) |sheet| try testing.expect(tiles.slotOf(@intCast(sheet), null) != none);
+    tiles.drop(tiles.slotOf(1, null));
+    var on = near;
+    on.x += 1;
+    try tiles.plan(&presses, &.{}, .{ .eye = on, .steps = 0, .seconds = 1 });
+    try testing.expect(tiles.slotOf(1, null) != none);
 }
 
 test "once there is no room for more, those nearest to the eye have it, and each is found by its place" {
-    const across = 60;
+    const across = 70;
     const gpa = testing.allocator;
     const sheets = try gpa.alloc(Sheet, across * across);
     defer gpa.free(sheets);
@@ -748,7 +885,10 @@ test "once there is no room for more, those nearest to the eye have it, and each
         press.* = testPress((@as(f32, @floatFromInt(sheet.at[0])) + 0.5) * size, 0);
         press.at.z = (@as(f32, @floatFromInt(sheet.at[1])) + 0.5) * size;
     }
-    try tiles.plan(presses, 0, .{ .eye = .zero, .steps = 0, .seconds = 1, .fine = false });
+    const all = try gpa.alloc(u32, presses.len);
+    defer gpa.free(all);
+    for (all, 0..) |*place, i| place.* = @intCast(i);
+    try tiles.plan(presses, all, .{ .eye = .zero, .steps = 0, .seconds = 1, .fine = false });
     try testing.expectEqual(0, tiles.free.items.len);
     var farthest: f32 = 0;
     var nearest_left: f32 = std.math.floatMax(f32);
@@ -769,17 +909,17 @@ test "what is pressed in is shown bit by bit, but what a new tile finds there at
     var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
     defer tiles.deinit();
     const presses = [_]Press{ testPress(1.9, 0), testPress(1.95, 0) };
-    try tiles.plan(presses[0..1], 0, .{ .eye = far, .steps = 0, .seconds = 0.1 });
+    try tiles.plan(&presses, placesFrom(0, 1), .{ .eye = far, .steps = 0, .seconds = 0.1 });
     try testing.expectEqual(0, tiles.stamped.items[0].jumps);
     try testing.expectEqual(3, tiles.changed.items.len);
     try testing.expectEqual(0, tiles.changed.items[0].arrives);
     // The camera comes near, and so do finer tiles, with an old press and a new one.
-    try tiles.plan(&presses, 1, .{ .eye = near, .steps = 0, .seconds = 0.1 });
+    try tiles.plan(&presses, placesFrom(1, 1), .{ .eye = near, .steps = 0, .seconds = 0.1 });
     for (tiles.stamped.items) |job| if (job.press_count > 0) try testing.expectEqual(@intFromBool(job.part[0] + job.part[1] > 0), job.jumps);
     var frames: usize = 0;
     while (tiles.changed.items.len > 0) : (frames += 1) {
         if (frames == 2) for (tiles.changed.items) |job| try testing.expectEqual(1, job.arrives);
-        try tiles.plan(&presses, 2, .{ .eye = near, .steps = 0, .seconds = 0.1 });
+        try tiles.plan(&presses, &.{}, .{ .eye = near, .steps = 0, .seconds = 0.1 });
     }
     try testing.expectEqual(3, frames);
 }

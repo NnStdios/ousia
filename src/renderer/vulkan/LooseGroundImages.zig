@@ -65,7 +65,7 @@ const blocks_per_tile = (LooseGroundTiles.tile_cells / block_cells) * (LooseGrou
 const slot_side = LooseGroundTiles.tile_cells + 4;
 /// How many places a row has. The first must match `sheets_per_row`, the second `slots_per_row` in `shaders/loose_ground.slang`.
 const sheets_per_row = 128;
-const slots_per_row = 52;
+const slots_per_row = 64;
 
 /// Of the descriptor sets.
 pub fn createLayout(vkd: vk.DeviceProxy) Error!vk.DescriptorSetLayout {

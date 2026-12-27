@@ -286,7 +286,7 @@ const Scene = struct {
         for (outlines, 0..) |*outline, i| outline.* = .of(&ground, i);
         ground.outlines = outlines;
         var scene: Scene = .{ .ground = ground, .tiles = try .init(gpa, ground), .patches = .{ .gpa = gpa } };
-        try scene.tiles.plan(&.{press}, 0, .{ .eye = eye, .steps = 0, .seconds = 1 });
+        try scene.tiles.plan(&.{press}, &.{0}, .{ .eye = eye, .steps = 0, .seconds = 1 });
         try scene.patches.select(&ground, 0.2, &scene.tiles, open, eye);
         return scene;
     }

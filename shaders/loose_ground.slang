@@ -10,7 +10,7 @@ import ousia_noise;
 public static const int sheet_side = 19;
 // Must match those in src/renderer/vulkan/LooseGroundImages.zig.
 public static const int sheets_per_row = 128;
-public static const int slots_per_row = 52;
+public static const int slots_per_row = 64;
 public static const int slot_side = 36;
 public static const int block_cells = 8;
 // Must match `tile_cells` in src/renderer/LooseGroundTiles.zig.
@@ -326,6 +326,12 @@ public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 lo
         float2 away = abs(local + ground.bed.sheets[sheet].corner - eye);
         at.share = 1.0 - smoothstep(ground.fine_from, ground.fine_to, max(away.x, away.y));
     }
+    int2 part = clamp(int2(floor(local / ground.part_size)), 0, int(ground.parts) - 1);
+    if (at.share > 0.0)
+        at.fine = ground.slots[slots + 1 + uint(part.y) * ground.parts + uint(part.x)];
+    // Where nothing was pressed in, or there was no room for more.
+    if (at.fine == no_slot)
+        at.share = 0.0;
     at.coarse = ground.slots[slots];
     float2 cell = local / ground.size * float(tile_cells);
     if (at.coarse != no_slot && at.share < 1.0)
@@ -334,10 +340,6 @@ public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 lo
         at.touched = touchedIn(ground.touched, at.coarse, cell);
         at.coarse_since = max(ground.laid - ground.laid_by_tile[at.coarse], 0.0);
     }
-    if (at.share <= 0.0)
-        return at;
-    int2 part = clamp(int2(floor(local / ground.part_size)), 0, int(ground.parts) - 1);
-    at.fine = ground.slots[slots + 1 + uint(part.y) * ground.parts + uint(part.x)];
     if (at.fine == no_slot)
         return at;
     cell = (local / ground.part_size - float2(part)) * float(tile_cells);

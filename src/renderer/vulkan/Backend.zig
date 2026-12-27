@@ -405,8 +405,13 @@ pub fn setLooseGroundSpreads(backend: *Backend, image: ?Texture) void {
 }
 
 /// Presses into it; see `Renderer.pressLooseGround`.
-pub fn pressLooseGround(backend: *Backend, press: LooseGround.Press) std.mem.Allocator.Error!void {
-    return backend.recorder.loose_ground.press(press);
+pub fn pressLooseGround(backend: *Backend, place: u32, press: LooseGround.Press) std.mem.Allocator.Error!void {
+    return backend.recorder.loose_ground.press(place, press);
+}
+
+/// See `Renderer.pressLooseGroundNow`.
+pub fn pressLooseGroundNow(backend: *Backend, press: LooseGround.Press) std.mem.Allocator.Error!void {
+    return backend.recorder.loose_ground.pressNow(press);
 }
 
 /// Takes back what was pressed; see `Renderer.smoothLooseGround`.
