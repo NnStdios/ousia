@@ -7,6 +7,7 @@ const core = @import("core");
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
 const FrameSync = @import("FrameSync.zig");
+const GpuCheckpoints = @import("GpuCheckpoints.zig");
 
 const log = core.log;
 const Probe = core.FrameProfile.Probe;
@@ -38,10 +39,18 @@ ns_per_tick: f64 = 0,
 slots: [FrameSync.frames_in_flight]Slot = @splat(.{}),
 /// The slot being recorded; null while timestamps are off for this frame.
 recording: ?u32 = null,
+/// Marked at the same places, also while timestamps are off.
+checkpoints: GpuCheckpoints = .{},
 
 /// Creates the query pool on the graphics queue. Failing to is logged and
 /// leaves the timers reporting nothing, since a profiler must not stop the game.
 pub fn init(gpa: std.mem.Allocator, context: *const Context) GpuTimers {
+    var timers = withPool(gpa, context);
+    timers.checkpoints.available = context.gpu.checkpoints;
+    return timers;
+}
+
+fn withPool(gpa: std.mem.Allocator, context: *const Context) GpuTimers {
     const gpu = &context.gpu;
     const families = context.instance.api().getPhysicalDeviceQueueFamilyPropertiesAlloc(gpu.handle, gpa) catch {
         log.warn(.render, "out of memory checking for GPU timestamps; GPU times are off", .{});
@@ -90,6 +99,7 @@ pub fn collect(timers: *GpuTimers, context: *const Context, slot: u32, probe: Pr
 /// Prepares `slot`'s queries in `command_buffer`, outside any rendering, and
 /// starts timing. With `enabled` false the frame's marks do nothing.
 pub fn begin(timers: *GpuTimers, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, slot: u32, enabled: bool) void {
+    timers.checkpoints.begin(slot);
     const pool = timers.pool orelse return;
     timers.slots[slot].written = 0;
     timers.recording = if (enabled) slot else null;
@@ -101,6 +111,7 @@ pub fn begin(timers: *GpuTimers, vkd: vk.DeviceProxy, command_buffer: vk.Command
 /// Ends a part of the frame, which started where the last one ended. `label`
 /// and `part` are kept; see `FrameProfile.GpuPass`.
 pub fn mark(timers: *GpuTimers, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, label: []const u8, part: []const u8) void {
+    timers.checkpoints.mark(vkd, command_buffer, label, part);
     const slot = timers.recording orelse return;
     const state = &timers.slots[slot];
     if (state.written == queries_per_slot) return;

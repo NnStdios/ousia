@@ -41,15 +41,18 @@ pub fn init(instance: *const Instance, gpu: *const PhysicalDevice) Error!Device 
     var descriptor_indexing = PhysicalDevice.bindless_features;
     descriptor_indexing.p_next = &buffer_device_address;
     const features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &descriptor_indexing, .features = .{ .texture_compression_bc = .true, .shader_clip_distance = .true, .shader_storage_image_extended_formats = .true, .sampler_anisotropy = .true, .dual_src_blend = .true, .shader_sampled_image_array_dynamic_indexing = .true } };
-    const extensions = [_][*:0]const u8{vk.device_extensions.khr_swapchain.name} ++ PhysicalDevice.ray_query_extensions;
-    const extension_count: u32 = if (gpu.ray_queries) extensions.len else 1;
+    var extensions_buffer: [2 + PhysicalDevice.ray_query_extensions.len][*:0]const u8 = undefined;
+    var extensions: std.ArrayList([*:0]const u8) = .initBuffer(&extensions_buffer);
+    extensions.appendAssumeCapacity(vk.device_extensions.khr_swapchain.name);
+    if (gpu.ray_queries) extensions.appendSliceAssumeCapacity(&PhysicalDevice.ray_query_extensions);
+    if (gpu.checkpoints) extensions.appendAssumeCapacity(vk.device_extensions.nv_device_diagnostic_checkpoints.name);
 
     const handle = instance.api().createDevice(gpu.handle, &.{
         .p_next = &features,
         .queue_create_info_count = queue_count,
         .p_queue_create_infos = &queue_infos,
-        .enabled_extension_count = extension_count,
-        .pp_enabled_extension_names = &extensions,
+        .enabled_extension_count = @intCast(extensions.items.len),
+        .pp_enabled_extension_names = extensions.items.ptr,
     }, null) catch |err| {
         log.err(.render, "vkCreateDevice failed on {s}: {t}", .{ gpu.name(), err });
         return error.DeviceCreateFailed;

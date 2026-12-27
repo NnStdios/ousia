@@ -470,7 +470,7 @@ pub fn drawFrame(backend: *Backend, frame: *const Frame) DrawError!bool {
 
     const probe = backend.probe;
     const fence_wait = probe.start();
-    _ = vkd.waitForFences(&.{sync.done}, .true, std.math.maxInt(u64)) catch |err| return gpuFailed("waiting for a frame", err);
+    _ = vkd.waitForFences(&.{sync.done}, .true, std.math.maxInt(u64)) catch |err| return backend.frameFailed("waiting for a frame", err);
     probe.stop(.draw_fence_wait, fence_wait);
     const slot: u32 = @intCast(backend.frames.index);
     backend.gpu_timers.collect(backend.context, slot, probe);
@@ -488,7 +488,7 @@ pub fn drawFrame(backend: *Backend, frame: *const Frame) DrawError!bool {
             backend.stale = true;
             return false;
         },
-        else => return gpuFailed("acquiring a swapchain image", err),
+        else => return backend.frameFailed("acquiring a swapchain image", err),
     };
     probe.stop(.draw_acquire, acquire);
     if (acquired.result == .suboptimal_khr) backend.stale = true;
@@ -522,7 +522,7 @@ pub fn drawFrame(backend: *Backend, frame: *const Frame) DrawError!bool {
         .p_command_buffer_infos = &commands,
         .signal_semaphore_info_count = signal.len,
         .p_signal_semaphore_infos = &signal,
-    }}, sync.done) catch |err| return gpuFailed("submitting a frame", err);
+    }}, sync.done) catch |err| return backend.frameFailed("submitting a frame", err);
     probe.stop(.draw_submit, submit);
     backend.frames.advance();
 
@@ -539,7 +539,7 @@ pub fn drawFrame(backend: *Backend, frame: *const Frame) DrawError!bool {
             backend.stale = true;
             return true;
         },
-        else => return gpuFailed("presenting a frame", err),
+        else => return backend.frameFailed("presenting a frame", err),
     };
     if (present_result == .suboptimal_khr) backend.stale = true;
     return true;
@@ -620,6 +620,12 @@ fn recordFrame(backend: *Backend, sync: *const FrameSync.Frame, frame: *const Fr
         .accepts_blit = backend.blit_filter != null,
     }, &backend.gpu_timers);
     try vkd.endCommandBuffer(command_buffer);
+}
+
+/// `gpuFailed` for where a lost device shows, with what the GPU was doing.
+fn frameFailed(backend: *const Backend, what: []const u8, err: anyerror) DrawError {
+    if (err == error.DeviceLost) backend.gpu_timers.checkpoints.report(backend.context.device.api(), backend.context.device.graphics_queue);
+    return gpuFailed(what, err);
 }
 
 fn gpuFailed(what: []const u8, err: anyerror) DrawError {
