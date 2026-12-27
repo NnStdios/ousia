@@ -346,7 +346,9 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             height = min(height, lerp(height, to, saturate(shape.x * 8.0)));
         // Nor where there is too little for a rim, which would only make it look deeper.
         left *= saturate((untouched - loose_thin) / (2.0 * loose_thin));
-        float raised = min(height, 0.0) + hole * wide * press.rim * shape.y * left;
+        // It piles up only what still lies over its bottom.
+        float moved = clamp(untouched + height - (untouched - hole), 0.0, hole);
+        float raised = min(height, 0.0) + moved * wide * press.rim * shape.y * left;
         height = max(height, min(raised, rim_most * untouched));
         packed = max(packed, max(shape.x, rim_packs * shape.y) * saturate(hole / 0.01));
     }
