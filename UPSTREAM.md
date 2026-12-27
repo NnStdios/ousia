@@ -81,3 +81,7 @@ Against 480dd64 (v4.8.1 plus 10 commits). The fork's `agon` branch, which `build
 ## libmysofa (hoene/libmysofa)
 
 - [ ] Its `tests` folder makes a fetch 251 MB, and a package with no `build.zig.zon` cannot leave it out with `paths`. Only `src` and `LICENSE` are used.
+
+## SPIRV-Tools (KhronosGroup/SPIRV-Tools), in Slang 2026.14
+
+- [ ] The optimizer crashes in `ReassociateNestedMulDivFloat` (`folding_rules.cpp`, `Reciprocal` of a null constant) on a vector divided by a constant and then by 1 over what is only known at run time, such as `(data[2] / 65535.0) / (1.0 / size)` for two `float2`; without the first division it does not. Workaround: `lay` in `shaders/loose_ground_sim.slang` unpacks with `unpackUnorm2x16ToFloat` in place of dividing.

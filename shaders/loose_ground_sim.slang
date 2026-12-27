@@ -181,6 +181,15 @@ static const float share_most = 2.0;
 
 static const int groups_per_sheet = 3;
 
+// The baked light in `slot`, as smooth as the floors have it up close, or shadows would
+// have other edges on what lies on them.
+float3 smoothLight(uint slot, float2 uv)
+{
+    float2 size;
+    textures[slot].GetDimensions(size.x, size.y);
+    return cubicRead(slot, uv, 1.0 / size, 0.0);
+}
+
 // Puts the floors, and the light on them, where they can be read blended. Dispatched with a sheet per group along x and its parts along y.
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -195,12 +204,12 @@ void lay(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     Sample sample = step.samples[index];
     floors[pixel] = float4(unpackHalf2x16ToFloat(sample.floor_), unpackHalf2x16ToFloat(sample.ledge));
     shares[pixel] = float(step.sample_shares[index >> 2] >> ((index & 3) * 8) & 0xff) / 255.0 * share_most;
-    float2 uv = float2(sample.light & 0xffff, sample.light >> 16) / 65535.0;
+    float2 uv = unpackUnorm2x16ToFloat(sample.light);
     if (step.light != 0)
-        light[pixel] = textures[step.light].SampleLevel(clamp_sampler, uv, 0.0).rgb;
+        light[pixel] = smoothLight(step.light, uv);
     if (step.sky_color == 0)
         return;
-    sky_color[pixel] = textures[step.sky_color].SampleLevel(clamp_sampler, uv, 0.0).rgb;
+    sky_color[pixel] = smoothLight(step.sky_color, uv);
     sky_direction[pixel] = textures[step.sky_direction].SampleLevel(clamp_sampler, uv, 0.0);
 }
 
