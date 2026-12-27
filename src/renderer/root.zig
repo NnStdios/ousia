@@ -12,6 +12,10 @@ pub const Renderer = @import("Renderer.zig");
 pub const DrawList = @import("DrawList.zig");
 /// One frame as a list of passes, for a game that puts its frames together itself.
 pub const Frame = @import("Frame.zig");
+/// An image of someone else's that `Frame.show` copies into.
+pub const HostImage = @import("HostImage.zig");
+/// Someone else making the Vulkan objects to draw with, as a headset's software does.
+pub const VulkanHost = @import("VulkanHost.zig");
 /// Passes to add to a `Frame`, the standard frame among them.
 pub const passes = @import("passes.zig");
 /// A handle to a texture on the GPU.

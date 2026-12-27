@@ -7,6 +7,7 @@ const core = @import("core");
 const vk = @import("vulkan");
 const Instance = @import("Instance.zig");
 const PhysicalDevice = @import("PhysicalDevice.zig");
+const VulkanHost = @import("../VulkanHost.zig");
 
 const log = core.log;
 
@@ -24,8 +25,8 @@ graphics_queue: vk.Queue,
 /// The same queue as `graphics_queue` when one family does both.
 present_queue: vk.Queue,
 
-/// Creates the device and fetches queue 0 of each needed family.
-pub fn init(instance: *const Instance, gpu: *const PhysicalDevice) Error!Device {
+/// Creates the device, through `host` if there is one, and fetches queue 0 of each needed family.
+pub fn init(instance: *const Instance, gpu: *const PhysicalDevice, host: ?VulkanHost) Error!Device {
     const priority = [_]f32{1.0};
     const families = gpu.queues;
     const queue_infos = [_]vk.DeviceQueueCreateInfo{
@@ -49,13 +50,14 @@ pub fn init(instance: *const Instance, gpu: *const PhysicalDevice) Error!Device 
     if (gpu.checkpoints) extensions.appendAssumeCapacity(vk.device_extensions.nv_device_diagnostic_checkpoints.name);
     if (gpu.faults) extensions.appendAssumeCapacity(vk.device_extensions.ext_device_fault.name);
 
-    const handle = instance.api().createDevice(gpu.handle, &.{
+    const create_info: vk.DeviceCreateInfo = .{
         .p_next = &features,
         .queue_create_info_count = queue_count,
         .p_queue_create_infos = &queue_infos,
         .enabled_extension_count = @intCast(extensions.items.len),
         .pp_enabled_extension_names = extensions.items.ptr,
-    }, null) catch |err| {
+    };
+    const handle = (if (host) |creator| createThrough(creator, gpu, &create_info) else instance.api().createDevice(gpu.handle, &create_info, null)) catch |err| {
         log.err(.render, "vkCreateDevice failed on {s}: {t}", .{ gpu.name(), err });
         return error.DeviceCreateFailed;
     };
@@ -67,6 +69,14 @@ pub fn init(instance: *const Instance, gpu: *const PhysicalDevice) Error!Device 
         .graphics_queue = wrapper.getDeviceQueue(handle, families.graphics, 0),
         .present_queue = wrapper.getDeviceQueue(handle, families.present, 0),
     };
+}
+
+fn createThrough(host: VulkanHost, gpu: *const PhysicalDevice, create_info: *const vk.DeviceCreateInfo) error{HostFailed}!vk.Device {
+    var handle: usize = 0;
+    const result = host.createDevice(host.ctx, @intFromPtr(gpu.handle), create_info, &handle);
+    if (result == 0 and handle != 0) return @ptrFromInt(handle);
+    log.err(.render, "the headset's vkCreateDevice returned {d}", .{result});
+    return error.HostFailed;
 }
 
 /// Waits for the GPU to finish all work, then destroys the device.

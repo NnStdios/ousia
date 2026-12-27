@@ -21,6 +21,9 @@ pub const View = struct {
     placement: scaling.Placement,
     /// Draws at the content's size and scales the result into the window.
     scaled: bool,
+    /// Whether the window has an image to draw into; without one, only what
+    /// leaves the frame another way is drawn (`Frame.keep` and `Frame.show`).
+    has_window: bool = true,
 
     /// The pixels of a target of scale 1.
     pub fn baseSize(view: View) scaling.Size {
@@ -77,7 +80,7 @@ pub const Group = struct {
     depth_store: bool,
     /// Copies its pass's read target into `color`; the loads and stores mean nothing.
     copy: bool,
-    /// Copies `color` into a cubemap (`Frame.KeepPass`); the loads and stores mean nothing.
+    /// Copies `color` out of the frame (`Frame.KeepPass`, `Frame.ShowPass`); the loads and stores mean nothing.
     keep: bool = false,
 };
 
@@ -138,7 +141,7 @@ pub const Plan = struct {
         @memset(plan.uses.items, .{});
         try plan.target_images.resize(plan.gpa, frame.targets.items.len);
         @memset(plan.target_images.items, no_image);
-        try plan.findLive(frame);
+        try plan.findLive(frame, view);
         plan.own_screen = view.scaled or plan.screenNeedsImage(frame, view);
         try plan.group(frame, view);
         plan.findUses(frame);
@@ -158,9 +161,9 @@ pub const Plan = struct {
     }
 
     /// Backwards from the screen: a pass is live if something after it needs its output.
-    fn findLive(plan: *Plan, frame: *const Frame) std.mem.Allocator.Error!void {
+    fn findLive(plan: *Plan, frame: *const Frame, view: View) std.mem.Allocator.Error!void {
         const uses = plan.uses.items;
-        if (uses.len > 0) uses[Target.screen.index].needed = true;
+        if (uses.len > 0) uses[Target.screen.index].needed = view.has_window;
         try plan.live.resize(plan.gpa, frame.passes.items.len);
         var i = frame.passes.items.len;
         while (i > 0) {
@@ -217,14 +220,14 @@ pub const Plan = struct {
                 .color_store = true,
                 .depth_store = true,
                 .copy = pass.work == .copy,
-                .keep = pass.work == .keep,
+                .keep = pass.keeps(),
             });
         }
     }
 
     /// Whether `pass` can be drawn in the same rendering as `last`.
     fn joins(last: *const Group, pass: *const Frame.Pass, frame: *const Frame) bool {
-        if (last.copy or last.keep or pass.work == .copy or pass.work == .keep or last.color != pass.output) return false;
+        if (last.copy or last.keep or pass.work == .copy or pass.keeps() or last.color != pass.output) return false;
         if (last.depth) |depth| {
             if (pass.depth) |other| if (other != depth) return false;
             // Kept out of renderings with depth, so a full-screen shader needs one pipeline less.
@@ -478,6 +481,25 @@ test "a pass kept in a cubemap is drawn though nothing in the frame reads it" {
     try testing.expectEqual(3, f.plan.groups.items.len);
     try testing.expect(f.plan.groups.items[1].keep and !f.plan.groups.items[1].copy);
     try testing.expectEqual(face, f.plan.groups.items[1].color);
+}
+
+test "without a window only what is shown elsewhere is drawn" {
+    var f: Fixture = .init();
+    defer f.deinit();
+    const eye_size: scaling.Size = .{ .width = 64, .height = 64 };
+    const eye = try f.frame.target(.{ .format = .color, .size = .{ .pixels = eye_size } });
+    try f.frame.scene(.{ .list = &f.list, .color = eye });
+    try f.frame.show(.{ .from = eye, .into = .{ .handle = 1, .size = eye_size } });
+    try f.frame.quads(.{ .list = &f.list, .into = .screen });
+    try testing.expect(f.frame.showsElsewhere());
+    var view = plain_view;
+    try f.plan.build(&f.frame, view);
+    try testing.expectEqual(@as(usize, 3), f.plan.groups.items.len);
+    try testing.expect(f.plan.groups.items[1].keep);
+    view.has_window = false;
+    try f.plan.build(&f.frame, view);
+    try testing.expectEqual(@as(usize, 2), f.plan.groups.items.len);
+    try testing.expect(!f.plan.isLive(2));
 }
 
 test "reading a target between two draws into it splits them" {

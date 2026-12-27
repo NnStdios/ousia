@@ -12,6 +12,7 @@ const platform = @import("platform");
 const vk = @import("vulkan");
 const Context = @import("Context.zig");
 const Swapchain = @import("Swapchain.zig");
+const VulkanHost = @import("../VulkanHost.zig");
 const FrameSync = @import("FrameSync.zig");
 const GpuBuffer = @import("GpuBuffer.zig");
 const GpuTimers = @import("GpuTimers.zig");
@@ -114,6 +115,9 @@ recorder: FrameRecorder,
 stale: bool = false,
 /// Whether presenting waits for the display; see `Swapchain.choosePresentMode`.
 vsync: bool = true,
+/// Whether the last frame was shown elsewhere too (`Frame.show`), which then
+/// sets the pace, so that presenting must not wait for the display.
+paced_elsewhere: bool = false,
 /// How content is placed in the window and drawn; see `scaling.Scaling`.
 content_scaling: scaling.Scaling = .{},
 /// A content size too large for the device, so it is logged once.
@@ -127,9 +131,10 @@ probe: core.FrameProfile.Probe = .{},
 gpu_timers: GpuTimers,
 
 /// Brings up Vulkan for `window`. `library`, `window`, and `storage.dir`
-/// must outlive the backend; `gpa` owns it and its swapchain arrays.
-pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform.VulkanLibrary, window: *platform.Window) Error!*Backend {
-    const context = try Context.create(gpa, library, window.title);
+/// must outlive the backend; `gpa` owns it and its swapchain arrays. See
+/// `Renderer.createOn` for `host`.
+pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform.VulkanLibrary, window: *platform.Window, host: ?VulkanHost) Error!*Backend {
+    const context = try Context.create(gpa, library, window.title, host);
     errdefer context.destroy(gpa);
     const instance = @intFromPtr(context.instance.handle);
     const surface: vk.SurfaceKHR = @fromBackingInt(@intCast(try window.createVulkanSurface(instance)));
@@ -199,6 +204,22 @@ pub fn destroy(backend: *Backend) void {
     const gpa = backend.gpa;
     context.destroy(gpa);
     gpa.destroy(backend);
+}
+
+/// See `Renderer.vulkanHandles`.
+pub fn handles(backend: *const Backend) VulkanHost.Handles {
+    const context = backend.context;
+    return .{
+        .instance = @intFromPtr(context.instance.handle),
+        .gpu = @intFromPtr(context.gpu.handle),
+        .device = @intFromPtr(context.device.handle),
+        .queue_family = context.gpu.queues.graphics,
+    };
+}
+
+/// See `Renderer.waitIdle`.
+pub fn waitIdle(backend: *Backend) DrawError!void {
+    backend.context.device.api().deviceWaitIdle() catch |err| return backend.frameFailed("waiting for the GPU", err);
 }
 
 /// Creates a texture; see `Renderer.createTexture`.
@@ -472,43 +493,52 @@ fn windowSize(window: *const platform.Window) scaling.Size {
 }
 
 /// Draws `frame` and presents it. Returns false without drawing when the
-/// window has no drawable area.
+/// window has no drawable area, unless the frame is shown elsewhere too
+/// (`Frame.show`): that never waits for the window, nor needs it.
 pub fn drawFrame(backend: *Backend, frame: *const Frame) DrawError!bool {
-    const swapchain = try backend.readySwapchain() orelse return false;
+    const shown_elsewhere = frame.showsElsewhere();
+    if (shown_elsewhere != backend.paced_elsewhere) {
+        backend.paced_elsewhere = shown_elsewhere;
+        backend.stale = backend.stale or backend.vsync;
+    }
+    const ready = try backend.readySwapchain();
+    if (ready == null and !shown_elsewhere) return false;
     const vkd = backend.context.device.api();
     const sync = backend.frames.current();
-    const view = backend.viewFor(swapchain);
 
     const probe = backend.probe;
     const fence_wait = probe.start();
     _ = vkd.waitForFences(&.{sync.done}, .true, std.math.maxInt(u64)) catch |err| return backend.frameFailed("waiting for a frame", err);
     probe.stop(.draw_fence_wait, fence_wait);
+    var target: ?WindowImage = null;
+    if (shown_elsewhere) if (ready) |swapchain| {
+        target = try backend.acquire(swapchain, sync, 0);
+    };
+    const view = if (ready) |swapchain| view: {
+        var view = backend.viewFor(swapchain);
+        view.has_window = target != null or !shown_elsewhere;
+        break :view view;
+    } else windowless_view;
     const slot: u32 = @intCast(backend.frames.index);
     backend.gpu_timers.collect(backend.context, slot, probe);
     // After the fence wait: the GPU is done with this frame's buffers.
     backend.textures.collect(backend.context, &backend.gpu_allocator, backend.frames.submitted);
     backend.meshes.collect(backend.context, &backend.gpu_allocator, backend.frames.submitted);
-    try backend.recorder.begin(slot, backend.frames.submitted, swapchain.format);
+    try backend.recorder.begin(slot, backend.frames.submitted, if (ready) |swapchain| swapchain.format else Swapchain.usual_format);
     try backend.recorder.prepareQuads(frame, view, probe);
     const prepare = probe.start();
     try backend.recorder.prepareScenes(frame, view, backend.frames.submitted);
     probe.stop(.draw_prepare_scene, prepare);
-    const acquire = probe.start();
-    const acquired = vkd.acquireNextImageKHR(swapchain.handle, std.math.maxInt(u64), sync.image_acquired, .null) catch |err| switch (err) {
-        error.OutOfDateKHR => {
-            backend.stale = true;
-            return false;
-        },
-        else => return backend.frameFailed("acquiring a swapchain image", err),
-    };
-    probe.stop(.draw_acquire, acquire);
-    if (acquired.result == .suboptimal_khr) backend.stale = true;
+    if (!shown_elsewhere) {
+        const acquiring = probe.start();
+        target = try backend.acquire(ready.?, sync, std.math.maxInt(u64)) orelse return false;
+        probe.stop(.draw_acquire, acquiring);
+    }
     // Reset only once an image is sure to be submitted, or the next wait would hang.
     vkd.resetFences(&.{sync.done}) catch |err| return gpuFailed("resetting a fence", err);
 
-    const image = acquired.image_index;
     const record = probe.start();
-    backend.recordFrame(sync, frame, swapchain, image, view) catch |err| return gpuFailed("recording a frame", err);
+    backend.recordFrame(sync, frame, target, view) catch |err| return gpuFailed("recording a frame", err);
     probe.stop(.draw_record, record);
 
     const wait = [_]vk.SemaphoreSubmitInfo{.{
@@ -517,8 +547,9 @@ pub fn drawFrame(backend: *Backend, frame: *const Frame) DrawError!bool {
         .stage_mask = FrameRecorder.acquire_stages,
         .device_index = 0,
     }};
+    const window_count: u32 = if (target == null) 0 else 1;
     const signal = [_]vk.SemaphoreSubmitInfo{.{
-        .semaphore = swapchain.render_finished[image],
+        .semaphore = if (target) |shown| shown.swapchain.render_finished[shown.index] else .null,
         .value = 0,
         // All commands, so the signal also covers the final layout change for present.
         .stage_mask = .{ .all_commands = true },
@@ -527,24 +558,25 @@ pub fn drawFrame(backend: *Backend, frame: *const Frame) DrawError!bool {
     const commands = [_]vk.CommandBufferSubmitInfo{.{ .command_buffer = sync.command_buffer, .device_mask = 0 }};
     const submit = probe.start();
     vkd.queueSubmit2(backend.context.device.graphics_queue, &.{.{
-        .wait_semaphore_info_count = wait.len,
+        .wait_semaphore_info_count = window_count,
         .p_wait_semaphore_infos = &wait,
         .command_buffer_info_count = commands.len,
         .p_command_buffer_infos = &commands,
-        .signal_semaphore_info_count = signal.len,
+        .signal_semaphore_info_count = window_count,
         .p_signal_semaphore_infos = &signal,
     }}, sync.done) catch |err| return backend.frameFailed("submitting a frame", err);
     probe.stop(.draw_submit, submit);
     backend.frames.advance();
 
+    const shown = target orelse return true;
     const present = probe.start();
     defer probe.stop(.draw_present, present);
     const present_result = vkd.queuePresentKHR(backend.context.device.present_queue, &.{
         .wait_semaphore_count = 1,
-        .p_wait_semaphores = @ptrCast(&swapchain.render_finished[image]),
+        .p_wait_semaphores = @ptrCast(&shown.swapchain.render_finished[shown.index]),
         .swapchain_count = 1,
-        .p_swapchains = @ptrCast(&swapchain.handle),
-        .p_image_indices = @ptrCast(&image),
+        .p_swapchains = @ptrCast(&shown.swapchain.handle),
+        .p_image_indices = @ptrCast(&shown.index),
     }) catch |err| switch (err) {
         error.OutOfDateKHR => {
             backend.stale = true;
@@ -554,6 +586,36 @@ pub fn drawFrame(backend: *Backend, frame: *const Frame) DrawError!bool {
     };
     if (present_result == .suboptimal_khr) backend.stale = true;
     return true;
+}
+
+/// The image of the window's a frame is drawn into.
+const WindowImage = struct {
+    swapchain: *const Swapchain,
+    index: u32,
+};
+
+/// The view of a frame while the window has no size.
+const windowless_view: frame_plan.View = blk: {
+    const least: scaling.Size = .{ .width = 1, .height = 1 };
+    break :blk .{ .window = least, .content = least, .placement = .{ .src = .full(least), .dst = .full(least) }, .scaled = false, .has_window = false };
+};
+
+/// The next image to draw into, waiting `timeout_ns` for it at most. Null
+/// when there was none by then, or the window changed and needs new ones.
+fn acquire(backend: *Backend, swapchain: *const Swapchain, sync: *const FrameSync.Frame, timeout_ns: u64) DrawError!?WindowImage {
+    const acquired = backend.context.device.api().acquireNextImageKHR(swapchain.handle, timeout_ns, sync.image_acquired, .null) catch |err| switch (err) {
+        error.OutOfDateKHR => {
+            backend.stale = true;
+            return null;
+        },
+        else => return backend.frameFailed("acquiring a swapchain image", err),
+    };
+    switch (acquired.result) {
+        .timeout, .not_ready => return null,
+        .suboptimal_khr => backend.stale = true,
+        else => {},
+    }
+    return .{ .swapchain = swapchain, .index = acquired.image_index };
 }
 
 /// How a frame reaches the window now. Falls back to drawing sharp (logged
@@ -605,14 +667,14 @@ fn rebuildSwapchain(backend: *Backend, extent: vk.Extent2D) DrawError!void {
     // Simple and safe: resizes and vsync changes are rare, so a full GPU wait costs nothing that matters.
     context.device.api().deviceWaitIdle() catch |err| return gpuFailed("waiting for the GPU before a resize", err);
     const old = if (backend.swapchain) |*swapchain| swapchain.handle else .null;
-    const fresh = try Swapchain.init(backend.gpa, context, backend.surface, extent, old, backend.vsync);
+    const fresh = try Swapchain.init(backend.gpa, context, backend.surface, extent, old, backend.vsync and !backend.paced_elsewhere);
     if (backend.swapchain) |*swapchain| swapchain.deinit(backend.gpa, context);
     backend.swapchain = fresh;
     backend.stale = false;
     backend.blit_filter = fresh.blitFilter(context);
 }
 
-fn recordFrame(backend: *Backend, sync: *const FrameSync.Frame, frame: *const Frame, swapchain: *const Swapchain, image: u32, view: frame_plan.View) !void {
+fn recordFrame(backend: *Backend, sync: *const FrameSync.Frame, frame: *const Frame, target: ?WindowImage, view: frame_plan.View) !void {
     const vkd = backend.context.device.api();
     const command_buffer = sync.command_buffer;
     try vkd.resetCommandPool(sync.command_pool, .{});
@@ -623,13 +685,13 @@ fn recordFrame(backend: *Backend, sync: *const FrameSync.Frame, frame: *const Fr
     try backend.meshes.record(backend.context, &backend.gpu_allocator, command_buffer, backend.frames.index);
     backend.probe.stop(.draw_upload, upload);
     backend.gpu_timers.mark(vkd, command_buffer, "uploads", "");
-    try backend.recorder.record(command_buffer, frame, view, .{
-        .image = swapchain.images[image],
-        .view = swapchain.views[image],
-        .extent = swapchain.extent,
+    try backend.recorder.record(command_buffer, frame, view, if (target) |shown| .{
+        .image = shown.swapchain.images[shown.index],
+        .view = shown.swapchain.views[shown.index],
+        .extent = shown.swapchain.extent,
         .filter = if (backend.content_scaling.filter == .nearest) .nearest else backend.blit_filter orelse .nearest,
         .accepts_blit = backend.blit_filter != null,
-    }, &backend.gpu_timers);
+    } else null, &backend.gpu_timers);
     try vkd.endCommandBuffer(command_buffer);
 }
 

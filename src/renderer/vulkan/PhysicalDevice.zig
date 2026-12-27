@@ -9,6 +9,7 @@ const core = @import("core");
 const platform = @import("platform");
 const vk = @import("vulkan");
 const Instance = @import("Instance.zig");
+const VulkanHost = @import("../VulkanHost.zig");
 
 const log = core.log;
 
@@ -120,14 +121,16 @@ pub const ray_query_extensions = [_][*:0]const u8{
 };
 
 /// Picks the GPU to render with and logs why any others were skipped.
-/// `gpa` is used only for temporary queries.
-pub fn select(gpa: std.mem.Allocator, instance: *const Instance, library: *const platform.VulkanLibrary) Error!PhysicalDevice {
+/// `gpa` is used only for temporary queries. With a `host` it can only be the one the host names.
+pub fn select(gpa: std.mem.Allocator, instance: *const Instance, library: *const platform.VulkanLibrary, host: ?VulkanHost) Error!PhysicalDevice {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const vki = instance.api();
 
-    const handles = vki.enumeratePhysicalDevicesAlloc(arena) catch |err| return queryFailed(err);
+    const all = vki.enumeratePhysicalDevicesAlloc(arena) catch |err| return queryFailed(err);
+    const only: ?[1]vk.PhysicalDevice = if (host) |chooser| .{@ptrFromInt(chooser.chooseGpu(chooser.ctx, @intFromPtr(instance.handle)) orelse return error.NoSuitableGpu)} else null;
+    const handles: []const vk.PhysicalDevice = if (only) |*one| one else all;
     if (handles.len == 0) {
         log.err(.render, "no Vulkan GPU found (is a Vulkan driver installed?)", .{});
         return error.NoSuitableGpu;

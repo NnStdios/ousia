@@ -35,6 +35,7 @@ pub const Shaders = struct {
     bloom_up: Shader,
     reflection_filter: Shader,
     panel: Shader,
+    cover: Shader,
 
     /// They are freed with `gfx`.
     pub fn create(gfx: *Renderer) Renderer.ShaderError!Shaders {
@@ -44,6 +45,7 @@ pub const Shaders = struct {
             .bloom_up = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.bloom_up, .name = "bloom_up" }),
             .reflection_filter = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.reflection_filter, .name = "reflection_filter" }),
             .panel = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.panel, .name = "panel" }),
+            .cover = try gfx.createShader(.{ .kind = .fullscreen, .spirv = &shader_code.cover, .name = "cover" }),
         };
     }
 };
@@ -113,6 +115,37 @@ pub fn toneMap(frame: *Frame, gfx: *const Renderer, pass: ToneMapPass) Frame.Err
     });
 }
 
+/// Shows a finished picture on a target of any shape.
+pub const CoverPass = struct {
+    from: Frame.Target,
+    from_size: scaling.Size,
+    into: Frame.Target,
+    into_size: scaling.Size,
+    /// For the profile; must outlive the renderer, so use a literal.
+    label: []const u8 = "cover",
+};
+
+/// Must match `Params` in `shaders/cover.slang`.
+const CoverParams = extern struct {
+    seen: [2]f32,
+};
+
+/// Adds a pass filling `pass.into` with the middle of `pass.from`, as much as fits.
+pub fn cover(frame: *Frame, gfx: *const Renderer, pass: CoverPass) Frame.Error!void {
+    const params: CoverParams = .{ .seen = seenOf(pass.from_size, pass.into_size) };
+    try frame.fullscreen(.{ .shader = gfx.shaders.cover, .read = &.{pass.from}, .into = pass.into, .params = std.mem.asBytes(&params), .label = pass.label });
+}
+
+/// The share of a picture's width and height left when it covers `into`.
+fn seenOf(from: scaling.Size, into: scaling.Size) [2]f32 {
+    const wider = aspectOf(into) / aspectOf(from);
+    return if (wider > 1) .{ 1, 1 / wider } else .{ wider, 1 };
+}
+
+fn aspectOf(size: scaling.Size) f32 {
+    return @as(f32, @floatFromInt(@max(size.width, 1))) / @as(f32, @floatFromInt(@max(size.height, 1)));
+}
+
 /// Must match `Params` in `shaders/bloom_down.slang`.
 const BloomDownParams = extern struct {
     bright_only: u32,
@@ -164,6 +197,10 @@ pub const PanelsPass = struct {
     into: Frame.Target,
     /// Multiplies the panels' colours.
     brightness: f32 = 1,
+    /// Null is the list's own.
+    camera: ?DrawList.Camera = null,
+    /// The shape of `into`; null is that of the content.
+    size: ?scaling.Size = null,
 };
 
 /// Must match `Params` in `shaders/panel.slang`.
@@ -185,14 +222,14 @@ fn hasPanels(list: *const DrawList) bool {
 /// Adds passes drawing `pass.list`'s panel picture and then every panel in view, in order.
 pub fn panels(frame: *Frame, gfx: *const Renderer, pass: PanelsPass) Frame.Error!void {
     const list = pass.list;
-    const camera = list.camera orelse return;
+    const camera = pass.camera orelse list.camera orelse return;
     const picture = list.panel_picture orelse return;
     if (list.panels.items.len == 0) return;
     const label = "panels";
     const color = try frame.target(.{ .format = .color, .size = .{ .pixels = picture.size } });
     try frame.quads(.{ .list = picture.list, .into = color, .label = label });
 
-    const slope = viewSlope(camera.fov_y, gfx.contentSize());
+    const slope = viewSlope(camera.fov_y, pass.size orelse gfx.contentSize());
     for (list.panels.items) |panel| {
         const params = panelParams(panel, camera, slope, picture.size, pass.brightness) orelse continue;
         try frame.fullscreen(.{
@@ -304,4 +341,10 @@ test "a panel shows from its front only" {
     try testing.expectEqual([4]f32{ 0, 0, 0.5, 0.25 }, panelParams(panel, camera, .{ 1, 1 }, picture, 1).?.part);
     panel.right = panel.right.scale(-1);
     try testing.expectEqual(null, panelParams(panel, camera, .{ 1, 1 }, picture, 1));
+}
+
+test "a picture covers a wider target with its full width, and a taller one with its full height" {
+    try std.testing.expectEqual([2]f32{ 1, 0.5 }, seenOf(.{ .width = 100, .height = 100 }, .{ .width = 200, .height = 100 }));
+    try std.testing.expectEqual([2]f32{ 0.5, 1 }, seenOf(.{ .width = 200, .height = 100 }, .{ .width = 100, .height = 100 }));
+    try std.testing.expectEqual([2]f32{ 1, 1 }, seenOf(.{ .width = 300, .height = 200 }, .{ .width = 600, .height = 400 }));
 }

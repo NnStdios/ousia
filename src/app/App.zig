@@ -36,6 +36,8 @@ pub const Config = struct {
     /// `start` warms up the standard frame. Turn off when the game puts its
     /// frames together itself, and give `warmUp` those.
     warm_up_standard: bool = true,
+    /// Who makes the renderer's Vulkan objects, such as `app_vr.host`; null is the renderer itself.
+    vulkan_host: ?renderer.VulkanHost = null,
 };
 
 /// What `init` can fail with; the reason is logged.
@@ -305,7 +307,7 @@ fn openWindow(app: *App) InitError!void {
     app.window_created = .now(app.io, .awake);
     app.vulkan_library = try .init();
     errdefer app.vulkan_library.deinit();
-    app.gfx = try .create(app.gpa, .{ .io = app.io, .dir = app.folders.user }, &app.vulkan_library, &app.window);
+    app.gfx = try .createOn(app.gpa, .{ .io = app.io, .dir = app.folders.user }, &app.vulkan_library, &app.window, app.config.vulkan_host);
     errdefer app.gfx.destroy();
     app.draw_list = .init(app.gpa);
     errdefer app.draw_list.deinit();

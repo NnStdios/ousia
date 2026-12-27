@@ -153,11 +153,14 @@ pub fn blitFilter(swapchain: *const Swapchain, context: *const Context) ?vk.Filt
     return if (features.sampled_image_filter_linear) .linear else .nearest;
 }
 
+/// What nearly every window's images are.
+pub const usual_format: vk.Format = .b8g8r8a8_srgb;
+
 /// 8-bit BGRA in sRGB if offered (the common desktop format), else the
 /// driver's first choice. `formats` must not be empty.
 fn chooseFormat(formats: []const vk.SurfaceFormatKHR) vk.SurfaceFormatKHR {
     for (formats) |format| {
-        if (format.format == .b8g8r8a8_srgb and format.color_space == .srgb_nonlinear_khr) return format;
+        if (format.format == usual_format and format.color_space == .srgb_nonlinear_khr) return format;
     }
     return formats[0];
 }

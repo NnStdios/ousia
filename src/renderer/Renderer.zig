@@ -36,6 +36,7 @@ const Overlay = @import("Overlay.zig");
 const SunShadows = @import("SunShadows.zig");
 const TracedReflections = @import("TracedReflections.zig");
 const Texture = @import("Texture.zig");
+const VulkanHost = @import("VulkanHost.zig");
 const WarmUpProgress = @import("WarmUpProgress.zig");
 const passes = @import("passes.zig");
 const scaling = @import("scaling.zig");
@@ -91,8 +92,14 @@ look: passes.Look = .{},
 /// must outlive the renderer. `gpa` owns its memory and must be thread-safe,
 /// as shaders compile on other threads.
 pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform.VulkanLibrary, window: *platform.Window) Error!Renderer {
+    return createOn(gpa, storage, library, window, null);
+}
+
+/// `create`, on Vulkan objects a `host` makes, such as a headset's software;
+/// null is `create`. `vulkanHandles` then says what they are.
+pub fn createOn(gpa: std.mem.Allocator, storage: Storage, library: *const platform.VulkanLibrary, window: *platform.Window, host: ?VulkanHost) Error!Renderer {
     var renderer: Renderer = .{
-        .backend = try Backend.create(gpa, storage, library, window),
+        .backend = try Backend.create(gpa, storage, library, window, host),
         .standard = .init(gpa),
         .shaders = undefined,
     };
@@ -104,6 +111,16 @@ pub fn create(gpa: std.mem.Allocator, storage: Storage, library: *const platform
 pub fn destroy(renderer: *Renderer) void {
     renderer.standard.deinit();
     renderer.backend.destroy();
+}
+
+/// What it draws with, for the `VulkanHost` it was created on.
+pub fn vulkanHandles(renderer: *const Renderer) VulkanHost.Handles {
+    return renderer.backend.handles();
+}
+
+/// Waits until the GPU has finished every frame, as before images it drew into (`Frame.show`) go.
+pub fn waitIdle(renderer: *Renderer) DrawError!void {
+    return renderer.backend.waitIdle();
 }
 
 /// Creates a texture from `desc` and returns its handle; the next `draw`

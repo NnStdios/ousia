@@ -31,6 +31,7 @@ const Targets = @import("Targets.zig");
 const Textures = @import("Textures.zig");
 const Batcher2d = @import("../Batcher2d.zig");
 const DrawList = @import("../DrawList.zig");
+const HostImage = @import("../HostImage.zig");
 const Frame = @import("../Frame.zig");
 const Overlay = @import("../Overlay.zig");
 const Shader = @import("../Shader.zig");
@@ -257,7 +258,7 @@ pub fn warmUp(recorder: *FrameRecorder, frame: *const Frame, view: frame_plan.Vi
                 },
                 .quads => try recorder.quad_pass.warmUp(builder, &recorder.shaders, QuadPass.pipelineKey(key.color_format, key.depth_format), warm_up),
                 .fullscreen => |work| try recorder.shaders.warmUp(builder, work.shader, .fullscreen, FullscreenPass.pipelineKey(key.color_format, work.blend), warm_up),
-                .copy, .keep => unreachable, // a group of its own
+                .copy, .keep, .show => unreachable, // a group of its own
             };
         }
     }
@@ -538,7 +539,7 @@ fn recordShadows(recorder: *FrameRecorder, vkd: vk.DeviceProxy, command_buffer: 
 }
 
 /// Records the prepared frame, leaving `window` ready to present.
-pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame: *const Frame, view: frame_plan.View, window: Window, timers: *GpuTimers) Error!void {
+pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame: *const Frame, view: frame_plan.View, window: ?Window, timers: *GpuTimers) Error!void {
     const vkd = recorder.gpu.context.device.api();
     recorder.window_state = .{ .stage = acquire_stages };
     const r: Recording = .{ .vkd = vkd, .command_buffer = command_buffer, .frame = frame, .view = view, .window = window, .timers = timers };
@@ -559,12 +560,17 @@ pub fn record(recorder: *FrameRecorder, command_buffer: vk.CommandBuffer, frame:
         if (group.copy) {
             recorder.recordCopy(r, group);
         } else if (group.keep) {
-            recorder.recordKeep(r, group);
+            switch (frame.passes.items[group.first].work) {
+                .keep => recorder.recordKeep(r, group),
+                .show => |into| recorder.recordShow(r, group, into),
+                else => unreachable, // nothing else leaves the frame
+            }
         } else {
             try recorder.recordGroup(r, group);
         }
     }
-    if (recorder.plan.own_screen and screen_drawn and window.accepts_blit) {
+    const shown_in = window orelse return;
+    if (recorder.plan.own_screen and screen_drawn and shown_in.accepts_blit) {
         recorder.recordBlit(r);
     } else if (recorder.plan.own_screen or !screen_drawn) {
         if (recorder.plan.own_screen and screen_drawn and !recorder.warned_no_blit) {
@@ -582,16 +588,17 @@ const Recording = struct {
     command_buffer: vk.CommandBuffer,
     frame: *const Frame,
     view: frame_plan.View,
-    window: Window,
+    /// Null when the window has no image, and then no pass draws into it.
+    window: ?Window,
     timers: *GpuTimers,
 };
 
 fn surface(recorder: *FrameRecorder, r: Recording, target: Target) Surface {
     const layout = r.view.layout(r.frame.targetInfo(target).desc.size);
     const planned = recorder.plan.imageOf(target) orelse return .{
-        .image = r.window.image,
-        .view = r.window.view,
-        .extent = r.window.extent,
+        .image = r.window.?.image,
+        .view = r.window.?.view,
+        .extent = r.window.?.extent,
         .format = recorder.screen_format,
         .state = &recorder.window_state,
         .layout = .{ .content = r.view.content, .placement = r.view.placement },
@@ -698,7 +705,7 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
             FullscreenPass.record(pipeline, r.vkd, r.command_buffer, gpu.textures.set, constants, area);
             r.timers.mark(r.vkd, r.command_buffer, pass.label, "");
         },
-        .copy, .keep => unreachable, // a group of its own
+        .copy, .keep, .show => unreachable, // a group of its own
     }
 }
 
@@ -817,6 +824,51 @@ fn recordKeep(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) v
     r.timers.mark(r.vkd, r.command_buffer, pass.label, "");
 }
 
+/// Copies a target into an image outside the renderer, which gets and gives
+/// it back in the colour attachment layout.
+fn recordShow(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group, into: HostImage) void {
+    const pass = &r.frame.passes.items[group.first];
+    const source = pass.reads[0];
+    const from = recorder.targets.get(recorder.plan.imageOf(source).?);
+    if (!std.meta.eql(from.desc.size, into.size)) return recorder.warnBadKeep(pass.label, "the target is not the size of the image it goes to");
+    recorder.useTarget(source, .copy_from, false);
+    recorder.barriers.flush(r.vkd, r.command_buffer);
+    const image: vk.Image = @fromBackingInt(into.handle);
+    barrier.transition(r.vkd, r.command_buffer, image, .{
+        .src_stage_mask = .{ .all_commands = true },
+        .dst_stage_mask = .{ .all_transfer = true },
+        .dst_access_mask = .{ .transfer_write = true },
+        .old_layout = .undefined,
+        .new_layout = .transfer_dst_optimal,
+        .base_layer = into.layer,
+    });
+    const regions = [_]vk.ImageCopy2{.{
+        .src_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = 0, .base_array_layer = 0, .layer_count = 1 },
+        .src_offset = .{ .x = 0, .y = 0, .z = 0 },
+        .dst_subresource = .{ .aspect_mask = .{ .color = true }, .mip_level = 0, .base_array_layer = into.layer, .layer_count = 1 },
+        .dst_offset = .{ .x = 0, .y = 0, .z = 0 },
+        .extent = .{ .width = into.size.width, .height = into.size.height, .depth = 1 },
+    }};
+    r.vkd.cmdCopyImage2(r.command_buffer, &.{
+        .src_image = from.handle,
+        .src_image_layout = .transfer_src_optimal,
+        .dst_image = image,
+        .dst_image_layout = .transfer_dst_optimal,
+        .region_count = regions.len,
+        .p_regions = &regions,
+    });
+    barrier.transition(r.vkd, r.command_buffer, image, .{
+        .src_stage_mask = .{ .all_transfer = true },
+        .src_access_mask = .{ .transfer_write = true },
+        .dst_stage_mask = .{ .color_attachment_output = true },
+        .dst_access_mask = .{ .color_attachment_read = true },
+        .old_layout = .transfer_dst_optimal,
+        .new_layout = .color_attachment_optimal,
+        .base_layer = into.layer,
+    });
+    r.timers.mark(r.vkd, r.command_buffer, pass.label, "");
+}
+
 /// Blits level `level - 1` of a cube's `face` down into `level`, leaving the
 /// source in the transfer-source layout.
 fn recordHalving(r: Recording, image: vk.Image, size: u32, face: u32, level: u32) void {
@@ -851,7 +903,7 @@ fn recordHalving(r: Recording, image: vk.Image, size: u32, face: u32, level: u32
 
 fn warnBadKeep(recorder: *FrameRecorder, label: []const u8, why: []const u8) void {
     if (recorder.warned_bad_keep) return;
-    log.warn(.render, "{s}: not kept, as {s} (logged once)", .{ label, why });
+    log.warn(.render, "{s}: not copied, as {s} (logged once)", .{ label, why });
     recorder.warned_bad_keep = true;
 }
 
@@ -862,7 +914,7 @@ fn recordBlit(recorder: *FrameRecorder, r: Recording) void {
     recorder.useTarget(.screen, .copy_from, false);
     recorder.useWindow(r, .copy_to, true);
     if (r.view.placement.hasBars(r.view.window)) {
-        vkd.cmdClearColorImage(r.command_buffer, r.window.image, .transfer_dst_optimal, &.{ .float_32 = bar_color }, &.{.{
+        vkd.cmdClearColorImage(r.command_buffer, r.window.?.image, .transfer_dst_optimal, &.{ .float_32 = bar_color }, &.{.{
             .aspect_mask = .{ .color = true },
             .base_mip_level = 0,
             .level_count = 1,
@@ -881,11 +933,11 @@ fn recordBlit(recorder: *FrameRecorder, r: Recording) void {
     vkd.cmdBlitImage2(r.command_buffer, &.{
         .src_image = screen.handle,
         .src_image_layout = .transfer_src_optimal,
-        .dst_image = r.window.image,
+        .dst_image = r.window.?.image,
         .dst_image_layout = .transfer_dst_optimal,
         .region_count = regions.len,
         .p_regions = &regions,
-        .filter = if (r.view.scaled) r.window.filter else .nearest,
+        .filter = if (r.view.scaled) r.window.?.filter else .nearest,
     });
     r.timers.mark(vkd, r.command_buffer, "scaling", "");
 }
@@ -893,9 +945,9 @@ fn recordBlit(recorder: *FrameRecorder, r: Recording) void {
 fn clearWindow(recorder: *FrameRecorder, r: Recording) void {
     recorder.useWindow(r, .color, true);
     const color: Surface = .{
-        .image = r.window.image,
-        .view = r.window.view,
-        .extent = r.window.extent,
+        .image = r.window.?.image,
+        .view = r.window.?.view,
+        .extent = r.window.?.extent,
         .format = recorder.screen_format,
         .state = &recorder.window_state,
         .layout = .{ .content = r.view.content, .placement = r.view.placement },
@@ -920,7 +972,7 @@ fn useTarget(recorder: *FrameRecorder, target: Target, to: State, discard: bool)
 }
 
 fn useWindow(recorder: *FrameRecorder, r: Recording, to: State, discard: bool) void {
-    recorder.barriers.use(r.window.image, &recorder.window_state, .{ .color = true }, to, discard);
+    recorder.barriers.use(r.window.?.image, &recorder.window_state, .{ .color = true }, to, discard);
     recorder.barriers.flush(r.vkd, r.command_buffer);
 }
 

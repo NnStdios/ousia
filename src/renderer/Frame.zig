@@ -12,6 +12,7 @@
 const std = @import("std");
 const core = @import("core");
 const DrawList = @import("DrawList.zig");
+const HostImage = @import("HostImage.zig");
 const Shader = @import("Shader.zig");
 const Texture = @import("Texture.zig");
 const scaling = @import("scaling.zig");
@@ -192,6 +193,16 @@ pub const KeepPass = struct {
     label: []const u8 = "keep",
 };
 
+/// Copies a target into an image outside the renderer, such as one a headset shows from.
+pub const ShowPass = struct {
+    /// A `color` target exactly the size of the image; when it is not, the
+    /// pass is logged and skipped.
+    from: Target,
+    into: HostImage,
+    /// For the profile; must outlive the renderer, so use a literal.
+    label: []const u8 = "show",
+};
+
 /// A recorded pass. For the renderer.
 pub const Pass = struct {
     label: []const u8,
@@ -210,6 +221,8 @@ pub const Pass = struct {
         copy,
         /// Copies the one read target, which is also the output, into a cubemap.
         keep: Keep,
+        /// Copies the one read target, which is also the output, into an image of someone else's.
+        show: HostImage,
     };
 
     pub const Keep = struct {
@@ -238,13 +251,13 @@ pub const Pass = struct {
             .scene, .quads => false,
             .fullscreen => |work| work.blend == .replace and work.area == null,
             .copy => true,
-            .keep => false,
+            .keep, .show => false,
         };
     }
 
     /// Whether it changes something outside the frame, so it is drawn whatever reads its output.
     pub fn keeps(pass: *const Pass) bool {
-        return pass.work == .keep;
+        return pass.work == .keep or pass.work == .show;
     }
 };
 
@@ -378,6 +391,23 @@ pub fn keep(frame: *Frame, pass: KeepPass) Error!void {
     };
     try frame.addRead(&added, pass.from);
     try frame.add(added);
+}
+
+/// Copies a target into an image outside the renderer; see `ShowPass`. A frame
+/// with one is drawn even while the window has nowhere to show it.
+pub fn show(frame: *Frame, pass: ShowPass) Error!void {
+    const from = try frame.info(pass.label, pass.from);
+    if (from.desc.format != .color) return invalid("{s}: shows a {t} target; only color ones can be", .{ pass.label, from.desc.format });
+    if (from.desc.size != .pixels) return invalid("{s}: shows a target sized by scale; give it a size in pixels", .{pass.label});
+    var added: Pass = .{ .label = pass.label, .output = pass.from, .work = .{ .show = pass.into } };
+    try frame.addRead(&added, pass.from);
+    try frame.add(added);
+}
+
+/// Whether it is shown anywhere but in the window.
+pub fn showsElsewhere(frame: *const Frame) bool {
+    for (frame.passes.items) |*pass| if (pass.work == .show) return true;
+    return false;
 }
 
 /// The info of a live target. For the renderer.

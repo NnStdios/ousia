@@ -8,6 +8,7 @@ const builtin = @import("builtin");
 const core = @import("core");
 const platform = @import("platform");
 const vk = @import("vulkan");
+const VulkanHost = @import("../VulkanHost.zig");
 
 const log = core.log;
 
@@ -34,8 +35,8 @@ handle: vk.Instance,
 messenger: ?vk.DebugUtilsMessengerEXT,
 
 /// Creates the instance. Drivers see `app_name`, and some tune for it.
-/// `gpa` is used only for temporary queries.
-pub fn init(gpa: std.mem.Allocator, library: *const platform.VulkanLibrary, app_name: [:0]const u8) Error!Instance {
+/// `gpa` is used only for temporary queries. A `host` creates it instead, with what it needs added.
+pub fn init(gpa: std.mem.Allocator, library: *const platform.VulkanLibrary, app_name: [:0]const u8, host: ?VulkanHost) Error!Instance {
     const get_proc_addr: vk.PfnGetInstanceProcAddr = @ptrCast(library.get_instance_proc_addr);
     const base = vk.BaseWrapper.load(get_proc_addr);
     try requireVersion(base);
@@ -62,14 +63,15 @@ pub fn init(gpa: std.mem.Allocator, library: *const platform.VulkanLibrary, app_
         .engine_version = 0,
         .api_version = required_version.toU32(),
     };
-    const handle = base.createInstance(&.{
+    const create_info: vk.InstanceCreateInfo = .{
         .p_next = if (validation) &messenger_info else null,
         .p_application_info = &app_info,
         .enabled_layer_count = @intCast(layers.items.len),
         .pp_enabled_layer_names = layers.items.ptr,
         .enabled_extension_count = @intCast(extensions.items.len),
         .pp_enabled_extension_names = extensions.items.ptr,
-    }, null) catch |err| {
+    };
+    const handle = (if (host) |creator| createThrough(creator, library, &create_info) else base.createInstance(&create_info, null)) catch |err| {
         log.err(.render, "vkCreateInstance failed: {t}", .{err});
         return error.InstanceCreateFailed;
     };
@@ -88,6 +90,14 @@ pub fn init(gpa: std.mem.Allocator, library: *const platform.VulkanLibrary, app_
     }
     log.info(.render, "Vulkan instance created (validation {s})", .{if (validation) "on" else "off"});
     return instance;
+}
+
+fn createThrough(host: VulkanHost, library: *const platform.VulkanLibrary, create_info: *const vk.InstanceCreateInfo) error{HostFailed}!vk.Instance {
+    var handle: usize = 0;
+    const result = host.createInstance(host.ctx, library.get_instance_proc_addr, create_info, &handle);
+    if (result == 0 and handle != 0) return @ptrFromInt(handle);
+    log.err(.render, "the headset's vkCreateInstance returned {d}", .{result});
+    return error.HostFailed;
 }
 
 /// Destroys the debug messenger and the instance.
