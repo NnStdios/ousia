@@ -61,21 +61,27 @@ by_step: [step_count]std.ArrayList(Patch) = @splat(.empty),
 /// For each sheet in those with tiles, the slot of its coarse one and those of
 /// its fine ones, row by row.
 slots: std.ArrayList(u32) = .empty,
-/// Reused to go over the sheets from the nearest.
+/// Reused to go over the sheets from about the nearest: as found, and in that order.
+seen: std.ArrayList(Near) = .empty,
 near: std.ArrayList(Near) = .empty,
 
 const Near = struct {
     sheet: u32,
     distance: f32,
 
-    fn isBefore(_: void, a: Near, b: Near) bool {
-        return a.distance < b.distance;
+    /// How far apart those are that come in any order, m, and how many times that all beyond are.
+    const bin_size = 0.5;
+    const bins = 256;
+
+    fn bin(near: Near) usize {
+        return @intFromFloat(@min(near.distance / bin_size, bins - 1));
     }
 };
 
 pub fn deinit(patches: *LooseGroundPatches) void {
     for (&patches.by_step) |*list| list.deinit(patches.gpa);
     patches.slots.deinit(patches.gpa);
+    patches.seen.deinit(patches.gpa);
     patches.near.deinit(patches.gpa);
 }
 
@@ -83,7 +89,7 @@ pub fn deinit(patches: *LooseGroundPatches) void {
 pub fn select(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, tiles: *const LooseGroundTiles, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
     for (&patches.by_step) |*list| list.clearRetainingCapacity();
     patches.slots.clearRetainingCapacity();
-    patches.near.clearRetainingCapacity();
+    patches.seen.clearRetainingCapacity();
     const size = ground.sheetSize();
     for (ground.sheets, ground.outlines, 0..) |*sheet, *outline, i| {
         if (outline.covered == 0) continue;
@@ -93,10 +99,28 @@ pub fn select(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f
             .max = .{ .x = corner[0] + size, .y = outline.high + rise_most * depth, .z = corner[1] + size },
         };
         if (!frustum.intersects(box)) continue;
-        try patches.near.append(patches.gpa, .{ .sheet = @intCast(i), .distance = distanceTo(box, eye) });
+        try patches.seen.append(patches.gpa, .{ .sheet = @intCast(i), .distance = distanceTo(box, eye) });
     }
-    std.mem.sortUnstable(Near, patches.near.items, {}, Near.isBefore);
+    try patches.order();
     for (patches.near.items) |near| try patches.add(ground, depth, tiles, frustum, eye, near);
+}
+
+/// Fills `near` from `seen`. In bins, as sorting thousands took half of the time of all this.
+fn order(patches: *LooseGroundPatches) std.mem.Allocator.Error!void {
+    try patches.near.resize(patches.gpa, patches.seen.items.len);
+    var ends: [Near.bins]usize = @splat(0);
+    for (patches.seen.items) |near| ends[near.bin()] += 1;
+    var total: usize = 0;
+    for (&ends) |*end| {
+        const start = total;
+        total += end.*;
+        end.* = start;
+    }
+    for (patches.seen.items) |near| {
+        const at = &ends[near.bin()];
+        patches.near.items[at.*] = near;
+        at.* += 1;
+    }
 }
 
 /// How many times as high as it lies it can be piled up, about.
@@ -113,10 +137,16 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
         for (0..ground.fine_parts * ground.fine_parts) |part| try patches.slots.append(patches.gpa, tiles.slotOf(near.sheet, part));
     }
     const outline = &ground.outlines[near.sheet];
+    const is_touched = slots != LooseGroundTiles.none;
+    const plain = reachesOf(outline, reach_untouched);
+    const touched = if (is_touched) reachesOf(outline, 1) else plain;
+    const reaches = if (is_touched) &touched else &plain;
+    var size: u5 = size_max;
+    while (size > whole and near.distance < reaches[size - 1]) size -= 1;
     const selection: Selection = .{
         .patches = patches,
         .ground = ground,
-        .touched_parts = if (slots == LooseGroundTiles.none) 0 else tiles.touchedParts(near.sheet),
+        .touched_parts = if (is_touched) tiles.touchedParts(near.sheet) else 0,
         .frustum = frustum,
         .eye = eye,
         .sheet = near.sheet,
@@ -124,12 +154,9 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
         .corner = ground.cornerOf(&ground.sheets[near.sheet]),
         .outline = outline,
         .high = outline.high + rise_most * depth,
-        .plain = reachesOf(outline, reach_untouched),
-        .touched = reachesOf(outline, 1),
+        .plain = &plain,
+        .touched = &touched,
     };
-    var size: u5 = size_max;
-    const reaches = if (slots == LooseGroundTiles.none) &selection.plain else &selection.touched;
-    while (size > whole and near.distance < reaches[size - 1]) size -= 1;
     if (size > whole) return selection.append(.{ 0, 0 }, size, reaches);
     return selection.visit(.{ 0, 0 }, whole);
 }
@@ -167,15 +194,15 @@ const Selection = struct {
     corner: [2]f32,
     outline: *const LooseGroundOutline,
     high: f32,
-    plain: [size_max + 1]f32,
-    touched: [size_max + 1]f32,
+    plain: *const [size_max + 1]f32,
+    touched: *const [size_max + 1]f32,
 
-    fn sideOf(s: Selection, size: u5) f32 {
+    fn sideOf(s: *const Selection, size: u5) f32 {
         return s.ground.sheetSize() / @as(f32, @floatFromInt(@as(u32, 1) << (whole - size)));
     }
 
     /// Adds the square of `size` at `at`, m from the sheet's corner, or what it is made of.
-    fn visit(s: Selection, at: [2]f32, size: u5) std.mem.Allocator.Error!void {
+    fn visit(s: *const Selection, at: [2]f32, size: u5) std.mem.Allocator.Error!void {
         const side = s.sideOf(size);
         if (!s.isCovered(at, side)) return;
         const box: core.math.Aabb = .{
@@ -184,7 +211,7 @@ const Selection = struct {
         };
         if (size < whole and !s.frustum.intersects(box)) return;
         const touched = s.touched_parts != 0 and s.touched_parts & s.partsUnder(at, side) != 0;
-        const reaches = if (touched) &s.touched else &s.plain;
+        const reaches = if (touched) s.touched else s.plain;
         if (size == 0 or distanceTo(box, s.eye) >= reaches[size - 1]) return s.append(at, size, reaches);
         const half = side / 2;
         for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |quarter| {
@@ -192,12 +219,12 @@ const Selection = struct {
         }
     }
 
-    fn partsUnder(s: Selection, at: [2]f32, side: f32) u64 {
+    fn partsUnder(s: *const Selection, at: [2]f32, side: f32) u64 {
         const parts = s.ground.fine_parts;
         return LooseGroundTiles.partsIn(at, .{ at[0] + side, at[1] + side }, s.ground.sheetSize() / @as(f32, @floatFromInt(parts)), parts);
     }
 
-    fn append(s: Selection, at: [2]f32, size: u5, reaches: *const [size_max + 1]f32) std.mem.Allocator.Error!void {
+    fn append(s: *const Selection, at: [2]f32, size: u5, reaches: *const [size_max + 1]f32) std.mem.Allocator.Error!void {
         const step: u5 = size -| whole;
         const side = s.sideOf(@min(size, whole));
         // The largest have none to move onto.
@@ -213,7 +240,7 @@ const Selection = struct {
         });
     }
 
-    fn isCovered(s: Selection, at: [2]f32, side: f32) bool {
+    fn isCovered(s: *const Selection, at: [2]f32, side: f32) bool {
         const block = s.ground.spacing * 2;
         const x: usize = @intFromFloat(@floor(at[0] / block + 0.01));
         const z: usize = @intFromFloat(@floor(at[1] / block + 0.01));
@@ -293,6 +320,22 @@ test "patches cover the ground once, coarser far away, and finer where something
     for (0..500) |_| _ = try scene.over(30 * prng.random().float(f32), 30 * prng.random().float(f32));
     try testing.expect((try scene.over(5, 3)).spacing < (try scene.over(1, 3)).spacing);
     try testing.expectEqual(quads, (try scene.over(29, 29)).step);
+}
+
+test "sheets come from the nearest to the farthest, but for those about as far" {
+    var patches: LooseGroundPatches = .{ .gpa = testing.allocator };
+    defer patches.deinit();
+    var prng: std.Random.DefaultPrng = .init(3);
+    for (0..2000) |i| try patches.seen.append(testing.allocator, .{ .sheet = @intCast(i), .distance = 200 * prng.random().float(f32) });
+    try patches.order();
+    var found: std.StaticBitSet(2000) = .empty;
+    var farthest: f32 = 0;
+    for (patches.near.items) |near| {
+        found.set(near.sheet);
+        try testing.expect(near.distance > @min(farthest, Near.bin_size * (Near.bins - 1)) - Near.bin_size);
+        farthest = @max(farthest, near.distance);
+    }
+    try testing.expectEqual(2000, found.count());
 }
 
 test "a size only starts where the corners of the one below have moved onto its own" {
