@@ -72,12 +72,22 @@ pub const Sample = extern struct {
     height: f16,
     /// 0 where the ground is cut off, more inside and less outside.
     inside: f16,
-    /// How far it is to where the floor drops, m; below 0 past that. The ground gets thin toward it.
-    ledge: f16,
-    /// How far it drops there, m.
-    drop: f16,
+    /// The next one down a little, such as a step, and the next deep one, for blending between samples not to
+    /// mix the two. The ground gets thin toward either.
+    ledges: [2]Ledge = @splat(.{}),
     /// Where the spot is in the images of its baked light, 65535 for 1.
     light: [2]u16,
+};
+
+/// Where a floor drops; see `Sample.ledges`.
+pub const Ledge = extern struct {
+    /// How far off that is, m; below 0 past it.
+    away: f16 = far_off,
+    /// How far it drops there, m.
+    drop: f16 = 0,
+
+    /// As far off as one matters for nothing any more, m.
+    pub const far_off = 5;
 };
 
 /// How it lies now; see `Renderer.stepLooseGround`.
@@ -178,6 +188,8 @@ pub const Press = struct {
     depth: f32 = depth_max,
     /// How high its rim is, of what it took away.
     rim: f32 = 0,
+    /// How much it packs what is round it, 0 to 1, out to where its rim ends: packed walls stand steeper.
+    packs: f32 = 0.6,
     /// `State.laid` when it was made.
     laid: f32 = 0,
     /// Which of the shapes.
@@ -200,7 +212,7 @@ pub const Press = struct {
     pub fn isValid(press: *const Press) bool {
         for ([_]f32{ press.at.x, press.at.y, press.at.z, press.turn, press.laid, press.over[0], press.over[1] }) |value| if (!std.math.isFinite(value)) return false;
         for ([_]f32{ press.half_width, press.half_length }) |half| if (!(half > 0 and half <= half_max)) return false;
-        for ([_]f32{ press.share, press.rim }) |value| if (!(value >= 0 and value <= 1)) return false;
+        for ([_]f32{ press.share, press.rim, press.packs }) |value| if (!(value >= 0 and value <= 1)) return false;
         if (press.spread) |spread| if (!(spread.cell_size > 0) or spread.place >= SpreadImage.places) return false;
         return press.depth >= 0 and press.depth <= depth_max and press.shape < shapes_max;
     }
@@ -325,7 +337,7 @@ test "presses without a size, or past the shapes, are not valid" {
 }
 
 test "sheets that do not name each other, or not one beside them, are not valid" {
-    var samples: [2 * samples_per_sheet]Sample = @splat(.{ .height = 0, .inside = 1, .ledge = 1, .drop = 0, .light = .{ 0, 0 } });
+    var samples: [2 * samples_per_sheet]Sample = @splat(.{ .height = 0, .inside = 1, .light = .{ 0, 0 } });
     var sheets = [_]Sheet{ .{ .at = .{ 0, 0 }, .base = 0 }, .{ .at = .{ 1, 0 }, .base = 0 } };
     const outlines: [2]Outline = @splat(.{ .low = 0, .high = 0, .errors = @splat(0), .covered = std.math.maxInt(u64) });
     const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &outlines };

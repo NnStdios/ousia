@@ -63,6 +63,7 @@ const GpuPress = extern struct {
     spread: u32,
     spread_cell: f32,
     over: [2]f32,
+    packs: f32,
 
     fn of(one: *const LooseGround.Press) GpuPress {
         return .{
@@ -79,6 +80,7 @@ const GpuPress = extern struct {
             .spread = if (one.spread) |spread| spread.place + 1 else 0,
             .spread_cell = if (one.spread) |spread| spread.cell_size else 1,
             .over = one.over,
+            .packs = one.packs,
         };
     }
 };
@@ -98,7 +100,7 @@ const GpuBed = extern struct {
     bare_share: f32,
     bare_depth: f32,
     bare_seed: f32,
-    padding: u32 = 0,
+    cliffs: u32,
 };
 
 /// Must match `Step` in `shaders/loose_ground_sim.slang`.
@@ -451,6 +453,7 @@ fn gpuBed(sim: *const LooseGroundSim) GpuBed {
         .bare_share = sim.state.bare_share,
         .bare_depth = sim.state.bare_depth,
         .bare_seed = sim.state.bare_seed,
+        .cliffs = made.images.descriptor(.cliffs),
     };
 }
 
@@ -630,7 +633,7 @@ const Recording = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(GpuPress) == 68 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 12);
+    std.debug.assert(@sizeOf(GpuPress) == 72 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 16);
     std.debug.assert(@sizeOf(GpuBed) == 48 and @offsetOf(Step, "samples") == 80 and @sizeOf(Step) == 152);
     std.debug.assert(@offsetOf(GpuGround, "fine_from") == 80 and @offsetOf(GpuGround, "laid") == 128);
 }

@@ -76,17 +76,25 @@ fn errorOf(ground: *const LooseGround, samples: *const [LooseGround.samples_per_
 /// How high the ground's surface is over the sheet's base, m, drawn with corners `length` apart, or as it is for 0.
 /// As `shareBy` and `LooseSpot.onMesh` in `shaders/loose_ground.slang` have it.
 fn surfaceOf(sample: *const LooseGround.Sample, length: f32) f32 {
-    const away = @abs(@as(f32, sample.ledge));
-    const least = std.math.clamp(1 - @as(f32, sample.drop) / depth_usual, 0, 1);
-    const reach = @min(ledge_least + ledge_slope * @min(depth_usual, @as(f32, sample.drop)), ledge_most);
+    return sample.height + depth_usual * @min(shareBy(&sample.ledges[0], length), shareBy(&sample.ledges[1], length));
+}
+
+fn shareBy(ledge: *const LooseGround.Ledge, length: f32) f32 {
+    const away = @abs(@as(f32, ledge.away));
+    const least = std.math.clamp(1 - @as(f32, ledge.drop) / depth_usual, 0, 1);
+    const reach = @min(ledge_least + ledge_slope * @min(depth_usual, @as(f32, ledge.drop)), ledge_most);
     const past = 1 - @min(away / reach, 1);
-    const side: f32 = if (sample.ledge < 0) -1 else 1;
-    var share = least + (1 - least) * (1 - past * past) * side;
-    if (length > 0) {
-        const most = (1 - least) * away / @min(ledge_squares * length, ledge_known);
-        share = least + std.math.clamp(share - least, -most, most);
-    }
-    return sample.height + depth_usual * share;
+    const side: f32 = if (ledge.away < 0) -1 else 1;
+    const share = least + (1 - least) * (1 - std.math.pow(f32, past, bend(least))) * side;
+    if (length == 0) return share;
+    const most = (1 - least) * away / @min(ledge_squares * length, ledge_known);
+    return least + std.math.clamp(share - least, -most, most);
+}
+
+/// How round the ground gets toward a ledge right at which `least` of it is left: straight where that is much,
+/// so that over the steps of a stair it is a slope.
+pub fn bend(least: f32) f32 {
+    return @max(2 - 1.5 * least, 1.05);
 }
 
 /// These must match those in `shaders/loose_ground.slang`.
@@ -99,7 +107,7 @@ const ledge_known = 0.72;
 const testing = std.testing;
 
 test "where the floor bends or ends, the mesh stays fine farther away, and has none where there is no floor" {
-    var samples: [LooseGround.samples_per_sheet]LooseGround.Sample = @splat(.{ .height = 0, .inside = 5, .ledge = 5, .drop = 0, .light = .{ 0, 0 } });
+    var samples: [LooseGround.samples_per_sheet]LooseGround.Sample = @splat(.{ .height = 0, .inside = 5, .light = .{ 0, 0 } });
     const sheets = [_]LooseGround.Sheet{.{ .at = .{ 0, 0 }, .base = 0 }};
     const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &.{} };
     const flat = LooseGroundOutline.of(&ground, 0);
@@ -114,7 +122,7 @@ test "where the floor bends or ends, the mesh stays fine farther away, and has n
     try testing.expect(ended.errors[0] > 0);
     try testing.expectEqual(0, ended.covered >> (blocks - 1) & 1);
     try testing.expectEqual(1, ended.covered & 1);
-    for (&samples, 0..) |*sample, i| sample.* = .{ .height = if (i % LooseGround.sheet_side == 6) 0.05 else 0, .inside = 5, .ledge = 5, .drop = 0, .light = .{ 0, 0 } };
+    for (&samples, 0..) |*sample, i| sample.* = .{ .height = if (i % LooseGround.sheet_side == 6) 0.05 else 0, .inside = 5, .light = .{ 0, 0 } };
     try testing.expect(LooseGroundOutline.of(&ground, 0).errors[0] > 0.02);
 }
 
@@ -132,7 +140,7 @@ fn ledgesError(both: bool) f32 {
         const x: f32 = @floatFromInt(i % LooseGround.sheet_side);
         const z: f32 = @floatFromInt(i / LooseGround.sheet_side);
         const away = 0.08 * if (both) @min(10.5 - x, 10.5 - z) else 10.5 - x;
-        sample.* = .{ .height = 0, .inside = @floatCast(away), .ledge = @floatCast(away), .drop = 2, .light = .{ 0, 0 } };
+        sample.* = .{ .height = 0, .inside = @floatCast(away), .ledges = .{ .{}, .{ .away = @floatCast(away), .drop = 2 } }, .light = .{ 0, 0 } };
     }
     const sheets = [_]LooseGround.Sheet{.{ .at = .{ 0, 0 }, .base = 0 }};
     const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &.{} };

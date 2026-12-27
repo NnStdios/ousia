@@ -48,6 +48,8 @@ struct Press
     float spread_cell;
     // How far over `at` its underside is at its back and front end, m.
     float2 over;
+    // How much what is round it gets packed.
+    float packs;
 };
 
 // Must match `Sample` in src/renderer/LooseGround.zig.
@@ -55,8 +57,9 @@ struct Sample
 {
     // Its height and how far inside it is.
     uint floor_;
-    // How far the next ledge is, and how deep.
-    uint ledge;
+    // How far the next step down is, and how deep, and the same of the next deep ledge.
+    uint step_;
+    uint cliff;
     uint light;
 };
 
@@ -107,22 +110,25 @@ RWTexture2D<float4> floors;
 [format("r16f")]
 RWTexture2D<float> shares;
 [[vk::binding(2, 1)]]
-[format("r11f_g11f_b10f")]
-RWTexture2D<float3> light;
+[format("rg16f")]
+RWTexture2D<float2> cliffs;
 [[vk::binding(3, 1)]]
 [format("r11f_g11f_b10f")]
-RWTexture2D<float3> sky_color;
+RWTexture2D<float3> light;
 [[vk::binding(4, 1)]]
+[format("r11f_g11f_b10f")]
+RWTexture2D<float3> sky_color;
+[[vk::binding(5, 1)]]
 [format("rgba8")]
 RWTexture2D<float4> sky_direction;
-[[vk::binding(5, 1)]]
+[[vk::binding(6, 1)]]
 [format("rgba16f")]
 RWTexture2D<float4> drawn;
 // The sines of `Relief`.
-[[vk::binding(6, 1)]]
+[[vk::binding(7, 1)]]
 [format("rgba8")]
 RWTexture2D<float4> even_horizons;
-[[vk::binding(7, 1)]]
+[[vk::binding(8, 1)]]
 [format("rgba8")]
 RWTexture2D<float4> odd_horizons;
 
@@ -221,7 +227,8 @@ void lay(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     uint index = group.x * uint(sheet_side * sheet_side) + uint(at.y * sheet_side + at.x);
     int2 pixel = int2(group.x % uint(sheets_per_row), group.x / uint(sheets_per_row)) * sheet_side + at;
     Sample sample = step.samples[index];
-    floors[pixel] = float4(unpackHalf2x16ToFloat(sample.floor_), unpackHalf2x16ToFloat(sample.ledge));
+    floors[pixel] = float4(unpackHalf2x16ToFloat(sample.floor_), unpackHalf2x16ToFloat(sample.step_));
+    cliffs[pixel] = unpackHalf2x16ToFloat(sample.cliff);
     shares[pixel] = float(step.sample_shares[index >> 2] >> ((index & 3) * 8) & 0xff) / 255.0 * share_most;
     float2 uv = unpackUnorm2x16ToFloat(sample.light);
     if (step.light != 0)
@@ -255,8 +262,6 @@ float2 readShape(uint shape, float2 at)
         lerp(shapeTexel(shape, low + int2(0, 1)), shapeTexel(shape, low + int2(1, 1)), f.x), f.y);
 }
 
-// How much of what it takes away the rims round a print pack, as feet do.
-static const float rim_packs = 0.6;
 // Rims are at most as high as this share of the depth.
 static const float rim_most = 0.8;
 // A press reaches floors as much higher or lower as this, m, and for each m from its middle, as slopes are.
@@ -350,7 +355,7 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         float moved = clamp(untouched + height - (untouched - hole), 0.0, hole);
         float raised = min(height, 0.0) + moved * wide * press.rim * shape.y * left;
         height = max(height, min(raised, rim_most * untouched));
-        packed = max(packed, max(shape.x, rim_packs * shape.y) * saturate(hole / 0.01));
+        packed = max(packed, max(shape.x, press.packs * shape.y) * saturate(hole / 0.01));
     }
     uint after = cellOf(int(round(max(height, -untouched) * units_per_meter)), packed);
     uint index = placeOf(job, cell);

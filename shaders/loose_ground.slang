@@ -50,7 +50,7 @@ public struct LooseBed
     public float bare_share;
     public float bare_depth;
     public float bare_seed;
-    uint padding;
+    public uint cliffs;
 };
 
 // Must match `Patch` in src/renderer/LooseGroundPatches.zig.
@@ -120,6 +120,10 @@ static const float ledge_most = 0.7;
 // would still be over the floor where it ends; and as far off as ledges are surely known, m.
 static const float ledge_squares = 1.2;
 static const float ledge_known = 0.72;
+// How far past a step down it goes on where what lies below gets as high, m, and how much faster it falls there
+// than it got thin before: the two never end right at each other, or a gap would show.
+static const float step_over = 0.06;
+static const float step_falls = 2.0;
 
 // How a spot of a floor lies: heights are over the sheet's base, m.
 public struct LooseSpot
@@ -133,18 +137,27 @@ public struct LooseSpot
     // ledge that goes on down as steeply, to below 0.
     public float full;
     public float share;
-    // That share right at the ledge, and how far off the ledge is, below 0 past it, m.
-    float least;
-    public float ledge;
+    // The same by the next step down and by the next deep ledge, the share right at each, and how far off
+    // they are, below 0 past them, m.
+    float2 shares;
+    float2 leasts;
+    float2 ledges;
 
     // As a mesh with corners `spacing` m apart can show it: down to its least right where the floor ends.
     public LooseSpot onMesh(float spacing)
     {
-        float most = (1.0 - least) * abs(ledge) / min(ledge_squares * spacing, ledge_known);
+        float2 most = (1.0 - leasts) * abs(ledges) / min(ledge_squares * spacing, ledge_known);
+        float2 left = leasts + clamp(shares - leasts, -most, most);
         LooseSpot spot = this;
-        spot.share = least + clamp(share - least, -most, most);
+        spot.share = min(left.x, left.y);
         spot.depth = full * max(spot.share, 0.0);
         return spot;
+    }
+
+    // How far off the next of either is, below 0 past it, m.
+    public property float ledge
+    {
+        get { return min(ledges.x, ledges.y); }
     }
 };
 
@@ -162,11 +175,14 @@ public float2 unevenLeft(float away)
     return 1.0 - smoothstep(float2(8.0, 2.5), float2(24.0, 7.0), float2(away));
 }
 
-// The share of `full` that lies `ledge` m from where it ends at a ledge as deep as `drop`, `least` right there.
-float shareBy(float ledge, float full, float drop, float least)
+// The share of `full` that lies `ledges` m from where it ends at ledges as deep as `drops`, `leasts` right there.
+// Where much is left there it gets thin in a straight line, so that over the steps of a stair it is a slope. Must
+// match `bend` in src/renderer/LooseGroundOutline.zig.
+float2 sharesBy(float2 ledges, float full, float2 drops, float2 leasts)
 {
-    float past = 1.0 - saturate(abs(ledge) / min(ledge_least + ledge_slope * min(full, drop), ledge_most));
-    return least + (1.0 - least) * (1.0 - past * past) * (ledge < 0.0 ? -1.0 : 1.0);
+    float2 past = 1.0 - saturate(abs(ledges) / min(ledge_least + ledge_slope * min(float2(full), drops), float2(ledge_most)));
+    float2 bent = pow(past, max(2.0 - 1.5 * leasts, 1.05));
+    return leasts + (1.0 - leasts) * (1.0 - bent) * select(ledges < 0.0, float2(-step_falls, -1.0), float2(1.0));
 }
 
 // `uneven_left` is as `unevenLeft` has it, 1 for all there is.
@@ -174,6 +190,7 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
 {
     float2 place = sheetPlace(bed, sheet, local);
     float4 floor_ = textures[NonUniformResourceIndex(bed.floors)].SampleLevel(clamp_sampler, place, 0.0);
+    float2 cliff = textures[NonUniformResourceIndex(bed.cliffs)].SampleLevel(clamp_sampler, place, 0.0).xy;
     float share = textures[NonUniformResourceIndex(bed.shares)].SampleLevel(clamp_sampler, place, 0.0).x;
     LooseSheet of = bed.sheets[sheet];
     float2 at = of.corner + local;
@@ -190,11 +207,15 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
     LooseSpot spot;
     spot.floor = floor_.x;
     spot.full = full;
-    spot.least = saturate(1.0 - floor_.w / max(full, 1e-4));
-    spot.ledge = floor_.z;
-    spot.share = shareBy(floor_.z, full, floor_.w, spot.least);
+    float2 drops = float2(floor_.w, cliff.y);
+    spot.leasts = saturate(1.0 - drops / max(full, 1e-4));
+    spot.ledges = float2(floor_.z, cliff.x);
+    spot.shares = sharesBy(spot.ledges, full, drops, spot.leasts);
+    spot.share = min(spot.shares.x, spot.shares.y);
     spot.depth = full * max(spot.share, 0.0);
-    spot.inside = floor_.y;
+    // The floor may end at a wall instead, which nothing is to stick out behind.
+    float is_step = saturate(1.0 - 50.0 * abs(floor_.z - floor_.y));
+    spot.inside = floor_.y + step_over * is_step * saturate(4.0 * spot.leasts.x);
     return spot;
 }
 

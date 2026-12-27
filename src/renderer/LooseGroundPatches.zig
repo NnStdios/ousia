@@ -280,7 +280,7 @@ const Scene = struct {
             sheet.* = .{ .at = .{ @intCast(i % across), @intCast(i / across) }, .base = 0 };
         }
         const samples = try gpa.alloc(LooseGround.Sample, sheets.len * LooseGround.samples_per_sheet);
-        @memset(samples, .{ .height = 0, .inside = 5, .ledge = 5, .drop = 0, .light = .{ 0, 0 } });
+        @memset(samples, .{ .height = 0, .inside = 5, .light = .{ 0, 0 } });
         var ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = sheets, .samples = samples, .outlines = &.{} };
         const outlines = try gpa.alloc(LooseGroundOutline, sheets.len);
         for (outlines, 0..) |*outline, i| outline.* = .of(&ground, i);

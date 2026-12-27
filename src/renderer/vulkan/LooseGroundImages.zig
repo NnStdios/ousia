@@ -26,10 +26,12 @@ pub const Error = PassImage.Error || GpuBuffer.Error;
 
 /// The images, each at the set's binding of its number, in `shaders/loose_ground_sim.slang` too.
 pub const Image = enum {
-    /// Per sample: height, where it is cut off, and how far away and deep the next ledge is.
+    /// Per sample: height, where it is cut off, and how far away and deep the next step down is.
     floors,
     /// Per sample, how much of the ground it gets.
     shares,
+    /// Per sample, how far away and deep the next deep ledge is.
+    cliffs,
     /// Per sample, the baked light there, as `WorldPass.LightmapSlots` has it.
     light,
     sky_color,
@@ -44,6 +46,7 @@ pub const Image = enum {
         return switch (image) {
             .floors, .drawn => .r16g16b16a16_sfloat,
             .shares => .r16_sfloat,
+            .cliffs => .r16g16_sfloat,
             .light, .sky_color => .b10g11r11_ufloat_pack32,
             .sky_direction, .even, .odd => .r8g8b8a8_unorm,
         };
