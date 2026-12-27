@@ -24,6 +24,9 @@ handle: vk.Device,
 graphics_queue: vk.Queue,
 /// The same queue as `graphics_queue` when one family does both.
 present_queue: vk.Queue,
+/// `PhysicalDevice.shading_rate_tile` where it is used. Only a headset wants
+/// it, so on a device of our own no pipeline is built for it.
+shading_rate_tile: ?vk.Extent2D,
 
 /// Creates the device, through `host` if there is one, and fetches queue 0 of each needed family.
 pub fn init(instance: *const Instance, gpu: *const PhysicalDevice, host: ?VulkanHost) Error!Device {
@@ -38,17 +41,20 @@ pub fn init(instance: *const Instance, gpu: *const PhysicalDevice, host: ?Vulkan
     var acceleration_structure: vk.PhysicalDeviceAccelerationStructureFeaturesKHR = .{ .acceleration_structure = .true };
     var ray_query: vk.PhysicalDeviceRayQueryFeaturesKHR = .{ .p_next = &acceleration_structure, .ray_query = .true };
     var faults: vk.PhysicalDeviceFaultFeaturesEXT = .{ .p_next = if (gpu.ray_queries) &ray_query else null, .device_fault = .true };
-    var vulkan13: vk.PhysicalDeviceVulkan13Features = .{ .p_next = if (gpu.faults) &faults else faults.p_next, .dynamic_rendering = .true, .synchronization_2 = .true };
+    const shading_rate_tile = if (host == null) null else gpu.shading_rate_tile;
+    var shading_rates: vk.PhysicalDeviceFragmentShadingRateFeaturesKHR = .{ .p_next = if (gpu.faults) &faults else faults.p_next, .pipeline_fragment_shading_rate = .true, .attachment_fragment_shading_rate = .true };
+    var vulkan13: vk.PhysicalDeviceVulkan13Features = .{ .p_next = if (shading_rate_tile != null) &shading_rates else shading_rates.p_next, .dynamic_rendering = .true, .synchronization_2 = .true };
     var buffer_device_address: vk.PhysicalDeviceBufferDeviceAddressFeatures = .{ .p_next = &vulkan13, .buffer_device_address = .true };
     var descriptor_indexing = PhysicalDevice.bindless_features;
     descriptor_indexing.p_next = &buffer_device_address;
     const features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &descriptor_indexing, .features = .{ .texture_compression_bc = .true, .shader_clip_distance = .true, .shader_storage_image_extended_formats = .true, .sampler_anisotropy = .true, .dual_src_blend = .true, .shader_sampled_image_array_dynamic_indexing = .true } };
-    var extensions_buffer: [3 + PhysicalDevice.ray_query_extensions.len][*:0]const u8 = undefined;
+    var extensions_buffer: [4 + PhysicalDevice.ray_query_extensions.len][*:0]const u8 = undefined;
     var extensions: std.ArrayList([*:0]const u8) = .initBuffer(&extensions_buffer);
     extensions.appendAssumeCapacity(vk.device_extensions.khr_swapchain.name);
     if (gpu.ray_queries) extensions.appendSliceAssumeCapacity(&PhysicalDevice.ray_query_extensions);
     if (gpu.checkpoints) extensions.appendAssumeCapacity(vk.device_extensions.nv_device_diagnostic_checkpoints.name);
     if (gpu.faults) extensions.appendAssumeCapacity(vk.device_extensions.ext_device_fault.name);
+    if (shading_rate_tile != null) extensions.appendAssumeCapacity(vk.device_extensions.khr_fragment_shading_rate.name);
 
     const create_info: vk.DeviceCreateInfo = .{
         .p_next = &features,
@@ -68,6 +74,7 @@ pub fn init(instance: *const Instance, gpu: *const PhysicalDevice, host: ?Vulkan
         .handle = handle,
         .graphics_queue = wrapper.getDeviceQueue(handle, families.graphics, 0),
         .present_queue = wrapper.getDeviceQueue(handle, families.present, 0),
+        .shading_rate_tile = shading_rate_tile,
     };
 }
 

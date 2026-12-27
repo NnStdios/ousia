@@ -24,6 +24,7 @@ const QuadPass = @import("QuadPass.zig");
 const ReflectionRays = @import("ReflectionRays.zig");
 const ScenePasses = @import("ScenePasses.zig");
 const SceneRendering = @import("SceneRendering.zig");
+const ShadingRates = @import("ShadingRates.zig");
 const LayerTables = @import("LayerTables.zig");
 const Shaders = @import("Shaders.zig");
 const GlassPass = @import("GlassPass.zig");
@@ -121,6 +122,7 @@ batcher: Batcher2d,
 quad_pass: QuadPass = .{},
 scenes: ScenePasses,
 glass: GlassPass,
+shading_rates: ShadingRates,
 shaders: Shaders,
 /// Made with the first frame drawn under a sky.
 sky: ?SkyPass = null,
@@ -185,6 +187,7 @@ pub fn init(gpu: Gpu) std.mem.Allocator.Error!FrameRecorder {
         .batcher = .init(gpu.gpa),
         .scenes = scenes,
         .glass = .init(gpu.gpa),
+        .shading_rates = .init(gpu.gpa),
         .sun_shadows = .init(gpu.gpa),
         .light_shadows = .init(gpu.gpa),
         .shadow_images = shadow_images,
@@ -217,6 +220,7 @@ pub fn deinit(recorder: *FrameRecorder) void {
     recorder.loose_ground.deinit(gpu.context, gpu.allocator);
     if (recorder.rays) |*rays| rays.deinit(gpu.context, gpu.allocator);
     recorder.glass.deinit(gpu.context, gpu.allocator);
+    recorder.shading_rates.deinit(gpu.context, gpu.allocator);
     recorder.quad_pass.deinit(builder);
     recorder.batcher.deinit();
     recorder.arena.deinit();
@@ -326,6 +330,7 @@ pub fn begin(recorder: *FrameRecorder, slot: usize, submitted: u64, screen_forma
     recorder.scenes.ground_fog_pass.targets.freeUnused(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.scenes.subsurface.targets.freeUnused(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.glass.collect(recorder.gpu.context, recorder.gpu.allocator, submitted);
+    recorder.shading_rates.freeUnused(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.shaders.collect(recorder.gpu.builder(), submitted);
     try recorder.arena.reset(slot);
 }
@@ -625,12 +630,13 @@ fn recordGroup(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) 
         for (pass.readTargets()) |read| recorder.useTarget(read, .sampled, false);
     }
     recorder.barriers.flush(r.vkd, r.command_buffer);
+    const shading_rates = try recorder.shadingRates(r, group, color.extent);
 
     const bars = group.color == Target.screen and recorder.plan.imageOf(.screen) == null and r.view.placement.hasBars(r.view.window);
     const clear_color = if (group.color == Target.screen) r.frame.clear_color else r.frame.targetInfo(group.color).desc.clear;
     var stored = group;
     stored.depth_store = group.depth_store or recorder.mayPause(r.frame, group);
-    beginRendering(r, color, if (bars) bar_color else clear_color, depth, stored);
+    beginRendering(r, color, if (bars) bar_color else clear_color, depth, stored, if (shading_rates) |*rates| rates else null);
     if (bars and group.color_load == .clear) {
         r.vkd.cmdClearAttachments(r.command_buffer, &.{.{
             .aspect_mask = .{ .color = true },
@@ -646,6 +652,16 @@ fn recordGroup(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) 
         if (recorder.plan.isLive(i)) try recorder.recordPass(r, pass, recorder.prepared.items[i], key, color, depth);
     }
     r.vkd.cmdEndRendering(r.command_buffer);
+}
+
+/// How large to shade fragments in `group`, as its first scene that says so wants it.
+fn shadingRates(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group, extent: vk.Extent2D) Error!?vk.RenderingFragmentShadingRateAttachmentInfoKHR {
+    for (r.frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
+        if (pass.work != .scene or !recorder.plan.isLive(i)) continue;
+        const coarse = pass.work.scene.coarse orelse continue;
+        return recorder.shading_rates.get(recorder.gpu.context, recorder.gpu.allocator, &recorder.arena, r.command_buffer, coarse, extent, recorder.submitted);
+    }
+    return null;
 }
 
 /// Whether a pass of `group` may pause its rendering, to go on with the depth it left.
@@ -738,7 +754,8 @@ fn glassCanCopy(key: PipelineVariants.Key, color: Surface, depth: ?Surface) bool
 }
 
 /// What a pass in the middle of a scene goes on with after pausing it; null
-/// for masks and scenes without a depth.
+/// for masks and scenes without a depth. It goes on shading every pixel, as
+/// glass and skin then compare themselves with what single pixels hold.
 fn sceneRendering(key: PipelineVariants.Key, color: Surface, depth: ?Surface) ?SceneRendering {
     if (key.isMask()) return null;
     return .{ .color = sceneAttachment(color), .depth = sceneAttachment(depth orelse return null), .extent = color.extent };
@@ -984,7 +1001,7 @@ fn clearWindow(recorder: *FrameRecorder, r: Recording) void {
         .color_store = true,
         .depth_store = false,
         .copy = false,
-    });
+    }, null);
     r.vkd.cmdEndRendering(r.command_buffer);
 }
 
@@ -1035,7 +1052,7 @@ const BarrierBatch = struct {
     }
 };
 
-fn beginRendering(r: Recording, color: Surface, clear_color: DrawList.Color, depth: ?Surface, group: frame_plan.Group) void {
+fn beginRendering(r: Recording, color: Surface, clear_color: DrawList.Color, depth: ?Surface, group: frame_plan.Group, shading_rates: ?*const vk.RenderingFragmentShadingRateAttachmentInfoKHR) void {
     const depth_attachment: vk.RenderingAttachmentInfo = if (depth) |surface_| .{
         .image_view = surface_.view,
         .image_layout = .depth_attachment_optimal,
@@ -1055,6 +1072,7 @@ fn beginRendering(r: Recording, color: Surface, clear_color: DrawList.Color, dep
         .clear_value = .{ .color = .{ .float_32 = clear_color } },
     }};
     r.vkd.cmdBeginRendering(r.command_buffer, &.{
+        .p_next = shading_rates,
         .render_area = .{ .offset = .{ .x = 0, .y = 0 }, .extent = color.extent },
         .layer_count = 1,
         .view_mask = 0,

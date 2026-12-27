@@ -14,6 +14,7 @@ pub const DrawList = @import("DrawList.zig");
 pub const Frame = @import("Frame.zig");
 /// An image of someone else's that `Frame.show` copies into.
 pub const HostImage = @import("HostImage.zig");
+pub const CoarseShading = @import("CoarseShading.zig");
 /// Someone else making the Vulkan objects to draw with, as a headset's software does.
 pub const VulkanHost = @import("VulkanHost.zig");
 /// Passes to add to a `Frame`, the standard frame among them.
@@ -91,6 +92,7 @@ pub const scaling = @import("scaling.zig");
 test {
     _ = &Renderer;
     _ = &GlassDetail;
+    _ = &CoarseShading;
     _ = @import("vulkan/Backend.zig");
     _ = @import("vulkan/Context.zig");
     _ = @import("vulkan/PhysicalDevice.zig");
@@ -98,6 +100,7 @@ test {
     _ = @import("vulkan/PipelineCache.zig");
     _ = @import("vulkan/PipelineQueue.zig");
     _ = @import("vulkan/RangeAllocator.zig");
+    _ = @import("vulkan/ShadingRates.zig");
     _ = @import("vulkan/MaterialConstants.zig");
     _ = @import("vulkan/Textures.zig");
     _ = @import("vulkan/UploadQueue.zig");

@@ -140,7 +140,10 @@ pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCac
     color_formats[0] = desc.color_format;
     @memcpy(color_formats[1..][0..desc.extra_color_formats.len], desc.extra_color_formats);
     const color_count: u32 = if (desc.color_format == .undefined) 0 else @intCast(1 + desc.extra_color_formats.len);
+    // Fragments are as large as the rendering's image of shading rates says, and one pixel without one.
+    const shading_rate: vk.PipelineFragmentShadingRateStateCreateInfoKHR = .{ .fragment_size = .{ .width = 1, .height = 1 }, .combiner_ops = .{ .keep_khr, .replace_khr } };
     const rendering: vk.PipelineRenderingCreateInfo = .{
+        .p_next = if (device.shading_rate_tile != null) &shading_rate else null,
         .view_mask = 0,
         .color_attachment_count = color_count,
         .p_color_attachment_formats = &color_formats,
@@ -173,6 +176,7 @@ pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCac
     var handle: vk.Pipeline = .null;
     _ = vkd.createGraphicsPipelines(cache, &.{.{
         .p_next = &rendering,
+        .flags = .{ .rendering_fragment_shading_rate_attachment_khr = device.shading_rate_tile != null },
         .stage_count = stage_count,
         .p_stages = &stages,
         .p_vertex_input_state = &.{

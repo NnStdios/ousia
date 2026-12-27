@@ -12,6 +12,7 @@
 const std = @import("std");
 const core = @import("core");
 const DrawList = @import("DrawList.zig");
+const CoarseShading = @import("CoarseShading.zig");
 const HostImage = @import("HostImage.zig");
 const Shader = @import("Shader.zig");
 const Texture = @import("Texture.zig");
@@ -133,6 +134,10 @@ pub const ScenePass = struct {
     /// Parts of the target nobody will see, in its pixels: nothing is drawn
     /// there, which leaves the clear colour. Read when the frame is drawn.
     unseen: []const scaling.Rect = &.{},
+    /// Where fewer, larger fragments will do. Scenes drawn right after one another
+    /// into the same target go by the first that says so. What comes after ground
+    /// fog, skin, or glass is shaded for every pixel all the same.
+    coarse: ?CoarseShading = null,
     /// For the profile; must outlive the renderer, so use a literal.
     label: []const u8 = "scene",
 };
@@ -217,7 +222,7 @@ pub const Pass = struct {
     work: Work,
 
     pub const Work = union(enum) {
-        scene: struct { list: *const DrawList, camera: ?DrawList.Camera, parts: Parts, light: SceneLight, dim: bool, unseen: []const scaling.Rect },
+        scene: struct { list: *const DrawList, camera: ?DrawList.Camera, parts: Parts, light: SceneLight, dim: bool, unseen: []const scaling.Rect, coarse: ?CoarseShading },
         quads: *const DrawList,
         fullscreen: Fullscreen,
         /// Copies the one read target.
@@ -334,7 +339,7 @@ pub fn scene(frame: *Frame, pass: ScenePass) Error!void {
         .label = pass.label,
         .output = pass.color,
         .depth = depth,
-        .work = .{ .scene = .{ .list = pass.list, .camera = pass.camera, .parts = pass.parts, .light = pass.light, .dim = pass.dim, .unseen = pass.unseen } },
+        .work = .{ .scene = .{ .list = pass.list, .camera = pass.camera, .parts = pass.parts, .light = pass.light, .dim = pass.dim, .unseen = pass.unseen, .coarse = pass.coarse } },
     });
 }
 

@@ -57,6 +57,9 @@ cameras: [Session.eye_count]EyeView.Camera = undefined,
 hidden: [Session.eye_count][]renderer.scaling.Rect = @splat(&.{}),
 /// What `hidden` was worked out for.
 hidden_for: ?struct { size: EyeView.Size, fovs: [Session.eye_count]EyeView.Fov, masks_changed: u32 } = null,
+/// What the lenses show, but for changes too small to see, so that what is
+/// worked out from it need not be again every frame.
+fovs: ?[Session.eye_count]EyeView.Fov = null,
 ui_pictures: ?Pictures = null,
 /// Where the UI's panel stands in play space.
 ui_pose: ?Pose = null,
@@ -127,6 +130,13 @@ pub fn registerCvars(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
         .name = "vr_lens_mask",
         .description = "Draw nothing where the headset's lenses never show it, which is faster",
         .default = .{ .boolean = true },
+    });
+    _ = try cvars.register(.{
+        .name = "vr_coarse_shading",
+        .description = "How much of what the headset shows is shaded in blocks of pixels, from the edges inward, which is much faster: 0 none, 1 where its lenses blur, 3 all but the middle",
+        .default = .{ .integer = 1 },
+        .min = 0,
+        .max = coarse_levels.len,
     });
     _ = try cvars.register(.{
         .name = "vr_refresh_rate",
@@ -267,7 +277,8 @@ fn addPasses(shown: *AppVr, session: *Session, frame: Session.Frame, view: View)
     const pixels: renderer.scaling.Size = .{ .width = size.width, .height = size.height };
     const brightness = list.sceneBrightness();
     const masked = app.cvars.boolean("vr_lens_mask");
-    if (masked) try shown.findHidden(session, frame, size);
+    const fovs = shown.steadyFovs(frame);
+    if (masked) try shown.findHidden(session, fovs, size);
     var seen_in_window: renderer.Frame.Target = undefined;
     for (frame.eyes, &shown.cameras, 0..) |eye, *eye_camera, layer| {
         eye_camera.* = EyeView.init(eye.pose, eye.fov).cameraFor(size);
@@ -276,7 +287,7 @@ fn addPasses(shown: *AppVr, session: *Session, frame: Session.Frame, view: View)
         const depth = try passes.target(.{ .format = .depth, .size = .{ .pixels = pixels } });
         const picture = try passes.target(.{ .format = .color, .size = .{ .pixels = pixels } });
         const label = if (layer == 0) "left_eye" else "right_eye";
-        try passes.scene(.{ .list = list, .color = light, .depth = depth, .camera = camera, .dim = false, .unseen = if (masked) shown.hidden[layer] else &.{}, .label = label });
+        try passes.scene(.{ .list = list, .color = light, .depth = depth, .camera = camera, .dim = false, .unseen = if (masked) shown.hidden[layer] else &.{}, .coarse = shown.coarseShading(fovs[layer], size), .label = label });
         try renderer.passes.toneMap(passes, gfx, .{
             .from = light,
             .into = picture,
@@ -305,18 +316,44 @@ fn addPasses(shown: *AppVr, session: *Session, frame: Session.Frame, view: View)
     try passes.quads(.{ .list = list, .into = .screen });
 }
 
+fn steadyFovs(shown: *AppVr, frame: Session.Frame) [Session.eye_count]EyeView.Fov {
+    const now = [_]EyeView.Fov{ frame.eyes[0].fov, frame.eyes[1].fov };
+    if (shown.fovs) |known| {
+        for (known, now) |was, is| {
+            const change = @max(@abs(was.left - is.left), @abs(was.right - is.right), @abs(was.up - is.up), @abs(was.down - is.down));
+            if (change > fov_slack) break;
+        } else return known;
+    }
+    shown.fovs = now;
+    return now;
+}
+
+/// Where a picture of `size` for a lens showing `fov` need not be shaded pixel by pixel.
+fn coarseShading(shown: *const AppVr, fov: EyeView.Fov, size: EyeView.Size) ?renderer.CoarseShading {
+    const level = shown.app.cvars.integer("vr_coarse_shading");
+    if (level == 0) return null;
+    const degrees = coarse_levels[@intCast(level - 1)];
+    const camera = EyeView.init(.{}, fov).cameraFor(size);
+    return .{
+        // A lens is clearest straight ahead of its eye.
+        .middle = camera.pose.rotation.conjugate().rotate(.{ .x = 0, .y = 0, .z = 1 }),
+        .tangents = .{ camera.tan_half_width, camera.tan_half_height },
+        .half_degrees = degrees[0],
+        .quarter_degrees = degrees[1],
+    };
+}
+
 /// Works out what the lenses hide of pictures of `size`, unless that is known already.
-fn findHidden(shown: *AppVr, session: *const Session, frame: Session.Frame, size: EyeView.Size) (std.mem.Allocator.Error || Session.Error)!void {
+fn findHidden(shown: *AppVr, session: *const Session, fovs: [Session.eye_count]EyeView.Fov, size: EyeView.Size) (std.mem.Allocator.Error || Session.Error)!void {
     const gpa = shown.app.gpa;
-    const fovs = [_]EyeView.Fov{ frame.eyes[0].fov, frame.eyes[1].fov };
     if (shown.hidden_for) |known| {
         if (std.meta.eql(known.size, size) and std.meta.eql(known.fovs, fovs) and known.masks_changed == session.masks_changed) return;
     }
     shown.forgetHidden();
-    for (&shown.hidden, frame.eyes, 0..) |*hidden, eye, i| {
+    for (&shown.hidden, fovs, 0..) |*hidden, fov, i| {
         var mask: LensMask = try .init(gpa, session, @intCast(i));
         defer mask.deinit();
-        const rects = try mask.hiddenRects(gpa, eye.pose.rotation, eye.fov, EyeView.init(eye.pose, eye.fov).cameraFor(size), size);
+        const rects = try mask.hiddenRects(gpa, .identity, fov, EyeView.init(.{}, fov).cameraFor(size), size);
         defer gpa.free(rects);
         hidden.* = try gpa.alloc(renderer.scaling.Rect, rects.len);
         for (hidden.*, rects) |*to, rect| to.* = .{ .x = rect.x, .y = rect.y, .width = rect.width, .height = rect.height };
@@ -345,6 +382,11 @@ fn zoomPast(hidden: []const renderer.scaling.Rect, window: renderer.passes.Cover
 }
 
 const window_zoom_max = 1.6;
+/// The least change of a lens's view that shows, radians: about a pixel.
+const fov_slack = 0.001;
+/// By level of `vr_coarse_shading`: how far from the middle blocks of 2x2 and
+/// of 4x4 pixels begin. A Quest 2's lenses blur from about 30 degrees on.
+const coarse_levels = [_][2]f32{ .{ 35, 50 }, .{ 28, 42 }, .{ 20, 32 } };
 /// How far from the middle stays clear with `narrowed` just over 0, about
 /// what a headset shows, and at 1.
 const clear_degrees_max = 50;

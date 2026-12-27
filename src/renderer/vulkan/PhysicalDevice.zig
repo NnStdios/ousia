@@ -50,6 +50,8 @@ pub const Candidate = struct {
     checkpoints: bool,
     /// See `PhysicalDevice.faults`.
     faults: bool,
+    /// See `PhysicalDevice.shading_rate_tile`.
+    shading_rate_tile: ?vk.Extent2D,
     families: []const Family,
 
     /// What one queue family can do.
@@ -112,6 +114,9 @@ ray_queries: bool,
 checkpoints: bool,
 /// Whether it can say why; see `gpu_fault`.
 faults: bool,
+/// The pixels each texel of an image of shading rates covers; null when the
+/// GPU takes none. See `ShadingRates`.
+shading_rate_tile: ?vk.Extent2D,
 
 /// What tracing rays in any shader stage takes.
 pub const ray_query_extensions = [_][*:0]const u8{
@@ -157,6 +162,7 @@ pub fn select(gpa: std.mem.Allocator, instance: *const Instance, library: *const
         .ray_queries = candidates[index].ray_queries,
         .checkpoints = candidates[index].checkpoints,
         .faults = candidates[index].faults,
+        .shading_rate_tile = candidates[index].shading_rate_tile,
     };
 }
 
@@ -259,8 +265,23 @@ fn describe(
         .ray_queries = traces and acceleration_structure.acceleration_structure == .true and ray_query.ray_query == .true,
         .checkpoints = hasExtensions(extensions, &.{vk.device_extensions.nv_device_diagnostic_checkpoints.name}),
         .faults = hasExtensions(extensions, &.{vk.device_extensions.ext_device_fault.name}),
+        .shading_rate_tile = if (hasExtensions(extensions, &.{vk.device_extensions.khr_fragment_shading_rate.name})) findShadingRateTile(vki, handle) else null,
         .families = families,
     };
+}
+
+fn findShadingRateTile(vki: vk.InstanceProxy, handle: vk.PhysicalDevice) ?vk.Extent2D {
+    var rates: vk.PhysicalDeviceFragmentShadingRateFeaturesKHR = .{};
+    var features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &rates, .features = .{} };
+    vki.getPhysicalDeviceFeatures2(handle, &features);
+    if (rates.pipeline_fragment_shading_rate != .true or rates.attachment_fragment_shading_rate != .true) return null;
+    var limits: vk.PhysicalDeviceFragmentShadingRatePropertiesKHR = undefined;
+    limits.s_type = .physical_device_fragment_shading_rate_properties_khr;
+    limits.p_next = null;
+    var properties: vk.PhysicalDeviceProperties2 = .{ .p_next = &limits, .properties = undefined };
+    vki.getPhysicalDeviceProperties2(handle, &properties);
+    const tile = limits.min_fragment_shading_rate_attachment_texel_size;
+    return if (tile.width == 0 or tile.height == 0) null else tile;
 }
 
 /// Whether all of `names` are among `extensions`.
@@ -317,6 +338,7 @@ fn testCandidate(kind: vk.PhysicalDeviceType, families: []const Candidate.Family
         .ray_queries = true,
         .checkpoints = true,
         .faults = true,
+        .shading_rate_tile = null,
         .families = families,
     };
 }

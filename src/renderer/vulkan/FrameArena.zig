@@ -109,6 +109,7 @@ fn addChunk(arena: *FrameArena, size: usize) Error!void {
         .storage_buffer = true,
         .vertex_buffer = true,
         .shader_device_address = true,
+        .transfer_src = true,
         .acceleration_structure_build_input_read_only_khr = arena.context.gpu.ray_queries,
     });
     errdefer buffer.deinit(arena.context, arena.allocator);

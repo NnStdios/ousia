@@ -140,6 +140,7 @@ A connection keeps the values it started with. The `net_fake_` cvars test a bad 
 |---|---|---|
 | `vr_resolution_scale` | 1 | Pixels drawn for the headset, across and down, as a share of what it asks for, 0.3 to 2 |
 | `vr_lens_mask` | on | Draw nothing where the headset's lenses never show it, which is faster |
+| `vr_coarse_shading` | 1 | How much of what the headset shows is shaded in blocks of pixels, from the edges inward, which is much faster: 0 none, 1 where its lenses blur, 3 all but the middle; needs a GPU with `VK_KHR_fragment_shading_rate` |
 | `vr_refresh_rate` | 0 | Frames per second the headset should show; 0 leaves it to the headset |
 | `vr_ui_distance` | 2 | How far in front of the player the UI stands |
 | `vr_ui_width` | 2.4 | How wide the UI is |
