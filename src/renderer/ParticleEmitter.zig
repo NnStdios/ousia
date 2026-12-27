@@ -27,8 +27,8 @@ pub const Collision = struct {
     bounce: f32 = 0.3,
     /// Grip while sliding: 0 is ice, and at 1 it stays put on slopes up to 45 deg.
     friction: f32 = 0.5,
-    /// How far before a wall of the world they stop, of their width at the time: large soft ones would else
-    /// show on its other side.
+    /// How far before a wall of the world they stop, of their width at the time. With any, their picture also ends
+    /// at what is solid round their middle: large soft ones would else show on its other side.
     standoff: f32 = 0,
 };
 
@@ -57,7 +57,7 @@ size_start: Range,
 size_end: Range,
 color_start: DrawList.Color,
 color_end: DrawList.Color,
-/// The share of its life over which it comes into sight, 0 to 1, as large ones would pop up at once with 0.
+/// The share of its life over which it comes into sight, 0 to 1, its thickest parts first, as large ones would pop up at once with 0.
 appear_share: f32 = 0,
 /// m/s^2 pulling down; negative floats up.
 gravity: f32 = 0,

@@ -175,6 +175,8 @@ pub const Living = struct {
     counters: vk.DeviceAddress,
     /// Of `ParticleKinds.GpuKind`.
     kinds: vk.DeviceAddress,
+    /// What they collide with, a `ParticleCollisions.GpuWorld`; null when none do.
+    world: ?vk.DeviceAddress,
     /// A `vk.DispatchIndirectCommand` for a group per `particle_group_size` alive.
     groups: vk.Buffer,
     groups_offset: u64,
@@ -355,6 +357,7 @@ pub fn living(pool: *const ParticlePool) ?Living {
         .alive = address + storage.offsets.alive[1 - storage.current],
         .counters = address + storage.offsets.counters,
         .kinds = prepared.kinds,
+        .world = prepared.world,
         .groups = storage.buffer.handle,
         .groups_offset = storage.offsets.alive_groups,
         .capacity = storage.capacity,

@@ -72,7 +72,7 @@ public struct ParticleKind
     // Before what is solid it fades over this, metres, or not with 0, by this exponent.
     public float fade_reach;
     public float fade_exponent;
-    // How far before a wall it stops, of its width.
+    // How far before a wall it stops, of its width; with any, its picture ends at what is solid, too.
     public float standoff;
     // The share of its life over which it comes into sight.
     public float appear_share;
@@ -253,6 +253,12 @@ public float4 particleColor(ParticleState particle, ParticleKind kind)
     if (kind.appear_share > 0.0)
         color.a *= smoothstep(0.0, kind.appear_share, lived);
     return color;
+}
+
+// How much of a particle's picture is not yet open while it comes into sight, 0 to 1: its thickest parts are first.
+public float particleClosed(ParticleState particle, ParticleKind kind)
+{
+    return kind.appear_share > 0.0 ? 1.0 - smoothstep(0.0, kind.appear_share, particle.age / particle.lifetime) : 0.0;
 }
 
 // How far a particle turned any way reaches from its middle.

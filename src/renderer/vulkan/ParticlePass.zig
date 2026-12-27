@@ -28,7 +28,8 @@ const Constants = extern struct {
     saturates: u32,
     solid_depth: u32,
     solid_scale: f32,
-    padding: u32 = 0,
+    has_world: u32,
+    world: vk.DeviceAddress,
 };
 
 /// The fragment stage reads what follows the addresses.
@@ -86,6 +87,8 @@ pub const Drawing = struct {
             .saturates = @intFromBool(drawing.saturates),
             .solid_depth = if (drawing.solids) |solids| solids.depth else 0,
             .solid_scale = if (drawing.solids) |solids| solids.scale else 0,
+            .has_world = @intFromBool(drawing.ordered.living.world != null),
+            .world = drawing.ordered.living.world orelse 0,
         };
         vkd.cmdBindPipeline(command_buffer, .graphics, drawing.pipeline.handle);
         vkd.cmdBindDescriptorSets(command_buffer, .graphics, layout, 0, &.{textures.set}, null);

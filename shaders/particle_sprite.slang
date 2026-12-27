@@ -6,6 +6,7 @@ import scene;
 import glass;
 import ground_fog;
 import ground_fogs;
+import particle_collision;
 import particle_model;
 import particle_weather;
 import soft_edge;
@@ -27,7 +28,10 @@ struct ParticleDrawConstants
     // Slot in `textures` of the depth of what is solid, or 0, and what divided by it is metres.
     uint solid_depth;
     float solid_scale;
-    uint padding;
+    // 1 with a `world`.
+    uint has_world;
+    // What particles collide with.
+    ParticleWorld* world;
 };
 
 [[vk::push_constant]]
@@ -41,8 +45,25 @@ struct VertexOutput
     nointerpolation uint texture : TEXCOORD1;
     nointerpolation uint additive : TEXCOORD2;
     nointerpolation float2 fade : TEXCOORD3;
+    // One over how far the picture goes before something solid, of half its width, in
+    // eight ways round its middle; `free` for all of it.
+    nointerpolation float4 ends_a : TEXCOORD4;
+    nointerpolation float4 ends_b : TEXCOORD5;
+    // `particleClosed`.
+    nointerpolation float closed : TEXCOORD6;
     float3 world : POSITION0;
 };
+
+static const uint way_count = 8;
+// Of `ends`, for a way as far as to the corners.
+static const float free = 0.70710678;
+static const float end_nearest = 0.02;
+// From how much of the way to what is solid it gets fainter, and where it is gone: a little before, as between
+// two ways a wall is nearer than what they have.
+static const float end_soft = 0.5;
+static const float end_gone = 0.92;
+// How much of a picture's thickness its thinner parts wait for as it opens.
+static const float opening = 0.6;
 
 // Two triangles counter-clockwise on screen, +Y up.
 static const float2 corners[6] = {
@@ -51,6 +72,44 @@ static const float2 corners[6] = {
 };
 
 static const float pi = 3.14159265358979;
+
+// `VertexOutput.ends` of a particle at `middle`, whose picture's half sides are `right` and `up` in the world.
+void endsOf(ParticleKind kind, float3 middle, float3 right, float3 up, out float4 ends_a, out float4 ends_b)
+{
+    ends_a = float4(free);
+    ends_b = float4(free);
+    // Only of what is wide; `standoff` says so.
+    if (draw.has_world == 0 || kind.collides == 0 || kind.standoff <= 0.0)
+        return;
+    ParticleWorld world = *draw.world;
+    if (!nearsSolid(world, middle, length(right) / free))
+        return;
+    for (uint i = 0; i < way_count; i++)
+    {
+        float angle = float(i) * (2.0 * pi / float(way_count));
+        float3 path = (cos(angle) * right + sin(angle) * up) / free;
+        float end = free / max(freeShare(world, middle, path), end_nearest);
+        if (i < 4)
+            ends_a[i] = end;
+        else
+            ends_b[i - 4] = end;
+    }
+}
+
+// How much of its picture is left at `uv` by what is solid.
+float leftBySolid(VertexOutput input)
+{
+    if (all(input.ends_a <= free) && all(input.ends_b <= free))
+        return 1.0;
+    float2 at = float2(input.uv.x * 2.0 - 1.0, 1.0 - input.uv.y * 2.0);
+    float way = frac(atan2(at.y, at.x) / (2.0 * pi) + 1.0) * float(way_count);
+    uint first = uint(way) % way_count;
+    uint next = (first + 1) % way_count;
+    float ends[way_count] = { input.ends_a.x, input.ends_a.y, input.ends_a.z, input.ends_a.w, input.ends_b.x, input.ends_b.y, input.ends_b.z, input.ends_b.w };
+    float end = lerp(ends[first], ends[next], frac(way));
+    float left = 1.0 - smoothstep(end_soft, end_gone, length(at) * end);
+    return lerp(1.0, left, smoothstep(free, 1.2 * free, end));
+}
 
 // The mean light on a small ball in the open. Suns casting no shadows are
 // in what was baked, if anything was.
@@ -77,18 +136,20 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
     ParticleState particle = draw.particles[draw.visible[vertex_index / 6]];
     ParticleKind kind = draw.kinds[particleKind(particle)];
     float2 corner = corners[vertex_index % 6];
-    float2 half_extent = corner * particleSize(particle) * 0.5;
+    float half_size = particleSize(particle) * 0.5;
     float sine = sin(particle.rotation);
     float cosine = cos(particle.rotation);
-    float2 turned = float2(half_extent.x * cosine - half_extent.y * sine, half_extent.x * sine + half_extent.y * cosine);
     // The view matrix's columns are the camera's axes in world space.
     float4x4 view = draw.scene.view;
-    float3 right = float3(view[0][0], view[1][0], view[2][0]);
-    float3 up = float3(view[0][1], view[1][1], view[2][1]);
-    float3 world = particleMiddle(particle) + right * turned.x + up * turned.y;
+    float3 view_right = float3(view[0][0], view[1][0], view[2][0]);
+    float3 view_up = float3(view[0][1], view[1][1], view[2][1]);
+    float3 right = half_size * (cosine * view_right + sine * view_up);
+    float3 up = half_size * (cosine * view_up - sine * view_right);
+    float3 middle = particleMiddle(particle);
     // One held by a wall would be half in it, and is raised by half its size only from a floor.
     if ((particle.kind & particle_resting) != 0)
-        world += normalize(draw.scene.camera.xyz - particle.position) * 0.5 * particleSize(particle);
+        middle += normalize(draw.scene.camera.xyz - particle.position) * half_size;
+    float3 world = middle + right * corner.x + up * corner.y;
     float4 color = particleColor(particle, kind);
     if (kind.weather != 0)
     {
@@ -105,12 +166,18 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
     output.texture = kind.texture;
     output.additive = kind.additive;
     output.fade = float2(kind.fade_reach, kind.fade_exponent);
+    output.closed = particleClosed(particle, kind);
+    endsOf(kind, middle, right, up, output.ends_a, output.ends_b);
     return output;
 }
 
 float4 particleSample(VertexOutput input)
 {
-    float4 color = textures[NonUniformResourceIndex(input.texture)].Sample(clamp_sampler, input.uv) * input.color;
+    float4 color = textures[NonUniformResourceIndex(input.texture)].Sample(clamp_sampler, input.uv);
+    float thinner = opening * input.closed;
+    color.a = max(color.a - thinner, 0.0) / (1.0 - thinner);
+    color *= input.color;
+    color.a *= leftBySolid(input);
     if (draw.solid_depth == 0 || input.fade.x <= 0.0)
         return color;
     float solid = textures[NonUniformResourceIndex(draw.solid_depth)].Load(int3(int2(input.position.xy), 0)).x;

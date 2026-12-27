@@ -339,6 +339,42 @@ PathEnd traceBefore(CollisionGrid map, float3 from, float3 path, float off)
     return { share, true, wall.normal, 0.0 };
 }
 
+// Whether anything solid may be nearer to `at` than `radius`.
+public bool nearsSolid(ParticleWorld world, float3 at, float radius)
+{
+    for (uint i = 0; i < world.shape_count; i++)
+    {
+        if (distance(world.shapes[i].middle, at) < world.shapes[i].reach + radius)
+            return true;
+    }
+    CollisionGrid map = world.grids[0];
+    if (map.counts.x == 0)
+        return false;
+    int3 cell = clamp(int3(floor((at - map.low) / map.cell_size)), int3(0), int3(map.counts) - 1);
+    CollisionCell found = map.cells[(uint(cell.z) * map.counts.y + uint(cell.y)) * map.counts.x + uint(cell.x)];
+    return found.count > 0 || (float(found.first) - 1.0) * map.cell_size < radius;
+}
+
+// What is on a floor is hidden from below by it alone, and is only not to show under it: how much farther than it such paths go.
+static const float floor_slack = 1.3;
+
+// How much of the path from `from` along `path` is free of what is solid, as shapes are at their end.
+public float freeShare(ParticleWorld world, float3 from, float3 path)
+{
+    PathEnd end = traceGrid(world.grids[0], from, path);
+    float share = end.hit && end.normal.y > wall_level ? min(end.share * floor_slack, 1.0) : end.share;
+    for (uint i = 0; i < world.shape_count; i++)
+    {
+        CollisionShape shape = world.shapes[i];
+        if (!nearsShape(shape, from, path))
+            continue;
+        ShapePose pose = poseAt(shape, 1.0);
+        float3 start = pose.unapply(from);
+        share = min(share, traceShape(world.grids, shape, start, pose.unapply(from + path) - start).share);
+    }
+    return share;
+}
+
 // Has a particle just born at `origin` start no farther out than what is solid lets it.
 public void startBefore(inout ParticleState particle, ParticleWorld world, float3 origin)
 {
