@@ -31,8 +31,10 @@ const size_max = whole + step_count - 1;
 /// a pixel high cost the most.
 const reach_min: f32 = 2.2;
 const reach_growth: f32 = 1.6;
-/// How many times as far they go where nothing was pressed in.
+/// How many times as far they go where nothing was pressed in, and where something was: squares wider
+/// than a track cut it in pieces, and then it is gone.
 const reach_untouched: f32 = 0.4;
+const reach_touched: f32 = 2.4;
 /// The share of its reach over which a size's corners move: about all that it is
 /// drawn over, so that they do slowly. More would have them start while nearer ones are finer.
 const morph_share: f32 = 1 - 1 / reach_growth;
@@ -139,7 +141,7 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
     const outline = &ground.outlines[near.sheet];
     const is_touched = slots != LooseGroundTiles.none;
     const plain = reachesOf(outline, reach_untouched);
-    const touched = if (is_touched) reachesOf(outline, 1) else plain;
+    const touched = if (is_touched) reachesOf(outline, reach_touched) else plain;
     const reaches = if (is_touched) &touched else &plain;
     var size: u5 = size_max;
     while (size > whole and near.distance < reaches[size - 1]) size -= 1;

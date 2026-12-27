@@ -43,7 +43,7 @@ const steps_max = 4;
 /// The share of the way to its edge at which the fine level starts to fade out.
 const fine_fades_from = 0.7;
 /// How long what is shown takes for about two thirds of the way to what the cells hold, s: as fast as snow gives way.
-const ease_seconds: f32 = 0.035;
+const ease_seconds: f32 = 0.05;
 /// The entry points of the shader.
 const Entry = enum { lay, stamp, slide, keep, ease, mark, publish, shadow, markShaded };
 
