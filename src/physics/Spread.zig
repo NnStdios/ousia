@@ -82,6 +82,11 @@ pub fn advance(spread: *Spread, world: *const CollisionWorld, rays_max: u32) std
     return spread.waiting.count() == 0;
 }
 
+/// As far as this, m, bends included, all is found already; infinitely far once nothing is left.
+pub fn reached(spread: *const Spread) f32 {
+    return if (spread.waiting.peek()) |next| next.length else std.math.inf(f32);
+}
+
 /// Goes from the settled cell `from` on to the one beside it, if that is a shorter way there.
 fn tryWay(spread: *Spread, world: *const CollisionWorld, from: u16, to: u16, rays: *u32) std.mem.Allocator.Error!void {
     const near = spread.cells[from];
