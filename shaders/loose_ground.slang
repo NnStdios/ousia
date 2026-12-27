@@ -226,7 +226,8 @@ float4 readLooseSmoothly(uint image, float2 texel)
 
 // What was laid on top hides that what is under it was packed, m.
 static const float packed_under = 0.03;
-// Lower than this over or under untouched, m, the slopes of what was pressed fade out.
+// What was laid reaches untouched height where it filled this much, m, more than there was: there the slopes
+// fade out. Not where nothing was laid, or a line would show where a wall crosses that height.
 static const float slope_ends = 0.001;
 
 // How much of what is laid in the open gets to a spot with `depth` of it, untouched: a hole
@@ -252,7 +253,7 @@ public float packedUnder(float fill)
 float4 laidOver(float4 drawn, float fill)
 {
     float height = heightUnder(drawn.x, fill);
-    return float4(height, drawn.y * packedUnder(fill), drawn.zw * saturate(abs(height) / slope_ends));
+    return float4(height, drawn.y * packedUnder(fill), drawn.zw * saturate(1.0 - (fill - abs(height)) / slope_ends));
 }
 
 // A spot in the tiles over it.
