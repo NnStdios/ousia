@@ -663,6 +663,7 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
         .scene => |work| {
             if (prepared != .scene) return;
             recorder.nears[pass.depth.?.index] = recorder.scenes.scenes.items[prepared.scene].camera.near;
+            if (depth != null) hideUnseen(r, work.unseen, color.extent);
             const rendering = sceneRendering(key, color, depth);
             const scene_gpu: GlassPass.Gpu = .{ .context = gpu.context, .allocator = gpu.allocator, .textures = gpu.textures, .pipeline_cache = gpu.pipeline_cache, .submitted = recorder.submitted };
             if (glassCanCopy(key, color, depth)) recorder.glass.beginScene(scene_gpu, rendering.?);
@@ -707,6 +708,27 @@ fn recordPass(recorder: *FrameRecorder, r: Recording, pass: *const Frame.Pass, p
         },
         .copy, .keep, .show => unreachable, // a group of its own
     }
+}
+
+/// Puts something as near as can be before the parts nobody will see, so that
+/// everything drawn later is hidden there before it is shaded.
+fn hideUnseen(r: Recording, unseen: []const scaling.Rect, extent: vk.Extent2D) void {
+    const nearest = [_]vk.ClearAttachment{.{ .aspect_mask = .{ .depth = true }, .color_attachment = 0, .clear_value = .{ .depth_stencil = .{ .depth = 1 - depth_buffer.clear_depth, .stencil = 0 } } }};
+    var rects: [64]vk.ClearRect = undefined;
+    var count: usize = 0;
+    for (unseen) |rect| {
+        if (rect.width == 0 or rect.height == 0 or rect.x + rect.width > extent.width or rect.y + rect.height > extent.height) continue;
+        rects[count] = .{
+            .rect = .{ .offset = .{ .x = @intCast(rect.x), .y = @intCast(rect.y) }, .extent = .{ .width = rect.width, .height = rect.height } },
+            .base_array_layer = 0,
+            .layer_count = 1,
+        };
+        count += 1;
+        if (count < rects.len) continue;
+        r.vkd.cmdClearAttachments(r.command_buffer, &nearest, &rects);
+        count = 0;
+    }
+    if (count > 0) r.vkd.cmdClearAttachments(r.command_buffer, &nearest, rects[0..count]);
 }
 
 /// Whether glass in a scene drawn into `color` can read a copy of it,

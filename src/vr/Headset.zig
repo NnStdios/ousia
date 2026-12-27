@@ -27,6 +27,7 @@ pub const Extras = struct {
     hand_tracking: bool = false,
     refresh_rate: bool = false,
     local_floor: bool = false,
+    visibility_mask: bool = false,
 };
 
 const HandTrackingFunctions = struct {
@@ -55,6 +56,8 @@ get_instance_proc_addr: c.PFN_vkGetInstanceProcAddr = null,
 /// Null when the runtime or the headset cannot track hands.
 hands: ?HandTrackingFunctions,
 refresh_rates: ?RefreshRateFunctions,
+/// Null when the runtime cannot say what lenses hide.
+visibility_mask: c.PFN_xrGetVisibilityMaskKHR = null,
 extras: Extras,
 /// How pictures go over the real world; opaque on a headset without a view of it.
 blend_mode: c.XrEnvironmentBlendMode,
@@ -98,6 +101,7 @@ pub fn init(gpa: std.mem.Allocator, app_name: []const u8) Error!Headset {
         .list = try xr.function(c.PFN_xrEnumerateDisplayRefreshRatesFB, instance, "xrEnumerateDisplayRefreshRatesFB"),
         .request = try xr.function(c.PFN_xrRequestDisplayRefreshRateFB, instance, "xrRequestDisplayRefreshRateFB"),
     };
+    if (extras.visibility_mask) headset.visibility_mask = try xr.function(c.PFN_xrGetVisibilityMaskKHR, instance, "xrGetVisibilityMaskKHR");
     return headset;
 }
 
@@ -177,6 +181,7 @@ fn findExtras(gpa: std.mem.Allocator) Error!Extras {
         .hand_tracking = has(names, c.XR_EXT_HAND_TRACKING_EXTENSION_NAME),
         .refresh_rate = has(names, c.XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME),
         .local_floor = has(names, c.XR_EXT_LOCAL_FLOOR_EXTENSION_NAME),
+        .visibility_mask = has(names, c.XR_KHR_VISIBILITY_MASK_EXTENSION_NAME),
     };
 }
 
@@ -186,13 +191,14 @@ fn has(extensions: []const c.XrExtensionProperties, name: []const u8) bool {
 }
 
 fn createInstance(app_name: []const u8, extras: Extras) Error!c.XrInstance {
-    var names: [4][*:0]const u8 = undefined;
+    var names: [5][*:0]const u8 = undefined;
     var count: usize = 0;
     for ([_]struct { bool, [*:0]const u8 }{
         .{ true, c.XR_KHR_VULKAN_ENABLE2_EXTENSION_NAME },
         .{ extras.hand_tracking, c.XR_EXT_HAND_TRACKING_EXTENSION_NAME },
         .{ extras.refresh_rate, c.XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME },
         .{ extras.local_floor, c.XR_EXT_LOCAL_FLOOR_EXTENSION_NAME },
+        .{ extras.visibility_mask, c.XR_KHR_VISIBILITY_MASK_EXTENSION_NAME },
     }) |extension| if (extension[0]) {
         names[count] = extension[1];
         count += 1;

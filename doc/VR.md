@@ -20,28 +20,26 @@ You stand in a room with a table and a white stick 1 m high, to judge the scale 
 - `vr.Session` paces the game: `beginFrame` waits until the headset wants a frame and says where the eyes will be when it is seen, and `endFrame` shows what was drawn. `vr.Controllers` and `vr.Hands` are read for that same moment.
 - Everything is in our axes and metres: `vr/openxr.zig` is the one place that mirrors OpenXR's right-handed frame. Play space has its origin on the floor where the player started, facing +Z; `AppVr.View.origin` puts it in the world.
 - Each eye is a scene pass of the same `renderer.Frame` into a target of its own. `Frame.show` copies the finished picture into an image of the headset's. The second eye reuses the shadow maps, the sky, simulations, and the poses of the first.
-- The UI is a layer of its own that the headset places in the room (an OpenXR quad layer), so its text is resampled once and stays sharp. The window shows the left eye, cut to its shape, with the UI over it.
+- The UI is a layer of its own that the headset places in the room (an OpenXR quad layer), so its text is resampled once and stays sharp. It is laid out in 1280x960 pixels whatever the window (`App.content_size`), and stands still, or stays before the eyes with `AppVr.ui_follows`. `AppVr.uiPointer` says which pixel a controller points at, for `UiInput.pointer`. The window shows the left eye with the UI over it, with bars at its sides.
+- Nothing is drawn where the lenses never show it (`vr.LensMask`): the runtime says what they hide (`XR_KHR_visibility_mask`), and those parts of the depth are set to the nearest there is before anything else is drawn (`Frame.ScenePass.unseen`). The window looks past them.
 - A frame shown elsewhere never waits for the window: vsync is off while it is, and when the window has no image ready or is minimised, only the headset's part is drawn.
 - When the runtime or the headset goes away, the game plays on in the window.
 
 ## Choices to review
 
-- **A camera turned to the middle of what each lens shows** (`vr.EyeView`), in place of an off-centre projection. Lenses show more to the outside and downward, but the renderer's culling, light clusters, and shaders assume a camera that sees as far to every side. Turning it by a few degrees keeps all of that as it is, and OpenXR takes the turned pose with the picture. It draws about 13% more pixels than the lens of a Quest 2 needs; leaving the camera straight would take 30%. An off-centre projection needs none, but touches the constants and shaders of every pass. WiVRn passes the turned pose on to the headset (read in its source at 2026-12-20), so nothing is resampled an extra time.
+- **A camera turned to the middle of what each lens shows** (`vr.EyeView`), in place of an off-centre projection. Lenses show more to the outside and downward, but the renderer's culling, light clusters, and shaders assume a camera that sees as far to every side. Turning it by a few degrees keeps all of that as it is, and OpenXR takes the turned pose with the picture. It draws about 13% more pixels than the lens of a Quest 2 needs; leaving the camera straight would take 30%. An off-centre projection needs none, but touches the constants and shaders of every pass. Monado puts the picture right with it, seen in its window; WiVRn passes it on to the headset (read in its source at 2026-12-20), so nothing is resampled an extra time. The window shows the turned camera's own picture, so upright things lean a little there.
 - **The system's OpenXR loader** rather than one built from source, as with SDL3 and fontconfig. It needs nothing in `build.zig.zon`. A game shipped to others, and Windows, want it built from Khronos' OpenXR-SDK like the other C++ libraries.
 - **Copying each eye's picture into the headset's image** rather than drawing straight into it. It keeps the frame plan as it is and costs one image copy per eye.
 - **One session thread:** the game's loop waits for the headset. A renderer thread of its own could start the next frame earlier.
 - **Fixed controls** (`vr.Controllers.State`) rather than actions a game names. OpenXR suggests the latter so that its own settings can rebind them; here a game would rebind through `app.Bindings` as for keys.
-- **Bloom is left out** in the headset, as its sizes follow the window.
 - **Cvar names:** `vr_resolution_scale`, `vr_refresh_rate`, `vr_ui_distance`, `vr_ui_width`.
 
 ## Not tried yet
 
-It was run against Monado's simulated headset on a software renderer, never a real headset or GPU. So nobody has seen yet: a frame rate, WiVRn, a Quest 2's lenses, hand tracking, sticks and triggers, vibration, and refresh rates.
+It was run against Monado 25 on a software renderer, with a headset, controllers, and hands that a script moved (its remote driver), never a real headset or GPU. So nobody has seen yet: a frame rate, WiVRn, a Quest 2's lenses and its Touch controllers' bindings, vibration, and refresh rates.
 
 ## What would come next
 
-- Hiding the pixels no lens shows (`XR_KHR_visibility_mask`), about a tenth of each picture.
 - Coarser shading away from the middle (`VK_KHR_fragment_shading_rate`), which an RTX 3060 can do.
 - Drawing both eyes in one pass (multiview), which halves the draw calls but not the pixels, and touches every pipeline.
 - Giving the headset the scene's depth (`XR_KHR_composition_layer_depth`), so that moving the head stays smooth when a frame is late.
-- Pointing a controller at the UI in place of the mouse.

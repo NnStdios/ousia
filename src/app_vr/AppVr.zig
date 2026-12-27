@@ -17,6 +17,7 @@ const App = @import("app").App;
 const log = core.log;
 const DrawList = renderer.DrawList;
 const EyeView = vr.EyeView;
+const LensMask = vr.LensMask;
 const Pictures = vr.Pictures;
 const Pose = core.math.Pose;
 const Session = vr.Session;
@@ -52,6 +53,10 @@ eye_pictures: ?Pictures = null,
 eyes_made_for: EyeView.Size = .{ .width = 0, .height = 0 },
 /// The cameras the last pictures of the eyes were drawn with.
 cameras: [Session.eye_count]EyeView.Camera = undefined,
+/// What the lenses never show of `eye_pictures`.
+hidden: [Session.eye_count][]renderer.scaling.Rect = @splat(&.{}),
+/// What `hidden` was worked out for.
+hidden_for: ?struct { size: EyeView.Size, fovs: [Session.eye_count]EyeView.Fov, masks_changed: u32 } = null,
 ui_pictures: ?Pictures = null,
 /// Where the UI's panel stands in play space.
 ui_pose: ?Pose = null,
@@ -113,6 +118,11 @@ pub fn registerCvars(cvars: *core.CvarRegistry) core.CvarRegistry.Error!void {
         .default = .{ .floating = 1 },
         .min = 0.3,
         .max = 2,
+    });
+    _ = try cvars.register(.{
+        .name = "vr_lens_mask",
+        .description = "Draw nothing where the headset's lenses never show it, which is faster",
+        .default = .{ .boolean = true },
     });
     _ = try cvars.register(.{
         .name = "vr_refresh_rate",
@@ -229,6 +239,7 @@ fn close(shown: *AppVr) void {
     shown.app.gfx.waitIdle() catch {};
     if (shown.eye_pictures) |*pictures| pictures.deinit();
     if (shown.ui_pictures) |*pictures| pictures.deinit();
+    shown.forgetHidden();
     if (shown.hands) |*hands| hands.deinit();
     shown.controllers.deinit();
     session.deinit();
@@ -251,6 +262,8 @@ fn addPasses(shown: *AppVr, session: *Session, frame: Session.Frame, view: View)
     const image = try pictures.borrow();
     const pixels: renderer.scaling.Size = .{ .width = size.width, .height = size.height };
     const brightness = list.sceneBrightness();
+    const masked = app.cvars.boolean("vr_lens_mask");
+    if (masked) try shown.findHidden(session, frame, size);
     var seen_in_window: renderer.Frame.Target = undefined;
     for (frame.eyes, &shown.cameras, 0..) |eye, *eye_camera, layer| {
         eye_camera.* = EyeView.init(eye.pose, eye.fov).cameraFor(size);
@@ -259,8 +272,15 @@ fn addPasses(shown: *AppVr, session: *Session, frame: Session.Frame, view: View)
         const depth = try passes.target(.{ .format = .depth, .size = .{ .pixels = pixels } });
         const picture = try passes.target(.{ .format = .color, .size = .{ .pixels = pixels } });
         const label = if (layer == 0) "left_eye" else "right_eye";
-        try passes.scene(.{ .list = list, .color = light, .depth = depth, .camera = camera, .dim = false, .label = label });
-        try renderer.passes.toneMap(passes, gfx, .{ .from = light, .into = picture, .curve = gfx.look.tone_mapping, .brightness = brightness });
+        try passes.scene(.{ .list = list, .color = light, .depth = depth, .camera = camera, .dim = false, .unseen = if (masked) shown.hidden[layer] else &.{}, .label = label });
+        try renderer.passes.toneMap(passes, gfx, .{
+            .from = light,
+            .into = picture,
+            .glow = if (gfx.look.glows()) try renderer.passes.bloomSized(passes, gfx, light, pixels) else null,
+            .glow_strength = gfx.look.bloom_strength,
+            .curve = gfx.look.tone_mapping,
+            .brightness = brightness,
+        });
         try renderer.passes.panels(passes, gfx, .{ .list = list, .depth = depth, .into = picture, .brightness = brightness, .camera = camera, .size = pixels });
         try passes.show(.{ .from = picture, .into = .{ .handle = image, .layer = @intCast(layer), .size = pixels }, .label = "headset" });
         if (layer == 0) seen_in_window = picture;
@@ -268,8 +288,59 @@ fn addPasses(shown: *AppVr, session: *Session, frame: Session.Frame, view: View)
     try shown.addUi(session, frame);
 
     const content = gfx.contentSize();
-    try renderer.passes.cover(passes, gfx, .{ .from = seen_in_window, .from_size = pixels, .into = .screen, .into_size = content, .label = "window" });
+    var window: renderer.passes.CoverPass = .{ .from = seen_in_window, .from_size = pixels, .into = .screen, .into_size = content, .label = "window" };
+    if (masked) window.zoom = zoomPast(shown.hidden[0], window);
+    try renderer.passes.cover(passes, gfx, window);
     try passes.quads(.{ .list = list, .into = .screen });
+}
+
+/// Works out what the lenses hide of pictures of `size`, unless that is known already.
+fn findHidden(shown: *AppVr, session: *const Session, frame: Session.Frame, size: EyeView.Size) (std.mem.Allocator.Error || Session.Error)!void {
+    const gpa = shown.app.gpa;
+    const fovs = [_]EyeView.Fov{ frame.eyes[0].fov, frame.eyes[1].fov };
+    if (shown.hidden_for) |known| {
+        if (std.meta.eql(known.size, size) and std.meta.eql(known.fovs, fovs) and known.masks_changed == session.masks_changed) return;
+    }
+    shown.forgetHidden();
+    for (&shown.hidden, frame.eyes, 0..) |*hidden, eye, i| {
+        var mask: LensMask = try .init(gpa, session, @intCast(i));
+        defer mask.deinit();
+        const rects = try mask.hiddenRects(gpa, eye.pose.rotation, eye.fov, EyeView.init(eye.pose, eye.fov).cameraFor(size), size);
+        defer gpa.free(rects);
+        hidden.* = try gpa.alloc(renderer.scaling.Rect, rects.len);
+        for (hidden.*, rects) |*to, rect| to.* = .{ .x = rect.x, .y = rect.y, .width = rect.width, .height = rect.height };
+    }
+    shown.hidden_for = .{ .size = size, .fovs = fovs, .masks_changed = session.masks_changed };
+}
+
+/// How much closer the window has to look to show nothing of `hidden`.
+fn zoomPast(hidden: []const renderer.scaling.Rect, window: renderer.passes.CoverPass) f32 {
+    var closer = window;
+    while (closer.zoom < window_zoom_max) : (closer.zoom += 0.02) {
+        const seen = closer.seen();
+        const half_width = seen[0] / 2 * @as(f32, @floatFromInt(window.from_size.width));
+        const half_height = seen[1] / 2 * @as(f32, @floatFromInt(window.from_size.height));
+        const x = @as(f32, @floatFromInt(window.from_size.width)) / 2;
+        const y = @as(f32, @floatFromInt(window.from_size.height)) / 2;
+        for (hidden) |rect| {
+            const left: f32 = @floatFromInt(rect.x);
+            const top: f32 = @floatFromInt(rect.y);
+            const right = left + @as(f32, @floatFromInt(rect.width));
+            const bottom = top + @as(f32, @floatFromInt(rect.height));
+            if (right > x - half_width and left < x + half_width and bottom > y - half_height and top < y + half_height) break;
+        } else break;
+    }
+    return closer.zoom;
+}
+
+const window_zoom_max = 1.6;
+
+fn forgetHidden(shown: *AppVr) void {
+    for (&shown.hidden) |*hidden| {
+        shown.app.gpa.free(hidden.*);
+        hidden.* = &.{};
+    }
+    shown.hidden_for = null;
 }
 
 /// The app's 2D, on a panel that stays where it was first shown.
@@ -438,6 +509,15 @@ test "each pixel of an eye's picture shows what the headset takes it to" {
         try testing.expectApproxEqAbs(at[0], drawn[0] / drawn[3], 1e-4);
         try testing.expectApproxEqAbs(at[1], drawn[1] / drawn[3], 1e-4);
     }
+}
+
+test "the window looks past what the lens hides, no closer than it must" {
+    const window: renderer.passes.CoverPass = .{ .from = .screen, .from_size = .{ .width = 1000, .height = 1000 }, .into = .screen, .into_size = .{ .width = 640, .height = 480 } };
+    try testing.expectEqual(1, zoomPast(&.{}, window));
+    // 640x480 shows the middle 750 rows, so a corner this small is not seen in it.
+    try testing.expectEqual(1, zoomPast(&.{.{ .x = 0, .y = 0, .width = 100, .height = 100 }}, window));
+    const zoom = zoomPast(&.{.{ .x = 0, .y = 0, .width = 100, .height = 1000 }}, window);
+    try testing.expect(zoom >= 1.25 - 1e-4 and zoom < 1.28);
 }
 
 test "an eye is where play space was put in the world, turned with it" {

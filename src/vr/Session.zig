@@ -88,6 +88,8 @@ wanted_size: EyeView.Size,
 max_size: EyeView.Size,
 /// Where the eyes last were, for frames in which tracking is lost.
 last_eyes: ?[eye_count]Eye = null,
+/// Counts how often what the lenses hide has changed; `LensMask` is to be asked anew then.
+masks_changed: u32 = 0,
 
 /// Starts showing on `headset`, which must stay where it is, from pictures
 /// made with `vulkan`. Nothing is seen until the runtime says so.
@@ -216,7 +218,7 @@ pub fn requestRefreshRate(session: *const Session, hertz: f32) void {
     if (!xr.succeeded(result)) log.warn(.vr, "the headset refused {d} Hz: {s}", .{ hertz, xr.resultName(session.headset.instance, result, &name) });
 }
 
-const view_type = c.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+pub const view_type = c.XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
 
 /// What a frame holds before the eyes were ever seen; it is not shown.
 const unseen: [eye_count]Eye = @splat(.{
@@ -264,6 +266,7 @@ fn pollEvents(session: *Session) Error!void {
                 log.warn(.vr, "the headset's software is stopping", .{});
                 session.end();
             },
+            c.XR_TYPE_EVENT_DATA_VISIBILITY_MASK_CHANGED_KHR => session.masks_changed +%= 1,
             else => {},
         }
     }

@@ -16,6 +16,9 @@ pub const Pictures = @import("Pictures.zig");
 /// How to draw what an eye sees.
 pub const EyeView = @import("EyeView.zig");
 
+/// What an eye never sees of its picture.
+pub const LensMask = @import("LensMask.zig");
+
 /// The hand controllers.
 pub const Controllers = @import("Controllers.zig");
 
@@ -27,6 +30,7 @@ test {
     std.testing.refAllDecls(Session);
     std.testing.refAllDecls(Pictures);
     std.testing.refAllDecls(EyeView);
+    std.testing.refAllDecls(LensMask);
     std.testing.refAllDecls(Controllers);
     std.testing.refAllDecls(Hands);
     _ = @import("openxr.zig");

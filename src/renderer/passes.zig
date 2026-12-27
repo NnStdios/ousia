@@ -23,7 +23,8 @@ pub const Look = struct {
     bloom: bool = false,
     bloom_strength: f32 = bloom_strength_default,
 
-    fn glows(look: Look) bool {
+    /// Whether there is any glow to draw.
+    pub fn glows(look: Look) bool {
         return look.bloom and look.bloom_strength > 0;
     }
 };
@@ -121,8 +122,16 @@ pub const CoverPass = struct {
     from_size: scaling.Size,
     into: Frame.Target,
     into_size: scaling.Size,
+    /// Over 1 shows less of the picture, larger.
+    zoom: f32 = 1,
     /// For the profile; must outlive the renderer, so use a literal.
     label: []const u8 = "cover",
+
+    /// The share of the picture's width and height that is seen, around its middle.
+    pub fn seen(pass: CoverPass) [2]f32 {
+        const whole = seenOf(pass.from_size, pass.into_size);
+        return .{ whole[0] / pass.zoom, whole[1] / pass.zoom };
+    }
 };
 
 /// Must match `Params` in `shaders/cover.slang`.
@@ -132,7 +141,7 @@ const CoverParams = extern struct {
 
 /// Adds a pass filling `pass.into` with the middle of `pass.from`, as much as fits.
 pub fn cover(frame: *Frame, gfx: *const Renderer, pass: CoverPass) Frame.Error!void {
-    const params: CoverParams = .{ .seen = seenOf(pass.from_size, pass.into_size) };
+    const params: CoverParams = .{ .seen = pass.seen() };
     try frame.fullscreen(.{ .shader = gfx.shaders.cover, .read = &.{pass.from}, .into = pass.into, .params = std.mem.asBytes(&params), .label = pass.label });
 }
 
@@ -162,12 +171,21 @@ const bloom_height_min = 16;
 /// `hdr` target of scale 1, spread over what is around it. For
 /// `ToneMapPass.glow`, or to add to a target with a pass of the game's own.
 pub fn bloom(frame: *Frame, gfx: *const Renderer, from: Frame.Target) Frame.Error!Frame.Target {
+    return bloomSized(frame, gfx, from, null);
+}
+
+/// `bloom` for a `from` of `from_size` pixels, not the window's when given.
+pub fn bloomSized(frame: *Frame, gfx: *const Renderer, from: Frame.Target, from_size: ?scaling.Size) Frame.Error!Frame.Target {
     const label = "bloom";
-    const levels = bloomLevels(gfx.targetSize().height);
+    const levels = bloomLevels((from_size orelse gfx.targetSize()).height);
     var targets: [bloom_levels_max]Frame.Target = undefined;
     var source = from;
     for (targets[0..levels], 0..) |*level, i| {
-        level.* = try frame.target(.{ .format = .hdr, .size = .{ .scale = std.math.ldexp(@as(f32, 0.5), -@as(i32, @intCast(i))) } });
+        const halvings: u5 = @intCast(i + 1);
+        level.* = try frame.target(.{ .format = .hdr, .size = if (from_size) |size|
+            .{ .pixels = .{ .width = @max(1, size.width >> halvings), .height = @max(1, size.height >> halvings) } }
+        else
+            .{ .scale = std.math.ldexp(@as(f32, 1), -@as(i32, halvings)) } });
         // Every level is added up, so each has its share of the light.
         const params: BloomDownParams = .{
             .bright_only = @intFromBool(i == 0),
