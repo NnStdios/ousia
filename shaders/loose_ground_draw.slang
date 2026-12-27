@@ -26,7 +26,7 @@ struct LooseVertex
 float topAt(LooseGround* ground, uint sheet, float2 local, float2 uneven_left)
 {
     LooseSpot spot = untouchedAt(ground.bed, sheet, local, uneven_left);
-    return spot.floor + raisedBy(spot.depth);
+    return spot.floor + (spot.share > 0.0 ? raisedBy(spot.depth, spot.share) : meshHeight(spot, 0.0));
 }
 
 [shader("vertex")]
@@ -49,7 +49,7 @@ LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : S
     local -= frac(grid * 0.5 / float(patch.step)) * 2.0 * spacing * moved;
     LooseSpot spot = untouchedAt(ground.bed, patch.sheet, local, uneven_left);
     LooseTiles tiles = tilesAt(ground, patch.sheet, patch.slots, local, eye.xz);
-    float height = meshHeight(max(spot.depth + (tiles.touched ? tiles.read(ground.drawn, false).x : 0.0), 0.0), spot.ledge);
+    float height = meshHeight(spot, max(spot.depth + (tiles.touched ? tiles.read(ground.drawn, false).x : 0.0), 0.0));
     if (any(corner != inside))
         height -= min(min(strip_depth * spacing, strip_most), max(spot.inside, 0.0));
 

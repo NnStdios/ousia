@@ -271,15 +271,18 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v)
         drawn = tiles.read(ground.drawn, smoothly);
     // Where it ends is found per pixel, not where the mesh does, so that it is round and stays in place.
     float depth = v.color.a + drawn.x;
+    float share = 1.0;
     if (depth < loose_near_thin * loose_thin)
     {
-        depth = untouchedAt(ground.bed, sheet, local, float2(1.0)).depth + drawn.x;
-        if (depth < loose_thin)
+        LooseSpot spot = untouchedAt(ground.bed, sheet, local, float2(1.0));
+        depth = spot.depth + drawn.x;
+        share = spot.share;
+        if (share <= 0.0 || depth < thinnestAt(share))
             discard;
     }
     float seen = saturate(cell / (pixel * loose_cell_pixels_min) - 0.5);
     WorldVertex own = v;
-    float2 slope = v.normal.xz - float2(drawn.z, drawn.w) * seen * raisedSlope(depth);
+    float2 slope = v.normal.xz - float2(drawn.z, drawn.w) * seen * raisedSlope(depth, share);
     own.normal = normalize(float3(slope.x, 1.0, slope.y));
     SurfaceInput input = worldInput<false>(own, true);
     input.loose = { v.color.a + drawn.x, drawn.x, saturate(drawn.y), cell };

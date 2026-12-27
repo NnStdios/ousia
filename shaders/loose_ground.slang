@@ -105,6 +105,8 @@ public static const float loose_near_thin = 4.0;
 // Thinner than `loose_thin` it goes down under the floor, this many times as fast as it gets
 // thin, so that it ends where it meets the floor and has no side to look in under.
 static const float loose_dive = 3.0;
+// How far under the floor the mesh goes at least past a ledge, m, so that it ends just before it.
+static const float ledge_dive = 0.003;
 // How far from a ledge it starts to get thin, in its depth there and at most, m: it
 // piles up toward the middle, and slides off next to a ledge.
 static const float ledge_slope = 2.5;
@@ -119,8 +121,10 @@ public struct LooseSpot
     public float depth;
     // Below 0 where there is none, as the floor has ended.
     public float inside;
-    // How far the next ledge is, m; below 0 past it.
-    public float ledge;
+    // What would lie there far from any ledge, and the share of it that does; past a
+    // ledge that goes on down as steeply, to below 0.
+    public float full;
+    public float share;
 };
 
 // Where a spot of `sheet` is in the images of the sheets, `local` m from its corner.
@@ -137,11 +141,12 @@ public float2 unevenLeft(float away)
     return 1.0 - smoothstep(float2(8.0, 2.5), float2(24.0, 7.0), float2(away));
 }
 
-// How much lies `ledge` m from where it ends at a ledge as deep as `drop`, `full` lying far from it.
-float depthBy(float ledge, float full, float drop)
+// The share of `full` that lies `ledge` m from where it ends at a ledge as deep as `drop`.
+float shareBy(float ledge, float full, float drop)
 {
-    float past = 1.0 - saturate(max(ledge, 0.0) / min(ledge_least + ledge_slope * min(full, drop), ledge_most));
-    return lerp(max(full - drop, 0.0), full, 1.0 - past * past);
+    float past = 1.0 - saturate(abs(ledge) / min(ledge_least + ledge_slope * min(full, drop), ledge_most));
+    float least = saturate(1.0 - drop / max(full, 1e-4));
+    return least + (1.0 - least) * (1.0 - past * past) * (ledge < 0.0 ? -1.0 : 1.0);
 }
 
 // `uneven_left` is as `unevenLeft` has it, 1 for all there is.
@@ -164,9 +169,10 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
     // At a ledge it is as thin as makes it meet what lies on the floor below.
     LooseSpot spot;
     spot.floor = floor_.x;
-    spot.depth = depthBy(floor_.z, full, floor_.w);
+    spot.full = full;
+    spot.share = shareBy(floor_.z, full, floor_.w);
+    spot.depth = full * max(spot.share, 0.0);
     spot.inside = floor_.y;
-    spot.ledge = floor_.z;
     return spot;
 }
 
@@ -273,26 +279,38 @@ public float cellSize(LooseGround* ground, float share)
     return lerp(ground.size, ground.part_size, share) / float(tile_cells);
 }
 
-// Where the surface is over the floor, m, `depth` being how much lies there: next to
-// nothing where that is `loose_thin`, and flat there, so that it rises out of what is painted.
-public float raisedBy(float depth)
+// The least that is drawn where a ledge leaves `share` of what lies there: none
+// right at the ledge, so that it goes on up to there.
+public float thinnestAt(float share)
 {
-    float more = max(depth - loose_thin, 0.0);
-    return loose_lift + more * more / (more + loose_rise);
+    return loose_thin * max(share, 0.0);
 }
 
-// `raisedBy` for the mesh, `ledge` m from a ledge: under the floor where it is too thin to
-// be drawn, and the more the farther past a ledge.
-public float meshHeight(float depth, float ledge)
+// Where the surface is over the floor, m, `depth` being how much lies there: next to
+// nothing where that is `thinnestAt`, and flat there, so that it rises out of what is painted.
+public float raisedBy(float depth, float share)
 {
-    if (depth >= loose_thin)
-        return raisedBy(depth);
-    return loose_lift - loose_dive * (loose_thin - depth) + min(ledge, 0.0);
+    float left = max(share, 0.0);
+    float more = max(depth - thinnestAt(share), 0.0);
+    return loose_lift * left + more * more / max(more + loose_rise * left, 1e-5);
+}
+
+// `raisedBy` for the mesh, `depth` being how much of `spot` is left: under the floor where
+// it is too thin to be drawn, and past a ledge as far as it is over it before.
+public float meshHeight(LooseSpot spot, float depth)
+{
+    if (spot.share <= 0.0)
+        return spot.share * raisedBy(spot.full, 1.0) - ledge_dive;
+    float thinnest = thinnestAt(spot.share);
+    if (depth >= thinnest)
+        return raisedBy(depth, spot.share);
+    return loose_lift * spot.share - loose_dive * (thinnest - depth);
 }
 
 // How much steeper than the depth's own slope that is, 0 to 1.
-public float raisedSlope(float depth)
+public float raisedSlope(float depth, float share)
 {
-    float flat = loose_rise / (max(depth - loose_thin, 0.0) + loose_rise);
+    float rise = loose_rise * max(share, 1e-3);
+    float flat = rise / (max(depth - thinnestAt(share), 0.0) + rise);
     return 1.0 - flat * flat;
 }
