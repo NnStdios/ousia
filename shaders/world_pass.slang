@@ -308,7 +308,7 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     }
     float3 light = bakedLight(surface.normal, v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true);
     float3 reflected = reflectedLight(draw.scene, surface, v.world, light, light);
-    return float4(shade<false>(draw.scene, surface, v.world, light * open, reflected * open), 1.0);
+    return float4(shadeGround(draw.scene, surface, v.world, light * open, reflected * open, normalize(v.normal)), 1.0);
 }
 
 public float4 shadedWorldSubsurface<S : ISurfaceShader>(WorldVertex v, bool front_face)

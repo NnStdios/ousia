@@ -352,6 +352,9 @@ pub const Light = struct {
     intensity: f32,
     /// Distance at which it has faded to nothing, m; must be over 0.
     range: f32,
+    /// How large what shines is, m, such as a ball of fire: its light fades out over the horizon of what
+    /// it grazes. 0 is a point, which lights every bump that turns toward it.
+    radius: f32 = 0,
     /// Null shines every way.
     spot: ?Spot = null,
 

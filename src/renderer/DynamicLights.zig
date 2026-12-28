@@ -49,7 +49,9 @@ pub const GpuLight = extern struct {
     shadow: u32 = 0,
     /// How much of it shines where its shadow is read from maps.
     map_share: f32 = 1,
-    padding: [2]u32 = @splat(0),
+    /// See `DrawList.Light.radius`.
+    radius: f32 = 0,
+    padding: u32 = 0,
 };
 
 /// How a light shines given its shadows; see `LightShadowPlan`.
@@ -296,6 +298,7 @@ pub fn gpuLight(light: DrawList.Light, cast: Cast) GpuLight {
         .spot_offset = spot[1],
         .shadow = cast.shadow,
         .map_share = cast.share,
+        .radius = light.radius,
     };
 }
 

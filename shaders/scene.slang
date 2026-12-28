@@ -74,7 +74,9 @@ public struct Light
     public uint shadow;
     // How much of it shines where `shadow` is read.
     public float map_share;
-    uint2 padding;
+    // Of the ball that shines, m.
+    public float radius;
+    uint padding;
 };
 
 // Must match `DynamicLights.ClusterRange`.
@@ -691,10 +693,17 @@ float3 lightFrom<let detailed : bool>(Scene* scene, Light light, Surface surface
     float visibility = pastRelief(surface, direction);
     if (visibility <= 0.0)
         return float3(0.0);
-    float3 received = visibility * receivedLight(light, direction, distance_sq, cosine);
+    float3 received = visibility * overHorizon(light, dot(face, direction), distance_sq) * receivedLight(light, direction, distance_sq, cosine);
     if (all(received <= 0.0))
         return float3(0.0);
     return received * shadowOf(scene, light, world, face, direction, filter) * reflectLight<detailed>(surface, response, v, direction, cosine);
+}
+
+// How much of the ball that shines is over the horizon of a real face turned `cosine` from its middle.
+// Without it what is bright and near lights every bump that just turns toward it, and none beside it.
+float overHorizon(Light light, float cosine, float distance_sq)
+{
+    return light.radius > 0.0 ? saturate(cosine * sqrt(distance_sq) / light.radius) : 1.0;
 }
 
 // How much of `light`, the unit `direction` toward it, is not stopped before
@@ -772,14 +781,25 @@ public float3 shade<let detailed : bool>(Scene* scene, Surface surface, float3 w
     return shadeScattering<detailed>(scene, surface, world, diffuse_light, reflected_light, 1.0, unused);
 }
 
+// `shade` for ground that is round but drawn with flat triangles, `face` being its smooth normal.
+public float3 shadeGround(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 reflected_light, float3 face)
+{
+    float unused;
+    return shadeFacing<false>(scene, surface, world, diffuse_light, reflected_light, 1.0, face, unused);
+}
+
 // `shade` with the base's diffuse light scaled by `diffuse_share`, the rest
 // of it passing through instead, as in glass. `through` is how much of the
 // light from behind gets past the surface's own reflection and the metal.
 public float3 shadeScattering<let detailed : bool>(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 reflected_light, float diffuse_share, out float through)
 {
+    return shadeFacing<detailed>(scene, surface, world, diffuse_light, reflected_light, diffuse_share, drawnFace(world, surface.normal), through);
+}
+
+float3 shadeFacing<let detailed : bool>(Scene* scene, Surface surface, float3 world, float3 diffuse_light, float3 reflected_light, float diffuse_share, float3 face, out float through)
+{
     float3 v = normalize(scene.camera.xyz - world);
     Response response = respond<detailed>(surface, v, scene.layer_tables);
-    float3 face = drawnFace(world, surface.normal);
     float3 resting = restingLight<detailed>(scene, surface, response, world, v, diffuse_light, reflected_light, diffuse_share, through);
     float3 live = dynamicLight<detailed>(scene, surface, response, world, v, face);
     if (sun_shadows_on)
