@@ -197,6 +197,8 @@ static const uint tunnel_around = 14;
 static const uint tunnel_rings = 28;
 static const uint tunnel_end_rings = 5;
 static const float half_turn = 3.14159265;
+// How much wider than what is cut away its wall is drawn, or its few corners would leave cracks: of its width, and m.
+static const float2 tunnel_wider = float2(0.03, 0.003);
 
 LooseVertex tunnelVertex(LooseGround* ground, LooseTunnelPiece piece, uint index)
 {
@@ -220,7 +222,8 @@ LooseVertex tunnelVertex(LooseGround* ground, LooseTunnelPiece piece, uint index
         out_ = cos(turned) * out_ + sin(turned) * way;
     }
     WorldVertex surface;
-    surface.world = middle + out_ * tunnelWidth(tunnel, middle, out_, worldCamera());
+    float wide = tunnelWidth(tunnel, middle, out_, worldCamera());
+    surface.world = middle + out_ * (wide * (1.0 + tunnel_wider.x) + tunnel_wider.y);
     surface.position = worldPosition(surface.world);
     surface.normal = -out_;
     surface.tangent = float4(way, 1.0);
