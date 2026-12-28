@@ -61,6 +61,9 @@ struct Sample
     uint step_;
     uint cliff;
     uint light;
+    // What it goes round to there, and in the lower half how much of the light is from that.
+    uint light_beside;
+    uint beside;
 };
 
 // Must match `Step` in src/renderer/vulkan/LooseGroundSim.zig.
@@ -215,6 +218,16 @@ float3 smoothLight(uint slot, float2 uv)
     return cubicRead(slot, uv, 1.0 / size, 0.0);
 }
 
+// The same at `sample`, whose floor has it at `uv`, with what it goes round to.
+float3 lightRound(uint slot, Sample sample, float2 uv)
+{
+    float3 own = smoothLight(slot, uv);
+    float share = unpackHalf2x16ToFloat(sample.beside).x;
+    if (share <= 0.0)
+        return own;
+    return max(lerp(own, smoothLight(slot, unpackUnorm2x16ToFloat(sample.light_beside)), share), 0.0);
+}
+
 // Puts the floors, and the light on them, where they can be read blended. Dispatched with a sheet per group along x and its parts along y.
 [shader("compute")]
 [numthreads(8, 8, 1)]
@@ -232,10 +245,10 @@ void lay(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     shares[pixel] = float(step.sample_shares[index >> 2] >> ((index & 3) * 8) & 0xff) / 255.0 * share_most;
     float2 uv = unpackUnorm2x16ToFloat(sample.light);
     if (step.light != 0)
-        light[pixel] = smoothLight(step.light, uv);
+        light[pixel] = lightRound(step.light, sample, uv);
     if (step.sky_color == 0)
         return;
-    sky_color[pixel] = smoothLight(step.sky_color, uv);
+    sky_color[pixel] = lightRound(step.sky_color, sample, uv);
     sky_direction[pixel] = textures[step.sky_direction].SampleLevel(clamp_sampler, uv, 0.0);
 }
 

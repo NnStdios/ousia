@@ -637,7 +637,7 @@ const Recording = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(GpuPress) == 72 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 16);
+    std.debug.assert(@sizeOf(GpuPress) == 72 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 24);
     std.debug.assert(@sizeOf(GpuBed) == 48 and @offsetOf(Step, "samples") == 80 and @sizeOf(Step) == 152);
     std.debug.assert(@offsetOf(GpuGround, "fine_from") == 88 and @offsetOf(GpuGround, "laid") == 136 and @sizeOf(GpuSheet) == 32);
 }

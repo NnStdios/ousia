@@ -129,6 +129,8 @@ static const float ledge_known = 0.72;
 // How far past a step down it goes on where what lies below gets as high, m, and how much faster it falls there
 // than it got thin before: the two never end right at each other, or a gap would show.
 static const float step_over = 0.06;
+// How far it goes over every ledge, m, or specks of the floor would show along it.
+static const float ledge_over = 0.015;
 static const float step_falls = 2.0;
 
 // How a spot of a floor lies: heights are over the sheet's base, m.
@@ -215,13 +217,14 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
     spot.full = full;
     float2 drops = float2(floor_.w, cliff.y);
     spot.leasts = saturate(1.0 - drops / max(full, 1e-4));
-    spot.ledges = float2(floor_.z, cliff.x);
+    spot.ledges = float2(floor_.z, cliff.x) + ledge_over;
     spot.shares = sharesBy(spot.ledges, full, drops, spot.leasts);
     spot.share = min(spot.shares.x, spot.shares.y);
     spot.depth = full * max(spot.share, 0.0);
     // The floor may end at a wall instead, which nothing is to stick out behind.
     float is_step = saturate(1.0 - 50.0 * abs(floor_.z - floor_.y));
-    spot.inside = floor_.y + step_over * is_step * saturate(4.0 * spot.leasts.x);
+    float is_ledge = saturate(1.0 - 50.0 * abs(min(floor_.z, cliff.x) - floor_.y));
+    spot.inside = floor_.y + ledge_over * is_ledge + step_over * is_step * saturate(4.0 * spot.leasts.x);
     return spot;
 }
 

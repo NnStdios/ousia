@@ -85,6 +85,11 @@ pub const Sample = extern struct {
     ledges: [2]Ledge = @splat(.{}),
     /// Where the spot is in the images of its baked light, 65535 for 1.
     light: [2]u16,
+    /// The same of what the ground goes round to there, such as the side of a crate below its edge, and how much of
+    /// its light is from that: more than 1 past the edge, for it to be 1 at it.
+    light_beside: [2]u16 = @splat(0),
+    beside: f16 = 0,
+    _pad: u16 = 0,
 };
 
 /// Where a floor drops; see `Sample.ledges`.
