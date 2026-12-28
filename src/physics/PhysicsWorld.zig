@@ -32,8 +32,12 @@ pub const BodyId = enum(u64) { _ };
 pub const Sphere = struct {
     /// m.
     center: Vec3,
+    /// Unit length.
+    rotation: Quat = .identity,
     /// m/s.
     velocity: Vec3 = .zero,
+    /// How fast it turns about each axis of the world, radians/s.
+    spin: Vec3 = .zero,
     /// m; above zero.
     radius: f32,
     /// kg; above zero.
@@ -46,7 +50,24 @@ pub const Sphere = struct {
     rolling_resistance: f32 = 0,
 };
 
-/// Most corners a moving hull keeps; Box3D's own limit.
+/// Something solid without hollows, moved by gravity and collisions.
+pub const Hull = struct {
+    /// Where its origin is and how it is turned.
+    pose: Pose,
+    /// Its corners in its own space, m: its shape is their convex hull. Its origin may lie outside.
+    points: []const Vec3,
+    /// Of its middle, m/s.
+    velocity: Vec3 = .zero,
+    /// How fast it turns about each axis of the world, radians/s.
+    spin: Vec3 = .zero,
+    /// kg, spread evenly; above zero.
+    mass: f32,
+    /// As for a `Sphere`.
+    bounce: f32 = 0,
+    friction: f32 = 0.6,
+};
+
+/// Most corners a hull keeps; Box3D's own limit.
 const hull_vertices_max = b3.max_hull_vertices;
 
 id: b3.World,
@@ -101,9 +122,7 @@ pub fn addStaticMeshes(world: *PhysicsWorld, collision: *const CollisionWorld) v
 /// bodies out of its way, shaped as the convex hull of `points` in its own
 /// space. Fails when the points span no volume.
 pub fn addMovingHull(world: *PhysicsWorld, points: []const Vec3, pose: Pose) error{InvalidHull}!BodyId {
-    if (points.len < 4 or points.len > std.math.maxInt(i32)) return error.InvalidHull;
-    // Both vector types are three packed f32s; see the check below.
-    const hull = b3.createHull(@ptrCast(points), hull_vertices_max) orelse return error.InvalidHull;
+    const hull = try hullOf(points);
     defer hull.destroy();
     var def = b3.defaultBodyDef();
     def.type = .kinematic;
@@ -112,6 +131,13 @@ pub fn addMovingHull(world: *PhysicsWorld, points: []const Vec3, pose: Pose) err
     const body = world.id.createBody(&def);
     _ = body.createHullShape(&b3.defaultShapeDef(), hull);
     return fromBody(body);
+}
+
+/// The convex hull of `points`; free it with its `destroy`.
+fn hullOf(points: []const Vec3) error{InvalidHull}!*b3.HullData {
+    if (points.len < 4 or points.len > std.math.maxInt(i32)) return error.InvalidHull;
+    // Both vector types are three packed f32s; see the check below.
+    return b3.createHull(@ptrCast(points), hull_vertices_max) orelse error.InvalidHull;
 }
 
 comptime {
@@ -143,7 +169,9 @@ pub fn addDynamicSphere(world: *PhysicsWorld, sphere: Sphere) BodyId {
     var def = b3.defaultBodyDef();
     def.type = .dynamic;
     def.position = convert.toPos(sphere.center);
+    def.rotation = convert.quatToB3(sphere.rotation);
     def.linearVelocity = convert.toB3(sphere.velocity);
+    def.angularVelocity = convert.toB3(sphere.spin);
     def.isBullet = true;
     // A ball is the same from every side, so spinning fast cannot tunnel.
     def.allowFastRotation = true;
@@ -155,6 +183,29 @@ pub fn addDynamicSphere(world: *PhysicsWorld, sphere: Sphere) BodyId {
     shape_def.baseMaterial.friction = sphere.friction;
     shape_def.baseMaterial.rollingResistance = sphere.rolling_resistance;
     _ = body.createSphereShape(&shape_def, &.{ .center = .zero, .radius = sphere.radius });
+    return fromBody(body);
+}
+
+/// Adds a hull moved by gravity and collisions, checked along its whole path
+/// each step as a sphere is. Fails when its points span no volume.
+pub fn addDynamicHull(world: *PhysicsWorld, hull: Hull) error{InvalidHull}!BodyId {
+    std.debug.assert(hull.mass > 0);
+    const shape = try hullOf(hull.points);
+    defer shape.destroy();
+    var def = b3.defaultBodyDef();
+    def.type = .dynamic;
+    def.position = convert.toPos(hull.pose.position);
+    def.rotation = convert.quatToB3(hull.pose.rotation);
+    def.isBullet = true;
+    const body = world.id.createBody(&def);
+    var shape_def = b3.defaultShapeDef();
+    shape_def.density = hull.mass / shape.computeMass(1).mass;
+    shape_def.baseMaterial.restitution = hull.bounce;
+    shape_def.baseMaterial.friction = hull.friction;
+    _ = body.createHullShape(&shape_def, shape);
+    // The shape moves the body's middle, whose velocity this is.
+    body.setLinearVelocity(convert.toB3(hull.velocity));
+    body.setAngularVelocity(convert.toB3(hull.spin));
     return fromBody(body);
 }
 
@@ -244,6 +295,31 @@ test "a dynamic sphere falls onto a static box and comes to rest on top" {
     try testing.expectApproxEqAbs(box_top + radius, rest.y, 0.02);
     try testing.expectApproxEqAbs(0, rest.x, 0.01);
     try testing.expectApproxEqAbs(0, world.linearVelocity(ball).length(), 0.05);
+}
+
+test "a tumbling plank with a ridge along its edges is thrown, and comes to rest on a flat side however it lands" {
+    var world = PhysicsWorld.init(.{ .gravity = 20 });
+    defer world.deinit();
+    _ = world.addStaticBox(.zero, v(50, 0.5, 50));
+    const half = v(0.02, 0.05, 0.3);
+    const ahead = 0.1;
+    var points: [12]Vec3 = undefined;
+    for (0..2) |end| {
+        const z = ahead + if (end == 0) half.z else -half.z;
+        points[end * 6 ..][0..6].* = .{ v(0, half.y, z), v(0, -half.y, z), v(half.x, 0.6 * half.y, z), v(half.x, -0.6 * half.y, z), v(-half.x, 0.6 * half.y, z), v(-half.x, -0.6 * half.y, z) };
+    }
+    for (0..24) |i| {
+        const turned: Quat = .fromAxisAngle(v(0.6, 0.8, 0), @as(f32, @floatFromInt(i)) * 0.7);
+        const plank = try world.addDynamicHull(.{ .pose = .{ .position = v(0, 2, 0), .rotation = turned }, .points = &points, .velocity = v(1, 2, 12), .spin = v(16, 1, 0), .mass = 3, .bounce = 0.2 });
+        try testing.expectApproxEqAbs(12, world.linearVelocity(plank).z, 0.01 + 16 * ahead);
+        for (0..5 * 128) |_| world.step(test_tick_seconds);
+        const resting = world.rotation(plank);
+        const middle = world.position(plank).add(resting.rotate(v(0, 0, ahead)));
+        try testing.expectApproxEqAbs(0.5 + half.x, middle.y, 0.02);
+        try testing.expectApproxEqAbs(1, @abs(resting.rotate(v(1, 0, 0)).y), 0.02);
+        try testing.expectApproxEqAbs(0, world.linearVelocity(plank).length(), 0.05);
+        world.removeBody(plank);
+    }
 }
 
 test "a removed box no longer stops a falling sphere" {
