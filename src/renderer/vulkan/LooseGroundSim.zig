@@ -23,6 +23,7 @@ const Textures = @import("Textures.zig");
 const LooseGround = @import("../LooseGround.zig");
 const Texture = @import("../Texture.zig");
 const LooseGroundPatches = @import("../LooseGroundPatches.zig");
+const LooseGroundTunnels = @import("../LooseGroundTunnels.zig");
 const LooseGroundTiles = @import("../LooseGroundTiles.zig");
 const WorldPass = @import("WorldPass.zig");
 
@@ -136,6 +137,10 @@ pub const GpuGround = extern struct {
     bed: GpuBed,
     patches: vk.DeviceAddress = 0,
     rims: vk.DeviceAddress = 0,
+    tunnels: vk.DeviceAddress = 0,
+    tunnel_pieces: vk.DeviceAddress = 0,
+    tunnel_starts: vk.DeviceAddress = 0,
+    tunnels_near: vk.DeviceAddress = 0,
     slots: vk.DeviceAddress = 0,
     touched: vk.DeviceAddress,
     laid_by_tile: vk.DeviceAddress = 0,
@@ -181,8 +186,10 @@ const Made = struct {
 const Plan = struct {
     tiles: LooseGroundTiles,
     patches: LooseGroundPatches,
+    tunnels: LooseGroundTunnels,
 
     fn deinit(plan: *Plan) void {
+        plan.tunnels.deinit();
         plan.tiles.deinit();
         plan.patches.deinit();
     }
@@ -261,7 +268,10 @@ pub fn set(sim: *LooseGroundSim, ground: ?LooseGround, submitted: u64) (LooseGro
         try sim.shares.resize(sim.gpa, wanted.samples.len);
         var tiles: LooseGroundTiles = try .init(sim.gpa, wanted.*);
         errdefer tiles.deinit();
-        break :new .{ .tiles = tiles, .patches = .{ .gpa = sim.gpa } };
+        var tunnels: LooseGroundTunnels = .init(sim.gpa);
+        errdefer tunnels.deinit();
+        try tunnels.setGround(wanted);
+        break :new .{ .tiles = tiles, .patches = .{ .gpa = sim.gpa }, .tunnels = tunnels };
     } else null;
     // None lies anywhere until it is said how much.
     @memset(sim.shares.items, 0);
@@ -640,5 +650,5 @@ const Recording = struct {
 comptime {
     std.debug.assert(@sizeOf(GpuPress) == 72 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 24);
     std.debug.assert(@sizeOf(GpuBed) == 48 and @offsetOf(Step, "samples") == 80 and @sizeOf(Step) == 152);
-    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 96 and @offsetOf(GpuGround, "laid") == 144 and @sizeOf(GpuSheet) == 32);
+    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 128 and @offsetOf(GpuGround, "laid") == 176 and @sizeOf(GpuSheet) == 32);
 }

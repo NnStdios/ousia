@@ -147,6 +147,7 @@ test {
     _ = &LooseGround;
     _ = @import("LooseGroundTiles.zig");
     _ = @import("LooseGroundPatches.zig");
+    _ = @import("LooseGroundTunnels.zig");
     _ = @import("LooseGroundOutline.zig");
     _ = @import("ParticleBursts.zig");
     _ = @import("ParticleShapes.zig");

@@ -70,6 +70,74 @@ public struct LoosePatch
     public float morph_to;
 };
 
+// A round tunnel through the ground. Must match `Tunnel` in src/renderer/LooseGround.zig.
+public struct LooseTunnel
+{
+    public float3 from;
+    public float half_width;
+    public float3 to;
+    // 1 where it ends round in the ground at `to`, 0 where it goes on out of it.
+    public uint is_closed;
+};
+
+// A stretch of one over one sheet, m from its `from` on. Must match `Piece` in src/renderer/LooseGroundTunnels.zig.
+public struct LooseTunnelPiece
+{
+    public uint tunnel;
+    public uint sheet;
+    public float start;
+    public float end;
+};
+
+// Must match src/renderer/LooseGroundTunnels.zig.
+static const float tunnel_cell = 0.25;
+static const uint tunnel_buckets = 1024;
+// How uneven their walls are, m, the lumps to a metre, and between which distances from the camera, m, that goes.
+static const float tunnel_torn = 0.011;
+static const float tunnel_lumps = 26.0;
+static const float2 tunnel_smooth = float2(4.0, 10.0);
+
+// Where a spot is as one tunnel sees it.
+public struct InTunnel
+{
+    // The nearest of its middle, and the way from there, unit length.
+    public float3 middle;
+    public float3 out_;
+    // How far outside of it the spot is, m, below 0 inside.
+    public float off;
+};
+
+// How far from its middle the wall of `tunnel` is, that way, m. The same for its mesh and for what it cuts away.
+public float tunnelWidth(LooseTunnel tunnel, float3 middle, float3 out_, float3 eye)
+{
+    float3 at = middle + out_ * tunnel.half_width;
+    float left = 1.0 - smoothstep(tunnel_smooth.x, tunnel_smooth.y, distance(at, eye));
+    float torn = left > 0.0 ? 2.0 * noisePairAt(at * tunnel_lumps, 0.0).x - 1.0 : 0.0;
+    return tunnel.half_width + min(tunnel_torn, 0.35 * tunnel.half_width) * torn * left;
+}
+
+public InTunnel inTunnel(LooseTunnel tunnel, float3 position, float3 eye)
+{
+    float3 way = tunnel.to - tunnel.from;
+    float length_ = max(length(way), 1e-4);
+    way /= length_;
+    float along = max(dot(position - tunnel.from, way), 0.0);
+    if (tunnel.is_closed != 0)
+        along = min(along, length_);
+    InTunnel found;
+    found.middle = tunnel.from + way * along;
+    float3 out_ = position - found.middle;
+    float away = length(out_);
+    found.out_ = out_ / max(away, 1e-5);
+    found.off = away - tunnel.half_width - tunnel_torn;
+    if (tunnel.is_closed == 0 && along > length_)
+        found.off = 1.0;
+    // Only near its wall does it matter how uneven that is.
+    if (found.off < 0.0)
+        found.off = away - tunnelWidth(tunnel, found.middle, found.out_, eye);
+    return found;
+}
+
 // Must match `GpuGround` in src/renderer/vulkan/LooseGroundSim.zig.
 public struct LooseGround
 {
@@ -78,6 +146,11 @@ public struct LooseGround
     // Squares of those that it may end in at a ledge: the patch, in the lowest 6 bits which of its
     // squares, and in the next one which of `LooseSpot.insides`.
     public uint* rims;
+    // Null without any. `tunnel_starts` has where the numbers of those near a place start in `tunnels_near`, by `tunnelBucket`.
+    public LooseTunnel* tunnels;
+    public LooseTunnelPiece* tunnel_pieces;
+    uint* tunnel_starts;
+    uint* tunnels_near;
     // For a sheet with tiles: the slot of that for all of it, and those of its fine parts, row by row.
     uint* slots;
     // Per block of a tile's cells, whether it has anything but untouched ground.
@@ -106,6 +179,31 @@ public struct LooseGround
     // `State.laid` in src/renderer/LooseGround.zig.
     float laid;
 };
+
+uint tunnelBucket(float2 at)
+{
+    int2 cell = int2(floor(at / tunnel_cell));
+    uint mixed = (uint(cell.x) * 0x9e3779b1u) ^ (uint(cell.y) * 0x85ebca77u);
+    return (mixed ^ (mixed >> 15)) & (tunnel_buckets - 1);
+}
+
+public static const uint no_tunnel = 0xffffffff;
+
+// Whether `position` is inside of any tunnel but `own`, at least `deep` m.
+public bool isTunnelled(LooseGround* ground, float3 position, uint own, float deep, float3 eye)
+{
+    if (ground.tunnels == nullptr)
+        return false;
+    uint bucket = tunnelBucket(position.xz);
+    uint end = ground.tunnel_starts[bucket + 1];
+    for (uint i = ground.tunnel_starts[bucket]; i < end; i++)
+    {
+        uint index = ground.tunnels_near[i];
+        if (index != own && inTunnel(ground.tunnels[index], position, eye).off < -deep)
+            return true;
+    }
+    return false;
+}
 
 // Ground thinner than this, m, is not drawn: what is painted on the floor shows instead.
 public static const float loose_thin = 0.012;

@@ -18,6 +18,7 @@ const WorldPass = @import("WorldPass.zig");
 const Frustum = @import("../Frustum.zig");
 const LooseGround = @import("../LooseGround.zig");
 const patches_ = @import("../LooseGroundPatches.zig").LooseGroundPatches;
+const tunnels_ = @import("../LooseGroundTunnels.zig").LooseGroundTunnels;
 
 const Vec3 = core.math.Vec3;
 const log = core.log;
@@ -35,6 +36,14 @@ const index_count = count: {
 /// each square of a patch has. Must match `rim_first` in `shaders/loose_ground_draw.slang`.
 const rim_first = (patches_.quads + 3) * (patches_.quads + 3);
 const rim_corners = 12;
+/// Of a stretch of a tunnel's wall: its rings, the corners round each, and the first of them. Must match the same there.
+const tunnel_rings = 28;
+const tunnel_around = 14;
+const tunnel_first = rim_first + rim_corners;
+const tunnel_corners = (tunnel_rings - 1) * tunnel_around * 6;
+/// The same of far ones, of which only these rings are drawn, with every second corner.
+const far_rings = [_]usize{ 0, 11, 22, 25, 27 };
+const tunnel_far_corners = (far_rings.len - 1) * tunnel_around / 2 * 6;
 
 fn indexCount(step_index: usize) u32 {
     const across = (@as(u32, patches_.quads) >> @intCast(step_index)) + 2;
@@ -53,6 +62,8 @@ pub const Prepared = struct {
     patch_counts: [patches_.step_count]u32,
     /// Of all of them.
     rim_count: u32,
+    /// Of tunnels, those near and far.
+    tunnel_counts: [2]u32,
 };
 
 pub fn deinit(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAllocator) void {
@@ -62,9 +73,9 @@ pub fn deinit(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAl
 /// Makes what every ground is drawn with. Call before the first is shown.
 pub fn ready(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAllocator, uploads: *BufferUploads) (GpuBuffer.Error || std.mem.Allocator.Error)!void {
     if (pass.indices != null) return;
-    var buffer: GpuBuffer = try .initFor(context, allocator, (index_count + rim_corners) * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
+    var buffer: GpuBuffer = try .initFor(context, allocator, (index_count + rim_corners + tunnel_corners + tunnel_far_corners) * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
     errdefer buffer.deinit(context, allocator);
-    const indices = patchIndices() ++ rimIndices();
+    const indices = patchIndices() ++ rimIndices() ++ tunnelIndices(tunnel_corners, &nearRings(), 1) ++ tunnelIndices(tunnel_far_corners, &far_rings, 2);
     try uploads.write(buffer.handle, 0, std.mem.sliceAsBytes(&indices));
     pass.indices = buffer;
 }
@@ -99,6 +110,30 @@ fn rimIndices() [rim_corners]u16 {
     return indices;
 }
 
+fn nearRings() [tunnel_rings]usize {
+    var rings: [tunnel_rings]usize = undefined;
+    for (&rings, 0..) |*ring, i| ring.* = i;
+    return rings;
+}
+
+/// Of a tunnel's wall with these `rings` and every `step`th corner round them. Its triangles face inward.
+fn tunnelIndices(comptime count: usize, rings: []const usize, step: usize) [count]u16 {
+    @setEvalBranchQuota(10000);
+    var indices: [count]u16 = undefined;
+    var at: usize = 0;
+    for (rings[0 .. rings.len - 1], rings[1..]) |ring, after| for (0..tunnel_around / step) |i| {
+        const own = tunnel_first + ring * tunnel_around;
+        const other = tunnel_first + after * tunnel_around;
+        const first = i * step;
+        const next = (first + step) % tunnel_around;
+        for ([_]usize{ own + first, own + next, other + first, other + first, own + next, other + next }) |corner| {
+            indices[at] = @intCast(corner);
+            at += 1;
+        }
+    };
+    return indices;
+}
+
 /// The `i`th corner along a side, of those with one more hanging down at each end.
 fn cornerAt(i: usize, step_index: usize, across: usize) usize {
     if (i == 0) return 0;
@@ -108,7 +143,7 @@ fn cornerAt(i: usize, step_index: usize, across: usize) usize {
 
 /// What a scene seen from `eye` through `frustum` draws, written for this
 /// frame; null for nothing.
-pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim, frustum: Frustum, eye: Vec3) FrameArena.Error!?Prepared {
+pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim, tunnels: []const LooseGround.Tunnel, frustum: Frustum, eye: Vec3) FrameArena.Error!?Prepared {
     var ground = sim.gpuGround() orelse return null;
     if (pass.indices == null) return null;
     const plan = &sim.plan.?;
@@ -151,7 +186,17 @@ pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim,
         plan.tiles.writeLaid(@alignCast(std.mem.bytesAsSlice(f32, by_tile.bytes)));
         ground.laid_by_tile = by_tile.address;
     }
-    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_counts = counts, .rim_count = @intCast(rim_count) };
+    const cut = &plan.tunnels;
+    try cut.update(&sim.ground.?, sim.state.depth, tunnels);
+    const pieces = try arena.alloc(@max(cut.pieces.items.len, 1) * @sizeOf(tunnels_.Piece));
+    const seen = cut.select(frustum, eye, @alignCast(std.mem.bytesAsSlice(tunnels_.Piece, pieces.bytes[0 .. cut.pieces.items.len * @sizeOf(tunnels_.Piece)])));
+    if (cut.pieces.items.len > 0) {
+        ground.tunnels = (try arena.write(std.mem.sliceAsBytes(cut.tunnels.items))).address;
+        ground.tunnel_pieces = pieces.address;
+        ground.tunnel_starts = (try arena.write(std.mem.asBytes(&cut.starts))).address;
+        ground.tunnels_near = (try arena.write(std.mem.sliceAsBytes(cut.near.items))).address;
+    }
+    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_counts = counts, .rim_count = @intCast(rim_count), .tunnel_counts = .{ seen.near, @intCast(seen.all.len - seen.near) } };
 }
 
 /// Has what draws `draw` compiled in the background, so that it is there once the ground is.
@@ -193,6 +238,9 @@ pub fn record(pass: *LooseGroundPass, surfaces: SurfaceDrawing, vkd: vk.DevicePr
         first_patch += count;
     }
     if (prepared.rim_count > 0) vkd.cmdDrawIndexed(command_buffer, rim_corners, prepared.rim_count, index_count, 0, 0);
+    const near, const far = prepared.tunnel_counts;
+    if (near > 0) vkd.cmdDrawIndexed(command_buffer, tunnel_corners, near, index_count + rim_corners, 0, 0);
+    if (far > 0) vkd.cmdDrawIndexed(command_buffer, tunnel_far_corners, far, index_count + rim_corners + tunnel_corners, 0, near);
 }
 
 test "a patch's triangles all face up, as the world's do, and cover it once whichever its step" {

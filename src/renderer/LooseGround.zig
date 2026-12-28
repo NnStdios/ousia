@@ -299,6 +299,21 @@ pub const Draw = struct {
     /// The baked light of the floors under it, all in the same images; as `DrawList.World.Surface`.
     lightmap: ?Texture = null,
     sky_lightmap: ?DrawList.World.SkyLightmap = null,
+    /// What is cut out of it, at most `tunnels_max`, such as by shots. Read when the list is drawn, too. Those that
+    /// only get narrower cost less than others that change.
+    tunnels: []const Tunnel = &.{},
+};
+
+/// The most tunnels there may be; those after them are left out.
+pub const tunnels_max = 4096;
+
+/// A round tunnel through the ground, world m. It may go on far out of it, where nothing is seen of it.
+pub const Tunnel = extern struct {
+    from: [3]f32,
+    half_width: f32,
+    to: [3]f32,
+    /// 1 where it ends round in the ground at `to`, 0 where it goes on out of it.
+    is_closed: u32 = 0,
 };
 
 /// Why it cannot be made.

@@ -77,7 +77,7 @@ struct LooseCorner
         surface.uv = world.xz;
         surface.lightmap_uv = light_place;
         output.surface = surface;
-        output.place = { patch.sheet, patch.slots };
+        output.place = { patch.sheet, patch.slots, no_tunnel };
         output.insides = { insides.x, insides.y };
         return output;
     }
@@ -190,10 +190,56 @@ LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
     return end.asVertex(patch);
 }
 
+// From this vertex on they are those of a tunnel's wall, `tunnel_around` for each ring of it, the last few of them for a
+// round end. Must match src/renderer/vulkan/LooseGroundPass.zig.
+static const uint tunnel_first = rim_first + 12;
+static const uint tunnel_around = 14;
+static const uint tunnel_rings = 28;
+static const uint tunnel_end_rings = 5;
+static const float half_turn = 3.14159265;
+
+LooseVertex tunnelVertex(LooseGround* ground, LooseTunnelPiece piece, uint index)
+{
+    LooseTunnel tunnel = ground.tunnels[piece.tunnel];
+    LooseSheet sheet = ground.bed.sheets[piece.sheet];
+    float3 way = tunnel.to - tunnel.from;
+    float length_ = max(length(way), 1e-4);
+    way /= length_;
+    float3 side = normalize(cross(way, abs(way.y) < 0.9 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0)));
+    float3 up = cross(side, way);
+    uint ring = index / tunnel_around;
+    float angle = float(index % tunnel_around) * 2.0 * half_turn / float(tunnel_around);
+    float3 out_ = cos(angle) * side + sin(angle) * up;
+    const uint straight = tunnel_rings - tunnel_end_rings - 1;
+    // Right at its ends, or there would be a crack to the next one.
+    float along = ring == 0 ? piece.start : (ring >= straight ? piece.end : lerp(piece.start, piece.end, float(ring) / float(straight)));
+    float3 middle = tunnel.from + way * along;
+    if (ring > straight && tunnel.is_closed != 0 && piece.end >= length_ - 1e-3)
+    {
+        float turned = 0.5 * half_turn * float(ring - straight) / float(tunnel_end_rings);
+        out_ = cos(turned) * out_ + sin(turned) * way;
+    }
+    WorldVertex surface;
+    surface.world = middle + out_ * tunnelWidth(tunnel, middle, out_, worldCamera());
+    surface.position = worldPosition(surface.world);
+    surface.normal = -out_;
+    surface.tangent = float4(way, 1.0);
+    surface.color = float4(0.0);
+    surface.uv = surface.world.xz;
+    surface.lightmap_uv = sheetPlace(ground.bed, piece.sheet, clamp(surface.world.xz - sheet.corner, 0.0, ground.size));
+    LooseVertex output;
+    output.surface = surface;
+    output.place = { piece.sheet, no_slot, piece.tunnel };
+    output.insides = { 1.0, 1.0 };
+    return output;
+}
+
 [shader("vertex")]
 LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID)
 {
     LooseGround* ground = worldLooseGround();
+    if (vertex_index >= tunnel_first)
+        return tunnelVertex(ground, ground.tunnel_pieces[instance], vertex_index - tunnel_first);
     if (vertex_index >= rim_first)
         return rimVertex(ground, ground.rims[instance], vertex_index - rim_first);
     LoosePatch patch = ground.patches[instance];

@@ -245,7 +245,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
     }, submitted) else 0) else 0;
     const ground_fog = if (passes.ground_fog) |sim| (if (list.ground_fog and light == .all) try passes.ground_fog_pass.prepare(arena, sim, frustum, brightness) else null) else null;
     const fogs: []const u8 = if (ground_fog) |*fog| (if (passes.ground_fog_pass.draws) std.mem.asBytes(&fog.constants) else &.{}) else &.{};
-    const loose_ground = if (passes.loose_ground) |sim| (if (list.loose_ground != null and light == .all) try passes.loose_ground_pass.prepare(arena, sim, frustum, eyeOf(camera.view)) else null) else null;
+    const loose_ground = if (passes.loose_ground) |sim| (if (list.loose_ground != null and light == .all) try passes.loose_ground_pass.prepare(arena, sim, list.loose_ground.?.tunnels, frustum, eyeOf(camera.view)) else null) else null;
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,
