@@ -339,7 +339,63 @@ pub fn sampleIndex(x: i32, z: i32) usize {
     return @intCast((z + 1) * sheet_side + x + 1);
 }
 
+/// World heights of a floor and of what lies on it untouched, m.
+pub const Top = struct { floor: f32, top: f32 };
+
+/// How high it is drawn on the sheet `index` at world `x` and `z`, untouched and up close, `shares` being as
+/// `Renderer.setLooseGroundShares` got them; null where none is drawn, or that is not over the sheet. As
+/// `looseTopAt` in `shaders/ousia_surface.slang` has it.
+pub fn topAt(ground: *const LooseGround, index: usize, shares: []const u8, x: f32, z: f32, state: *const State) ?Top {
+    const sheet = &ground.sheets[index];
+    const corner = ground.cornerOf(sheet);
+    const at = [2]f32{ (x - corner[0]) / ground.spacing, (z - corner[1]) / ground.spacing };
+    if (@min(at[0], at[1]) < 0 or @max(at[0], at[1]) > sheet_quads) return null;
+    const low = [2]f32{ @min(@floor(at[0]), sheet_quads - 1), @min(@floor(at[1]), sheet_quads - 1) };
+    const samples = ground.samplesOf(index);
+    // Height, inside, and how far off and how deep each ledge is.
+    var blended: @Vector(6, f32) = @splat(0);
+    var share: f32 = 0;
+    for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |step| {
+        const own = (1 - @abs(at[0] - low[0] - step[0])) * (1 - @abs(at[1] - low[1] - step[1]));
+        const place = sampleIndex(@intFromFloat(low[0] + step[0]), @intFromFloat(low[1] + step[1]));
+        const sample = &samples[place];
+        const values: @Vector(6, f32) = .{ sample.height, sample.inside, sample.ledges[0].away, sample.ledges[0].drop, sample.ledges[1].away, sample.ledges[1].drop };
+        blended += values * @as(@Vector(6, f32), @splat(own));
+        share += own * @as(f32, @floatFromInt(shares[index * samples_per_sheet + place])) / 255 * share_most;
+    }
+    const floor = sheet.base + blended[0];
+    const full = state.depthAt(share, .{ .x = x, .y = floor, .z = z });
+    const drawn = Outline.drawnAt(blended[1], .{ .{ .away = @floatCast(blended[2]), .drop = @floatCast(blended[3]) }, .{ .away = @floatCast(blended[4]), .drop = @floatCast(blended[5]) } }, full) orelse return null;
+    return .{ .floor = floor, .top = floor + drawn };
+}
+
 const testing = std.testing;
+
+test "what lies at a spot is as high as it is drawn, and ends where the floor does" {
+    // A floor that ends at x = 0.5 m, 1 m over what is beside it.
+    var samples: [samples_per_sheet]Sample = undefined;
+    for (0..sheet_side) |z| for (0..sheet_side) |x| {
+        const away = 0.5 - (@as(f32, @floatFromInt(x)) - 1) * 0.08;
+        samples[z * sheet_side + x] = .{ .height = 0.25, .inside = @floatCast(away), .ledges = .{ .{}, .{ .away = @floatCast(away), .drop = 1 } }, .light = .{ 0, 0 } };
+    };
+    const sheets = [_]Sheet{.{ .at = .{ 0, 0 }, .base = 3 }};
+    const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &.{} };
+    const shares: [samples_per_sheet]u8 = @splat(255);
+    const state: State = .{ .depth = 0.2, .unevenness = 0 };
+    // Less than `depth` times its share, as it rises out of what is painted on the floor.
+    const middle = ground.topAt(0, &shares, 0.01, 0.3, &state).?;
+    try testing.expectEqual(3.25, middle.floor);
+    try testing.expect(middle.top > 3.25 + 0.3 and middle.top < 3.25 + 0.4);
+    var before = middle.top;
+    for ([_]f32{ 0.2, 0.3, 0.4, 0.45, 0.49 }) |x| {
+        const top = ground.topAt(0, &shares, x, 0.3, &state).?.top;
+        try testing.expect(top < before);
+        before = top;
+    }
+    try testing.expect(before < 3.25 + 0.02);
+    try testing.expectEqual(null, ground.topAt(0, &shares, 0.51, 0.3, &state));
+    try testing.expectEqual(null, ground.topAt(0, &shares, -0.01, 0.3, &state));
+}
 
 test "states no renderer can draw are made ones it can" {
     const state = (State{ .depth = std.math.nan(f32), .laid = -1, .slide_degrees = 85, .packed_slide_degrees = 20 }).clamped();

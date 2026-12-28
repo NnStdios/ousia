@@ -129,8 +129,8 @@ static const float ledge_known = 0.72;
 // How far past a step down it goes on where what lies below gets as high, m, and how much faster it falls there
 // than it got thin before: the two never end right at each other, or a gap would show.
 static const float step_over = 0.06;
-// How far it goes over every ledge, m, or specks of the floor would show along it.
-static const float ledge_over = 0.015;
+// How far it goes over every ledge, m, or specks of the floor would show along it; any more is seen to stick out.
+static const float ledge_over = 0.003;
 static const float step_falls = 2.0;
 
 // How a spot of a floor lies: heights are over the sheet's base, m.

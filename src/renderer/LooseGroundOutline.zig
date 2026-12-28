@@ -79,10 +79,19 @@ fn surfaceOf(sample: *const LooseGround.Sample, length: f32) f32 {
     return sample.height + depth_usual * @min(shareBy(&sample.ledges[0], depth_usual, length), shareBy(&sample.ledges[1], depth_usual, length));
 }
 
-/// The share of `full` m of ground that lies at `sample`, less toward ledges, 0 to 1.
-pub fn shareAt(sample: *const LooseGround.Sample, full: f32) f32 {
-    if (full <= 0) return 0;
-    return @max(@min(shareBy(&sample.ledges[0], full, 0), shareBy(&sample.ledges[1], full, 0)), 0);
+/// How far over the floor ground `full` m deep is drawn `inside` m from the end of that and as far from `ledges` as
+/// they say, m; null where none is. As `untouchedAt` and `raisedBy` in `shaders/loose_ground.slang` have it.
+pub fn drawnAt(inside: f32, ledges: [2]LooseGround.Ledge, full: f32) ?f32 {
+    if (inside <= 0 or full <= 0) return null;
+    const share = shareOf(&ledges, full);
+    if (share <= 0) return null;
+    const more = full * share - loose_thin * share;
+    if (more <= 0) return null;
+    return loose_lift * share + more * more / (more + loose_rise * share);
+}
+
+fn shareOf(ledges: *const [2]LooseGround.Ledge, full: f32) f32 {
+    return @min(shareBy(&ledges[0], full, 0), shareBy(&ledges[1], full, 0));
 }
 
 fn shareBy(ledge: *const LooseGround.Ledge, full: f32, length: f32) f32 {
@@ -109,6 +118,9 @@ const ledge_least = 0.02;
 const ledge_most = 0.7;
 const ledge_squares = 1.2;
 const ledge_known = 0.72;
+const loose_thin = 0.012;
+const loose_lift = 0.002;
+const loose_rise = 0.012;
 
 const testing = std.testing;
 
@@ -135,7 +147,7 @@ test "where the floor bends or ends, the mesh stays fine farther away, and has n
 test "ground gets thin toward a deep ledge, and is all there far from any and over a step it covers" {
     const at = struct {
         fn at(away: f16, drop: f16) f32 {
-            return shareAt(&.{ .height = 0, .inside = 1, .ledges = .{ .{}, .{ .away = away, .drop = drop } }, .light = .{ 0, 0 } }, 0.5);
+            return @max(shareOf(&.{ .{}, .{ .away = away, .drop = drop } }, 0.5), 0);
         }
     }.at;
     try testing.expectApproxEqAbs(1, at(LooseGround.Ledge.far_off, 0), 1e-4);
