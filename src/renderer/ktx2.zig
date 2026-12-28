@@ -1,9 +1,11 @@
 //! KTX2 textures as `assetc` writes them (Basis Universal XUBC7 or another
-//! 2D LDR Basis codec, transcoded to BC7; UASTC HDR, transcoded to BC6H),
+//! 2D LDR Basis codec, transcoded to BC7; UASTC HDR, transcoded to BC6H; light as
+//! `core.plain_ktx2` has it),
 //! ready for `Renderer.createTexture`. Pure CPU work, safe on any thread, so loaders
 //! run it off the main thread. Another codec replaces `basis_shim.cpp`.
 
 const std = @import("std");
+const core = @import("core");
 const Texture = @import("Texture.zig");
 
 pub const Error = error{
@@ -50,9 +52,16 @@ extern fn ousia_ktx2_transcode(handle: *anyopaque, level: u32, blocks: [*]u8, bl
 extern fn ousia_ktx2_close(handle: *anyopaque) void;
 
 /// Transcodes every level of the KTX2 file `bytes` to BC7, or BC6H when it
-/// holds an HDR image. The result is
+/// holds an HDR image; what `core.plain_ktx2` wrote stays as it is. The result is
 /// allocated with `allocator`; free it with `Image.deinit`.
 pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) Error!Image {
+    if (core.plain_ktx2.read(bytes)) |plain| {
+        if (@max(plain.width, plain.height) > max_dimension) return error.TooLarge;
+        const levels = try allocator.alloc([]u8, 1);
+        errdefer allocator.free(levels);
+        levels[0] = try allocator.dupe(u8, plain.texels);
+        return .{ .format = .rgb9e5_float, .width = plain.width, .height = plain.height, .levels = levels };
+    }
     var info: Info = undefined;
     const length = std.math.cast(u32, bytes.len) orelse return error.InvalidTexture;
     const handle = ousia_ktx2_open(bytes.ptr, length, &info) orelse return error.InvalidTexture;
@@ -87,6 +96,17 @@ test "garbage and truncated files are refused" {
     var header: [80]u8 = @splat(0);
     @memcpy(header[0..identifier.len], &identifier);
     try std.testing.expectError(error.InvalidTexture, decode(allocator, &header));
+}
+
+test "light that was stored as it is comes back so" {
+    const allocator = std.testing.allocator;
+    const file = try core.plain_ktx2.write(allocator, &.{ core.shared_exponent.pack(.{ 1, 0.5, 0.25 }), 0 }, 2, 1);
+    defer allocator.free(file);
+    var image = try decode(allocator, file);
+    defer image.deinit(allocator);
+    try std.testing.expectEqual(.rgb9e5_float, image.format);
+    try std.testing.expectEqual(image.format.byteLength(2, 1), image.levels[0].len);
+    try std.testing.expectEqual([3]f32{ 1, 0.5, 0.25 }, core.shared_exponent.unpack(std.mem.readInt(u32, image.levels[0][0..4], .little)));
 }
 
 test "a texture from assetc decodes to a full BC7 chain" {

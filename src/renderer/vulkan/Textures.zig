@@ -744,13 +744,14 @@ fn vulkanFormat(format: Texture.Format) vk.Format {
         .bc7_srgb => .bc7_srgb_block,
         .bc7_unorm => .bc7_unorm_block,
         .bc6h_ufloat => .bc6h_ufloat_block,
+        .rgb9e5_float => .e5b9g9r9_ufloat_pack32,
         .rgba16_float => .r16g16b16a16_sfloat,
     };
 }
 
 fn swizzle(format: Texture.Format) vk.ComponentMapping {
     return switch (format) {
-        .rgba8_srgb, .rgba8_unorm, .bc7_srgb, .bc7_unorm, .bc6h_ufloat, .rgba16_float => .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
+        .rgba8_srgb, .rgba8_unorm, .bc7_srgb, .bc7_unorm, .bc6h_ufloat, .rgb9e5_float, .rgba16_float => .{ .r = .identity, .g = .identity, .b = .identity, .a = .identity },
         .r8_coverage => .{ .r = .one, .g = .one, .b = .one, .a = .r },
     };
 }

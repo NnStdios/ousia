@@ -18,6 +18,7 @@ const lightmap_uv = @import("lightmap_uv.zig");
 const openness_bake = @import("openness_bake.zig");
 const probe_bake = @import("probe_bake.zig");
 const reflection_probe_place = @import("reflection_probe_place.zig");
+const seams = @import("seams.zig");
 const srgbToLinear = @import("mipmaps.zig").srgbToLinear;
 const format = core.map_format;
 const Map = format.Map;
@@ -56,7 +57,7 @@ pub const Settings = struct {
 
 /// What the stage read besides the map, and its output.
 pub const Result = struct {
-    /// The lightmap as a KTX2 file (UASTC HDR), or null for `.none`.
+    /// The lightmap as a KTX2 file (`core.plain_ktx2`), or null for `.none`.
     ktx2: ?[]u8 = null,
     /// With a live sky, how texels answer it: `lightmap_bake.SkyImage`'s
     /// colour and direction (as 0.5 + 0.5 * xyz), linear KTX2 files (XUBC7),
@@ -134,9 +135,10 @@ pub fn apply(
         break :baked .{ .light = try loadImage(allocator, full_path, diagnostics) };
     };
     defer baked.deinit(allocator);
+    if (settings.mode == .external) try seams.close(allocator, map, &baked.light);
     const image = baked.light;
     const probes = try probe_bake.bake(allocator, .{ .rays = &rays, .lightmap = image, .live_sky = live_sky, .sky_lightmap = baked.sky }, settings.probes, diagnostics);
-    const ktx2 = try basis.encodeHdr(allocator, image.texels, image.width, image.height);
+    const ktx2 = try encodeLight(allocator, image);
     errdefer allocator.free(ktx2);
     var result: Result = .{ .ktx2 = ktx2, .inputs = inputs };
     errdefer if (result.sky_color_ktx2) |bytes| allocator.free(bytes);
@@ -181,6 +183,14 @@ fn setSky(allocator: std.mem.Allocator, map: *Map, sky: format.Sky) error{OutOfM
     const skies = try allocator.dupe(format.Sky, &.{sky});
     allocator.free(map.skies);
     map.skies = skies;
+}
+
+/// `image` as a file, uncompressed: a texel is so large in the world that blocks of colours a little off are seen.
+fn encodeLight(allocator: std.mem.Allocator, image: lightmap_bake.Image) error{OutOfMemory}![]u8 {
+    const texels = try allocator.alloc(u32, image.texels.len);
+    defer allocator.free(texels);
+    for (texels, image.texels) |*to, *texel| to.* = core.shared_exponent.pack(texel[0..3].*);
+    return core.plain_ktx2.write(allocator, texels, image.width, image.height);
 }
 
 /// Encodes a sky image's texels, 0 to 1 (`.color`) or -1 to 1

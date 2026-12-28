@@ -32,15 +32,17 @@ pub const Format = enum {
     bc7_srgb,
     /// Data images as BC7 blocks: sampled as stored.
     bc7_unorm,
-    /// Linear HDR colour (lightmaps) as BC6H blocks, unsigned: RGB, no alpha.
+    /// Linear HDR colour as BC6H blocks, unsigned: RGB, no alpha.
     bc6h_ufloat,
+    /// Linear HDR colour, no alpha, as `core.shared_exponent` packs it.
+    rgb9e5_float,
     /// Linear HDR colour with alpha in half floats, as `Frame.Format.hdr` targets hold it.
     rgba16_float,
 
     /// Pixels along each side of one block: 4 for block-compressed formats, else 1.
     pub fn blockDimension(format: Format) u32 {
         return switch (format) {
-            .rgba8_srgb, .rgba8_unorm, .r8_coverage, .rgba16_float => 1,
+            .rgba8_srgb, .rgba8_unorm, .r8_coverage, .rgb9e5_float, .rgba16_float => 1,
             .bc7_srgb, .bc7_unorm, .bc6h_ufloat => 4,
         };
     }
@@ -48,7 +50,7 @@ pub const Format = enum {
     /// Bytes per block (per pixel for formats that are not block-compressed).
     pub fn blockSize(format: Format) u32 {
         return switch (format) {
-            .rgba8_srgb, .rgba8_unorm => 4,
+            .rgba8_srgb, .rgba8_unorm, .rgb9e5_float => 4,
             .r8_coverage => 1,
             .rgba16_float => 8,
             .bc7_srgb, .bc7_unorm, .bc6h_ufloat => 16,

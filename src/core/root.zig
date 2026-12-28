@@ -50,6 +50,10 @@ pub const model_format = @import("model_format.zig");
 /// The folder of converted game data the build installs.
 pub const built_data = @import("built_data.zig");
 
+/// HDR colour in four bytes, and image files of it.
+pub const shared_exponent = @import("shared_exponent.zig");
+pub const plain_ktx2 = @import("plain_ktx2.zig");
+
 /// The packed, versioned map format the game loads.
 pub const map_format = @import("map_format.zig");
 
