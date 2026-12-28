@@ -118,6 +118,7 @@ pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim,
     }
     if (plan.patches.slots.items.len > 0) {
         ground.slots = (try arena.write(std.mem.sliceAsBytes(plan.patches.slots.items))).address;
+        ground.slots_by_sheet = (try arena.write(std.mem.sliceAsBytes(plan.patches.slots_by_sheet.items))).address;
         const by_tile = try arena.alloc(plan.tiles.tiles.len * @sizeOf(f32));
         plan.tiles.writeLaid(@alignCast(std.mem.bytesAsSlice(f32, by_tile.bytes)));
         ground.laid_by_tile = by_tile.address;

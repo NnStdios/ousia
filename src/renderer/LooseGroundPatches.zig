@@ -63,6 +63,8 @@ by_step: [step_count]std.ArrayList(Patch) = @splat(.empty),
 /// For each sheet in those with tiles, the slot of its coarse one and those of
 /// its fine ones, row by row.
 slots: std.ArrayList(u32) = .empty,
+/// By sheet, `Patch.slots`; `LooseGroundTiles.none` for those that are not seen, too.
+slots_by_sheet: std.ArrayList(u32) = .empty,
 /// Reused to go over the sheets from about the nearest: as found, and in that order.
 seen: std.ArrayList(Near) = .empty,
 near: std.ArrayList(Near) = .empty,
@@ -83,6 +85,7 @@ const Near = struct {
 pub fn deinit(patches: *LooseGroundPatches) void {
     for (&patches.by_step) |*list| list.deinit(patches.gpa);
     patches.slots.deinit(patches.gpa);
+    patches.slots_by_sheet.deinit(patches.gpa);
     patches.seen.deinit(patches.gpa);
     patches.near.deinit(patches.gpa);
 }
@@ -91,6 +94,8 @@ pub fn deinit(patches: *LooseGroundPatches) void {
 pub fn select(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, tiles: *const LooseGroundTiles, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
     for (&patches.by_step) |*list| list.clearRetainingCapacity();
     patches.slots.clearRetainingCapacity();
+    try patches.slots_by_sheet.resize(patches.gpa, ground.sheets.len);
+    @memset(patches.slots_by_sheet.items, LooseGroundTiles.none);
     patches.seen.clearRetainingCapacity();
     const size = ground.sheetSize();
     for (ground.sheets, ground.outlines, 0..) |*sheet, *outline, i| {
@@ -135,6 +140,7 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
     var slots: u32 = LooseGroundTiles.none;
     if (coarse != LooseGroundTiles.none) {
         slots = @intCast(patches.slots.items.len);
+        patches.slots_by_sheet.items[near.sheet] = slots;
         try patches.slots.append(patches.gpa, coarse);
         for (0..ground.fine_parts * ground.fine_parts) |part| try patches.slots.append(patches.gpa, tiles.slotOf(near.sheet, part));
     }

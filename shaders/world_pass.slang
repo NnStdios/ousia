@@ -294,7 +294,7 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     float2 slope = v.normal.xz - float2(drawn.z, drawn.w) * seen * raisedSlope(depth, share);
     own.normal = normalize(float3(slope.x, 1.0, slope.y));
     SurfaceInput input = worldInput<false>(own, true);
-    input.loose = { v.color.a + drawn.x, drawn.x, saturate(drawn.y), cell };
+    input.loose = looseInput(ground, sheet, draw.scene.camera.xz, v.color.a + drawn.x, drawn.x, saturate(drawn.y), cell);
     Surface surface = S.surface(input);
     float open = 1.0;
     surface.relief = noRelief();

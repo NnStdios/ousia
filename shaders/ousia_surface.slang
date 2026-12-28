@@ -17,6 +17,7 @@
 __exported import openpbr;
 __exported import ousia_noise;
 import scene;
+import loose_ground;
 
 // What a pixel of loose ground (`Renderer.setLooseGround`) shows; all 0 for other surfaces.
 public struct LooseInput
@@ -28,7 +29,79 @@ public struct LooseInput
     public float packed;
     // How far apart the heights it was read from are, m.
     public float cell_size;
+    // How deep it is in the open, m.
+    public float open;
+
+    // Null for other surfaces.
+    LooseGround* ground;
+    uint sheet;
+    float2 eye;
 };
+
+// For the engine.
+public LooseInput looseInput(LooseGround* ground, uint sheet, float2 eye, float depth, float raised, float packed, float cell_size)
+{
+    LooseInput loose;
+    loose.depth = depth;
+    loose.raised = raised;
+    loose.packed = packed;
+    loose.cell_size = cell_size;
+    loose.open = ground.bed.depth;
+    loose.ground = ground;
+    loose.sheet = sheet;
+    loose.eye = eye;
+    return loose;
+}
+
+// How high loose ground is somewhere.
+public struct LooseTop
+{
+    // World m, of its surface and of the floor under it.
+    public float top;
+    public float floor;
+    // How much of what lies in the open gets there, 0 to `share_most` in src/renderer/LooseGround.zig.
+    public float share;
+    // Whether any lies there: not past the floor's end.
+    public bool is_there;
+};
+
+// That near a pixel of it, at world x and z `at`, on what one gets to from there without a gap.
+public LooseTop looseTopAt(SurfaceInput input, float2 at)
+{
+    LooseGround* ground = input.loose.ground;
+    float2 eye = input.loose.eye;
+    uint sheet = input.loose.sheet;
+    float2 local = at - ground.bed.sheets[sheet].corner;
+    for (uint i = 0; i < 4; i++)
+    {
+        uint beside = no_sheet;
+        if (local.x < 0.0 || local.x > ground.size)
+            beside = ground.bed.sheets[sheet].beside[local.x < 0.0 ? 0 : 1];
+        if (beside == no_sheet && (local.y < 0.0 || local.y > ground.size))
+            beside = ground.bed.sheets[sheet].beside[local.y < 0.0 ? 2 : 3];
+        // Not left with `break`: the sheet was the wrong one after that.
+        if (beside != no_sheet)
+        {
+            sheet = beside;
+            local = at - ground.bed.sheets[sheet].corner;
+        }
+    }
+    // Every sheet has the samples right beside it, too.
+    float2 held = clamp(local, -ground.bed.spacing, ground.size + ground.bed.spacing);
+    LooseSpot spot = untouchedAt(ground.bed, sheet, held, unevenLeft(length(input.position.xz - eye)));
+    uint slots = no_slot;
+    if (ground.slots_by_sheet != nullptr)
+        slots = ground.slots_by_sheet[sheet];
+    float2 on_tile = clamp(held, 0.0, ground.size);
+    LooseTiles tiles = tilesAt(ground, sheet, slots, on_tile, eye);
+    float depth = max(spot.depth + (tiles.touched ? tiles.readDrawn(ground, spot.depth, false).x : 0.0), 0.0);
+    LooseTop found;
+    found.floor = ground.bed.sheets[sheet].base + spot.floor;
+    found.top = found.floor + (spot.share > 0.0 ? raisedBy(depth, spot.share) : 0.0);
+    found.share = laidShare(ground.bed, spot.depth);
+    found.is_there = all(held == local) && spot.inside > 0.0 && spot.share > 0.0 && depth > 0.0;
+    return found;
+}
 
 // One pixel of a surface.
 public struct SurfaceInput
@@ -215,7 +288,7 @@ public SurfaceInput surfaceInput(Material material, Sections* sections, Scene* s
     input.normal = front_face ? normalize(normal) : -normalize(normal);
     input.view = normalize(scene.camera.xyz - world);
     input.time = scene.time;
-    input.loose = { 0.0, 0.0, 0.0, 0.0 };
+    input.loose = {};
     input.material = material;
     input.sections = sections;
     input.mesh_normal = normal;

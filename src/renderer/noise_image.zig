@@ -29,6 +29,61 @@ fn random(at: [2]u32, which: u32) u8 {
     return @truncate(((word >> 22) ^ word) >> 8);
 }
 
+/// `noisePairAt(p, 0).x` of `shaders/ousia_noise.slang`, for what must know where it draws something; 0 to 1.
+pub fn noiseAt(p: [3]f32) f32 {
+    var cell: [3]i64 = undefined;
+    var part: [3]f32 = undefined;
+    for (p, &cell, &part) |value, *whole, *f| {
+        whole.* = @intFromFloat(@floor(value));
+        const over = value - @floor(value);
+        f.* = over * over * (3 - 2 * over);
+    }
+    var sum: f32 = 0;
+    for (0..8) |corner| {
+        var weight: f32 = 1;
+        var texel: [2]i64 = .{ cell[0], cell[1] };
+        for (0..3) |axis| {
+            const step: u1 = @truncate(corner >> @intCast(axis));
+            weight *= if (step == 1) part[axis] else 1 - part[axis];
+            if (axis < 2) texel[axis] += step else for (&texel, layer_offset) |*to, offset| to.* += offset * (cell[2] + step);
+        }
+        sum += weight * @as(f32, @floatFromInt(random(.{ @intCast(@mod(texel[0], size)), @intCast(@mod(texel[1], size)) }, 0)));
+    }
+    return sum / 255;
+}
+
+/// `patchesAt` of `shaders/ousia_noise.slang` for a `spacing` of 0.
+pub fn patchesAt(p: [3]f32, share: f32, seed: f32) f32 {
+    const q: [3]f32 = .{
+        0.36 * p[0] + 0.48 * p[1] - 0.8 * p[2] + seed,
+        -0.8 * p[0] + 0.6 * p[1] + seed,
+        0.48 * p[0] + 0.64 * p[1] + 0.6 * p[2] + seed,
+    };
+    const field = 0.65 * noiseAt(.{ q[0] * 0.21, q[1] * 0.21, q[2] * 0.21 }) + 0.25 * noiseAt(.{ q[1] * 0.9, q[2] * 0.9, q[0] * 0.9 }) + 0.1 * noiseAt(.{ q[2] * 3.7, q[0] * 3.7, q[1] * 3.7 });
+    const edge = std.math.lerp(0.2, 0.8, share);
+    const past = std.math.clamp((field - edge + 0.05) / 0.1, 0, 1);
+    return 1 - past * past * (3 - 2 * past);
+}
+
+test "noise has the image's values where its cells meet, the layer after above them, and no jumps" {
+    const pixels = try std.testing.allocator.create([byte_count]u8);
+    defer std.testing.allocator.destroy(pixels);
+    fill(pixels);
+    for ([_][3]i32{ .{ 3, 7, 0 }, .{ -4, 300, 5 } }) |cell| {
+        const p: [3]f32 = .{ @floatFromInt(cell[0]), @floatFromInt(cell[1]), @floatFromInt(cell[2]) };
+        const x: usize = @intCast(@mod(cell[0] + 37 * cell[2], size));
+        const y: usize = @intCast(@mod(cell[1] + 17 * cell[2], size));
+        const texel = pixels[(y * size + x) * 4 ..][0..4];
+        try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(texel[0])) / 255, noiseAt(p), 1e-5);
+        try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(texel[1])) / 255, noiseAt(.{ p[0], p[1], p[2] + 1 }), 1e-5);
+        for (0..3) |axis| {
+            var before = p;
+            before[axis] -= 1e-3;
+            try std.testing.expectApproxEqAbs(noiseAt(p), noiseAt(before), 1e-3);
+        }
+    }
+}
+
 test "green and alpha are red and blue of the layer after" {
     const pixels = try std.testing.allocator.create([byte_count]u8);
     defer std.testing.allocator.destroy(pixels);

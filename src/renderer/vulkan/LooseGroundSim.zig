@@ -86,7 +86,7 @@ const GpuPress = extern struct {
 };
 
 /// Must match `LooseSheet` in `shaders/loose_ground.slang`.
-const GpuSheet = extern struct { corner: [2]f32, base: f32, padding: u32 = 0 };
+const GpuSheet = extern struct { corner: [2]f32, base: f32, padding: u32 = 0, beside: [4]u32 };
 
 /// Must match `LooseBed` in `shaders/loose_ground.slang`.
 const GpuBed = extern struct {
@@ -138,6 +138,7 @@ pub const GpuGround = extern struct {
     slots: vk.DeviceAddress = 0,
     touched: vk.DeviceAddress,
     laid_by_tile: vk.DeviceAddress = 0,
+    slots_by_sheet: vk.DeviceAddress = 0,
     fine_from: f32,
     fine_to: f32,
     parts: u32,
@@ -514,7 +515,10 @@ fn make(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllocator,
     errdefer shares.deinit(context, allocator);
     const placed = try sim.gpa.alloc(GpuSheet, ground.sheets.len);
     defer sim.gpa.free(placed);
-    for (placed, ground.sheets) |*to, *sheet| to.* = .{ .corner = ground.cornerOf(sheet), .base = sheet.base };
+    for (placed, ground.sheets) |*to, *sheet| {
+        to.* = .{ .corner = ground.cornerOf(sheet), .base = sheet.base, .beside = undefined };
+        inline for (&to.beside, [_][2]i32{ .{ -1, 0 }, .{ 1, 0 }, .{ 0, -1 }, .{ 0, 1 } }) |*beside, to_there| beside.* = sheet.links[LooseGround.Sheet.neighborAt(to_there)];
+    }
     try uploads.write(sheets.handle, 0, std.mem.sliceAsBytes(placed));
     try uploads.write(samples.handle, 0, std.mem.sliceAsBytes(ground.samples));
     sim.shares_changed = true;
@@ -635,5 +639,5 @@ const Recording = struct {
 comptime {
     std.debug.assert(@sizeOf(GpuPress) == 72 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 16);
     std.debug.assert(@sizeOf(GpuBed) == 48 and @offsetOf(Step, "samples") == 80 and @sizeOf(Step) == 152);
-    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 80 and @offsetOf(GpuGround, "laid") == 128);
+    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 88 and @offsetOf(GpuGround, "laid") == 136 and @sizeOf(GpuSheet) == 32);
 }

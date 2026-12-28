@@ -9,6 +9,7 @@ const core = @import("core");
 const DrawList = @import("DrawList.zig");
 const LooseGroundOutline = @import("LooseGroundOutline.zig");
 const Texture = @import("Texture.zig");
+const noise = @import("noise_image.zig");
 
 const Vec3 = core.math.Vec3;
 
@@ -59,6 +60,13 @@ pub const Sheet = struct {
     pub const none = std.math.maxInt(u32);
     /// Along x and z, in the order of `links`. Must match `neighbors` in `shaders/loose_ground_sim.slang`.
     pub const neighbors = [_][2]i32{ .{ -1, -1 }, .{ 0, -1 }, .{ 1, -1 }, .{ -1, 0 }, .{ 1, 0 }, .{ -1, 1 }, .{ 0, 1 }, .{ 1, 1 } };
+
+    /// Which of `neighbors` is `step`.
+    pub fn neighborAt(comptime step: [2]i32) usize {
+        return comptime for (neighbors, 0..) |to, i| {
+            if (to[0] == step[0] and to[1] == step[1]) break i;
+        } else unreachable;
+    }
 
     /// Which of `neighbors` lies opposite.
     pub fn opposite(neighbor: usize) usize {
@@ -126,6 +134,19 @@ pub const State = struct {
         result.slide_degrees = finite(state.slide_degrees, 1, 89);
         result.packed_slide_degrees = finite(state.packed_slide_degrees, result.slide_degrees, 89);
         return result;
+    }
+
+    /// How much lies at `at` on a floor, world m, that gets `share` of what lies in the open, m: with its unevenness
+    /// and patches, but untouched and far from any ledge. As `untouchedAt` in `shaders/loose_ground.slang` has it up close.
+    pub fn depthAt(state: *const State, share: f32, at: Vec3) f32 {
+        const turned: [3]f32 = .{ 0.8 * at.x - 0.6 * at.z, 2.3 * at.y, 0.6 * at.x + 0.8 * at.z };
+        var bumps: [2]f32 = undefined;
+        for (&bumps, [2]f32{ 0.8, 2.9 }, [2]f32{ 0, 17 }) |*bump, scale, offset| {
+            bump.* = noise.noiseAt(.{ turned[0] * scale + offset, turned[1] * scale + offset, turned[2] * scale + offset });
+        }
+        const full = state.depth * share * (1 - state.unevenness * (0.75 * bumps[0] + 0.25 * bumps[1]));
+        if (state.bare_depth <= 0 or full <= 0) return full;
+        return @max(full - state.bare_depth * noise.patchesAt(.{ at.x, at.y, at.z }, state.bare_share, state.bare_seed), 0);
     }
 
     fn finite(value: f32, low: f32, high: f32) f32 {

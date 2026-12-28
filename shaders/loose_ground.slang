@@ -18,6 +18,8 @@ public static const int tile_cells = 32;
 // Cells of the tiles beside it that a tile's place has round its own.
 public static const int slot_edge = 2;
 public static const int blocks_per_side = tile_cells / block_cells;
+// A sheet that is none.
+public static const uint no_sheet = 0xffffffffu;
 // A slot that is none.
 public static const uint no_slot = 0xffffffffu;
 
@@ -29,6 +31,8 @@ public struct LooseSheet
     // What its heights are measured from, world m.
     public float base;
     uint padding;
+    // The sheets it goes on into, before it and after it along x, then along z, or `no_sheet`.
+    public uint beside[4];
 };
 
 // The floors, and how it lies on them where nothing touched it. Must match
@@ -77,6 +81,8 @@ public struct LooseGround
     uint* touched;
     // By slot, `laid` as the tile's cells have it.
     float* laid_by_tile;
+    // `LoosePatch.slots` by sheet, for those being drawn; null while nothing was pressed in.
+    public uint* slots_by_sheet;
     // Between these distances from the camera, seen from above, the fine cells fade out; 0 without any.
     public float fine_from;
     public float fine_to;
