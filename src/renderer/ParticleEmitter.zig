@@ -1,6 +1,7 @@
 //! One kind of short-lived camera-facing sprites, such as sparks or smoke,
 //! flying out every way from a point. An effect is a list of these, and so is `Weather`.
 
+const core = @import("core");
 const DrawList = @import("DrawList.zig");
 const Texture = @import("Texture.zig");
 
@@ -63,6 +64,8 @@ appear_share: f32 = 0,
 gravity: f32 = 0,
 /// How fast air slows it: speed falls by e every `1 / drag` seconds.
 drag: f32 = 0,
+/// How the air moves, m/s: what has `drag` is soon carried along, and what has little hardly at all. Weather has its own.
+wind: core.math.Vec3 = .zero,
 /// Radians per second, either way.
 spin: Range = .exactly(0),
 /// Null flies through everything, which is cheaper.

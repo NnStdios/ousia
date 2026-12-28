@@ -74,6 +74,7 @@ const Look = struct {
     appear_share: f32,
     gravity: f32,
     drag: f32,
+    wind: Vec3,
     collision: ?ParticleEmitter.Collision,
     landed_seconds: f32,
     fade: ?ParticleEmitter.Fade,
@@ -89,6 +90,7 @@ const Look = struct {
             .appear_share = emitter.appear_share,
             .gravity = emitter.gravity,
             .drag = emitter.drag,
+            .wind = emitter.wind,
             .collision = emitter.collision,
             .landed_seconds = emitter.landed_seconds,
             .fade = emitter.fade,
@@ -208,7 +210,7 @@ pub fn write(kinds: *ParticleKinds, out: []GpuKind, textures: *const Textures) v
             .weather = if (record.weather) |weather| @backingInt(weather.course) else 0,
             .center = if (record.weather) |weather| weather.center else .zero,
             .reach = record.reach,
-            .wind = if (record.weather) |weather| weather.wind else .zero,
+            .wind = if (record.weather) |weather| weather.wind else look.wind,
             .landed_seconds = look.landed_seconds,
             .light = baked_light orelse @splat(0),
             .has_light = @intFromBool(baked_light != null),
@@ -259,6 +261,9 @@ test "bursts alike in what lives on share a kind, however else they differ" {
     var additive = testEmitter(1);
     additive.blend = .additive;
     try testing.expect(first.? != (try kinds.take(additive, 0, 1)).?);
+    var blown = testEmitter(1);
+    blown.wind.x = 3;
+    try testing.expect(first.? != (try kinds.take(blown, 0, 1)).?);
 }
 
 test "a kind is taken over only after the end of its longest burst" {

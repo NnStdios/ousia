@@ -260,7 +260,7 @@ fn cloud(bursts: *const ParticleBursts, played: Played) Aabb {
         const box = Weather.box(emitter, bursts.weather_center);
         return .{ .min = box.min.sub(every_side), .max = box.max.add(every_side) };
     }
-    var radius = largest(emitter.start_radius) + (largest(emitter.speed) + played.burst.velocity.length()) * seconds + margin;
+    var radius = largest(emitter.start_radius) + (largest(emitter.speed) + played.burst.velocity.length() + emitter.wind.length()) * seconds + margin;
     const fall: f32 = @floatCast(emitter.gravity * bursts.fallenNow(played));
     if (emitter.collision) |collision| {
         // Any surface may turn it any way, and a moving one send it on faster.
@@ -377,6 +377,8 @@ test "clouds hold the fastest and largest particles, however uneven the steps" {
         emitter.start_radius = .{ .min = 0, .max = random.float(f32) };
         emitter.size_end = .exactly(random.float(f32) * 2);
         emitter.gravity = random.float(f32) * 40 - 20;
+        emitter.drag = random.float(f32) * 3;
+        emitter.wind.x = random.float(f32) * 20 - 10;
         burst.velocity = .{ .x = random.float(f32) * 6 - 3, .y = random.float(f32) * 2, .z = 0 };
         try bursts.play(burst, 0);
         const angle = random.float(f32) * std.math.tau;
@@ -390,6 +392,7 @@ test "clouds hold the fastest and largest particles, however uneven the steps" {
             if (bursts.clock >= 3) break;
             if (random.boolean()) continue; // a frame not recorded, caught up with in one step
             const behind: f32 = @floatCast(bursts.clock - bursts.recorded_clock);
+            velocity = emitter.wind.add(velocity.sub(emitter.wind).scale(@exp(-emitter.drag * behind)));
             velocity.y -= emitter.gravity * behind;
             position = position.add(velocity.scale(behind));
             var boxes: [1]Aabb = undefined;

@@ -57,7 +57,7 @@ public struct ParticleKind
     // How much speed along a surface it loses for each m/s into or off it.
     public float friction;
     // Whether it is weather, and how it goes on: `weather_on` and the others
-    // in `particle_weather.slang`, or 0. The rest is only used for weather.
+    // in `particle_weather.slang`, or 0. The rest up to `has_light` but for `wind` is only used for weather.
     public uint weather;
     // It is all round this place.
     public float3 center;
@@ -221,9 +221,9 @@ public void ageParticle(inout ParticleState particle, float gravity, float drag,
     particle.rotation += particle.spin * seconds;
 }
 
-public void stepParticle(inout ParticleState particle, float gravity, float drag, float seconds)
+public void stepParticle(inout ParticleState particle, float gravity, float drag, float seconds, float3 air = float3(0.0))
 {
-    ageParticle(particle, gravity, drag, seconds);
+    ageParticle(particle, gravity, drag, seconds, air);
     particle.position += particle.velocity * seconds;
 }
 

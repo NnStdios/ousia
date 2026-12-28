@@ -65,9 +65,9 @@ void move<let Colliding : bool>(inout ParticleState particle, ParticleKind kind,
     if (Colliding && kind.weather != 0)
         stepWeatherParticle(particle, kind, *pool.world, seconds);
     else if (Colliding && kind.collides != 0)
-        stepCollidingParticle(particle, kind, *pool.world, seconds);
+        stepCollidingParticle(particle, kind, *pool.world, seconds, kind.wind);
     else
-        stepParticle(particle, kind.gravity, kind.drag, seconds);
+        stepParticle(particle, kind.gravity, kind.drag, seconds, kind.wind);
 }
 
 void simulateOne<let Colliding : bool>(uint index)
