@@ -61,8 +61,10 @@ pub const Patch = extern struct {
 pub const Rim = packed struct(u32) {
     x: u3,
     z: u3,
+    /// Whether it ends there by `Sample.inside_other`.
+    by_other: bool,
     /// Which patch of its step, or of all of them.
-    patch: u26,
+    patch: u25,
 };
 
 gpa: std.mem.Allocator,
@@ -263,15 +265,17 @@ const Selection = struct {
 
     /// Adds those of the patch at `at` that comes next.
     fn addRims(s: *const Selection, at: [2]f32, side: f32, step: u5) std.mem.Allocator.Error!void {
-        if (!s.anyIn(s.outline.rims, at, side)) return;
+        if (!s.anyIn(s.outline.rims[0] | s.outline.rims[1], at, side)) return;
         const across = @as(usize, quads) >> step;
         const square = side / @as(f32, @floatFromInt(across));
-        const patch: u26 = @intCast(s.patches.by_step[step].items.len);
+        const patch: u25 = @intCast(s.patches.by_step[step].items.len);
         for (0..across) |z| for (0..across) |x| {
             const low = [2]f32{ at[0] + square * @as(f32, @floatFromInt(x)), at[1] + square * @as(f32, @floatFromInt(z)) };
             // Its corners move back by up to one square as it gets farther.
             const from = [2]f32{ @max(low[0] - square, 0), @max(low[1] - square, 0) };
-            if (s.anyIn(s.outline.rims, from, 2 * square)) try s.patches.rims[step].append(s.patches.gpa, .{ .x = @intCast(x), .z = @intCast(z), .patch = patch });
+            for (s.outline.rims, [_]bool{ false, true }) |rims, by_other| {
+                if (s.anyIn(rims, from, 2 * square)) try s.patches.rims[step].append(s.patches.gpa, .{ .x = @intCast(x), .z = @intCast(z), .by_other = by_other, .patch = patch });
+            }
         };
     }
 
@@ -319,7 +323,7 @@ const Scene = struct {
             sheet.* = .{ .at = .{ @intCast(i % across), @intCast(i / across) }, .base = 0 };
         }
         const samples = try gpa.alloc(LooseGround.Sample, sheets.len * LooseGround.samples_per_sheet);
-        @memset(samples, .{ .height = 0, .inside = 5, .light = .{ 0, 0 } });
+        @memset(samples, .{ .height = 0, .inside = 5, .inside_other = 5, .light = .{ 0, 0 } });
         var ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = sheets, .samples = samples, .outlines = &.{} };
         const outlines = try gpa.alloc(LooseGroundOutline, sheets.len);
         for (outlines, 0..) |*outline, i| outline.* = .of(&ground, i);
@@ -412,6 +416,7 @@ test "only squares near where the ground ends at a ledge get a side" {
     for (samples[0..LooseGround.samples_per_sheet], 0..) |*sample, i| {
         const away: f16 = @floatCast(0.08 * (5.5 - @as(f32, @floatFromInt(i % LooseGround.sheet_side))));
         sample.inside = away;
+        sample.inside_other = away;
         sample.ledges[1] = .{ .away = away, .drop = 1 };
     }
     var ground = scene.ground;

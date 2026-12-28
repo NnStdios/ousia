@@ -134,11 +134,11 @@ pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim,
         const rims = try arena.alloc(rim_count * @sizeOf(patches_.Rim));
         ground.rims = rims.address;
         const all: []patches_.Rim = @alignCast(std.mem.bytesAsSlice(patches_.Rim, rims.bytes));
-        var first_patch: u26 = 0;
+        var first_patch: u25 = 0;
         var next: usize = 0;
         for (&plan.patches.rims, counts) |*list, count| {
             for (list.items) |rim| {
-                all[next] = .{ .x = rim.x, .z = rim.z, .patch = first_patch + rim.patch };
+                all[next] = .{ .x = rim.x, .z = rim.z, .by_other = rim.by_other, .patch = first_patch + rim.patch };
                 next += 1;
             }
             first_patch += @intCast(count);

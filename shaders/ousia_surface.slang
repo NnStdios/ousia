@@ -99,7 +99,7 @@ public LooseTop looseTopAt(SurfaceInput input, float2 at)
     found.floor = ground.bed.sheets[sheet].base + spot.floor;
     found.top = found.floor + (spot.share > 0.0 ? raisedBy(depth, spot.share) : 0.0);
     found.share = laidShare(ground.bed, spot.depth);
-    found.is_there = all(held == local) && spot.inside > 0.0 && spot.share > 0.0 && depth > 0.0;
+    found.is_there = all(held == local) && all(spot.insides > 0.0) && spot.share > 0.0 && depth > 0.0;
     return found;
 }
 

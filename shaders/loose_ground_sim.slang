@@ -63,6 +63,7 @@ struct Sample
     uint light;
     // What it goes round to there, and in the lower half how much of the light is from that.
     uint light_beside;
+    // In the upper half where the ground is cut off by its other line.
     uint beside;
 };
 
@@ -113,8 +114,8 @@ RWTexture2D<float4> floors;
 [format("r16f")]
 RWTexture2D<float> shares;
 [[vk::binding(2, 1)]]
-[format("rg16f")]
-RWTexture2D<float2> cliffs;
+[format("rgba16f")]
+RWTexture2D<float4> cliffs;
 [[vk::binding(3, 1)]]
 [format("r11f_g11f_b10f")]
 RWTexture2D<float3> light;
@@ -241,7 +242,7 @@ void lay(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     int2 pixel = int2(group.x % uint(sheets_per_row), group.x / uint(sheets_per_row)) * sheet_side + at;
     Sample sample = step.samples[index];
     floors[pixel] = float4(unpackHalf2x16ToFloat(sample.floor_), unpackHalf2x16ToFloat(sample.step_));
-    cliffs[pixel] = unpackHalf2x16ToFloat(sample.cliff);
+    cliffs[pixel] = float4(unpackHalf2x16ToFloat(sample.cliff), unpackHalf2x16ToFloat(sample.beside).y, 0.0);
     shares[pixel] = float(step.sample_shares[index >> 2] >> ((index & 3) * 8) & 0xff) / 255.0 * share_most;
     float2 uv = unpackUnorm2x16ToFloat(sample.light);
     if (step.light != 0)

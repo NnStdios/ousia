@@ -78,7 +78,8 @@ pub const Sheet = struct {
 pub const Sample = extern struct {
     /// Height over the sheet's base, m. Past the floor's end, as it would go on.
     height: f16,
-    /// 0 where the ground is cut off, more inside and less outside.
+    /// 0 where the ground is cut off, more inside and less outside; past the end of either this or
+    /// `inside_other` there is none. The same for both but near a corner, where each has the line of one side of it.
     inside: f16,
     /// The next one down a little, such as a step, and the next deep one, for blending between samples not to
     /// mix the two. The ground gets thin toward either.
@@ -89,7 +90,13 @@ pub const Sample = extern struct {
     /// its light is from that: more than 1 past the edge, for it to be 1 at it.
     light_beside: [2]u16 = @splat(0),
     beside: f16 = 0,
-    _pad: u16 = 0,
+    /// See `inside`.
+    inside_other: f16,
+
+    /// How far inside of both ends of the ground it is, below 0 past either.
+    pub fn insideOf(sample: *const Sample) f32 {
+        return @min(sample.inside, sample.inside_other);
+    }
 };
 
 /// Where a floor drops; see `Sample.ledges`.
@@ -352,20 +359,20 @@ pub fn topAt(ground: *const LooseGround, index: usize, shares: []const u8, x: f3
     if (@min(at[0], at[1]) < 0 or @max(at[0], at[1]) > sheet_quads) return null;
     const low = [2]f32{ @min(@floor(at[0]), sheet_quads - 1), @min(@floor(at[1]), sheet_quads - 1) };
     const samples = ground.samplesOf(index);
-    // Height, inside, and how far off and how deep each ledge is.
-    var blended: @Vector(6, f32) = @splat(0);
+    // Height, both of inside, and how far off and how deep each ledge is.
+    var blended: @Vector(7, f32) = @splat(0);
     var share: f32 = 0;
     for ([_][2]f32{ .{ 0, 0 }, .{ 1, 0 }, .{ 0, 1 }, .{ 1, 1 } }) |step| {
         const own = (1 - @abs(at[0] - low[0] - step[0])) * (1 - @abs(at[1] - low[1] - step[1]));
         const place = sampleIndex(@intFromFloat(low[0] + step[0]), @intFromFloat(low[1] + step[1]));
         const sample = &samples[place];
-        const values: @Vector(6, f32) = .{ sample.height, sample.inside, sample.ledges[0].away, sample.ledges[0].drop, sample.ledges[1].away, sample.ledges[1].drop };
-        blended += values * @as(@Vector(6, f32), @splat(own));
+        const values: @Vector(7, f32) = .{ sample.height, sample.inside, sample.inside_other, sample.ledges[0].away, sample.ledges[0].drop, sample.ledges[1].away, sample.ledges[1].drop };
+        blended += values * @as(@Vector(7, f32), @splat(own));
         share += own * @as(f32, @floatFromInt(shares[index * samples_per_sheet + place])) / 255 * share_most;
     }
     const floor = sheet.base + blended[0];
     const full = state.depthAt(share, .{ .x = x, .y = floor, .z = z });
-    const drawn = Outline.drawnAt(blended[1], .{ .{ .away = @floatCast(blended[2]), .drop = @floatCast(blended[3]) }, .{ .away = @floatCast(blended[4]), .drop = @floatCast(blended[5]) } }, full) orelse return null;
+    const drawn = Outline.drawnAt(@min(blended[1], blended[2]), .{ .{ .away = @floatCast(blended[3]), .drop = @floatCast(blended[4]) }, .{ .away = @floatCast(blended[5]), .drop = @floatCast(blended[6]) } }, full) orelse return null;
     return .{ .floor = floor, .top = floor + drawn };
 }
 
@@ -376,7 +383,7 @@ test "what lies at a spot is as high as it is drawn, and ends where the floor do
     var samples: [samples_per_sheet]Sample = undefined;
     for (0..sheet_side) |z| for (0..sheet_side) |x| {
         const away = 0.5 - (@as(f32, @floatFromInt(x)) - 1) * 0.08;
-        samples[z * sheet_side + x] = .{ .height = 0.25, .inside = @floatCast(away), .ledges = .{ .{}, .{ .away = @floatCast(away), .drop = 1 } }, .light = .{ 0, 0 } };
+        samples[z * sheet_side + x] = .{ .height = 0.25, .inside = @floatCast(away), .inside_other = @floatCast(away), .ledges = .{ .{}, .{ .away = @floatCast(away), .drop = 1 } }, .light = .{ 0, 0 } };
     };
     const sheets = [_]Sheet{.{ .at = .{ 0, 0 }, .base = 3 }};
     const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &.{} };
@@ -392,8 +399,8 @@ test "what lies at a spot is as high as it is drawn, and ends where the floor do
         try testing.expect(top < before);
         before = top;
     }
-    // It has a low side there, just before the end.
-    try testing.expect(before > 3.25 + 0.015 and before < 3.25 + 0.05);
+    // It has a side there, just before the end.
+    try testing.expect(before > 3.25 + 0.1 and before < 3.25 + 0.15);
     try testing.expectEqual(null, ground.topAt(0, &shares, 0.503, 0.3, &state));
     try testing.expectEqual(null, ground.topAt(0, &shares, -0.01, 0.3, &state));
 }
@@ -420,7 +427,7 @@ test "presses without a size, or past the shapes, are not valid" {
 }
 
 test "sheets that do not name each other, or not one beside them, are not valid" {
-    var samples: [2 * samples_per_sheet]Sample = @splat(.{ .height = 0, .inside = 1, .light = .{ 0, 0 } });
+    var samples: [2 * samples_per_sheet]Sample = @splat(.{ .height = 0, .inside = 1, .inside_other = 1, .light = .{ 0, 0 } });
     var sheets = [_]Sheet{ .{ .at = .{ 0, 0 }, .base = 0 }, .{ .at = .{ 1, 0 }, .base = 0 } };
     const outlines: [2]Outline = @splat(.{ .low = 0, .high = 0, .errors = @splat(0), .covered = std.math.maxInt(u64) });
     const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &outlines };

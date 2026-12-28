@@ -24,13 +24,15 @@ static const float slope_step = 0.02;
 static const uint rim_first = uint(corners_per_side * corners_per_side);
 // How far those go into the floor, m, and how steep they are shaded at their upper and lower end.
 static const float rim_dive = 0.002;
+// How far a side may go on past the other line that cuts the ground off, m, for both being the same to leave it.
+static const float rim_past = 0.0005;
 static const float2 rim_steep = float2(0.5, 2.0);
 struct LooseVertex
 {
     WorldVertex surface;
     LoosePlace place;
     // The ground is cut off where the floor ends, to the pixel.
-    float inside : SV_ClipDistance;
+    float insides[2] : SV_ClipDistance;
 };
 
 float topAt(LooseGround* ground, uint sheet, float2 local, float2 uneven_left)
@@ -47,7 +49,7 @@ struct LooseCorner
     float2 slope;
     float depth;
     float2 light_place;
-    float inside;
+    float2 insides;
 
     // `share` of the way to `other`.
     LooseCorner towards(LooseCorner other, float share)
@@ -58,7 +60,7 @@ struct LooseCorner
         between.slope = lerp(slope, other.slope, share);
         between.depth = lerp(depth, other.depth, share);
         between.light_place = lerp(light_place, other.light_place, share);
-        between.inside = lerp(inside, other.inside, share);
+        between.insides = lerp(insides, other.insides, share);
         return between;
     }
 
@@ -76,7 +78,7 @@ struct LooseCorner
         surface.lightmap_uv = light_place;
         output.surface = surface;
         output.place = { patch.sheet, patch.slots };
-        output.inside = inside;
+        output.insides = { insides.x, insides.y };
         return output;
     }
 };
@@ -122,15 +124,16 @@ LooseCorner cornerAt(LooseGround* ground, LoosePatch patch, int2 corner)
     found.slope = slope;
     found.depth = spot.depth;
     found.light_place = sheetPlace(ground.bed, patch.sheet, local);
-    found.inside = spot.inside;
+    found.insides = spot.insides;
     return found;
 }
 
 // Where the ground is cut off before a ledge, it gets a side there: a strip from where the cut goes through each
-// triangle of its mesh down to the floor. Made of that triangle's own corners, so the two cannot come apart.
+// triangle of its mesh down to the floor, for one of the two lines and up to the other. Made of that triangle's own corners, so the two cannot come apart.
 LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
 {
-    LoosePatch patch = ground.patches[rim >> 6];
+    LoosePatch patch = ground.patches[rim >> 7];
+    uint line = (rim >> 6) & 1;
     int step = int(patch.step);
     int2 square = int2(rim & 7, (rim >> 3) & 7) * step;
     bool second = index >= 6;
@@ -146,15 +149,17 @@ LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
     {
         LooseCorner a = corners[i];
         LooseCorner b = corners[(i + 1) % 3];
-        if ((a.inside >= 0.0) == (b.inside >= 0.0) || count == 2)
+        float from = a.insides[line];
+        float to = b.insides[line];
+        if ((from >= 0.0) == (to >= 0.0) || count == 2)
             continue;
-        ends[count++] = a.towards(b, a.inside / (a.inside - b.inside));
+        ends[count++] = a.towards(b, from / (from - to));
     }
     if (count < 2)
     {
         LooseVertex none = corners[0].asVertex(patch);
         none.surface.position = float4(0.0);
-        none.inside = -1.0;
+        none.insides = { -1.0, -1.0 };
         return none;
     }
     // Out of the ground, seen from above, as the corner farthest from the cut says.
@@ -168,7 +173,7 @@ LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
         if (abs(away) <= abs(farthest))
             continue;
         farthest = away;
-        is_out = corners[i].inside < 0.0;
+        is_out = corners[i].insides[line] < 0.0;
     }
     bool flipped = (farthest > 0.0) != is_out;
     if (flipped)
@@ -181,7 +186,7 @@ LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
     if (lower)
         end.world.y = min(end.floor - rim_dive, end.world.y);
     end.slope -= out_ * (lower ? rim_steep.y : rim_steep.x);
-    end.inside = 1.0;
+    end.insides = float2(end.insides[1 - line] + rim_past, 1.0);
     return end.asVertex(patch);
 }
 

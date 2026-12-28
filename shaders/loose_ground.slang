@@ -75,7 +75,8 @@ public struct LooseGround
 {
     public LooseBed bed;
     public LoosePatch* patches;
-    // Squares of those that it may end in at a ledge: the patch, and in the lowest 6 bits which of its squares.
+    // Squares of those that it may end in at a ledge: the patch, in the lowest 6 bits which of its
+    // squares, and in the next one which of `LooseSpot.insides`.
     public uint* rims;
     // For a sheet with tiles: the slot of that for all of it, and those of its fine parts, row by row.
     uint* slots;
@@ -132,6 +133,8 @@ static const float ledge_known = 0.72;
 // shows as a line. How high at least the side is that it has there, m: `rimVertex` in `loose_ground_draw.slang`.
 static const float ledge_over = 0.002;
 static const float rim_least = 0.02;
+// The same as a share of what lies there: snow stands at an edge, and is only a little rounder toward it.
+static const float rim_share = 0.3;
 
 // How a spot of a floor lies: heights are over the sheet's base, m.
 public struct LooseSpot
@@ -139,8 +142,8 @@ public struct LooseSpot
     public float floor;
     // Of what lies there untouched.
     public float depth;
-    // Below 0 where there is none, as the floor has ended.
-    public float inside;
+    // Below 0 in either where there is none, as the floor has ended: two lines, which can meet in a corner.
+    public float2 insides;
     // What would lie there far from any ledge, and the share of it that does; past a
     // ledge that goes on down as steeply, to below 0.
     public float full;
@@ -198,7 +201,7 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
 {
     float2 place = sheetPlace(bed, sheet, local);
     float4 floor_ = textures[NonUniformResourceIndex(bed.floors)].SampleLevel(clamp_sampler, place, 0.0);
-    float2 cliff = textures[NonUniformResourceIndex(bed.cliffs)].SampleLevel(clamp_sampler, place, 0.0).xy;
+    float3 cliff = textures[NonUniformResourceIndex(bed.cliffs)].SampleLevel(clamp_sampler, place, 0.0).xyz;
     float share = textures[NonUniformResourceIndex(bed.shares)].SampleLevel(clamp_sampler, place, 0.0).x;
     LooseSheet of = bed.sheets[sheet];
     float2 at = of.corner + local;
@@ -216,14 +219,15 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
     spot.floor = floor_.x;
     spot.full = full;
     float2 drops = float2(floor_.w, cliff.y);
-    spot.leasts = max(saturate(1.0 - drops / max(full, 1e-4)), min(rim_least / max(full, 1e-4), 0.5));
+    spot.leasts = max(saturate(1.0 - drops / max(full, 1e-4)), clamp(rim_least / max(full, 1e-4), rim_share, 0.5));
     spot.ledges = float2(floor_.z, cliff.x) + ledge_over;
     spot.shares = sharesBy(spot.ledges, full, drops, spot.leasts);
     spot.share = min(spot.shares.x, spot.shares.y);
     spot.depth = full * max(spot.share, 0.0);
     // The floor may end at a wall instead, up to which it goes.
-    float is_ledge = saturate(1.0 - 50.0 * abs(min(floor_.z, cliff.x) - floor_.y));
-    spot.inside = floor_.y + ledge_over * is_ledge;
+    float2 insides = float2(floor_.y, cliff.z);
+    float is_ledge = saturate(1.0 - 50.0 * abs(min(floor_.z, cliff.x) - min(insides.x, insides.y)));
+    spot.insides = insides + ledge_over * is_ledge;
     return spot;
 }
 

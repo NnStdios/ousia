@@ -30,7 +30,7 @@ pub const Image = enum {
     floors,
     /// Per sample, how much of the ground it gets.
     shares,
-    /// Per sample, how far away and deep the next deep ledge is.
+    /// Per sample, how far away and deep the next deep ledge is, and where it is cut off by its other line.
     cliffs,
     /// Per sample, the baked light there, as `WorldPass.LightmapSlots` has it.
     light,
@@ -44,9 +44,8 @@ pub const Image = enum {
 
     fn format(image: Image) vk.Format {
         return switch (image) {
-            .floors, .drawn => .r16g16b16a16_sfloat,
+            .floors, .cliffs, .drawn => .r16g16b16a16_sfloat,
             .shares => .r16_sfloat,
-            .cliffs => .r16g16_sfloat,
             .light, .sky_color => .b10g11r11_ufloat_pack32,
             .sky_direction, .even, .odd => .r8g8b8a8_unorm,
         };

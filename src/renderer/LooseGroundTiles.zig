@@ -150,7 +150,7 @@ pub fn init(gpa: std.mem.Allocator, ground: LooseGround) std.mem.Allocator.Error
         var low = std.math.floatMax(f32);
         var high = -std.math.floatMax(f32);
         for (ground.samplesOf(i)) |sample| {
-            if (sample.inside <= 0) continue;
+            if (sample.insideOf() <= 0) continue;
             low = @min(low, sample.height);
             high = @max(high, sample.height);
         }
@@ -675,7 +675,7 @@ fn testGround() !LooseGround {
         if (x < 2) sheet.links[4] = @intCast(i + 1);
     }
     const samples = try testing.allocator.alloc(LooseGround.Sample, sheets.len * LooseGround.samples_per_sheet);
-    @memset(samples, .{ .height = 0, .inside = 1, .light = .{ 0, 0 } });
+    @memset(samples, .{ .height = 0, .inside = 1, .inside_other = 1, .light = .{ 0, 0 } });
     const outlines = try testing.allocator.alloc(LooseGround.Outline, sheets.len);
     @memset(outlines, .{ .low = 0, .high = 0, .errors = @splat(0), .covered = std.math.maxInt(u64) });
     const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = sheets, .samples = samples, .outlines = outlines };
@@ -872,7 +872,7 @@ test "once there is no room for more, those nearest to the eye have it, and each
     for (sheets, 0..) |*sheet, i| sheet.* = .{ .at = .{ @intCast(i % across), @intCast(i / across) }, .base = 0 };
     const samples = try gpa.alloc(LooseGround.Sample, sheets.len * LooseGround.samples_per_sheet);
     defer gpa.free(samples);
-    @memset(samples, .{ .height = 0, .inside = 1, .light = .{ 0, 0 } });
+    @memset(samples, .{ .height = 0, .inside = 1, .inside_other = 1, .light = .{ 0, 0 } });
     const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = sheets, .samples = samples, .outlines = &.{} };
     var tiles: LooseGroundTiles = try .init(gpa, ground);
     defer tiles.deinit();
