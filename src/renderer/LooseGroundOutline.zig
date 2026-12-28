@@ -76,13 +76,19 @@ fn errorOf(ground: *const LooseGround, samples: *const [LooseGround.samples_per_
 /// How high the ground's surface is over the sheet's base, m, drawn with corners `length` apart, or as it is for 0.
 /// As `shareBy` and `LooseSpot.onMesh` in `shaders/loose_ground.slang` have it.
 fn surfaceOf(sample: *const LooseGround.Sample, length: f32) f32 {
-    return sample.height + depth_usual * @min(shareBy(&sample.ledges[0], length), shareBy(&sample.ledges[1], length));
+    return sample.height + depth_usual * @min(shareBy(&sample.ledges[0], depth_usual, length), shareBy(&sample.ledges[1], depth_usual, length));
 }
 
-fn shareBy(ledge: *const LooseGround.Ledge, length: f32) f32 {
+/// The share of `full` m of ground that lies at `sample`, less toward ledges, 0 to 1.
+pub fn shareAt(sample: *const LooseGround.Sample, full: f32) f32 {
+    if (full <= 0) return 0;
+    return @max(@min(shareBy(&sample.ledges[0], full, 0), shareBy(&sample.ledges[1], full, 0)), 0);
+}
+
+fn shareBy(ledge: *const LooseGround.Ledge, full: f32, length: f32) f32 {
     const away = @abs(@as(f32, ledge.away));
-    const least = std.math.clamp(1 - @as(f32, ledge.drop) / depth_usual, 0, 1);
-    const reach = @min(ledge_least + ledge_slope * @min(depth_usual, @as(f32, ledge.drop)), ledge_most);
+    const least = std.math.clamp(1 - @as(f32, ledge.drop) / full, 0, 1);
+    const reach = @min(ledge_least + ledge_slope * @min(full, @as(f32, ledge.drop)), ledge_most);
     const past = 1 - @min(away / reach, 1);
     const side: f32 = if (ledge.away < 0) -1 else 1;
     const share = least + (1 - least) * (1 - std.math.pow(f32, past, bend(least))) * side;
@@ -124,6 +130,20 @@ test "where the floor bends or ends, the mesh stays fine farther away, and has n
     try testing.expectEqual(1, ended.covered & 1);
     for (&samples, 0..) |*sample, i| sample.* = .{ .height = if (i % LooseGround.sheet_side == 6) 0.05 else 0, .inside = 5, .light = .{ 0, 0 } };
     try testing.expect(LooseGroundOutline.of(&ground, 0).errors[0] > 0.02);
+}
+
+test "ground gets thin toward a deep ledge, and is all there far from any and over a step it covers" {
+    const at = struct {
+        fn at(away: f16, drop: f16) f32 {
+            return shareAt(&.{ .height = 0, .inside = 1, .ledges = .{ .{}, .{ .away = away, .drop = drop } }, .light = .{ 0, 0 } }, 0.5);
+        }
+    }.at;
+    try testing.expectApproxEqAbs(1, at(LooseGround.Ledge.far_off, 0), 1e-4);
+    try testing.expectApproxEqAbs(0, at(0, 2), 1e-4);
+    try testing.expect(at(0.1, 2) > 0.1 and at(0.1, 2) < at(0.3, 2) and at(0.3, 2) < 1);
+    try testing.expectApproxEqAbs(1, at(0.7, 2), 1e-4);
+    // A step 20 cm down is under it.
+    try testing.expectApproxEqAbs(0.6, at(0, 0.2), 1e-3);
 }
 
 test "the mesh is finer at a corner of a ledge than along a straight one" {
