@@ -200,4 +200,4 @@ Set `lighting` to `external` to use a lightmap baked elsewhere, such as Cycles:
 2. Bake the light into one image on that UV map (in Cycles: **Bake Type** Diffuse, contributions **Direct** and **Indirect** only, not Color), and save it beside the `.glb` as Radiance HDR (`.hdr`), or as PNG or JPEG, which are read as sRGB.
 3. Set the scene's `lightmap_image` to the image's file name, and re-export.
 
-The image is used as the light reaching each surface, the same as a built-in bake, and edits to it reconvert the map.
+The image is used as the light reaching each surface, the same as a built-in bake, but where two faces of one floor or wall meet and their light differs, both are changed right there until they agree. It is stored uncompressed, and edits to it reconvert the map.
