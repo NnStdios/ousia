@@ -14,6 +14,8 @@ static const int corners_per_side = quads + 3;
 static const float strip_depth = 2.0;
 static const float strip_most = 0.4;
 static const float strip_into_floor = 0.05;
+// How far it does right before a floor's end, m, not to the floor: patches of two sizes are apart by no more there.
+static const float strip_by_ledge = 0.03;
 // How far apart, m, heights are compared for the way the surface faces, at
 // least; at most as far as samples are, as a sheet knows no more beside it.
 static const float slope_step = 0.02;
@@ -59,7 +61,8 @@ LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : S
     if (any(corner != inside))
     {
         float before_ledge = max(spot.ledge - 1.5 * spacing * (1.0 + moved), 0.0);
-        height -= min(min(strip_depth * spacing, strip_most), before_ledge);
+        float hangs = min(min(strip_depth * spacing, strip_most), before_ledge);
+        height -= max(hangs, clamp(height, 0.0, strip_by_ledge));
         height = max(height, before_ledge > 0.0 ? -strip_into_floor : height);
     }
 
