@@ -57,9 +57,19 @@ pub const Patch = extern struct {
     morph_to: f32,
 };
 
+/// One of the squares of a patch, as `rimVertex` in `shaders/loose_ground_draw.slang` reads it.
+pub const Rim = packed struct(u32) {
+    x: u3,
+    z: u3,
+    /// Which patch of its step, or of all of them.
+    patch: u26,
+};
+
 gpa: std.mem.Allocator,
 /// What the last `select` found, by the step they are drawn with, the nearest about first.
 by_step: [step_count]std.ArrayList(Patch) = @splat(.empty),
+/// By step, the squares of its patches that the ground may end in at a ledge, where it gets a side.
+rims: [step_count]std.ArrayList(Rim) = @splat(.empty),
 /// For each sheet in those with tiles, the slot of its coarse one and those of
 /// its fine ones, row by row.
 slots: std.ArrayList(u32) = .empty,
@@ -84,6 +94,7 @@ const Near = struct {
 
 pub fn deinit(patches: *LooseGroundPatches) void {
     for (&patches.by_step) |*list| list.deinit(patches.gpa);
+    for (&patches.rims) |*list| list.deinit(patches.gpa);
     patches.slots.deinit(patches.gpa);
     patches.slots_by_sheet.deinit(patches.gpa);
     patches.seen.deinit(patches.gpa);
@@ -93,6 +104,7 @@ pub fn deinit(patches: *LooseGroundPatches) void {
 /// Lists the patches that `frustum` may see from `eye`, the ground lying up to `depth` deep.
 pub fn select(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, tiles: *const LooseGroundTiles, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
     for (&patches.by_step) |*list| list.clearRetainingCapacity();
+    for (&patches.rims) |*list| list.clearRetainingCapacity();
     patches.slots.clearRetainingCapacity();
     try patches.slots_by_sheet.resize(patches.gpa, ground.sheets.len);
     @memset(patches.slots_by_sheet.items, LooseGroundTiles.none);
@@ -237,6 +249,7 @@ const Selection = struct {
         const side = s.sideOf(@min(size, whole));
         // The largest have none to move onto.
         const reach = if (size == size_max) 1e6 else reaches[size];
+        try s.addRims(at, side, step);
         try s.patches.by_step[step].append(s.patches.gpa, .{
             .sheet = s.sheet,
             .slots = s.slots,
@@ -248,13 +261,33 @@ const Selection = struct {
         });
     }
 
+    /// Adds those of the patch at `at` that comes next.
+    fn addRims(s: *const Selection, at: [2]f32, side: f32, step: u5) std.mem.Allocator.Error!void {
+        if (!s.anyIn(s.outline.rims, at, side)) return;
+        const across = @as(usize, quads) >> step;
+        const square = side / @as(f32, @floatFromInt(across));
+        const patch: u26 = @intCast(s.patches.by_step[step].items.len);
+        for (0..across) |z| for (0..across) |x| {
+            const low = [2]f32{ at[0] + square * @as(f32, @floatFromInt(x)), at[1] + square * @as(f32, @floatFromInt(z)) };
+            // Its corners move back by up to one square as it gets farther.
+            const from = [2]f32{ @max(low[0] - square, 0), @max(low[1] - square, 0) };
+            if (s.anyIn(s.outline.rims, from, 2 * square)) try s.patches.rims[step].append(s.patches.gpa, .{ .x = @intCast(x), .z = @intCast(z), .patch = patch });
+        };
+    }
+
     fn isCovered(s: *const Selection, at: [2]f32, side: f32) bool {
+        return s.anyIn(s.outline.covered, at, side);
+    }
+
+    /// Whether any of `blocks`, a bit for each square of 2 by 2 samples, is in the square of `side` at `at`.
+    fn anyIn(s: *const Selection, blocks: u64, at: [2]f32, side: f32) bool {
         const block = s.ground.spacing * 2;
         const x: usize = @intFromFloat(@floor(at[0] / block + 0.01));
         const z: usize = @intFromFloat(@floor(at[1] / block + 0.01));
-        const across: usize = @intFromFloat(@max(@round(side / block), 1));
-        for (z..z + across) |row| for (x..x + across) |column| {
-            if (s.outline.covered >> @intCast(row * LooseGroundOutline.blocks + column) & 1 == 1) return true;
+        const end_x: usize = @intFromFloat(@ceil((at[0] + side) / block - 0.01));
+        const end_z: usize = @intFromFloat(@ceil((at[1] + side) / block - 0.01));
+        for (z..@min(end_z, LooseGroundOutline.blocks)) |row| for (x..@min(end_x, LooseGroundOutline.blocks)) |column| {
+            if (blocks >> @intCast(row * LooseGroundOutline.blocks + column) & 1 == 1) return true;
         };
         return false;
     }
@@ -365,4 +398,37 @@ test "a size only starts where the corners of the one below have moved onto its 
         try testing.expect(distanceTo(.{ .min = low, .max = low.add(.{ .x = side, .y = 0.4, .z = side }) }, eye) >= reaches[size - 1] - 1e-3);
     };
     try testing.expectEqual(2, sizes.count());
+}
+
+test "only squares near where the ground ends at a ledge get a side" {
+    const press: LooseGround.Press = .{ .at = .{ .x = 100, .y = 0, .z = 3 }, .half_width = 0.1, .half_length = 0.1, .share = 1 };
+    var scene: Scene = try .init(3, press, .{ .x = 0.6, .y = 1.7, .z = 0.6 });
+    defer scene.deinit();
+    for (scene.patches.rims) |list| try testing.expectEqual(0, list.items.len);
+    // The first sheet ends in the middle of its samples 5 and 6 along x.
+    const gpa = testing.allocator;
+    const samples = try gpa.dupe(LooseGround.Sample, scene.ground.samples);
+    defer gpa.free(samples);
+    for (samples[0..LooseGround.samples_per_sheet], 0..) |*sample, i| {
+        const away: f16 = @floatCast(0.08 * (5.5 - @as(f32, @floatFromInt(i % LooseGround.sheet_side))));
+        sample.inside = away;
+        sample.ledges[1] = .{ .away = away, .drop = 1 };
+    }
+    var ground = scene.ground;
+    ground.samples = samples;
+    const outlines = try gpa.dupe(LooseGroundOutline, ground.outlines);
+    defer gpa.free(outlines);
+    ground.outlines = outlines;
+    outlines[0] = .of(&ground, 0);
+    try scene.patches.select(&ground, 0.2, &scene.tiles, open, .{ .x = 0.6, .y = 1.7, .z = 0.6 });
+    var count: usize = 0;
+    for (scene.patches.rims, scene.patches.by_step) |rims, list| for (rims.items) |rim| {
+        const patch = list.items[rim.patch];
+        const square = patch.spacing * @as(f32, @floatFromInt(patch.step));
+        const from = patch.corner[0] + square * @as(f32, @floatFromInt(rim.x));
+        // It ends 36 cm on.
+        try testing.expect(patch.sheet == 0 and from <= 0.36 + 0.16 + square and from + square >= 0.36 - 0.16);
+        count += 1;
+    };
+    try testing.expect(count >= 16);
 }

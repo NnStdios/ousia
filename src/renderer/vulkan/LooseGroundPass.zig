@@ -31,6 +31,10 @@ const index_count = count: {
     for (0..patches_.step_count) |i| count += indexCount(i);
     break :count count;
 };
+/// The first corner of the sides it gets where it ends at ledges, which come after those of a patch, and how many
+/// each square of a patch has. Must match `rim_first` in `shaders/loose_ground_draw.slang`.
+const rim_first = (patches_.quads + 3) * (patches_.quads + 3);
+const rim_corners = 12;
 
 fn indexCount(step_index: usize) u32 {
     const across = (@as(u32, patches_.quads) >> @intCast(step_index)) + 2;
@@ -47,6 +51,8 @@ pub const Prepared = struct {
     ground: vk.DeviceAddress,
     /// By step.
     patch_counts: [patches_.step_count]u32,
+    /// Of all of them.
+    rim_count: u32,
 };
 
 pub fn deinit(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAllocator) void {
@@ -56,9 +62,9 @@ pub fn deinit(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAl
 /// Makes what every ground is drawn with. Call before the first is shown.
 pub fn ready(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAllocator, uploads: *BufferUploads) (GpuBuffer.Error || std.mem.Allocator.Error)!void {
     if (pass.indices != null) return;
-    var buffer: GpuBuffer = try .initFor(context, allocator, index_count * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
+    var buffer: GpuBuffer = try .initFor(context, allocator, (index_count + rim_corners) * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
     errdefer buffer.deinit(context, allocator);
-    const indices = patchIndices();
+    const indices = patchIndices() ++ rimIndices();
     try uploads.write(buffer.handle, 0, std.mem.sliceAsBytes(&indices));
     pass.indices = buffer;
 }
@@ -84,6 +90,12 @@ fn patchIndices() [index_count]u16 {
             }
         };
     }
+    return indices;
+}
+
+fn rimIndices() [rim_corners]u16 {
+    var indices: [rim_corners]u16 = undefined;
+    for (&indices, rim_first..) |*index, corner| index.* = @intCast(corner);
     return indices;
 }
 
@@ -116,6 +128,22 @@ pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim,
         @memcpy(piece.bytes[at..][0..bytes.len], bytes);
         at += bytes.len;
     }
+    var rim_count: usize = 0;
+    for (&plan.patches.rims) |*list| rim_count += list.items.len;
+    if (rim_count > 0) {
+        const rims = try arena.alloc(rim_count * @sizeOf(patches_.Rim));
+        ground.rims = rims.address;
+        const all: []patches_.Rim = @alignCast(std.mem.bytesAsSlice(patches_.Rim, rims.bytes));
+        var first_patch: u26 = 0;
+        var next: usize = 0;
+        for (&plan.patches.rims, counts) |*list, count| {
+            for (list.items) |rim| {
+                all[next] = .{ .x = rim.x, .z = rim.z, .patch = first_patch + rim.patch };
+                next += 1;
+            }
+            first_patch += @intCast(count);
+        }
+    }
     if (plan.patches.slots.items.len > 0) {
         ground.slots = (try arena.write(std.mem.sliceAsBytes(plan.patches.slots.items))).address;
         ground.slots_by_sheet = (try arena.write(std.mem.sliceAsBytes(plan.patches.slots_by_sheet.items))).address;
@@ -123,7 +151,7 @@ pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim,
         plan.tiles.writeLaid(@alignCast(std.mem.bytesAsSlice(f32, by_tile.bytes)));
         ground.laid_by_tile = by_tile.address;
     }
-    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_counts = counts };
+    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_counts = counts, .rim_count = @intCast(rim_count) };
 }
 
 /// Has what draws `draw` compiled in the background, so that it is there once the ground is.
@@ -164,6 +192,7 @@ pub fn record(pass: *LooseGroundPass, surfaces: SurfaceDrawing, vkd: vk.DevicePr
         first_index += indexCount(i);
         first_patch += count;
     }
+    if (prepared.rim_count > 0) vkd.cmdDrawIndexed(command_buffer, rim_corners, prepared.rim_count, index_count, 0, 0);
 }
 
 test "a patch's triangles all face up, as the world's do, and cover it once whichever its step" {

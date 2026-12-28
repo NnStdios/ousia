@@ -19,6 +19,12 @@ static const float strip_by_ledge = 0.03;
 // How far apart, m, heights are compared for the way the surface faces, at
 // least; at most as far as samples are, as a sheet knows no more beside it.
 static const float slope_step = 0.02;
+// From this vertex on they are those of its sides at ledges, two for each square of a patch. Must match
+// `rim_first` in src/renderer/vulkan/LooseGroundPass.zig.
+static const uint rim_first = uint(corners_per_side * corners_per_side);
+// How far those go into the floor, m, and how steep they are shaded at their upper and lower end.
+static const float rim_dive = 0.002;
+static const float2 rim_steep = float2(0.5, 2.0);
 struct LooseVertex
 {
     WorldVertex surface;
@@ -33,14 +39,53 @@ float topAt(LooseGround* ground, uint sheet, float2 local, float2 uneven_left)
     return spot.floor + (spot.share > 0.0 ? raisedBy(spot.depth, spot.share) : meshHeight(spot, 0.0));
 }
 
-[shader("vertex")]
-LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID)
+struct LooseCorner
 {
-    LooseGround* ground = worldLooseGround();
-    LoosePatch patch = ground.patches[instance];
+    float3 world;
+    // How high the floor is there, world m.
+    float floor;
+    float2 slope;
+    float depth;
+    float2 light_place;
+    float inside;
+
+    // `share` of the way to `other`.
+    LooseCorner towards(LooseCorner other, float share)
+    {
+        LooseCorner between;
+        between.world = lerp(world, other.world, share);
+        between.floor = lerp(floor, other.floor, share);
+        between.slope = lerp(slope, other.slope, share);
+        between.depth = lerp(depth, other.depth, share);
+        between.light_place = lerp(light_place, other.light_place, share);
+        between.inside = lerp(inside, other.inside, share);
+        return between;
+    }
+
+    LooseVertex asVertex(LoosePatch patch)
+    {
+        LooseVertex output;
+        WorldVertex surface;
+        surface.world = world;
+        surface.position = worldPosition(world);
+        // Not yet with the slopes of what was pressed, which `looseMain` reads per pixel.
+        surface.normal = float3(-slope.x, 1.0, -slope.y);
+        surface.tangent = float4(1.0, 0.0, 0.0, 1.0);
+        surface.color = float4(0.0, 0.0, 0.0, depth);
+        surface.uv = world.xz;
+        surface.lightmap_uv = light_place;
+        output.surface = surface;
+        output.place = { patch.sheet, patch.slots };
+        output.inside = inside;
+        return output;
+    }
+};
+
+// A corner of a patch, counted from its first one; those outside of it hang down round it.
+LooseCorner cornerAt(LooseGround* ground, LoosePatch patch, int2 corner)
+{
     LooseSheet sheet = ground.bed.sheets[patch.sheet];
     float3 eye = worldCamera();
-    int2 corner = int2(vertex_index % corners_per_side, vertex_index / corners_per_side) - 1;
     int2 inside = clamp(corner, 0, quads);
     float2 grid = float2(inside);
     float spacing = patch.spacing * float(patch.step);
@@ -71,18 +116,81 @@ LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : S
         topAt(ground, patch.sheet, local + float2(apart, 0.0), uneven_left) - topAt(ground, patch.sheet, local - float2(apart, 0.0), uneven_left),
         topAt(ground, patch.sheet, local + float2(0.0, apart), uneven_left) - topAt(ground, patch.sheet, local - float2(0.0, apart), uneven_left)) / (2.0 * apart);
 
-    LooseVertex output;
-    WorldVertex surface;
-    surface.world = float3(sheet.corner.x + local.x, sheet.base + spot.floor + height, sheet.corner.y + local.y);
-    surface.position = worldPosition(surface.world);
-    // Not yet with the slopes of what was pressed, which `looseMain` reads per pixel.
-    surface.normal = float3(-slope.x, 1.0, -slope.y);
-    surface.tangent = float4(1.0, 0.0, 0.0, 1.0);
-    surface.color = float4(0.0, 0.0, 0.0, spot.depth);
-    surface.uv = surface.world.xz;
-    surface.lightmap_uv = sheetPlace(ground.bed, patch.sheet, local);
-    output.surface = surface;
-    output.place = { patch.sheet, patch.slots };
-    output.inside = spot.inside;
-    return output;
+    LooseCorner found;
+    found.floor = sheet.base + spot.floor;
+    found.world = float3(sheet.corner.x + local.x, found.floor + height, sheet.corner.y + local.y);
+    found.slope = slope;
+    found.depth = spot.depth;
+    found.light_place = sheetPlace(ground.bed, patch.sheet, local);
+    found.inside = spot.inside;
+    return found;
+}
+
+// Where the ground is cut off before a ledge, it gets a side there: a strip from where the cut goes through each
+// triangle of its mesh down to the floor. Made of that triangle's own corners, so the two cannot come apart.
+LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
+{
+    LoosePatch patch = ground.patches[rim >> 6];
+    int step = int(patch.step);
+    int2 square = int2(rim & 7, (rim >> 3) & 7) * step;
+    bool second = index >= 6;
+    LooseCorner corners[3];
+    corners[0] = cornerAt(ground, patch, square + (second ? int2(step, 0) : int2(0, 0)));
+    corners[1] = cornerAt(ground, patch, square + int2(0, step));
+    corners[2] = cornerAt(ground, patch, square + (second ? int2(step, step) : int2(step, 0)));
+    LooseCorner ends[2];
+    ends[0] = corners[0];
+    ends[1] = corners[0];
+    uint count = 0;
+    for (uint i = 0; i < 3; i++)
+    {
+        LooseCorner a = corners[i];
+        LooseCorner b = corners[(i + 1) % 3];
+        if ((a.inside >= 0.0) == (b.inside >= 0.0) || count == 2)
+            continue;
+        ends[count++] = a.towards(b, a.inside / (a.inside - b.inside));
+    }
+    if (count < 2)
+    {
+        LooseVertex none = corners[0].asVertex(patch);
+        none.surface.position = float4(0.0);
+        none.inside = -1.0;
+        return none;
+    }
+    // Out of the ground, seen from above, as the corner farthest from the cut says.
+    float2 along = ends[1].world.xz - ends[0].world.xz;
+    float2 out_ = normalize(float2(along.y, -along.x) + 1e-9);
+    float farthest = 0.0;
+    bool is_out = false;
+    for (uint i = 0; i < 3; i++)
+    {
+        float away = dot(corners[i].world.xz - ends[0].world.xz, out_);
+        if (abs(away) <= abs(farthest))
+            continue;
+        farthest = away;
+        is_out = corners[i].inside < 0.0;
+    }
+    bool flipped = (farthest > 0.0) != is_out;
+    if (flipped)
+        out_ = -out_;
+    uint corner = index % 6;
+    // Two triangles, facing out: upper first, upper second, lower first, and lower first, upper second, lower second.
+    bool at_second = corner == 1 || corner == 4 || corner == 5;
+    bool lower = corner == 2 || corner == 3 || corner == 5;
+    LooseCorner end = ends[at_second != flipped ? 1 : 0];
+    if (lower)
+        end.world.y = min(end.floor - rim_dive, end.world.y);
+    end.slope -= out_ * (lower ? rim_steep.y : rim_steep.x);
+    end.inside = 1.0;
+    return end.asVertex(patch);
+}
+
+[shader("vertex")]
+LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID)
+{
+    LooseGround* ground = worldLooseGround();
+    if (vertex_index >= rim_first)
+        return rimVertex(ground, ground.rims[instance], vertex_index - rim_first);
+    LoosePatch patch = ground.patches[instance];
+    return cornerAt(ground, patch, int2(vertex_index % corners_per_side, vertex_index / corners_per_side) - 1).asVertex(patch);
 }

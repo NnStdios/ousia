@@ -14,6 +14,8 @@ high: f32,
 errors: [std.math.log2(LooseGround.sheet_quads)]f32,
 /// A bit for each square of 2 by 2 samples that has any ground, row by row.
 covered: u64,
+/// The same for those that it ends in at a ledge.
+rims: u64 = 0,
 
 /// Those squares along each side of a sheet.
 pub const blocks = LooseGround.sheet_quads / 2;
@@ -25,7 +27,7 @@ const depth_usual = 0.3;
 pub fn of(ground: *const LooseGround, index: usize) LooseGroundOutline {
     const sheet = &ground.sheets[index];
     const samples = ground.samplesOf(index);
-    var outline: LooseGroundOutline = .{ .low = sheet.base, .high = sheet.base, .errors = @splat(0), .covered = 0 };
+    var outline: LooseGroundOutline = .{ .low = sheet.base, .high = sheet.base, .errors = @splat(0), .covered = 0, .rims = rimsOf(samples) };
     var any = false;
     for (0..LooseGround.sheet_quads + 1) |z| for (0..LooseGround.sheet_quads + 1) |x| {
         const sample = &samples[LooseGround.sampleIndex(@intCast(x), @intCast(z))];
@@ -43,6 +45,25 @@ pub fn of(ground: *const LooseGround, index: usize) LooseGroundOutline {
     for (1..outline.errors.len) |i| outline.errors[i] = @max(outline.errors[i], outline.errors[i - 1]);
     return outline;
 }
+
+fn rimsOf(samples: *const [LooseGround.samples_per_sheet]LooseGround.Sample) u64 {
+    var rims: u64 = 0;
+    for (0..blocks) |bz| for (0..blocks) |bx| {
+        var is_in = false;
+        var is_out = false;
+        var is_ledge = false;
+        for (2 * bz..2 * bz + 3) |z| for (2 * bx..2 * bx + 3) |x| {
+            const sample = &samples[LooseGround.sampleIndex(@intCast(x), @intCast(z))];
+            if (sample.inside > -ledge_over) is_in = true else is_out = true;
+            is_ledge = is_ledge or @abs(@min(sample.ledges[0].away, sample.ledges[1].away) - sample.inside) < ledge_same;
+        };
+        if (is_in and is_out and is_ledge) rims |= @as(u64, 1) << @intCast(bz * blocks + bx);
+    };
+    return rims;
+}
+
+/// As far apart as a floor's end and a ledge are at most, m, that are the same.
+const ledge_same = 0.02;
 
 /// How far off a mesh of every `step`th sample is, m: in height, and in where it ends.
 fn errorOf(ground: *const LooseGround, samples: *const [LooseGround.samples_per_sheet]LooseGround.Sample, step: usize) f32 {
@@ -82,7 +103,8 @@ fn surfaceOf(sample: *const LooseGround.Sample, length: f32) f32 {
 /// How far over the floor ground `full` m deep is drawn `inside` m from the end of that and as far from `ledges` as
 /// they say, m; null where none is. As `untouchedAt` and `raisedBy` in `shaders/loose_ground.slang` have it.
 pub fn drawnAt(inside: f32, ledges: [2]LooseGround.Ledge, full: f32) ?f32 {
-    if (inside <= 0 or full <= 0) return null;
+    const is_ledge = @abs(@min(ledges[0].away, ledges[1].away) - inside) < ledge_same;
+    if (inside <= @as(f32, if (is_ledge) -ledge_over else 0) or full <= 0) return null;
     const share = shareOf(&ledges, full);
     if (share <= 0) return null;
     const more = full * share - loose_thin * share;
@@ -95,11 +117,12 @@ fn shareOf(ledges: *const [2]LooseGround.Ledge, full: f32) f32 {
 }
 
 fn shareBy(ledge: *const LooseGround.Ledge, full: f32, length: f32) f32 {
-    const away = @abs(@as(f32, ledge.away));
-    const least = std.math.clamp(1 - @as(f32, ledge.drop) / full, 0, 1);
+    const from = @as(f32, ledge.away) + ledge_over;
+    const away = @abs(from);
+    const least = @max(std.math.clamp(1 - @as(f32, ledge.drop) / full, 0, 1), @min(rim_least / full, 0.5));
     const reach = @min(ledge_least + ledge_slope * @min(full, @as(f32, ledge.drop)), ledge_most);
     const past = 1 - @min(away / reach, 1);
-    const side: f32 = if (ledge.away < 0) -1 else 1;
+    const side: f32 = if (from < 0) -1 else 1;
     const share = least + (1 - least) * (1 - std.math.pow(f32, past, bend(least))) * side;
     if (length == 0) return share;
     const most = (1 - least) * away / @min(ledge_squares * length, ledge_known);
@@ -118,6 +141,8 @@ const ledge_least = 0.02;
 const ledge_most = 0.7;
 const ledge_squares = 1.2;
 const ledge_known = 0.72;
+const ledge_over = 0.002;
+const rim_least = 0.02;
 const loose_thin = 0.012;
 const loose_lift = 0.002;
 const loose_rise = 0.012;
@@ -151,11 +176,12 @@ test "ground gets thin toward a deep ledge, and is all there far from any and ov
         }
     }.at;
     try testing.expectApproxEqAbs(1, at(LooseGround.Ledge.far_off, 0), 1e-4);
-    try testing.expectApproxEqAbs(0, at(0, 2), 1e-4);
+    // Right there a low side is left, 2 cm of 50.
+    try testing.expectApproxEqAbs(0.04, at(-ledge_over, 2), 1e-4);
     try testing.expect(at(0.1, 2) > 0.1 and at(0.1, 2) < at(0.3, 2) and at(0.3, 2) < 1);
     try testing.expectApproxEqAbs(1, at(0.7, 2), 1e-4);
     // A step 20 cm down is under it.
-    try testing.expectApproxEqAbs(0.6, at(0, 0.2), 1e-3);
+    try testing.expectApproxEqAbs(0.6, at(-ledge_over, 0.2), 1e-3);
 }
 
 test "the mesh is finer at a corner of a ledge than along a straight one" {

@@ -75,6 +75,8 @@ public struct LooseGround
 {
     public LooseBed bed;
     public LoosePatch* patches;
+    // Squares of those that it may end in at a ledge: the patch, and in the lowest 6 bits which of its squares.
+    public uint* rims;
     // For a sheet with tiles: the slot of that for all of it, and those of its fine parts, row by row.
     uint* slots;
     // Per block of a tile's cells, whether it has anything but untouched ground.
@@ -126,12 +128,10 @@ static const float ledge_most = 0.7;
 // would still be over the floor where it ends; and as far off as ledges are surely known, m.
 static const float ledge_squares = 1.2;
 static const float ledge_known = 0.72;
-// How far past a step down it goes on where what lies below gets as high, m, and how much faster it falls there
-// than it got thin before: the two never end right at each other, or a gap would show.
-static const float step_over = 0.06;
-// How far it goes over every ledge, m, or specks of the floor would show along it; any more is seen to stick out.
-static const float ledge_over = 0.003;
-static const float step_falls = 2.0;
+// How far past a ledge it ends, m: hardly, or it is seen to stick out, but any less and what is painted on the floor
+// shows as a line. How high at least the side is that it has there, m: `rimVertex` in `loose_ground_draw.slang`.
+static const float ledge_over = 0.002;
+static const float rim_least = 0.02;
 
 // How a spot of a floor lies: heights are over the sheet's base, m.
 public struct LooseSpot
@@ -190,7 +190,7 @@ float2 sharesBy(float2 ledges, float full, float2 drops, float2 leasts)
 {
     float2 past = 1.0 - saturate(abs(ledges) / min(ledge_least + ledge_slope * min(float2(full), drops), float2(ledge_most)));
     float2 bent = pow(past, max(2.0 - 1.5 * leasts, 1.05));
-    return leasts + (1.0 - leasts) * (1.0 - bent) * select(ledges < 0.0, float2(-step_falls, -1.0), float2(1.0));
+    return leasts + (1.0 - leasts) * (1.0 - bent) * select(ledges < 0.0, float2(-1.0), float2(1.0));
 }
 
 // `uneven_left` is as `unevenLeft` has it, 1 for all there is.
@@ -211,20 +211,19 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
     float full = bed.depth * share * uneven;
     if (bed.bare_depth > 0.0 && full > 0.0)
         full = max(full - bed.bare_depth * patchesAt(world, bed.bare_share, bed.bare_seed, 0.0), 0.0);
-    // At a ledge it is as thin as makes it meet what lies on the floor below.
+    // At a ledge it is as thin as makes it meet what lies on the floor below, or a low side is left.
     LooseSpot spot;
     spot.floor = floor_.x;
     spot.full = full;
     float2 drops = float2(floor_.w, cliff.y);
-    spot.leasts = saturate(1.0 - drops / max(full, 1e-4));
+    spot.leasts = max(saturate(1.0 - drops / max(full, 1e-4)), min(rim_least / max(full, 1e-4), 0.5));
     spot.ledges = float2(floor_.z, cliff.x) + ledge_over;
     spot.shares = sharesBy(spot.ledges, full, drops, spot.leasts);
     spot.share = min(spot.shares.x, spot.shares.y);
     spot.depth = full * max(spot.share, 0.0);
-    // The floor may end at a wall instead, which nothing is to stick out behind.
-    float is_step = saturate(1.0 - 50.0 * abs(floor_.z - floor_.y));
+    // The floor may end at a wall instead, up to which it goes.
     float is_ledge = saturate(1.0 - 50.0 * abs(min(floor_.z, cliff.x) - floor_.y));
-    spot.inside = floor_.y + ledge_over * is_ledge + step_over * is_step * saturate(4.0 * spot.leasts.x);
+    spot.inside = floor_.y + ledge_over * is_ledge;
     return spot;
 }
 
