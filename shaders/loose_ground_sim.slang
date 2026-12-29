@@ -65,6 +65,8 @@ struct Sample
     uint light_beside;
     // In the upper half where the ground is cut off by its other line.
     uint beside;
+    // `LooseGround.Lip`.
+    uint lip_;
 };
 
 // Must match `Step` in src/renderer/vulkan/LooseGroundSim.zig.
@@ -135,6 +137,9 @@ RWTexture2D<float4> even_horizons;
 [[vk::binding(8, 1)]]
 [format("rgba8")]
 RWTexture2D<float4> odd_horizons;
+[[vk::binding(9, 1)]]
+[format("rgba8_snorm")]
+RWTexture2D<float4> lips;
 
 // A cell is its height over untouched in the high bits, signed, and how packed it is in the low ones.
 static const int packed_bits = 8;
@@ -243,6 +248,7 @@ void lay(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     Sample sample = step.samples[index];
     floors[pixel] = float4(unpackHalf2x16ToFloat(sample.floor_), unpackHalf2x16ToFloat(sample.step_));
     cliffs[pixel] = float4(unpackHalf2x16ToFloat(sample.cliff), unpackHalf2x16ToFloat(sample.beside).y, 0.0);
+    lips[pixel] = unpackSnorm4x8ToFloat(sample.lip_);
     shares[pixel] = float(step.sample_shares[index >> 2] >> ((index & 3) * 8) & 0xff) / 255.0 * share_most;
     float2 uv = unpackUnorm2x16ToFloat(sample.light);
     if (step.light != 0)

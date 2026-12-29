@@ -95,10 +95,36 @@ pub const Sample = extern struct {
     beside: f16 = 0,
     /// See `inside`.
     inside_other: f16,
+    /// How it wraps round the edge of the floor there; without any it ends straight down.
+    lip: Lip = .{},
 
     /// How far inside of both ends of the ground it is, below 0 past either.
     pub fn insideOf(sample: *const Sample) f32 {
         return @min(sample.inside, sample.inside_other);
+    }
+};
+
+/// How the ground wraps round an edge: known of all samples near one, and alike for all sheets that have the sample, or
+/// there are cracks. Blended between them, so that corners are round.
+pub const Lip = extern struct {
+    /// Away from the floor, along x and z, up to 127 long, and shorter where edges face away from each other.
+    out: [2]i8 = .{ 0, 0 },
+    /// How far off a wall is that the edge runs into without it sticking out past that, below 0 on past it: there
+    /// the lip ends. 127 is `room_most`.
+    room: i8 = 0,
+    /// How far out something is in the way, likewise.
+    free: i8 = 0,
+
+    /// As far off as neither matters any more, m. Must match `lip_room_most` in `shaders/loose_ground.slang`.
+    pub const room_most = 0.2;
+
+    /// `out` at most 1 long, the others m.
+    pub fn of(out: [2]f32, room: f32, free: f32) Lip {
+        return .{ .out = .{ partOf(out[0]), partOf(out[1]) }, .room = partOf(room / room_most), .free = partOf(free / room_most) };
+    }
+
+    fn partOf(value: f32) i8 {
+        return @intFromFloat(@round(std.math.clamp(value, -1, 1) * 127));
     }
 };
 

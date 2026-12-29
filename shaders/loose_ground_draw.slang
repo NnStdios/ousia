@@ -185,16 +185,17 @@ LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
     float2 along = ends[1].world.xz - ends[0].world.xz;
     LooseCorner middle = ends[0].towards(ends[1], 0.5);
     float2 corner_of = ground.bed.sheets[patch.sheet].corner;
-    float2 out_ = lipAt(ground.bed, patch.sheet, middle.world.xz - corner_of, line, middle.floor, 0.0).out_;
+    float2 out_ = lipAt(ground.bed, patch.sheet, middle.world.xz - corner_of, middle.floor, 0.0).out_;
     if (dot(float2(along.y, -along.x), out_) < 0.0)
         reach = reach.yx;
     uint column = index / rim_down;
     uint row = index % rim_down;
     LooseCorner end = ends[0].towards(ends[1], lerp(reach.x, reach.y, float(column) / float(rim_along - 1)));
     float high = max(end.world.y - end.floor, 0.0);
-    LooseLip there = lipAt(ground.bed, patch.sheet, end.world.xz - corner_of, line, end.floor, high);
+    LooseLip there = lipAt(ground.bed, patch.sheet, end.world.xz - corner_of, end.floor, high);
     LooseVertex output = end.asVertex(patch);
     output.place.tunnel = lip;
+    output.surface.color.x = high;
     output.insides = { 1.0, 1.0 };
     float3 world;
     float3 normal;

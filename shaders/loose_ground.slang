@@ -55,6 +55,8 @@ public struct LooseBed
     public float bare_depth;
     public float bare_seed;
     public uint cliffs;
+    public uint lips;
+    uint padding;
 };
 
 // Must match `Patch` in src/renderer/LooseGroundPatches.zig.
@@ -241,9 +243,6 @@ public bool isTunnelledOut(LooseGround* ground, float3 position, uint own, float
         uint index = ground.tunnels_near[i];
         if (index == own || inTunnel(ground.tunnels[index], position, eye).off >= -deep)
             continue;
-        // What hangs over a ledge has no floor under it that a tunnel could end on.
-        if (own == lip)
-            return true;
         float over = position.y - floor_ - tunnelBed(ground.tunnels[index], position, floor_, depth);
         if (own == no_tunnel ? over > 0.0 : over > (index < own ? -tunnel_on_bed : tunnel_on_bed))
             return true;
@@ -386,14 +385,18 @@ static const float lip_hangs_full = 0.05;
 static const float2 lip_waves = float2(3.1, 15.0);
 static const float lip_lumps = 11.0;
 static const float lip_lump = 0.012;
-// So near the other line, m, it turns toward that, or ends if there is a wall.
-static const float lip_turns = 0.07;
-// How far from a corner a line is looked at for whether it is that of a wall, m, and between which distances from any
-// ledge it is: at corners those are a few centimeters off, as samples are farther apart.
-static const float lip_looks = 0.14;
-static const float2 lip_wall = float2(0.06, 0.1);
-// How far apart, m, the lines are compared for which way they face.
-static const float lip_step = 0.02;
+// `LooseGround.Lip.room_most` in src/renderer/LooseGround.zig, m.
+static const float lip_room_most = 0.2;
+// So near something in its way it stops, m.
+static const float lip_free_least = 0.004;
+// What is left between a hole and its outside falls if it is thinner, m.
+static const float lip_least = 0.02;
+// At how many spots it is looked for whether a part of it still hangs on the rest.
+static const uint lip_hangs_on = 4;
+// How far in over the floor that rest is, m: slivers right at the edge hold nothing.
+static const float lip_root = 0.06;
+// How steeply snow gets higher from the edge on at most: without that, one sees through its crest over a hole.
+static const float lip_rises = 0.5;
 
 // How what lies at a ledge wraps round it: from its top down over the edge, farthest out below its middle.
 public struct LooseLip
@@ -422,7 +425,7 @@ public struct LooseLip
         return float3(past.x, edge.y + high - share * (high + hangs), past.y);
     }
 
-    // How deep inside of it a spot is that is `past` m past the ledge and at the height `y`, m, below 0 outside.
+    // How deep inside of it a spot is that is `past` m past the ledge, that way, and at the height `y`, m, below 0 outside.
     public float inside(float past, float y)
     {
         float share = (edge.y + high - y) / max(high + hangs, 1e-4);
@@ -430,64 +433,163 @@ public struct LooseLip
     }
 };
 
-// `LooseSpot.insides` and `LooseSpot.ledges` alone.
-float4 linesAt(LooseBed bed, uint sheet, float2 local)
+// `LooseGround.Lip` in src/renderer/LooseGround.zig, `local` m from the corner of `sheet`. All that a lip's shape comes
+// from is blended between samples, so that two pieces of it that meet are the same there.
+float4 lipSample(LooseBed bed, uint sheet, float2 local)
 {
-    float2 place = sheetPlace(bed, sheet, local);
-    float4 floor_ = textures[NonUniformResourceIndex(bed.floors)].SampleLevel(clamp_sampler, place, 0.0);
-    float3 cliff = textures[NonUniformResourceIndex(bed.cliffs)].SampleLevel(clamp_sampler, place, 0.0).xyz;
-    return float4(floor_.y, cliff.z, floor_.z, cliff.x);
+    return textures[NonUniformResourceIndex(bed.lips)].SampleLevel(clamp_sampler, sheetPlace(bed, sheet, local), 0.0);
 }
 
-// The lip at a ledge `local` m from the corner of `sheet`, where the floor ends by the `line`th of `LooseSpot.insides`
-// at the world height `floor_`, with `high` m on it. The same from both lines where they meet.
-public LooseLip lipAt(LooseBed bed, uint sheet, float2 local, uint line, float floor_, float high)
+// The lip at a ledge `local` m from the corner of `sheet`, over the floor at the world height `floor_`, with `high` m on it.
+public LooseLip lipAt(LooseBed bed, uint sheet, float2 local, float floor_, float high)
 {
-    float4 here = linesAt(bed, sheet, local);
-    float4 right = linesAt(bed, sheet, local + float2(lip_step, 0.0)) - linesAt(bed, sheet, local - float2(lip_step, 0.0));
-    float4 down = linesAt(bed, sheet, local + float2(0.0, lip_step)) - linesAt(bed, sheet, local - float2(0.0, lip_step));
-    float2 own = -float2(right[line], down[line]);
-    float2 other = -float2(right[1 - line], down[1 - line]);
-    own /= max(length(own), 1e-6);
-    other /= max(length(other), 1e-6);
-    float near = 1.0 - smoothstep(0.0, lip_turns, here[1 - line]);
-    // The other line is that of a wall if no ledge goes with it, a little before this one. Where both are the same line
-    // there is no such place, and no wall.
-    float2 along = own - other * dot(own, other);
-    float apart = length(along);
-    float4 before = linesAt(bed, sheet, local + other * here[1 - line] - along / max(apart, 1e-3) * lip_looks);
-    float is_wall = near > 0.0 ? smoothstep(lip_wall.x, lip_wall.y, min(abs(before.z), abs(before.w))) * smoothstep(0.2, 0.5, apart) : 0.0;
-    float is_own_wall = smoothstep(lip_wall.x, lip_wall.y, min(abs(here.z), abs(here.w)));
+    float4 known = lipSample(bed, sheet, local);
+    float2 room = known.zw * lip_room_most;
+    float points = length(known.xy);
     LooseLip found;
     float2 at = bed.sheets[sheet].corner + local;
     found.edge = float3(at.x, floor_, at.y);
-    // Round at corners, whatever their angle.
-    float2 out_ = own + near * (1.0 - is_wall) * other;
-    found.out_ = out_ / max(length(out_), 1e-3);
+    found.out_ = known.xy / max(points, 1e-3);
     found.high = high;
     float wide = noisePairAt(found.edge * lip_waves.x, 0.0).x;
     float torn = noisePairAt(found.edge.zyx * lip_waves.y, 0.0).x;
-    float left = (1.0 - is_own_wall) * (1.0 - near * is_wall);
-    found.far = min(lip_out, lip_out_share * high) * (0.45 + 1.1 * wide) * left;
-    found.hangs = lip_hangs * saturate(high / lip_hangs_full) * clamp(1.6 * wide * wide + 0.8 * (torn - 0.3), 0.12, 1.0);
+    float full = min(lip_out, lip_out_share * high) * (0.45 + 1.1 * wide) * smoothstep(0.0, 0.5, points);
+    // Toward a wall it ends as round as it stands out.
+    float left = saturate(room.x / max(full, 1e-4));
+    float ends = sqrt(left * (2.0 - left));
+    found.far = min(full * ends, max(room.y - lip_free_least, 0.0));
+    found.hangs = lip_hangs * ends * saturate(high / lip_hangs_full) * clamp(1.6 * wide * wide + 0.8 * (torn - 0.3), 0.12, 1.0);
     return found;
 }
 
-// How deep inside of a lip a spot past a ledge is, m, below 0 outside; `local` m from the corner of `sheet` at the world height `y`.
-public float insideLip(LooseBed bed, uint sheet, float2 local, float y)
+// What is near a ledge: the lip there as a solid, what lies on the floor before it, and what is cut out of both.
+public struct LipNear
 {
-    LooseSpot spot = untouchedAt(bed, sheet, local, float2(0.0));
-    uint line = spot.insides.x < spot.insides.y ? 0 : 1;
-    float past = -spot.insides[line];
-    if (past < 0.0)
-        return -1.0;
-    float4 right = linesAt(bed, sheet, local + float2(lip_step, 0.0)) - linesAt(bed, sheet, local - float2(lip_step, 0.0));
-    float4 down = linesAt(bed, sheet, local + float2(0.0, lip_step)) - linesAt(bed, sheet, local - float2(0.0, lip_step));
-    float2 out_ = -float2(right[line], down[line]);
-    out_ /= max(length(out_), 1e-6);
-    float share = min(spot.leasts.x, spot.leasts.y);
-    LooseLip there = lipAt(bed, sheet, local - out_ * past, line, bed.sheets[sheet].base + spot.floor, raisedBy(spot.full * share, share));
-    return there.inside(past, y);
+    LooseGround* ground;
+    uint sheet;
+    // Where it was made, m from the sheet's corner; `LooseSpot.insides` there, and the way out by each.
+    float2 local;
+    float2 insides;
+    float2 outs[2];
+    // How high the ground is at the ledge, m.
+    float high;
+    float3 eye;
+
+    // What is at the world place `at`: `is_solid` with how `deep` in, m, or not, and then by which tunnel, if any.
+    public struct Spot
+    {
+        public bool is_solid;
+        // Whether it is under the floor, where there is none of it.
+        public bool is_past;
+        public float deep;
+        public bool is_cut;
+        // Toward the middle of that tunnel, unit length.
+        public float3 inward;
+    };
+
+    // Whether it is inside of a tunnel or less than `least` m off, and which way the middle of that is.
+    bool cutAt(float3 at, float floor_, bool on_floor, float least, out float3 inward)
+    {
+        inward = float3(0.0, 1.0, 0.0);
+        uint bucket = tunnelBucket(at.xz);
+        uint end = ground.tunnel_starts[bucket + 1];
+        for (uint i = ground.tunnel_starts[bucket]; i < end; i++)
+        {
+            LooseTunnel tunnel = ground.tunnels[ground.tunnels_near[i]];
+            InTunnel found = inTunnel(tunnel, at, eye);
+            if (found.off >= least || (on_floor && at.y < floor_ + tunnelBed(tunnel, at, floor_, high)))
+                continue;
+            inward = -found.out_;
+            return true;
+        }
+        return false;
+    }
+
+    public Spot look(float3 at)
+    {
+        Spot spot;
+        spot.is_solid = false;
+        spot.is_past = false;
+        spot.deep = 0.0;
+        spot.is_cut = false;
+        spot.inward = float3(0.0, 1.0, 0.0);
+        LooseBed bed = ground.bed;
+        float2 there = at.xz - bed.sheets[sheet].corner;
+        float2 inside = insides - float2(dot(outs[0], there - local), dot(outs[1], there - local));
+        uint line = inside.x < inside.y ? 0 : 1;
+        float past = max(-inside[line], 0.0);
+        // Back to the ledge, the way the lip goes out from there.
+        float2 way = lipSample(bed, sheet, there - outs[line] * past).xy;
+        way /= max(length(way), 1e-3);
+        float far = past / max(dot(way, outs[line]), 0.4);
+        float2 edge = there - way * far;
+        float floor_ = bed.sheets[sheet].base + textures[NonUniformResourceIndex(bed.floors)].SampleLevel(clamp_sampler, sheetPlace(bed, sheet, edge), 0.0).x;
+        bool on_floor = inside[line] >= 0.0;
+        LooseLip shape = lipAt(bed, sheet, edge, floor_, high);
+        if (on_floor)
+        {
+            spot.is_past = at.y < floor_;
+            spot.deep = min(at.y - floor_, floor_ + high + lip_rises * inside[line] - at.y);
+        }
+        else
+            spot.deep = shape.inside(far, at.y);
+        spot.is_cut = cutAt(at, floor_, on_floor, on_floor ? 0.0 : max(lip_least - max(spot.deep, 0.0), 0.0), spot.inward);
+        // What a tunnel cuts off from what it hangs on falls: that is looked for all the way back to there, first up, for
+        // all below a hole to fall alike.
+        float3 root = float3(shape.edge.x - way.x * lip_root, clamp(at.y, floor_ + 0.15 * high, floor_ + high), shape.edge.z - way.y * lip_root);
+        for (uint i = 0; !on_floor && i < lip_hangs_on && !spot.is_cut; i++)
+            spot.is_cut = cutAt(lerp(float3(at.x, root.y, at.z), root, float(i) / float(lip_hangs_on - 1)), floor_, false, 0.0, spot.inward);
+        spot.is_solid = spot.deep > 0.0 && !spot.is_cut;
+        return spot;
+    }
+};
+
+public LipNear lipNear(LooseGround* ground, uint sheet, float2 local, float high, float3 eye)
+{
+    // Lines are straight, and samples this far apart know them.
+    const float apart = 0.02;
+    LipNear near;
+    near.ground = ground;
+    near.sheet = sheet;
+    near.local = local;
+    near.high = high;
+    near.eye = eye;
+    near.insides = insidesAt(ground.bed, sheet, local);
+    float2 right = insidesAt(ground.bed, sheet, local + float2(apart, 0.0)) - insidesAt(ground.bed, sheet, local - float2(apart, 0.0));
+    float2 down = insidesAt(ground.bed, sheet, local + float2(0.0, apart)) - insidesAt(ground.bed, sheet, local - float2(0.0, apart));
+    for (uint i = 0; i < 2; i++)
+    {
+        float2 out_ = -float2(right[i], down[i]);
+        near.outs[i] = out_ / max(length(out_), 1e-6);
+    }
+    return near;
+}
+
+// `LooseSpot.insides` alone.
+float2 insidesAt(LooseBed bed, uint sheet, float2 local)
+{
+    float2 place = sheetPlace(bed, sheet, local);
+    return ledge_over + float2(
+        textures[NonUniformResourceIndex(bed.floors)].SampleLevel(clamp_sampler, place, 0.0).y,
+        textures[NonUniformResourceIndex(bed.cliffs)].SampleLevel(clamp_sampler, place, 0.0).z);
+}
+
+// Whether any tunnel comes within `reach` m of `at`.
+public bool isTunnelNear(LooseGround* ground, float3 at, float reach, float3 eye)
+{
+    if (ground.tunnels == nullptr)
+        return false;
+    uint bucket = tunnelBucket(at.xz);
+    uint end = ground.tunnel_starts[bucket + 1];
+    for (uint i = ground.tunnel_starts[bucket]; i < end; i++)
+    {
+        LooseTunnel tunnel = ground.tunnels[ground.tunnels_near[i]];
+        float3 way = tunnel.to - tunnel.from;
+        float share = saturate(dot(at - tunnel.from, way) / max(dot(way, way), 1e-8));
+        if (distance(at, tunnel.from + way * share) < tunnel.half_width + reach)
+            return true;
+    }
+    return false;
 }
 
 float4 readLoose(uint image, float2 texel)

@@ -23,6 +23,8 @@ const piece_most = 0.5;
 const far_from = 10;
 /// How many times as far off as it is wide a tunnel is no more seen.
 const seen_most = 2500;
+/// How far past the edge of a floor what lies on it may hang, m, with some to spare.
+const lip_past = 0.12;
 /// How much higher than usual ground is piled up at most.
 const rise_most = LooseGround.share_most;
 
@@ -155,10 +157,11 @@ fn add(found: *LooseGroundTunnels, ground: *const LooseGround, tunnel: *const Tu
             most.* = from + @max(own * shares[0], own * shares[1]) + wide;
         }
         var is_near = false;
-        var z = squareOf(low[2] - ground.origin[1], size);
-        while (z <= squareOf(high[2] - ground.origin[1], size)) : (z += 1) {
-            var x = squareOf(low[0] - ground.origin[0], size);
-            while (x <= squareOf(high[0] - ground.origin[0], size)) : (x += 1) {
+        // What wraps round an edge at the side of a sheet is past that.
+        var z = squareOf(low[2] - ground.origin[1] - lip_past, size);
+        while (z <= squareOf(high[2] - ground.origin[1] + lip_past, size)) : (z += 1) {
+            var x = squareOf(low[0] - ground.origin[0] - lip_past, size);
+            while (x <= squareOf(high[0] - ground.origin[0] + lip_past, size)) : (x += 1) {
                 const list = found.sheets.get(.{ x, z }) orelse continue;
                 for (list.items) |sheet| {
                     const outline = &ground.outlines[sheet];
@@ -220,6 +223,9 @@ test "a tunnel is drawn only where the ground may be, and found from every place
     try found.update(&ground, 0.4, &.{tunnel});
     try testing.expectEqual(before, found.pieces.items.len);
     try testing.expectEqual(0.02, found.tunnels.items[0].half_width);
+    // Nor beside a sheet, past which it may stand out.
+    try found.update(&ground, 0.4, &.{.{ .from = .{ -0.05, 1.05, 0.4 }, .half_width = 0.02, .to = .{ -0.05, 1.05, 0.6 } }});
+    try testing.expect(found.starts[bucketOf(squareOf(-0.05, cell), squareOf(0.45, cell)) + 1] > found.starts[bucketOf(squareOf(-0.05, cell), squareOf(0.45, cell))]);
     // Below the floor it may still go through what hangs over its edge.
     try found.update(&ground, 0.4, &.{.{ .from = .{ -0.3, 0.95, 0.5 }, .half_width = 0.02, .to = .{ 0, 0.95, 0.5 }, .is_closed = 1 }});
     try testing.expect(found.pieces.items.len > 0);

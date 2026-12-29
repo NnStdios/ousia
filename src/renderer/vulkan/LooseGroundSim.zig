@@ -102,6 +102,8 @@ const GpuBed = extern struct {
     bare_depth: f32,
     bare_seed: f32,
     cliffs: u32,
+    lips: u32,
+    padding: u32 = 0,
 };
 
 /// Must match `Step` in `shaders/loose_ground_sim.slang`.
@@ -466,6 +468,7 @@ fn gpuBed(sim: *const LooseGroundSim) GpuBed {
         .bare_depth = sim.state.bare_depth,
         .bare_seed = sim.state.bare_seed,
         .cliffs = made.images.descriptor(.cliffs),
+        .lips = made.images.descriptor(.lips),
     };
 }
 
@@ -648,7 +651,7 @@ const Recording = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(GpuPress) == 72 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 24);
-    std.debug.assert(@sizeOf(GpuBed) == 48 and @offsetOf(Step, "samples") == 80 and @sizeOf(Step) == 152);
-    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 128 and @offsetOf(GpuGround, "laid") == 176 and @sizeOf(GpuSheet) == 32);
+    std.debug.assert(@sizeOf(GpuPress) == 72 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 28);
+    std.debug.assert(@sizeOf(GpuBed) == 56 and @offsetOf(Step, "samples") == 88 and @sizeOf(Step) == 160);
+    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 136 and @offsetOf(GpuGround, "laid") == 184 and @sizeOf(GpuSheet) == 32);
 }

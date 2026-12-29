@@ -283,13 +283,10 @@ float4 shadedTunnel<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGr
     LooseTop top = looseTopAt(input, v.world.xz);
     LooseSpot spot = untouchedAt(ground.bed, place.sheet, local, float2(0.0));
     float under = top.top - v.world.y;
-    // Past the edge of the floor there is only what wraps round that.
-    bool in_lip = any(spot.insides <= 0.0);
-    if (in_lip)
-        under = insideLip(ground.bed, place.sheet, local, v.world.y);
-    else if (!top.is_there || v.world.y < top.floor - 0.01)
+    // Past the edge of the floor there is only what wraps round that, which has its own walls.
+    if (any(spot.insides <= 0.0) || !top.is_there || v.world.y < top.floor - 0.01)
         discard;
-    if (under < (in_lip ? 0.0 : -tunnel_over) || isTunnelledOut(ground, v.world, in_lip ? lip : place.tunnel, tunnel_into, eye, top.floor, spot.depth))
+    if (under < -tunnel_over || isTunnelledOut(ground, v.world, place.tunnel, tunnel_into, eye, top.floor, spot.depth))
         discard;
     LooseTunnel tunnel = ground.tunnels[place.tunnel];
     input.loose.depth = v.world.y - top.floor;
@@ -300,7 +297,7 @@ float4 shadedTunnel<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGr
     Surface surface = S.surface(input);
     surface.relief = noRelief();
     float2 insides = spot.insides;
-    float deep = max(in_lip ? under : min(under, min(insides.x, insides.y)), 0.0) / (2.0 * tunnel.half_width);
+    float deep = max(min(under, min(insides.x, insides.y)), 0.0) / (2.0 * tunnel.half_width);
     float3 open = max(1.0 / (1.0 + tunnel_lost * deep), tunnel_light_least);
     // The baked light is that of the ground's top, by which way it faces there.
     float3 light = bakedLight(normalize(surface.normal + float3(0.0, 1.0, 0.0)), v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true);
@@ -334,20 +331,77 @@ float4 shadedUnderside<S : ISurfaceShader>(WorldVertex v, LoosePlace place, Loos
     return float4(shadeGround(draw.scene, surface, v.world, light, light, v.normal), 1.0);
 }
 
-// The lip in which it wraps round the edge of a floor.
+// How far a ray is followed through a lip that a tunnel is in, m, and in how many steps of what length; so near what it
+// meets, m, it is there.
+static const float lip_through = 0.22;
+static const float lip_march = 0.012;
+static const uint lip_marches = 30;
+static const float lip_met = 0.0008;
+
+// The lip in which it wraps round the edge of a floor. It is a solid: where a tunnel opens it, what one sees through its
+// outside is looked for in it. Drawn from behind, too, for that.
 float4 shadedLip<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGround* ground)
 {
     float3 eye = draw.scene.camera.xyz;
-    if (isTunnelledOut(ground, v.world, lip, tunnel_into, eye, v.world.y, 0.0))
+    float3 normal = normalize(v.normal);
+    float3 facing = cross(ddy(v.world), ddx(v.world));
+    bool is_front = dot(facing, eye - v.world) * dot(facing, normal) > 0.0;
+    float away = max(distance(v.world, eye), 1e-3);
+    float3 along = (v.world - eye) / away;
+    float from = is_front ? 0.0 : -min(lip_through, away - 0.01);
+    float open = 1.0;
+    bool is_near = isTunnelNear(ground, v.world, 0.08, eye) || (!is_front && (isTunnelNear(ground, v.world + 0.5 * from * along, 0.08, eye) || isTunnelNear(ground, v.world + from * along, 0.08, eye)));
+    if (!is_near && !is_front)
         discard;
+    if (is_near)
+    {
+        LipNear near = lipNear(ground, place.sheet, v.world.xz - ground.bed.sheets[place.sheet].corner, v.color.x, eye);
+        LipNear::Spot spot = near.look(v.world);
+        if (!is_front || spot.is_cut)
+        {
+            float next = from;
+            float length_ = lip_march;
+            float met = 1e3;
+            for (uint i = 0; i < lip_marches; i++)
+            {
+                spot = near.look(v.world + next * along);
+                if (spot.is_solid)
+                {
+                    met = next;
+                    open = spot.deep;
+                    // What it begins in hides it.
+                    if (next == from && !is_front)
+                        discard;
+                }
+                else
+                {
+                    if (spot.is_past)
+                        break;
+                    if (spot.is_cut)
+                        normal = spot.inward;
+                }
+                if (met < 1e3)
+                    length_ *= 0.5;
+                next += spot.is_solid ? -length_ : length_;
+                if (length_ < lip_met || next > (is_front ? lip_through : 0.0))
+                    break;
+            }
+            if (met == 1e3)
+                discard;
+            v.world += met * along;
+            open = 1.0 / (1.0 + 8.0 * open);
+        }
+    }
+    float depth = v.color.a;
+    v.color = float4(0.0, 0.0, 0.0, depth);
     SurfaceInput input = worldInput<false>(v, true);
-    input.normal = normalize(v.normal);
-    input.loose = looseInput(ground, place.sheet, eye.xz, v.color.a, 0.0, 0.0, 0.01);
+    input.normal = normal;
+    input.loose = looseInput(ground, place.sheet, eye.xz, depth, 0.0, 0.0, 0.01);
     Surface surface = S.surface(input);
     surface.relief = noRelief();
-    float3 light = bakedLight(surface.normal, v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true);
+    float3 light = bakedLight(surface.normal, v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true) * open;
     float3 reflected = reflectedLight(draw.scene, surface, v.world, light, light);
-    return float4(shadeGround(draw.scene, surface, v.world, light, reflected, normalize(v.normal)), 1.0);
+    return float4(shadeGround(draw.scene, surface, v.world, light, reflected, normal), 1.0);
 }
 
 // Loose ground as a game's shader draws it, which is given how it lies.

@@ -295,7 +295,12 @@ pub fn record(pass: *LooseGroundPass, surfaces: SurfaceDrawing, vkd: vk.DevicePr
         first_under += underCount(i);
         first_patch += count;
     }
-    if (prepared.rim_count > 0) vkd.cmdDrawIndexed(command_buffer, rim_index_count, prepared.rim_count, index_count, 0, 0);
+    if (prepared.rim_count > 0) {
+        // Their backs are seen through holes in them.
+        vkd.cmdSetCullMode(command_buffer, .{});
+        vkd.cmdDrawIndexed(command_buffer, rim_index_count, prepared.rim_count, index_count, 0, 0);
+        vkd.cmdSetCullMode(command_buffer, .{ .back = true });
+    }
     const near, const far = prepared.tunnel_counts;
     if (near > 0) vkd.cmdDrawIndexed(command_buffer, tunnel_corners, near, index_count + rim_index_count, 0, 0);
     if (far > 0) vkd.cmdDrawIndexed(command_buffer, tunnel_far_corners, far, index_count + rim_index_count + tunnel_corners, 0, near);
