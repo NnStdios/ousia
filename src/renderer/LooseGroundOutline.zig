@@ -40,10 +40,31 @@ pub fn of(ground: *const LooseGround, index: usize) LooseGroundOutline {
             outline.covered |= @as(u64, 1) << @intCast(bz * blocks + bx);
         };
     };
+    for (0..LooseGround.sheet_quads) |z| for (0..LooseGround.sheet_quads) |x| {
+        if (hasCorner(samples, x, z)) outline.covered |= @as(u64, 1) << @intCast(z / 2 * blocks + x / 2);
+    };
     for (&outline.errors, 1..) |*err, power| err.* = errorOf(ground, samples, @as(usize, 1) << @intCast(power));
     // A coarser one is never better, whatever it happens to hit.
     for (1..outline.errors.len) |i| outline.errors[i] = @max(outline.errors[i], outline.errors[i - 1]);
     return outline;
+}
+
+/// Whether some of the ground is in the square of samples from `x` and `z` on, where two of its ends meet, even if none
+/// of its samples is on it.
+fn hasCorner(samples: *const [LooseGround.samples_per_sheet]LooseGround.Sample, x: usize, z: usize) bool {
+    var corners: [4]*const LooseGround.Sample = undefined;
+    for (&corners, 0..) |*corner, i| corner.* = &samples[LooseGround.sampleIndex(@intCast(x + (i & 1)), @intCast(z + (i >> 1)))];
+    // The sides of its two triangles: one of these gets farthest inside of both ends where it is as far in as by either.
+    for ([_][2]u2{ .{ 0, 1 }, .{ 0, 2 }, .{ 1, 2 }, .{ 1, 3 }, .{ 2, 3 } }) |side| {
+        const from = corners[side[0]];
+        const to = corners[side[1]];
+        const before = @as(f32, from.inside) - from.inside_other;
+        const after = @as(f32, to.inside) - to.inside_other;
+        if ((before > 0) == (after > 0)) continue;
+        const share = before / (before - after);
+        if (from.inside + (@as(f32, to.inside) - from.inside) * share > -ledge_over) return true;
+    }
+    return false;
 }
 
 fn rimsOf(samples: *const [LooseGround.samples_per_sheet]LooseGround.Sample, by_other: bool) u64 {
@@ -175,6 +196,25 @@ test "where the floor bends or ends, the mesh stays fine farther away, and has n
     try testing.expectEqual(1, ended.covered & 1);
     for (&samples, 0..) |*sample, i| sample.* = .{ .height = if (i % LooseGround.sheet_side == 6) 0.05 else 0, .inside = 5, .inside_other = 5, .light = .{ 0, 0 } };
     try testing.expect(LooseGroundOutline.of(&ground, 0).errors[0] > 0.02);
+}
+
+test "a sharp corner of a floor that ends between the samples is covered, and what is past it is not" {
+    var samples: [LooseGround.samples_per_sheet]LooseGround.Sample = undefined;
+    const sheets = [_]LooseGround.Sheet{.{ .at = .{ 0, 0 }, .base = 0 }};
+    const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &.{} };
+    const half = @sqrt(0.5);
+    // Its tip is so far from a sample, in samples, and it widens from there toward +X.
+    for ([_][2]f32{ .{ 11.774, 1.634 }, .{ 9.05, 5.5 }, .{ 7.9, 7.5 }, .{ 5.5, 8.98 } }) |tip| {
+        for (&samples, 0..) |*sample, i| {
+            const x = (@as(f32, @floatFromInt(i % LooseGround.sheet_side)) - 1 - tip[0]) * ground.spacing;
+            const z = (@as(f32, @floatFromInt(i / LooseGround.sheet_side)) - 1 - tip[1]) * ground.spacing;
+            sample.* = .{ .height = 0, .inside = @floatCast(half * (x - z)), .inside_other = @floatCast(half * (x + z)), .light = .{ 0, 0 } };
+        }
+        const covered = LooseGroundOutline.of(&ground, 0).covered;
+        const block = [2]usize{ @trunc(tip[0] / 2), @trunc(tip[1] / 2) };
+        try testing.expectEqual(1, covered >> @intCast(block[1] * blocks + block[0]) & 1);
+        try testing.expectEqual(0, covered >> @intCast(block[1] * blocks + block[0] - 1) & 1);
+    }
 }
 
 test "ground gets thin toward a deep ledge, and is all there far from any and over a step it covers" {
