@@ -10,7 +10,7 @@ static const int quads = 8;
 // With one more on each side, for the strip hanging down round a patch.
 static const int corners_per_side = quads + 3;
 // How far that hangs, in the sides of the patch's squares, and at most, m; less by a
-// floor's end, and hardly into the floor, not to be seen from below it.
+// floor's end, and hardly into the floor, or only to the underside for an eye below it.
 static const float strip_depth = 2.0;
 static const float strip_most = 0.4;
 static const float strip_into_floor = 0.05;
@@ -32,6 +32,9 @@ static const float rim_under = 0.006;
 static const float rim_under_from = 0.3;
 // How far each side goes on over the next, m, for no pixel between the two to be left out, and more by how far it goes in.
 static const float2 rim_overlap = float2(0.0007, 0.3);
+// How far what lies at a ledge hangs down over it at most, m, for all that it is higher there than this, m.
+static const float overhang_most = 0.06;
+static const float overhang_full = 0.05;
 struct LooseVertex
 {
     WorldVertex surface;
@@ -115,7 +118,8 @@ LooseCorner cornerAt(LooseGround* ground, LoosePatch patch, int2 corner)
         float before_ledge = max(spot.ledge - 1.5 * spacing * (1.0 + moved), 0.0);
         float hangs = min(min(strip_depth * spacing, strip_most), before_ledge);
         height -= max(hangs, clamp(height, 0.0, strip_by_ledge));
-        height = max(height, before_ledge > 0.0 ? -strip_into_floor : height);
+        float into_floor = eye.y < sheet.base + spot.floor ? -2.0 * under_lift : strip_into_floor;
+        height = max(height, before_ledge > 0.0 ? -into_floor : height);
     }
 
     float apart = clamp(spacing, slope_step, ground.bed.spacing);
@@ -135,12 +139,18 @@ LooseCorner cornerAt(LooseGround* ground, LoosePatch patch, int2 corner)
 
 // Where the ground is cut off before a ledge, it gets a side there: a strip from where the cut goes through each
 // triangle of its mesh down to the floor, for one of the two lines and up to the other. Made of that triangle's own corners, so the two cannot come apart.
+// From `rim_hangs_from` on they are those of what hangs over from there, whose ragged end is found per pixel.
+static const uint rim_hangs_from = 12;
+static const uint rim_corners = 24;
+
 LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
 {
     LoosePatch patch = ground.patches[rim >> 7];
     uint line = (rim >> 6) & 1;
     int step = int(patch.step);
     int2 square = int2(rim & 7, (rim >> 3) & 7) * step;
+    bool hangs = index >= rim_hangs_from;
+    index %= rim_hangs_from;
     bool second = index >= 6;
     LooseCorner corners[3];
     corners[0] = cornerAt(ground, patch, square + (second ? int2(step, 0) : int2(0, 0)));
@@ -192,6 +202,16 @@ LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
     float overlap = rim_overlap.x + rim_overlap.y * under;
     LooseCorner end = ends[1 - which].towards(ends[which], 1.0 + overlap / max(length(along), overlap));
     end.insides = float2(end.insides[1 - line] + rim_past, 1.0);
+    if (hangs)
+    {
+        float high = max(end.world.y - end.floor, 0.0);
+        end.world.y = end.floor + (lower ? -overhang_most * saturate(high / overhang_full) : rim_dive);
+        end.slope -= out_ * rim_steep.y;
+        LooseVertex output = end.asVertex(patch);
+        output.surface.color.x = lower ? 1.0 : 0.0;
+        output.place.tunnel = overhang;
+        return output;
+    }
     if (lower)
     {
         end.world.y = min(end.floor - rim_dive, end.world.y);
@@ -204,7 +224,7 @@ LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
 
 // From this vertex on they are those of a tunnel's wall, `tunnel_around` for each ring of it, the last few of them for a
 // round end. Must match src/renderer/vulkan/LooseGroundPass.zig.
-static const uint tunnel_first = rim_first + 12;
+static const uint tunnel_first = rim_first + rim_corners;
 static const uint tunnel_around = 14;
 static const uint tunnel_rings = 28;
 static const uint tunnel_end_rings = 5;
@@ -257,10 +277,45 @@ LooseVertex tunnelVertex(LooseGround* ground, LooseTunnelPiece piece, uint index
     return output;
 }
 
+// From this vertex on they are those of a patch's underside, numbered as its own. Must match
+// src/renderer/vulkan/LooseGroundPass.zig.
+static const uint under_first = tunnel_first + tunnel_around * tunnel_rings;
+// How far over the floor that is, m: in front of the floor's own upper side, where one can see through it.
+static const float under_lift = 0.001;
+
+// What lies on the floor as it is seen through that, or where a floor has no lower side.
+LooseVertex undersideAt(LooseGround* ground, LoosePatch patch, int2 corner)
+{
+    LooseSheet sheet = ground.bed.sheets[patch.sheet];
+    float2 grid = float2(corner);
+    float2 local = patch.corner + grid * patch.spacing;
+    float3 before = float3(sheet.corner.x + local.x, sheet.base + untouchedAt(ground.bed, patch.sheet, local, float2(1.0)).floor, sheet.corner.y + local.y);
+    float away = length(before - worldCamera());
+    float moved = saturate((away - patch.morph_from) / (patch.morph_to - patch.morph_from));
+    local -= frac(grid * 0.5 / float(patch.step)) * 2.0 * patch.spacing * float(patch.step) * moved;
+    LooseSpot spot = untouchedAt(ground.bed, patch.sheet, local, unevenLeft(away));
+    LooseCorner found;
+    found.floor = sheet.base + spot.floor;
+    found.world = float3(sheet.corner.x + local.x, found.floor + under_lift, sheet.corner.y + local.y);
+    found.slope = float2(0.0);
+    found.depth = spot.depth;
+    found.light_place = sheetPlace(ground.bed, patch.sheet, local);
+    found.insides = spot.insides;
+    LooseVertex output = found.asVertex(patch);
+    output.surface.normal = float3(0.0, -1.0, 0.0);
+    output.place.tunnel = underside;
+    return output;
+}
+
 [shader("vertex")]
 LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID)
 {
     LooseGround* ground = worldLooseGround();
+    if (vertex_index >= under_first)
+    {
+        uint own = vertex_index - under_first;
+        return undersideAt(ground, ground.patches[instance], int2(own % corners_per_side, own / corners_per_side) - 1);
+    }
     if (vertex_index >= tunnel_first)
         return tunnelVertex(ground, ground.tunnel_pieces[instance], vertex_index - tunnel_first);
     if (vertex_index >= rim_first)

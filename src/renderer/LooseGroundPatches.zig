@@ -70,6 +70,8 @@ pub const Rim = packed struct(u32) {
 gpa: std.mem.Allocator,
 /// What the last `select` found, by the step they are drawn with, the nearest about first.
 by_step: [step_count]std.ArrayList(Patch) = @splat(.empty),
+/// Those of them again that may be seen from below, through their floor.
+under: [step_count]std.ArrayList(Patch) = @splat(.empty),
 /// By step, the squares of its patches that the ground may end in at a ledge, where it gets a side.
 rims: [step_count]std.ArrayList(Rim) = @splat(.empty),
 /// For each sheet in those with tiles, the slot of its coarse one and those of
@@ -96,6 +98,7 @@ const Near = struct {
 
 pub fn deinit(patches: *LooseGroundPatches) void {
     for (&patches.by_step) |*list| list.deinit(patches.gpa);
+    for (&patches.under) |*list| list.deinit(patches.gpa);
     for (&patches.rims) |*list| list.deinit(patches.gpa);
     patches.slots.deinit(patches.gpa);
     patches.slots_by_sheet.deinit(patches.gpa);
@@ -106,6 +109,7 @@ pub fn deinit(patches: *LooseGroundPatches) void {
 /// Lists the patches that `frustum` may see from `eye`, the ground lying up to `depth` deep.
 pub fn select(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, tiles: *const LooseGroundTiles, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
     for (&patches.by_step) |*list| list.clearRetainingCapacity();
+    for (&patches.under) |*list| list.clearRetainingCapacity();
     for (&patches.rims) |*list| list.clearRetainingCapacity();
     patches.slots.clearRetainingCapacity();
     try patches.slots_by_sheet.resize(patches.gpa, ground.sheets.len);
@@ -148,6 +152,8 @@ fn order(patches: *LooseGroundPatches) std.mem.Allocator.Error!void {
 const rise_most = 2;
 /// How far the strips hang down at most, m.
 const strip_most = 0.4;
+/// Farther than this, m, nothing is looked at from below.
+const under_reach = 60;
 
 fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, tiles: *const LooseGroundTiles, frustum: Frustum, eye: Vec3, near: Near) std.mem.Allocator.Error!void {
     const coarse = tiles.slotOf(near.sheet, null);
@@ -171,6 +177,7 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
         .touched_parts = if (is_touched) tiles.touchedParts(near.sheet) else 0,
         .frustum = frustum,
         .eye = eye,
+        .distance = near.distance,
         .sheet = near.sheet,
         .slots = slots,
         .corner = ground.cornerOf(&ground.sheets[near.sheet]),
@@ -210,6 +217,8 @@ const Selection = struct {
     touched_parts: u64,
     frustum: Frustum,
     eye: Vec3,
+    /// How far the sheet is from that, m.
+    distance: f32,
     sheet: u32,
     slots: u32,
     /// Of the sheet, world x and z.
@@ -252,7 +261,7 @@ const Selection = struct {
         // The largest have none to move onto.
         const reach = if (size == size_max) 1e6 else reaches[size];
         try s.addRims(at, side, step);
-        try s.patches.by_step[step].append(s.patches.gpa, .{
+        const patch: Patch = .{
             .sheet = s.sheet,
             .slots = s.slots,
             .corner = at,
@@ -260,7 +269,9 @@ const Selection = struct {
             .step = @as(u32, 1) << step,
             .morph_from = reach * (1 - morph_share),
             .morph_to = reach,
-        });
+        };
+        try s.patches.by_step[step].append(s.patches.gpa, patch);
+        if (s.eye.y < s.outline.high and s.distance < under_reach) try s.patches.under[step].append(s.patches.gpa, patch);
     }
 
     /// Adds those of the patch at `at` that comes next.
@@ -402,6 +413,15 @@ test "a size only starts where the corners of the one below have moved onto its 
         try testing.expect(distanceTo(.{ .min = low, .max = low.add(.{ .x = side, .y = 0.4, .z = side }) }, eye) >= reaches[size - 1] - 1e-3);
     };
     try testing.expectEqual(2, sizes.count());
+}
+
+test "ground is only looked at from below by an eye under its floor" {
+    const press: LooseGround.Press = .{ .at = .{ .x = 100, .y = 0, .z = 3 }, .half_width = 0.1, .half_length = 0.1, .share = 1 };
+    for ([_]f32{ 1.7, -1.7 }) |height| {
+        var scene: Scene = try .init(3, press, .{ .x = 0.6, .y = height, .z = 0.6 });
+        defer scene.deinit();
+        for (scene.patches.by_step, scene.patches.under) |all, under| try testing.expectEqual(if (height < 0) all.items.len else 0, under.items.len);
+    }
 }
 
 test "only squares near where the ground ends at a ledge get a side" {

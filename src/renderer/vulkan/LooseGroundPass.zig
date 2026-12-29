@@ -35,7 +35,7 @@ const index_count = count: {
 /// The first corner of the sides it gets where it ends at ledges, which come after those of a patch, and how many
 /// each square of a patch has. Must match `rim_first` in `shaders/loose_ground_draw.slang`.
 const rim_first = (patches_.quads + 3) * (patches_.quads + 3);
-const rim_corners = 12;
+const rim_corners = 24;
 /// Of a stretch of a tunnel's wall: its rings, the corners round each, and the first of them. Must match the same there.
 const tunnel_rings = 28;
 const tunnel_around = 14;
@@ -44,6 +44,18 @@ const tunnel_corners = (tunnel_rings - 1) * tunnel_around * 6;
 /// The same of far ones, of which only these rings are drawn, with every second corner.
 const far_rings = [_]usize{ 0, 11, 22, 25, 27 };
 const tunnel_far_corners = (far_rings.len - 1) * tunnel_around / 2 * 6;
+/// The first corner of a patch's underside, which has no strip round it. Must match the same there.
+const under_first = tunnel_first + tunnel_rings * tunnel_around;
+const under_index_count = count: {
+    var count: u32 = 0;
+    for (0..patches_.step_count) |i| count += underCount(i);
+    break :count count;
+};
+
+fn underCount(step_index: usize) u32 {
+    const across = @as(u32, patches_.quads) >> @intCast(step_index);
+    return across * across * 6;
+}
 
 fn indexCount(step_index: usize) u32 {
     const across = (@as(u32, patches_.quads) >> @intCast(step_index)) + 2;
@@ -60,6 +72,8 @@ pub const Prepared = struct {
     ground: vk.DeviceAddress,
     /// By step.
     patch_counts: [patches_.step_count]u32,
+    /// The same of those seen from below, which come after them.
+    under_counts: [patches_.step_count]u32,
     /// Of all of them.
     rim_count: u32,
     /// Of tunnels, those near and far.
@@ -73,9 +87,9 @@ pub fn deinit(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAl
 /// Makes what every ground is drawn with. Call before the first is shown.
 pub fn ready(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAllocator, uploads: *BufferUploads) (GpuBuffer.Error || std.mem.Allocator.Error)!void {
     if (pass.indices != null) return;
-    var buffer: GpuBuffer = try .initFor(context, allocator, (index_count + rim_corners + tunnel_corners + tunnel_far_corners) * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
+    var buffer: GpuBuffer = try .initFor(context, allocator, (index_count + rim_corners + tunnel_corners + tunnel_far_corners + under_index_count) * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
     errdefer buffer.deinit(context, allocator);
-    const indices = patchIndices() ++ rimIndices() ++ tunnelIndices(tunnel_corners, &nearRings(), 1) ++ tunnelIndices(tunnel_far_corners, &far_rings, 2);
+    const indices = patchIndices() ++ rimIndices() ++ tunnelIndices(tunnel_corners, &nearRings(), 1) ++ tunnelIndices(tunnel_far_corners, &far_rings, 2) ++ underIndices();
     try uploads.write(buffer.handle, 0, std.mem.sliceAsBytes(&indices));
     pass.indices = buffer;
 }
@@ -95,6 +109,26 @@ fn patchIndices() [index_count]u16 {
                 low[1] * side + low[0],  high[1] * side + low[0], low[1] * side + high[0],
                 low[1] * side + high[0], high[1] * side + low[0], high[1] * side + high[0],
             };
+            for (quad) |corner| {
+                indices[at] = @intCast(corner);
+                at += 1;
+            }
+        };
+    }
+    return indices;
+}
+
+/// Those of each step without its strip, facing down.
+fn underIndices() [under_index_count]u16 {
+    @setEvalBranchQuota(10000);
+    const side = patches_.quads + 3;
+    var indices: [under_index_count]u16 = undefined;
+    var at: usize = 0;
+    for (0..patches_.step_count) |i| {
+        const step = @as(usize, 1) << @intCast(i);
+        for (0..patches_.quads / step) |z| for (0..patches_.quads / step) |x| {
+            const first = under_first + (z * step + 1) * side + x * step + 1;
+            const quad = [_]usize{ first, first + step, first + step * side, first + step, first + step * side + step, first + step * side };
             for (quad) |corner| {
                 indices[at] = @intCast(corner);
                 at += 1;
@@ -155,10 +189,15 @@ pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim,
         total += list.items.len;
     }
     if (total == 0) return null;
+    var under_counts: [patches_.step_count]u32 = undefined;
+    for (&under_counts, &plan.patches.under) |*count, *list| {
+        count.* = @intCast(list.items.len);
+        total += list.items.len;
+    }
     const piece = try arena.alloc(total * @sizeOf(patches_.Patch));
     ground.patches = piece.address;
     var at: usize = 0;
-    for (&plan.patches.by_step) |*list| {
+    for (plan.patches.by_step ++ plan.patches.under) |list| {
         const bytes = std.mem.sliceAsBytes(list.items);
         @memcpy(piece.bytes[at..][0..bytes.len], bytes);
         at += bytes.len;
@@ -196,7 +235,7 @@ pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim,
         ground.tunnel_starts = (try arena.write(std.mem.asBytes(&cut.starts))).address;
         ground.tunnels_near = (try arena.write(std.mem.sliceAsBytes(cut.near.items))).address;
     }
-    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_counts = counts, .rim_count = @intCast(rim_count), .tunnel_counts = .{ seen.near, @intCast(seen.all.len - seen.near) } };
+    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_counts = counts, .under_counts = under_counts, .rim_count = @intCast(rim_count), .tunnel_counts = .{ seen.near, @intCast(seen.all.len - seen.near) } };
 }
 
 /// Has what draws `draw` compiled in the background, so that it is there once the ground is.
@@ -235,6 +274,12 @@ pub fn record(pass: *LooseGroundPass, surfaces: SurfaceDrawing, vkd: vk.DevicePr
     for (prepared.patch_counts, 0..) |count, i| {
         if (count > 0) vkd.cmdDrawIndexed(command_buffer, indexCount(i), count, first_index, 0, first_patch);
         first_index += indexCount(i);
+        first_patch += count;
+    }
+    var first_under: u32 = index_count + rim_corners + tunnel_corners + tunnel_far_corners;
+    for (prepared.under_counts, 0..) |count, i| {
+        if (count > 0) vkd.cmdDrawIndexed(command_buffer, underCount(i), count, first_under, 0, first_patch);
+        first_under += underCount(i);
         first_patch += count;
     }
     if (prepared.rim_count > 0) vkd.cmdDrawIndexed(command_buffer, rim_corners, prepared.rim_count, index_count, 0, 0);

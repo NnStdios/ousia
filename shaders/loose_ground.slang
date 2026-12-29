@@ -207,6 +207,10 @@ uint tunnelBucket(float2 at)
 }
 
 public static const uint no_tunnel = 0xffffffff;
+// In place of a tunnel, for what lies right on the floor, seen from below.
+public static const uint underside = 0xfffffffe;
+// And for what hangs over the edge of a floor, down the side below it.
+public static const uint overhang = 0xfffffffd;
 
 // Whether `position` is inside of any tunnel but `own`, at least `deep` m, wherever its bottom is.
 public bool isTunnelled(LooseGround* ground, float3 position, uint own, float deep, float3 eye)
@@ -237,6 +241,9 @@ public bool isTunnelledOut(LooseGround* ground, float3 position, uint own, float
         uint index = ground.tunnels_near[i];
         if (index == own || inTunnel(ground.tunnels[index], position, eye).off >= -deep)
             continue;
+        // What hangs over a ledge has no floor under it that a tunnel could end on.
+        if (own == overhang)
+            return true;
         float over = position.y - floor_ - tunnelBed(ground.tunnels[index], position, floor_, depth);
         if (own == no_tunnel ? over > 0.0 : over > (index < own ? -tunnel_on_bed : tunnel_on_bed))
             return true;

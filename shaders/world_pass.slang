@@ -10,6 +10,7 @@ import glass;
 import ground_fog;
 import ground_fogs;
 import loose_ground;
+import ousia_noise;
 __exported import ousia_surface;
 
 // Must match `DrawConstants` in src/renderer/vulkan/WorldPass.zig.
@@ -259,7 +260,7 @@ public struct LoosePlace
     public nointerpolation uint sheet : TEXCOORD2;
     // As `LoosePatch.slots`.
     public nointerpolation uint slots : TEXCOORD3;
-    // Which tunnel's wall it is, or `no_tunnel`.
+    // Which tunnel's wall it is, `no_tunnel`, `underside`, or `overhang`.
     public nointerpolation uint tunnel : TEXCOORD4;
 };
 
@@ -303,10 +304,66 @@ float4 shadedTunnel<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGr
     return float4(shadeGround(draw.scene, surface, v.world, light * open, reflected * open, normalize(v.normal)), 1.0);
 }
 
+// How deep the ground is, m, that light comes down through as through a tunnel's wall one width thick.
+static const float under_light_depth = 0.12;
+
+// What lies on a floor, seen from below: flat, and lit by what comes down through it.
+float4 shadedUnderside<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGround* ground)
+{
+    float3 eye = draw.scene.camera.xyz;
+    float2 local = clamp(v.world.xz - ground.bed.sheets[place.sheet].corner, 0.0, ground.size);
+    LooseSpot spot = untouchedAt(ground.bed, place.sheet, local, float2(1.0));
+    LooseTiles tiles = tilesAt(ground, place.sheet, place.slots, local, eye.xz);
+    float pressed = tiles.touched ? tiles.readDrawn(ground, spot.depth, false).x : 0.0;
+    float depth = spot.depth + pressed;
+    if (spot.share <= 0.0 || depth < thinnestAt(spot.share))
+        discard;
+    if (isTunnelledOut(ground, v.world, no_tunnel, tunnel_into, eye, ground.bed.sheets[place.sheet].base + spot.floor, spot.depth))
+        discard;
+    SurfaceInput input = worldInput<false>(v, true);
+    input.loose = looseInput(ground, place.sheet, eye.xz, depth, pressed, 0.0, cellSize(ground, tiles.share));
+    Surface surface = S.surface(input);
+    surface.normal = v.normal;
+    surface.relief = noRelief();
+    float3 open = max(exp(-tunnel_lost * depth / under_light_depth), tunnel_light_least);
+    float3 light = bakedLight(float3(0.0, 1.0, 0.0), v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true) * open;
+    return float4(shadeGround(draw.scene, surface, v.world, light, light, v.normal), 1.0);
+}
+
+// How many waves of its end go along 1 m of what hangs over a ledge, large ones and small.
+static const float2 overhang_waves = float2(4.3, 19.0);
+// How much of its length is there everywhere, over where it and the floor meet.
+static const float overhang_least = 0.12;
+
+// What hangs over the edge of a floor: down to a ragged end, where it turns under.
+float4 shadedOverhang<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGround* ground)
+{
+    float3 eye = draw.scene.camera.xyz;
+    float pixel = max(length(ddx(v.world)), length(ddy(v.world)));
+    float3 at = float3(v.world.x, 0.0, v.world.z);
+    float large = noisePairAt(at * overhang_waves.x, pixel * overhang_waves.x).x;
+    float small = noisePairAt(at.zyx * overhang_waves.y, pixel * overhang_waves.y).x;
+    float left = clamp(1.6 * large * large + 0.7 * (small - 0.35), overhang_least, 1.0) - v.color.x;
+    if (left <= 0.0 || isTunnelledOut(ground, v.world, overhang, tunnel_into, eye, v.world.y, 0.0))
+        discard;
+    SurfaceInput input = worldInput<false>(v, true);
+    input.normal = normalize(normalize(v.normal) - float3(0.0, 1.2 * (1.0 - saturate(left / 0.3)), 0.0));
+    input.loose = looseInput(ground, place.sheet, eye.xz, v.color.a, 0.0, 0.0, 0.01);
+    Surface surface = S.surface(input);
+    surface.relief = noRelief();
+    float3 light = bakedLight(surface.normal, v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true);
+    float3 reflected = reflectedLight(draw.scene, surface, v.world, light, light);
+    return float4(shadeGround(draw.scene, surface, v.world, light, reflected, normalize(v.normal)), 1.0);
+}
+
 // Loose ground as a game's shader draws it, which is given how it lies.
 public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace place)
 {
     LooseGround* ground = worldLooseGround();
+    if (place.tunnel == overhang)
+        return shadedOverhang<S>(v, place, ground);
+    if (place.tunnel == underside)
+        return shadedUnderside<S>(v, place, ground);
     if (place.tunnel != no_tunnel)
         return shadedTunnel<S>(v, place, ground);
     uint sheet = place.sheet;
