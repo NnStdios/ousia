@@ -159,6 +159,106 @@ public InTunnel inTunnel(LooseTunnel tunnel, float3 position, float3 eye)
     return found;
 }
 
+// Must match `Vertex` in src/renderer/LooseGroundSkin.zig, whose fields these are, as they lie there.
+public struct SkinVertex
+{
+    float x;
+    float y;
+    float z;
+    uint away_and_drop;
+    uint toward_and_slope;
+    uint gap_and_sheet;
+
+    public property float3 at
+    {
+        get { return float3(x, y, z); }
+    }
+    // How far off the edges are, and how far it drops there, m.
+    float2 edge()
+    {
+        return f16tof32(uint2(away_and_drop & 0xffff, away_and_drop >> 16));
+    }
+    float2 toward()
+    {
+        return signedPair(toward_and_slope);
+    }
+    float2 slope()
+    {
+        return signedPair(toward_and_slope >> 16) * skin_slope_most;
+    }
+    // Where the light of its top is to be read, world x and z: not right at an edge, where that is of what is below.
+    public float2 lightAt()
+    {
+        float away = min(edge().x, (1.0 - gap()) * skin_gap_reach);
+        return at.xz + toward() * max(skin_light_in - away, 0.0);
+    }
+    // How near a gap is, up to 1 at it.
+    float gap()
+    {
+        return float(gap_and_sheet & 0xff) / 255.0;
+    }
+    public uint sheet()
+    {
+        return gap_and_sheet >> 8;
+    }
+};
+
+// `Vertex.slope_most`, and `Ring.gap_most` and `Ring.seam` there.
+static const float skin_slope_most = 1.5;
+static const float skin_gap_most = 0.1;
+// `Vertex.gap_reach`, m.
+static const float skin_gap_reach = 0.1;
+// So far in from an edge, m, samples hold no light of what is below it.
+static const float skin_light_in = 0.1;
+static const uint skin_seam = 255;
+
+// Two signed bytes, the lowest first, 127 for 1.
+float2 signedPair(uint both)
+{
+    int2 found = int2(int(both << 24) >> 24, int(both << 16) >> 24);
+    return float2(found) / 127.0;
+}
+
+// Must match `Ring` in src/renderer/LooseGroundSkin.zig.
+public struct SkinRing
+{
+    public SkinVertex vertex;
+    uint out_wall_and_width;
+    uint gap_and_padding;
+
+    // Away from the floor, unit length.
+    public float2 out_()
+    {
+        float2 found = signedPair(out_wall_and_width);
+        return found / max(length(found), 1e-3);
+    }
+    public float wall()
+    {
+        return float((out_wall_and_width >> 16) & 0xff) / 255.0;
+    }
+    public float gap()
+    {
+        return float(gap_and_padding & 0xff) / 255.0;
+    }
+    // Whether no floor ends there, but the sheet.
+    public bool isSeam()
+    {
+        return out_wall_and_width >> 24 == skin_seam;
+    }
+    // m.
+    public float width()
+    {
+        return float(out_wall_and_width >> 24) / 254.0 * skin_gap_most;
+    }
+};
+
+// Must match `Run` in src/renderer/LooseGroundSkin.zig.
+public struct SkinRun
+{
+    public uint first;
+    public uint count;
+};
+
 // Must match `GpuGround` in src/renderer/vulkan/LooseGroundSim.zig.
 public struct LooseGround
 {
@@ -180,6 +280,10 @@ public struct LooseGround
     float* laid_by_tile;
     // `LoosePatch.slots` by sheet, for those being drawn; null while nothing was pressed in.
     public uint* slots_by_sheet;
+    // The meshes of sheets, where there are any.
+    public SkinVertex* skin_vertices;
+    public SkinRing* skin_rings;
+    public SkinRun* skin_runs;
     // Between these distances from the camera, seen from above, the fine cells fade out; 0 without any.
     public float fine_from;
     public float fine_to;
@@ -213,6 +317,9 @@ public static const uint no_tunnel = 0xffffffff;
 public static const uint underside = 0xfffffffe;
 // And for the lip in which it wraps round the edge of a floor.
 public static const uint lip = 0xfffffffd;
+// The same of a sheet that has its own mesh, and the top of that.
+public static const uint skin_edge = 0xfffffffc;
+public static const uint skin_top = 0xfffffffb;
 
 // Whether `position` is inside of any tunnel but `own`, at least `deep` m, wherever its bottom is.
 public bool isTunnelled(LooseGround* ground, float3 position, uint own, float deep, float3 eye)
@@ -322,6 +429,13 @@ public float2 sheetPlace(LooseBed bed, uint sheet, float2 local)
     return (first + 1.5 + local / bed.spacing) * float2(1.0 / float(sheets_per_row * sheet_side), bed.texel_y);
 }
 
+// Where the light on a sheet is, for what of its own mesh is lit as at `light_at`, world x and z.
+public float2 skinLightPlace(LooseBed bed, uint sheet, float2 light_at)
+{
+    float size = float(sheet_side - 3) * bed.spacing;
+    return sheetPlace(bed, sheet, clamp(light_at - bed.sheets[sheet].corner, -bed.spacing, size + bed.spacing));
+}
+
 // How much of its larger and its smaller unevenness ground has that is `away` m off:
 // each is gone before the mesh is too coarse for it, or it would change shape as one gets nearer.
 public float2 unevenLeft(float away)
@@ -372,6 +486,123 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
     float is_ledge = saturate(1.0 - 50.0 * abs(min(floor_.z, cliff.x) - min(insides.x, insides.y)));
     spot.insides = insides + ledge_over * is_ledge;
     return spot;
+}
+
+// How much is left right at a gap that it closes, of what would lie there without.
+static const float gap_share = 0.75;
+// How far apart the depths are looked at that say how the top of a sheet's own mesh faces, m.
+static const float skin_apart = 0.04;
+
+// The top of a sheet's own mesh at one of its corners.
+public struct SkinTop
+{
+    // Of what lies there untouched, and far from any edge, m.
+    public float depth;
+    public float full;
+    public float share;
+    // Over the floor, m, with what was pressed in.
+    public float height;
+    // How it rises along x and z, but for what was pressed in.
+    public float2 slope;
+    public uint slots;
+};
+
+// How what would lie there far from any edge rises along x and z: to that side where it does less, as past an edge there
+// may be none at all.
+float2 fullSlope(LooseBed bed, uint sheet, float2 local, float2 uneven_left, float full)
+{
+    float2 after = float2(untouchedAt(bed, sheet, local + float2(skin_apart, 0.0), uneven_left).full, untouchedAt(bed, sheet, local + float2(0.0, skin_apart), uneven_left).full) - full;
+    float2 before = full - float2(untouchedAt(bed, sheet, local - float2(skin_apart, 0.0), uneven_left).full, untouchedAt(bed, sheet, local - float2(0.0, skin_apart), uneven_left).full);
+    return select(abs(after) < abs(before), after, before) / skin_apart;
+}
+
+public SkinTop skinTopAt(LooseGround* ground, SkinVertex v, float3 eye)
+{
+    LooseBed bed = ground.bed;
+    uint sheet = v.sheet();
+    float2 local = v.at.xz - bed.sheets[sheet].corner;
+    float2 uneven_left = unevenLeft(length(v.at - eye));
+    SkinTop found;
+    LooseSpot spot = untouchedAt(bed, sheet, local, uneven_left);
+    float full = spot.full;
+    // As `sharesBy`, but by how far off the edges truly are.
+    float2 edge = v.edge();
+    float least = max(saturate(1.0 - edge.y / max(full, 1e-4)), clamp(rim_least / max(full, 1e-4), rim_share, 0.5));
+    float reach = min(ledge_least + ledge_slope * min(full, edge.y), ledge_most);
+    float past = 1.0 - saturate(edge.x / reach);
+    float bend = max(2.0 - 1.5 * least, 1.05);
+    float share = least + (1.0 - least) * (1.0 - pow(past, bend));
+    float sags = 1.0 - (1.0 - gap_share) * smoothstep(0.0, 1.0, v.gap());
+    share *= sags;
+    float steep = past > 0.0 ? (1.0 - least) * bend * pow(past, bend - 1.0) / reach * sags : 0.0;
+    spot.share = share;
+    spot.depth = full * share;
+    found.full = full;
+    found.share = share;
+    found.depth = spot.depth;
+    found.slots = ground.slots_by_sheet != nullptr ? ground.slots_by_sheet[sheet] : no_slot;
+    LooseTiles tiles = tilesAt(ground, sheet, found.slots, clamp(local, 0.0, ground.size), eye.xz);
+    float pressed = tiles.touched ? tiles.readDrawn(ground, spot.depth, false).x : 0.0;
+    found.height = meshHeight(spot, max(spot.depth + pressed, 0.0));
+    found.slope = v.slope() + share * fullSlope(bed, sheet, local, uneven_left, full) + full * steep * v.toward();
+    return found;
+}
+
+// How it goes round an edge of its own mesh, in and under: how far it stands out at most and of how high it is there; the
+// most and how much less by a wall, m.
+static const float round_out = 0.06;
+static const float round_out_share = 0.5;
+static const float round_into_wall = 0.02;
+// How far it goes in over the next floor at a gap, m, past its middle.
+static const float round_into_gap = 0.012;
+// How far it hangs down under the edge at least and at most, m, and the last of how much lies there.
+static const float round_hangs_least = 0.004;
+static const float round_hangs = 0.045;
+static const float round_hangs_share = 0.1;
+// Waves to 1 m of an edge: how far it stands out, and how far it hangs down.
+static const float round_waves = 2.3;
+static const float2 round_ragged = float2(4.1, 6.2);
+
+// A section through it.
+public struct SkinRound
+{
+    public float height;
+    public float out_;
+    public float hangs;
+
+    // How far out, and how high over the floor, `share` of the way round.
+    public float2 at(float share)
+    {
+        float angle = share * 0.98 * 3.14159265;
+        float middle = 0.3 * height;
+        float level = cos(angle);
+        float y = level >= 0.0 ? middle + (height - middle) * pow(level, 0.8) : middle - (middle + hangs) * pow(-level, 0.7);
+        return float2(out_ * pow(max(sin(angle), 0.0), 0.75), y);
+    }
+};
+
+public SkinRound skinRoundAt(SkinRing ring, SkinTop top)
+{
+    float3 at = ring.vertex.at;
+    float height = max(top.height, 0.0);
+    float drop = ring.vertex.edge().y;
+    float wide = noisePairAt(at * round_waves, 0.0).x;
+    float ragged = 0.65 * noisePairAt(at.zyx * round_ragged.x, 0.0).x + 0.35 * noisePairAt(at * round_ragged.y, 0.0).x;
+    // What lies on the next floor covers it where that is hardly lower.
+    float free = saturate(drop / max(top.full, 1e-3));
+    SkinRound found;
+    found.height = height;
+    found.out_ = min(round_out, round_out_share * height) * (0.65 + 0.35 * wide) * free;
+    found.hangs = round_hangs_least + min(round_hangs, round_hangs_share * top.full) * smoothstep(0.3, 0.75, ragged) * free;
+    float gap = ring.gap();
+    found.out_ = lerp(found.out_, 0.5 * ring.width() + round_into_gap, gap);
+    found.out_ = lerp(found.out_, round_into_wall, ring.wall());
+    found.hangs = lerp(found.hangs, round_hangs_least, max(ring.wall(), gap));
+    // Next to nothing has no side.
+    float left = saturate(height / loose_thin);
+    found.out_ *= left;
+    found.hangs *= left;
+    return found;
 }
 
 // How far a lip stands out past a ledge at most, m, and of how high the ground is there.

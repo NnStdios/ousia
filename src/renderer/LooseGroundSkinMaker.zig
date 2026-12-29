@@ -42,12 +42,12 @@ pub const Floors = struct {
 pub const Made = struct {
     gpa: std.mem.Allocator,
     skin: LooseGroundSkin,
-    /// Outlines that do not close, and sheets whose outlines do not fit each other: those have no piece.
+    /// Outlines that do not close, and pieces that are none, as their outlines do not fit each other.
     open_outlines: u32,
-    failed_sheets: u32,
+    failed_pieces: u32,
 
     pub fn deinit(made: *Made) void {
-        inline for (.{ "vertices", "indices", "rings", "runs", "pieces" }) |name| made.gpa.free(@field(made.skin, name));
+        inline for (.{ "vertices", "indices", "rings", "runs", "pieces", "by_sheet" }) |name| made.gpa.free(@field(made.skin, name));
         made.* = undefined;
     }
 };
@@ -74,6 +74,15 @@ const ledge_reach = 1.2;
 const ledge_fades = 0.9;
 /// How far a sheet's floor may be from a point's to be the same, m.
 const same_floor = 0.35;
+/// Floors nearer to each other in height than this are as high, m.
+const same_height = 0.03;
+/// A point is at the end of a sheet's floor if that is nearer in height than this, and ends at most so far before it, m.
+const own_height = 0.1;
+const own_past = 0.05;
+/// No corner is farther past the end of its sheet's floor than this, m.
+const past_most = 0.15;
+/// How far in from its end a floor is looked for in an outline, m.
+const inside_least = 0.01;
 /// How far a floor is followed at once, m, and how much higher or lower it may be there.
 const follow_step = 0.01;
 const follow_apart = 0.021;
@@ -84,6 +93,8 @@ const seam_apart = 0.05;
 const drop_most = 5;
 /// To whole numbers for `Triangulation`, 1/m.
 const grain = 16384;
+/// See `Filler.pullOf`, m.
+const pulled = 0.0005;
 
 arena: std.mem.Allocator,
 ground: *const LooseGround,
@@ -144,8 +155,9 @@ const Chain = struct {
 
 const none = std.math.maxInt(u32);
 
-/// Only reads what it is given, during the call. Any thread. `ground` need not be shown yet.
-pub fn make(gpa: std.mem.Allocator, ground: *const LooseGround, outlines: Outlines, floors: Floors) std.mem.Allocator.Error!Made {
+/// Only reads what it is given, during the call. Any thread. `ground` need not be shown yet. Stops soon with
+/// `error.Stopped` once `is_stopped` is set, by any thread.
+pub fn make(gpa: std.mem.Allocator, ground: *const LooseGround, outlines: Outlines, floors: Floors, is_stopped: *const std.atomic.Value(bool)) (std.mem.Allocator.Error || error{Stopped})!Made {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var maker: LooseGroundSkinMaker = .{ .arena = arena.allocator(), .ground = ground, .floors = floors };
@@ -157,7 +169,9 @@ pub fn make(gpa: std.mem.Allocator, ground: *const LooseGround, outlines: Outlin
     for (maker.chains.items) |*chain| chain.sheet = maker.sheetOf(chain);
     std.mem.sortUnstable(Chain, maker.chains.items, {}, Chain.isBefore);
 
-    var built: Built = .{ .gpa = gpa };
+    if (ground.sheets.len > std.math.maxInt(u24)) return error.OutOfMemory;
+    var built: Built = .{ .gpa = gpa, .by_sheet = try gpa.alloc(u32, ground.sheets.len) };
+    @memset(built.by_sheet, LooseGroundSkin.none);
     errdefer built.deinit();
     var filler: Filler = .{ .maker = &maker, .triangulation = .init(gpa), .built = &built, .spot_of_point = try maker.arena.alloc(u32, maker.points.items.len), .scratch = .init(gpa) };
     defer filler.scratch.deinit();
@@ -165,18 +179,14 @@ pub fn make(gpa: std.mem.Allocator, ground: *const LooseGround, outlines: Outlin
     var failed: u32 = 0;
     var first: usize = 0;
     while (first < maker.chains.items.len) {
+        if (is_stopped.load(.monotonic)) return error.Stopped;
         const tile = maker.chains.items[first].tile;
         var end = first + 1;
         while (end < maker.chains.items.len and std.meta.eql(maker.chains.items[end].tile, tile)) end += 1;
         failed += try filler.fillTile(tile, maker.chains.items[first..end]);
         first = end;
     }
-    std.mem.sortUnstable(LooseGroundSkin.Piece, built.pieces.items, {}, isPieceBefore);
-    return .{ .gpa = gpa, .skin = try built.take(), .open_outlines = maker.open_outlines, .failed_sheets = failed };
-}
-
-fn isPieceBefore(_: void, a: LooseGroundSkin.Piece, b: LooseGroundSkin.Piece) bool {
-    return a.sheet < b.sheet;
+    return .{ .gpa = gpa, .skin = try built.take(), .open_outlines = maker.open_outlines, .failed_pieces = failed };
 }
 
 /// What the skin is made of, as it grows.
@@ -187,11 +197,13 @@ const Built = struct {
     rings: std.ArrayList(Ring) = .empty,
     runs: std.ArrayList(LooseGroundSkin.Run) = .empty,
     pieces: std.ArrayList(LooseGroundSkin.Piece) = .empty,
+    by_sheet: []u32,
 
     const names = .{ "vertices", "indices", "rings", "runs", "pieces" };
 
     fn deinit(built: *Built) void {
         inline for (names) |name| @field(built, name).deinit(built.gpa);
+        built.gpa.free(built.by_sheet);
     }
 
     fn lengths(built: *const Built) [names.len]usize {
@@ -213,6 +225,7 @@ const Built = struct {
             .rings = try built.rings.toOwnedSlice(built.gpa),
             .runs = try built.runs.toOwnedSlice(built.gpa),
             .pieces = try built.pieces.toOwnedSlice(built.gpa),
+            .by_sheet = built.by_sheet,
         };
     }
 };
@@ -478,25 +491,63 @@ fn noteNear(maker: *LooseGroundSkinMaker, line: *const Line, number: u32) std.me
     }
 }
 
-/// The sheet of the floor before a chain.
+/// The sheet of the floor before a chain, or `none` where nothing lies on that.
 fn sheetOf(maker: *const LooseGroundSkinMaker, chain: *const Chain) u32 {
     const sheets = maker.sheets_at.get(chain.tile) orelse return none;
-    const point = &maker.points.items[chain.first + chain.count / 2];
+    const looked_at = 8;
+    for (0..looked_at) |i| {
+        // From the middle on.
+        const number = (chain.count / 2 + i * chain.count / looked_at) % chain.count;
+        if (maker.sheetBefore(sheets.items, &maker.points.items[chain.first + number])) |sheet| return sheet;
+    }
+    return none;
+}
+
+/// The one of `sheets` whose floor ends at a point; null if that is none's.
+fn sheetBefore(maker: *const LooseGroundSkinMaker, sheets: []const u32, point: *const Point) ?u32 {
     const inward = 0.03;
     const at = [2]f32{ point.at.x - point.out[0] * inward, point.at.z - point.out[1] * inward };
-    var best: u32 = none;
+    const spot: Vec3 = .{ .x = at[0], .y = point.at.y, .z = at[1] };
+    const sheet = maker.sheetAt(sheets, spot) orelse return null;
+    const is_there = maker.offFrom(sheet, spot) < own_height and maker.blended(sheet, at, LooseGround.Sample.insideOf) > -own_past;
+    return if (is_there) sheet else null;
+}
+
+/// Of `sheets` in one tile, the one whose floor `at` is on, or else the nearest to end there: of those as high, as the
+/// next step of a stair is not.
+fn sheetAt(maker: *const LooseGroundSkinMaker, sheets: []const u32, at: Vec3) ?u32 {
     var nearest: f32 = same_floor;
-    for (sheets.items) |number| {
-        const off = @abs(maker.heightOn(number, at) - point.at.y);
-        if (off >= nearest) continue;
-        nearest = off;
+    for (sheets) |number| nearest = @min(nearest, maker.offFrom(number, at));
+    if (nearest >= same_floor) return null;
+    if (sheets.len == 1) return sheets[0];
+    var best: ?u32 = null;
+    var most: f32 = undefined;
+    for (sheets) |number| {
+        if (maker.offFrom(number, at) > nearest + same_height) continue;
+        const inside = maker.blended(number, .{ at.x, at.z }, LooseGround.Sample.insideOf);
+        if (best != null and inside <= most) continue;
+        most = inside;
         best = number;
     }
     return best;
 }
 
+/// How far over or under `at` a sheet's floor is, or how it would go on, m.
+fn offFrom(maker: *const LooseGroundSkinMaker, number: u32, at: Vec3) f32 {
+    return @abs(maker.heightOn(number, .{ at.x, at.z }) - at.y);
+}
+
 /// How high the floor of a sheet is by its samples, world m.
 fn heightOn(maker: *const LooseGroundSkinMaker, number: u32, at: [2]f32) f32 {
+    return maker.ground.sheets[number].base + maker.blended(number, at, heightOf);
+}
+
+fn heightOf(sample: *const LooseGround.Sample) f32 {
+    return sample.height;
+}
+
+/// What `of` says about the samples of a sheet, blended between those round `at`.
+fn blended(maker: *const LooseGroundSkinMaker, number: u32, at: [2]f32, comptime of: fn (*const LooseGround.Sample) f32) f32 {
     const ground = maker.ground;
     const sheet = &ground.sheets[number];
     const samples = ground.samplesOf(number);
@@ -508,9 +559,9 @@ fn heightOn(maker: *const LooseGroundSkinMaker, number: u32, at: [2]f32) f32 {
         low[axis] = @min(@as(i32, @intFromFloat(own)), LooseGround.sheet_quads - 1);
         place[axis] = own - @as(f32, @floatFromInt(low[axis]));
     }
-    const before = std.math.lerp(@as(f32, samples[LooseGround.sampleIndex(low[0], low[1])].height), samples[LooseGround.sampleIndex(low[0] + 1, low[1])].height, place[0]);
-    const after = std.math.lerp(@as(f32, samples[LooseGround.sampleIndex(low[0], low[1] + 1)].height), samples[LooseGround.sampleIndex(low[0] + 1, low[1] + 1)].height, place[0]);
-    return sheet.base + std.math.lerp(before, after, place[1]);
+    const before = std.math.lerp(of(&samples[LooseGround.sampleIndex(low[0], low[1])]), of(&samples[LooseGround.sampleIndex(low[0] + 1, low[1])]), place[0]);
+    const after = std.math.lerp(of(&samples[LooseGround.sampleIndex(low[0], low[1] + 1)]), of(&samples[LooseGround.sampleIndex(low[0] + 1, low[1] + 1)]), place[0]);
+    return std.math.lerp(before, after, place[1]);
 }
 
 /// The height of the floor at `to`, followed there from `from`.
@@ -537,7 +588,16 @@ fn follow(maker: *const LooseGroundSkinMaker, from: Vec3, to: [2]f32) f32 {
 }
 
 /// What a spot knows of the edges near it.
-const Near = struct { away: f32, drop: f32, gap: f32 };
+const Near = struct {
+    away: f32,
+    drop: f32,
+    /// How far off gaps are.
+    gap: f32,
+
+    fn least(near: Near) f32 {
+        return @min(near.away, near.gap);
+    }
+};
 
 /// Smooth everywhere: the sum over all of the lines, piece by piece, of one over the distance to the fourth. For one
 /// that is long that is the distance to it, and lines in pieces are the same as whole.
@@ -563,15 +623,24 @@ fn nearAt(maker: *const LooseGroundSkinMaker, near: []const u32, at: Vec3, slope
         const weight = (1 - smoothstep(1, 2, apart)) * (1 - smoothstep(ledge_fades, ledge_reach, away));
         if (weight <= 0) continue;
         const own = weight * (upTo(ends, @max(off, 0.004)) - upTo(begins, @max(off, 0.004)));
+        if (line.past == .gap) {
+            gaps += own;
+            continue;
+        }
         sum += own;
-        if (line.past == .gap) gaps += own else drops += own * line.size;
+        drops += own * line.size;
     }
-    if (sum <= 0) return .{ .away = drop_most, .drop = 0, .gap = 0 };
     return .{
-        .away = @floatCast(@min(std.math.pow(f64, sum * 2 / std.math.pi, -1.0 / 3.0), drop_most)),
-        .drop = @floatCast(if (sum - gaps > 1e-9 * sum) drops / (sum - gaps) else 0),
-        .gap = @floatCast(gaps / sum),
+        .away = awayBy(sum),
+        .drop = if (sum > 0) @floatCast(drops / sum) else 0,
+        .gap = awayBy(gaps),
     };
+}
+
+/// How far off lines are with this sum, m.
+fn awayBy(sum: f64) f32 {
+    if (sum <= 0) return drop_most;
+    return @floatCast(@min(std.math.pow(f64, sum * 2 / std.math.pi, -1.0 / 3.0), drop_most));
 }
 
 /// The integral of 1 / (off^2 + s^2)^2 for s up to `end`.
@@ -585,12 +654,13 @@ fn smoothstep(from: f64, to: f64, at: f64) f64 {
     return share * share * (3 - 2 * share);
 }
 
-/// Fills one sheet at a time.
+/// Fills one piece at a time.
 const Filler = struct {
     maker: *const LooseGroundSkinMaker,
     triangulation: Triangulation,
     built: *Built,
-    sheet: u32 = 0,
+    /// Those of the piece.
+    sheets: []const u32 = &.{},
     corner: [2]f32 = undefined,
     far_corner: [2]f32 = undefined,
     near: []const u32 = &.{},
@@ -642,7 +712,7 @@ const Filler = struct {
 
     const Border = struct { from: f32, to: f32, from_height: f32, to_height: ?f32 };
 
-    /// Fills all sheets there, and returns of how many nothing could be made.
+    /// Fills all pieces there, and returns of how many nothing could be made.
     fn fillTile(filler: *Filler, tile: [2]i32, chains: []const Chain) std.mem.Allocator.Error!u32 {
         const maker = filler.maker;
         const built = filler.built;
@@ -655,9 +725,12 @@ const Filler = struct {
         filler.near = if (maker.lines_near.get(tile)) |found| found.items else &.{};
         const areas = try filler.areasOf(chains);
         var failed: u32 = 0;
-        for (sheets.items) |sheet| {
+        const joined = try filler.joinedBy(sheets.items, areas, chains);
+        for (0..sheets.items.len) |own| {
+            if (joined[own] != own) continue;
+            filler.sheets = try filler.sheetsJoined(sheets.items, joined, @intCast(own));
             const before = built.lengths();
-            filler.fillSheet(sheet, areas, chains) catch |err| switch (err) {
+            filler.fillPiece(areas, chains) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.OutlinesCross, error.NoFit => {
                     built.shrink(before);
@@ -668,26 +741,89 @@ const Filler = struct {
         return failed;
     }
 
-    fn fillSheet(filler: *Filler, sheet: u32, areas: []const Area, chains: []const Chain) Error!void {
-        filler.sheet = sheet;
+    /// By sheet, the first one of its piece: that of all whose floors an area goes over.
+    fn joinedBy(filler: *Filler, sheets: []const u32, areas: []const Area, chains: []const Chain) std.mem.Allocator.Error![]const u32 {
+        const joined = try filler.scratch.allocator().alloc(u32, sheets.len);
+        for (joined, 0..) |*first, own| first.* = @intCast(own);
+        if (sheets.len == 1) return joined;
+        for (areas) |*area| {
+            const own = std.mem.indexOfScalar(u32, sheets, area.sheet) orelse continue;
+            if (area.is_open) continue;
+            // Narrow ones hold no sample, and those inside have no outline.
+            for (area.parts.items) |part| switch (part) {
+                .chain => |number| filler.joinAlong(joined, sheets, own, &chains[number]),
+                .border => {},
+            };
+            for (area.holes.items) |number| filler.joinAlong(joined, sheets, own, &chains[number]);
+            const outline = try filler.outlineOf(area, chains);
+            for (sheets, 0..) |sheet, other| {
+                if (joined[own] != joined[other] and filler.goesOver(area, outline, chains, sheet)) join(joined, own, other);
+            }
+        }
+        return joined;
+    }
+
+    fn joinAlong(filler: *const Filler, joined: []u32, sheets: []const u32, own: usize, chain: *const Chain) void {
+        for (filler.pointsOf(chain)) |*point| {
+            const sheet = filler.maker.sheetBefore(sheets, point) orelse continue;
+            join(joined, own, std.mem.indexOfScalar(u32, sheets, sheet).?);
+        }
+    }
+
+    fn join(joined: []u32, a: usize, b: usize) void {
+        const first = @min(joined[a], joined[b]);
+        const last = @max(joined[a], joined[b]);
+        for (joined) |*number| if (number.* == last) {
+            number.* = first;
+        };
+    }
+
+    fn sheetsJoined(filler: *Filler, sheets: []const u32, joined: []const u32, first: u32) std.mem.Allocator.Error![]const u32 {
+        var found: std.ArrayList(u32) = .empty;
+        for (sheets, joined) |sheet, number| if (number == first) try found.append(filler.scratch.allocator(), sheet);
+        return found.items;
+    }
+
+    /// Whether some of the floor of `sheet` is in an area, as high as that is.
+    fn goesOver(filler: *const Filler, area: *const Area, outline: []const Vec3, chains: []const Chain, sheet: u32) bool {
+        const ground = filler.maker.ground;
+        const samples = ground.samplesOf(sheet);
+        const side = LooseGround.sheet_quads + 1;
+        for (0..side * side) |i| {
+            const place = [2]i32{ @intCast(i % side), @intCast(i / side) };
+            const sample = &samples[LooseGround.sampleIndex(place[0], place[1])];
+            // Right at its end it may seem to be in the one next to it.
+            if (sample.insideOf() < inside_least) continue;
+            const at: Vec3 = .{ .x = filler.corner[0] + @as(f32, @floatFromInt(place[0])) * ground.spacing, .y = ground.sheets[sheet].base + sample.height, .z = filler.corner[1] + @as(f32, @floatFromInt(place[1])) * ground.spacing };
+            if (filler.maker.offFrom(area.sheet, at) >= same_floor or !isWithin(outline, .{ at.x, at.z })) continue;
+            const is_in_hole = for (area.holes.items) |number| {
+                if (isWithinPoints(filler.pointsOf(&chains[number]), .{ at.x, at.z })) break true;
+            } else false;
+            if (!is_in_hole) return true;
+        }
+        return false;
+    }
+
+    fn fillPiece(filler: *Filler, areas: []const Area, chains: []const Chain) Error!void {
         const built = filler.built;
         const first_vertex: u32 = @intCast(built.vertices.items.len);
         const first_index: u32 = @intCast(built.indices.items.len);
         const first_run: u32 = @intCast(built.runs.items.len);
-        for (areas) |*area| if (area.sheet == sheet) {
+        for (areas) |*area| if (std.mem.indexOfScalar(u32, filler.sheets, area.sheet) != null) {
             if (area.is_open) return error.NoFit;
             try filler.fillArea(area, chains, first_vertex);
         };
         const index_count = @as(u32, @intCast(built.indices.items.len)) - first_index;
         if (index_count == 0) return;
+        const number: u32 = @intCast(built.pieces.items.len);
         try built.pieces.append(built.gpa, .{
-            .sheet = sheet,
             .first_vertex = first_vertex,
             .first_index = first_index,
             .index_count = index_count,
             .first_run = first_run,
             .run_count = @as(u32, @intCast(built.runs.items.len)) - first_run,
         });
+        for (filler.sheets) |sheet| built.by_sheet[sheet] = number;
     }
 
     fn pointsOf(filler: *const Filler, chain: *const Chain) []const Point {
@@ -726,6 +862,7 @@ const Filler = struct {
             while (!chain.is_closed) {
                 is_used[number] = true;
                 try area.parts.append(arena, .{ .chain = @intCast(number) });
+                if (area.sheet == none) area.sheet = chains[number].sheet;
                 const next = try filler.nextOf(chains, number) orelse {
                     area.is_open = true;
                     break;
@@ -745,8 +882,10 @@ const Filler = struct {
             const point = &filler.pointsOf(chain)[0];
             const at = [2]f32{ point.at.x - point.out[0] * 0.004, point.at.z - point.out[1] * 0.004 };
             const number = for (areas.items, 0..) |*area, number| {
-                if (area.sheet == chain.sheet and !area.is_open and try filler.isIn(area, chains, at)) break number;
+                if (area.sheet == none or area.is_open or filler.maker.offFrom(area.sheet, point.at) >= same_floor) continue;
+                if (try filler.isIn(area, chains, at)) break number;
             } else new: {
+                if (chain.sheet == none) continue;
                 // It is in floor that goes all over the tile.
                 const round = filler.borderLength();
                 var area: Area = .{ .sheet = chain.sheet };
@@ -830,11 +969,29 @@ const Filler = struct {
     }
 
     fn isIn(filler: *Filler, area: *const Area, chains: []const Chain, at: [2]f32) std.mem.Allocator.Error!bool {
-        const outline = try filler.outlineOf(area, chains);
+        return isWithin(try filler.outlineOf(area, chains), at);
+    }
+
+    fn isWithinPoints(points: []const Point, at: [2]f32) bool {
+        var is_in = false;
+        var a = points[points.len - 1].at;
+        for (points) |point| {
+            if (isCrossed(a, point.at, at)) is_in = !is_in;
+            a = point.at;
+        }
+        return is_in;
+    }
+
+    /// Whether the line from `a` to `b` is met on the way from `at` along x.
+    fn isCrossed(a: Vec3, b: Vec3, at: [2]f32) bool {
+        return (a.z > at[1]) != (b.z > at[1]) and at[0] < (b.x - a.x) * (at[1] - a.z) / (b.z - a.z) + a.x;
+    }
+
+    fn isWithin(outline: []const Vec3, at: [2]f32) bool {
         var is_in = false;
         var a = outline[outline.len - 1];
         for (outline) |b| {
-            if ((a.z > at[1]) != (b.z > at[1]) and at[0] < (b.x - a.x) * (at[1] - a.z) / (b.z - a.z) + a.x) is_in = !is_in;
+            if (isCrossed(a, b, at)) is_in = !is_in;
             a = b;
         }
         return is_in;
@@ -1053,12 +1210,30 @@ const Filler = struct {
 
     fn divide(filler: *Filler) Error!void {
         const points = try filler.scratch.allocator().alloc(Triangulation.Point, filler.spots.items.len);
-        for (points, filler.spots.items) |*point, spot| point.* = .{
-            @intFromFloat(@round((spot.at.x - filler.corner[0]) * grain)),
-            @intFromFloat(@round((filler.corner[1] - spot.at.z) * grain)),
-        };
+        for (points, filler.spots.items) |*point, *spot| {
+            const pull = filler.pullOf(spot);
+            point.* = .{
+                @intFromFloat(@round((spot.at.x + pull[0] - filler.corner[0]) * grain)),
+                @intFromFloat(@round((filler.corner[1] - spot.at.z - pull[1]) * grain)),
+            };
+        }
         try filler.triangulation.make(points, filler.lines.items, &filler.triangles, filler.maker.arena);
         if (filler.triangles.items.len == 0) return error.NoFit;
+    }
+
+    /// How far a spot of an outline is moved in over its floor for this, m. A step that ends in the middle of a floor, as
+    /// beside a ramp, has an outline up one side of a line and down the other, which would lie on each other.
+    fn pullOf(filler: *const Filler, spot: *const Spot) [2]f32 {
+        if (spot.point == none) return .{ 0, 0 };
+        const out = filler.maker.points.items[spot.point].out;
+        var pull = [2]f32{ -out[0] * pulled, -out[1] * pulled };
+        // What lies on the tile's border stays there.
+        for ([2]f32{ spot.at.x, spot.at.z }, filler.corner, filler.far_corner, 0..) |at, low, high, axis| {
+            if (@min(@abs(at - low), @abs(at - high)) > 1e-4) continue;
+            pull[axis] = 0;
+            pull[1 - axis] = if (out[1 - axis] > 0) -pulled else pulled;
+        }
+        return pull;
     }
 
     /// Follows the floor from the spots of the outlines to all others, along the triangles.
@@ -1107,7 +1282,10 @@ const Filler = struct {
                 const slope: [2]f32 = if (up[1] > 0) .{ -up[0] / up[1], -up[2] / up[1] } else .{ 0, 0 };
                 numbers[corner] = @as(u32, @intCast(built.vertices.items.len)) - first_vertex;
                 if (numbers[corner] > std.math.maxInt(u16)) return error.NoFit;
-                try built.vertices.append(built.gpa, filler.vertexAt(&spots[corner], slope));
+                const vertex = filler.vertexAt(&spots[corner], slope);
+                // The floor goes on there, but what lies on it does not.
+                if (filler.maker.blended(vertex.of.sheet, .{ vertex.at[0], vertex.at[2] }, LooseGround.Sample.insideOf) < -past_most) return error.NoFit;
+                try built.vertices.append(built.gpa, vertex);
             }
             try built.indices.append(built.gpa, @intCast(numbers[corner]));
         };
@@ -1120,7 +1298,7 @@ const Filler = struct {
         const apart = 0.002;
         var toward: [2]f32 = undefined;
         for (&toward, [_]Vec3{ .{ .x = apart, .y = slope[0] * apart, .z = 0 }, .{ .x = 0, .y = slope[1] * apart, .z = apart } }) |*way, step| {
-            way.* = if (near.away >= drop_most) 0 else (maker.nearAt(filler.near, at.add(step), slope).away - maker.nearAt(filler.near, at.sub(step), slope).away) / (2 * apart);
+            way.* = if (near.least() >= drop_most) 0 else (maker.nearAt(filler.near, at.add(step), slope).least() - maker.nearAt(filler.near, at.sub(step), slope).least()) / (2 * apart);
         }
         var vertex: Vertex = .{
             .at = .{ at.x, at.y, at.z },
@@ -1128,7 +1306,10 @@ const Filler = struct {
             .drop = @floatCast(near.drop),
             .toward = .{ partOf(toward[0]), partOf(toward[1]) },
             .slope = .{ partOf(slope[0] / Vertex.slope_most), partOf(slope[1] / Vertex.slope_most) },
-            .gap = shareOf(near.gap),
+            .of = .{
+                .gap = shareOf(1 - @min(near.gap / Vertex.gap_reach, 1)),
+                .sheet = @intCast(maker.sheetAt(filler.sheets, at) orelse filler.sheets[0]),
+            },
         };
         if (filler.isLedge(spot.*)) onEdge(&vertex, &maker.points.items[spot.point]);
         return vertex;
@@ -1136,9 +1317,10 @@ const Filler = struct {
 
     /// Right on a ledge it is that one alone that counts.
     fn onEdge(vertex: *Vertex, point: *const Point) void {
-        vertex.away = 0;
+        vertex.of.gap = @max(vertex.of.gap, shareOf(point.gap));
         vertex.toward = .{ partOf(-point.out[0]), partOf(-point.out[1]) };
-        vertex.gap = shareOf(point.gap);
+        if (point.gap == 1) return;
+        vertex.away = 0;
         if (point.drop > 0) vertex.drop = @floatCast(point.drop);
     }
 
@@ -1162,6 +1344,7 @@ const Filler = struct {
                 .out = .{ partOf(point.out[0]), partOf(point.out[1]) },
                 .wall = shareOf(point.wall),
                 .width = @intFromFloat(@round(std.math.clamp(point.width / Ring.gap_most, 0, 1) * 254)),
+                .gap = shareOf(point.gap),
             });
         }
         if (chain.is_closed) try built.rings.append(built.gpa, built.rings.items[first]);
@@ -1191,7 +1374,7 @@ const Filler = struct {
         const end: u32 = @intCast(built.rings.items.len);
         var at = first;
         while (at + 1 < end) : (at += LooseGroundSkin.run_quads) {
-            try built.runs.append(built.gpa, .{ .sheet = filler.sheet, .first = at, .count = @min(end - at, LooseGroundSkin.run_quads + 1) });
+            try built.runs.append(built.gpa, .{ .first = at, .count = @min(end - at, LooseGroundSkin.run_quads + 1) });
         }
     }
 };
@@ -1230,7 +1413,7 @@ const Tried = struct {
             }
         }
         const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = sheets, .samples = samples, .outlines = &.{} };
-        var made = try make(testing.allocator, &ground, .{ .points = points.items, .edges = edges.items }, .{ .context = &rise, .heightAt = heightAt });
+        var made = try make(testing.allocator, &ground, .{ .points = points.items, .edges = edges.items }, .{ .context = &rise, .heightAt = heightAt }, &.init(false));
         errdefer made.deinit();
         try made.skin.validate(sheets.len);
         return .{ .arena = arena, .made = made };
@@ -1291,7 +1474,7 @@ test "the top of a crate is filled to its edges, which point away from it" {
     var tried: Tried = try .init(1, &.{&.{ .{ 0.3, 0.3 }, .{ 0.3, 0.9 }, .{ 0.9, 0.9 }, .{ 0.9, 0.3 } }}, .ledge);
     defer tried.deinit();
     const skin = &tried.made.skin;
-    try testing.expectEqual(0, tried.made.failed_sheets);
+    try testing.expectEqual(0, tried.made.failed_pieces);
     try testing.expectEqual(1, skin.pieces.len);
     try testing.expectApproxEqAbs(0.36, try tried.areaSeen(), 1e-3);
     for (skin.rings) |ring| {
@@ -1310,11 +1493,65 @@ test "a floor over many sheets with a hole across their borders fits from sheet 
         &.{ .{ 1, 1 }, .{ 1.6, 1 }, .{ 1.6, 1.7 }, .{ 1, 1.7 } },
     }, .ledge);
     defer tried.deinit();
-    try testing.expectEqual(0, tried.made.failed_sheets);
+    try testing.expectEqual(0, tried.made.failed_pieces);
     try testing.expectEqual(0, tried.made.open_outlines);
     try testing.expectEqual(9, tried.made.skin.pieces.len);
     try testing.expectApproxEqAbs(3.3 * 3.3 - 0.6 * 0.7, try tried.areaSeen(), 5e-3);
     try tried.expectSeamsMet();
+}
+
+test "a slit in a floor with a step over it, whose two sides lie on each other, is cut" {
+    var tried: Tried = try .init(1, &.{&.{ .{ 0.2, 0.2 }, .{ 0.2, 1 }, .{ 1, 1 }, .{ 1, 0.6 }, .{ 0.5, 0.6 }, .{ 0.95, 0.6 }, .{ 0.95, 0.2 } }}, .ledge);
+    defer tried.deinit();
+    try testing.expectEqual(0, tried.made.failed_pieces);
+    try testing.expectApproxEqAbs(0.8 * 0.4 + 0.75 * 0.4, try tried.areaSeen(), 3e-3);
+}
+
+test "two floors at one place that a gap parts are one piece, whose corners each know which of them they are on" {
+    var arena_: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_.deinit();
+    const arena = arena_.allocator();
+    // The first ends at x = 0.6, and the second starts there; the third is far over them.
+    const sheets = [_]LooseGround.Sheet{ .{ .at = .{ 0, 0 }, .base = 0 }, .{ .at = .{ 0, 0 }, .base = 0 }, .{ .at = .{ 0, 0 }, .base = 2 } };
+    const samples = try arena.alloc(LooseGround.Sample, sheets.len * LooseGround.samples_per_sheet);
+    for (samples, 0..) |*sample, i| {
+        const x = (@as(f32, @floatFromInt(i % LooseGround.samples_per_sheet % LooseGround.sheet_side)) - 1) * 0.08;
+        const inside = switch (i / LooseGround.samples_per_sheet) {
+            0 => 0.6 - x,
+            1 => x - 0.6,
+            else => 1,
+        };
+        sample.* = .{ .height = 0, .inside = @floatCast(inside), .inside_other = 1, .light = .{ 0, 0 } };
+    }
+    const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = samples, .outlines = &.{} };
+    const points = [_]Vec3{ .{ .x = 0.2, .y = 0, .z = 0.2 }, .{ .x = 0.2, .y = 0, .z = 1 }, .{ .x = 1, .y = 0, .z = 1 }, .{ .x = 1, .y = 0, .z = 0.2 } };
+    const edges = [_]Edge{ .{ .from = 0, .to = 1, .past = .ledge, .size = 1 }, .{ .from = 1, .to = 2, .past = .ledge, .size = 1 }, .{ .from = 2, .to = 3, .past = .ledge, .size = 1 }, .{ .from = 3, .to = 0, .past = .ledge, .size = 1 } };
+    const flat = struct {
+        fn heightAt(_: *const anyopaque, _: [2]f32, _: f32, _: f32) ?f32 {
+            return 0;
+        }
+    };
+    var made = try make(testing.allocator, &ground, .{ .points = &points, .edges = &edges }, .{ .context = &ground, .heightAt = flat.heightAt }, &.init(false));
+    defer made.deinit();
+    try made.skin.validate(sheets.len);
+    try testing.expectEqual(1, made.skin.pieces.len);
+    try testing.expectEqualSlices(u32, &.{ 0, 0, LooseGroundSkin.none }, made.skin.by_sheet);
+    for (made.skin.vertices) |*vertex| if (@abs(vertex.at[0] - 0.6) > 1e-3) try testing.expectEqual(@as(u24, @intFromBool(vertex.at[0] > 0.6)), vertex.of.sheet);
+}
+
+test "a corner at the edge of a step is on that step, not on the next one" {
+    const sheets = [_]LooseGround.Sheet{ .{ .at = .{ 0, 0 }, .base = 0 }, .{ .at = .{ 0, 0 }, .base = 0.2 } };
+    var samples: [sheets.len * LooseGround.samples_per_sheet]LooseGround.Sample = undefined;
+    for (&samples, 0..) |*sample, i| {
+        const x = (@as(f32, @floatFromInt(i % LooseGround.samples_per_sheet % LooseGround.sheet_side)) - 1) * 0.08;
+        const inside = if (i < LooseGround.samples_per_sheet) x - 0.6 else 0.6 - x;
+        sample.* = .{ .height = 0, .inside = @floatCast(inside), .inside_other = 1, .light = .{ 0, 0 } };
+    }
+    const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &.{} };
+    const maker: LooseGroundSkinMaker = .{ .arena = testing.failing_allocator, .ground = &ground, .floors = undefined };
+    for ([_]f32{ 0.5, 0.6, 0.62 }) |x| try testing.expectEqual(1, maker.sheetAt(&.{ 0, 1 }, .{ .x = x, .y = 0.2, .z = 0.5 }));
+    for ([_]f32{ 0.58, 0.6, 0.7 }) |x| try testing.expectEqual(0, maker.sheetAt(&.{ 0, 1 }, .{ .x = x, .y = 0, .z = 0.5 }));
+    try testing.expectEqual(null, maker.sheetAt(&.{ 0, 1 }, .{ .x = 0.5, .y = 1, .z = 0.5 }));
 }
 
 test "a hole within a sheet that has no other edge is found, and without any there is nothing" {

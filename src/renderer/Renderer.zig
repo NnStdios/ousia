@@ -25,6 +25,7 @@ const ParticleCounts = @import("ParticleCounts.zig");
 const ParticleShape = @import("ParticleShape.zig");
 const GroundFog = @import("GroundFog.zig");
 const LooseGround = @import("LooseGround.zig");
+const LooseGroundSkin = @import("LooseGroundSkin.zig");
 const GroundFogQuality = @import("GroundFogQuality.zig");
 const ParticleWorld = @import("ParticleWorld.zig");
 const Weather = @import("Weather.zig");
@@ -435,6 +436,13 @@ pub fn stepGroundFog(renderer: *Renderer, seconds: f32, stirrers: []const Ground
 /// it takes 100 MB on the GPU, and 13 KB for each of its sheets.
 pub fn setLooseGround(renderer: *Renderer, ground: ?LooseGround) LooseGroundError!void {
     return renderer.backend.setLooseGround(ground);
+}
+
+/// Gives the loose ground there is closed meshes that end just where its floors do, for the sheets that have one in `skin`:
+/// near the camera those are drawn by them, as far as `LooseGround.State.skin_reach` says. All of it is copied. Null, or
+/// another ground, takes them away.
+pub fn setLooseGroundSkin(renderer: *Renderer, skin: ?*const LooseGroundSkin) LooseGroundError!void {
+    return renderer.backend.setLooseGroundSkin(skin);
 }
 
 /// Says how much of the loose ground each of its samples gets of what lies in

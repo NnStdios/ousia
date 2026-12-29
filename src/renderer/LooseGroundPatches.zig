@@ -11,6 +11,7 @@ const core = @import("core");
 const Frustum = @import("Frustum.zig");
 const LooseGround = @import("LooseGround.zig");
 const LooseGroundOutline = @import("LooseGroundOutline.zig");
+const LooseGroundSkin = @import("LooseGroundSkin.zig");
 const LooseGroundTiles = @import("LooseGroundTiles.zig");
 
 const Vec3 = core.math.Vec3;
@@ -81,6 +82,15 @@ slots: std.ArrayList(u32) = .empty,
 slots_by_sheet: std.ArrayList(u32) = .empty,
 /// Reused to go over the sheets from about the nearest: as found, and in that order.
 seen: std.ArrayList(Near) = .empty,
+/// The pieces of a `LooseGroundSkin` to draw instead of the sheets that `skin_of` has them for, as far as `skin_reach`,
+/// m; found with the others.
+skinned: std.ArrayList(u32) = .empty,
+/// By piece, whether it is among those.
+is_skinned: std.ArrayList(bool) = .empty,
+/// `LooseGroundSkin.by_sheet`, of `skin_count` pieces, or empty. Set all of these before `select`.
+skin_of: []const u32 = &.{},
+skin_count: usize = 0,
+skin_reach: f32 = 0,
 near: std.ArrayList(Near) = .empty,
 
 const Near = struct {
@@ -103,6 +113,8 @@ pub fn deinit(patches: *LooseGroundPatches) void {
     patches.slots.deinit(patches.gpa);
     patches.slots_by_sheet.deinit(patches.gpa);
     patches.seen.deinit(patches.gpa);
+    patches.skinned.deinit(patches.gpa);
+    patches.is_skinned.deinit(patches.gpa);
     patches.near.deinit(patches.gpa);
 }
 
@@ -111,6 +123,9 @@ pub fn select(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f
     for (&patches.by_step) |*list| list.clearRetainingCapacity();
     for (&patches.under) |*list| list.clearRetainingCapacity();
     for (&patches.rims) |*list| list.clearRetainingCapacity();
+    patches.skinned.clearRetainingCapacity();
+    try patches.is_skinned.resize(patches.gpa, patches.skin_count);
+    @memset(patches.is_skinned.items, false);
     patches.slots.clearRetainingCapacity();
     try patches.slots_by_sheet.resize(patches.gpa, ground.sheets.len);
     @memset(patches.slots_by_sheet.items, LooseGroundTiles.none);
@@ -165,6 +180,15 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
         for (0..ground.fine_parts * ground.fine_parts) |part| try patches.slots.append(patches.gpa, tiles.slotOf(near.sheet, part));
     }
     const outline = &ground.outlines[near.sheet];
+    const skin = if (near.sheet < patches.skin_of.len) patches.skin_of[near.sheet] else LooseGroundSkin.none;
+    // A piece may be that of several sheets.
+    const has_skin = skin != LooseGroundSkin.none and (near.distance < patches.skin_reach or patches.is_skinned.items[skin]);
+    if (has_skin) {
+        if (!patches.is_skinned.items[skin]) try patches.skinned.append(patches.gpa, skin);
+        patches.is_skinned.items[skin] = true;
+        // The rest is its underside.
+        if (eye.y >= outline.high) return;
+    }
     const is_touched = slots != LooseGroundTiles.none;
     const plain = reachesOf(outline, reach_untouched);
     const touched = if (is_touched) reachesOf(outline, reach_touched) else plain;
@@ -185,6 +209,7 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
         .high = outline.high + rise_most * depth,
         .plain = &plain,
         .touched = &touched,
+        .has_skin = has_skin,
     };
     if (size > whole) return selection.append(.{ 0, 0 }, size, reaches);
     return selection.visit(.{ 0, 0 }, whole);
@@ -227,6 +252,7 @@ const Selection = struct {
     high: f32,
     plain: *const [size_max + 1]f32,
     touched: *const [size_max + 1]f32,
+    has_skin: bool,
 
     fn sideOf(s: *const Selection, size: u5) f32 {
         return s.ground.sheetSize() / @as(f32, @floatFromInt(@as(u32, 1) << (whole - size)));
@@ -260,7 +286,7 @@ const Selection = struct {
         const side = s.sideOf(@min(size, whole));
         // The largest have none to move onto.
         const reach = if (size == size_max) 1e6 else reaches[size];
-        try s.addRims(at, side, step);
+        if (!s.has_skin) try s.addRims(at, side, step);
         const patch: Patch = .{
             .sheet = s.sheet,
             .slots = s.slots,
@@ -270,7 +296,7 @@ const Selection = struct {
             .morph_from = reach * (1 - morph_share),
             .morph_to = reach,
         };
-        try s.patches.by_step[step].append(s.patches.gpa, patch);
+        if (!s.has_skin) try s.patches.by_step[step].append(s.patches.gpa, patch);
         if (s.eye.y < s.outline.high and s.distance < under_reach) try s.patches.under[step].append(s.patches.gpa, patch);
     }
 

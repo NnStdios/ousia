@@ -17,6 +17,7 @@ const Textures = @import("Textures.zig");
 const WorldPass = @import("WorldPass.zig");
 const Frustum = @import("../Frustum.zig");
 const LooseGround = @import("../LooseGround.zig");
+const LooseGroundSkin = @import("../LooseGroundSkin.zig");
 const patches_ = @import("../LooseGroundPatches.zig").LooseGroundPatches;
 const tunnels_ = @import("../LooseGroundTunnels.zig").LooseGroundTunnels;
 
@@ -55,6 +56,13 @@ const under_index_count = count: {
     break :count count;
 };
 
+/// The rows of corners round an edge of a `LooseGroundSkin`. Must match `skin_rows` in `shaders/loose_ground_draw.slang`.
+const skin_rows = 13;
+const skin_index_count = LooseGroundSkin.run_quads * (skin_rows - 1) * 6;
+/// From these on they are numbers of the skin's own vertices, and of those rows. Must match the same there.
+const skin_top_first = 1 << 24;
+const skin_edge_first = 1 << 25;
+
 fn underCount(step_index: usize) u32 {
     const across = @as(u32, patches_.quads) >> @intCast(step_index);
     return across * across * 6;
@@ -67,6 +75,8 @@ fn indexCount(step_index: usize) u32 {
 
 /// The corners of a patch's triangles, made with the first ground.
 indices: ?GpuBuffer = null,
+/// Of all scenes of a frame, the pieces of the skin.
+skinned: std.ArrayList(u32) = .empty,
 warned: bool = false,
 
 /// What a scene draws of it.
@@ -81,18 +91,23 @@ pub const Prepared = struct {
     rim_count: u32,
     /// Of tunnels, those near and far.
     tunnel_counts: [2]u32,
+    /// Which of `skinned` it draws.
+    first_skinned: usize,
+    skinned_count: usize,
 };
 
-pub fn deinit(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAllocator) void {
+/// `gpa` is that of `prepare`.
+pub fn deinit(pass: *LooseGroundPass, gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllocator) void {
+    pass.skinned.deinit(gpa);
     if (pass.indices) |*indices| indices.deinit(context, allocator);
 }
 
 /// Makes what every ground is drawn with. Call before the first is shown.
 pub fn ready(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAllocator, uploads: *BufferUploads) (GpuBuffer.Error || std.mem.Allocator.Error)!void {
     if (pass.indices != null) return;
-    var buffer: GpuBuffer = try .initFor(context, allocator, (index_count + rim_index_count + tunnel_corners + tunnel_far_corners + under_index_count) * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
+    var buffer: GpuBuffer = try .initFor(context, allocator, (index_count + rim_index_count + tunnel_corners + tunnel_far_corners + under_index_count + skin_index_count) * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
     errdefer buffer.deinit(context, allocator);
-    const indices = patchIndices() ++ rimIndices() ++ tunnelIndices(tunnel_corners, &nearRings(), 1) ++ tunnelIndices(tunnel_far_corners, &far_rings, 2) ++ underIndices();
+    const indices = patchIndices() ++ rimIndices() ++ tunnelIndices(tunnel_corners, &nearRings(), 1) ++ tunnelIndices(tunnel_far_corners, &far_rings, 2) ++ underIndices() ++ skinIndices();
     try uploads.write(buffer.handle, 0, std.mem.sliceAsBytes(&indices));
     pass.indices = buffer;
 }
@@ -157,6 +172,22 @@ fn rimIndices() [rim_index_count]u16 {
     return indices;
 }
 
+/// Of the rows along one run of a skin's edge, facing out.
+fn skinIndices() [skin_index_count]u16 {
+    @setEvalBranchQuota(10000);
+    var indices: [skin_index_count]u16 = undefined;
+    var at: usize = 0;
+    for (0..LooseGroundSkin.run_quads) |column| for (0..skin_rows - 1) |row| {
+        const upper = column * skin_rows + row;
+        const beside = upper + skin_rows;
+        for ([_]usize{ upper, upper + 1, beside, upper + 1, beside + 1, beside }) |corner| {
+            indices[at] = @intCast(corner);
+            at += 1;
+        }
+    };
+    return indices;
+}
+
 fn nearRings() [tunnel_rings]usize {
     var rings: [tunnel_rings]usize = undefined;
     for (&rings, 0..) |*ring, i| ring.* = i;
@@ -188,12 +219,20 @@ fn cornerAt(i: usize, step_index: usize, across: usize) usize {
     return ((i - 1) << @intCast(step_index)) + 1;
 }
 
+/// Forgets the last frame's scenes.
+pub fn reset(pass: *LooseGroundPass) void {
+    pass.skinned.clearRetainingCapacity();
+}
+
 /// What a scene seen from `eye` through `frustum` draws, written for this
 /// frame; null for nothing.
-pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim, tunnels: []const LooseGround.Tunnel, frustum: Frustum, eye: Vec3) FrameArena.Error!?Prepared {
+pub fn prepare(pass: *LooseGroundPass, gpa: std.mem.Allocator, arena: *FrameArena, sim: *LooseGroundSim, tunnels: []const LooseGround.Tunnel, frustum: Frustum, eye: Vec3) (FrameArena.Error || std.mem.Allocator.Error)!?Prepared {
     var ground = sim.gpuGround() orelse return null;
     if (pass.indices == null) return null;
     const plan = &sim.plan.?;
+    plan.patches.skin_of = if (sim.skin) |*skin| skin.by_sheet else &.{};
+    plan.patches.skin_count = if (sim.skin) |*skin| skin.pieces.len else 0;
+    plan.patches.skin_reach = sim.state.skin_reach;
     try plan.patches.select(&sim.ground.?, sim.state.depth, &plan.tiles, frustum, eye);
     var counts: [patches_.step_count]u32 = undefined;
     var total: usize = 0;
@@ -201,13 +240,16 @@ pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim,
         count.* = @intCast(list.items.len);
         total += list.items.len;
     }
-    if (total == 0) return null;
+    const skinned = plan.patches.skinned.items;
+    if (total == 0 and skinned.len == 0) return null;
+    const first_skinned = pass.skinned.items.len;
+    try pass.skinned.appendSlice(gpa, skinned);
     var under_counts: [patches_.step_count]u32 = undefined;
     for (&under_counts, &plan.patches.under) |*count, *list| {
         count.* = @intCast(list.items.len);
         total += list.items.len;
     }
-    const piece = try arena.alloc(total * @sizeOf(patches_.Patch));
+    const piece = try arena.alloc(@max(total, 1) * @sizeOf(patches_.Patch));
     ground.patches = piece.address;
     var at: usize = 0;
     for (plan.patches.by_step ++ plan.patches.under) |list| {
@@ -248,7 +290,7 @@ pub fn prepare(pass: *LooseGroundPass, arena: *FrameArena, sim: *LooseGroundSim,
         ground.tunnel_starts = (try arena.write(std.mem.asBytes(&cut.starts))).address;
         ground.tunnels_near = (try arena.write(std.mem.sliceAsBytes(cut.near.items))).address;
     }
-    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_counts = counts, .under_counts = under_counts, .rim_count = @intCast(rim_count), .tunnel_counts = .{ seen.near, @intCast(seen.all.len - seen.near) } };
+    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .patch_counts = counts, .under_counts = under_counts, .rim_count = @intCast(rim_count), .tunnel_counts = .{ seen.near, @intCast(seen.all.len - seen.near) }, .first_skinned = first_skinned, .skinned_count = skinned.len };
 }
 
 /// Has what draws `draw` compiled in the background, so that it is there once the ground is.
@@ -258,7 +300,7 @@ pub fn warmUp(surfaces: SurfaceDrawing, draw: *const LooseGround.Draw, shades: b
 
 /// Records it into the scene at `scene`, with the viewport and scissor
 /// already set. Nothing until its shader is compiled.
-pub fn record(pass: *LooseGroundPass, surfaces: SurfaceDrawing, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, textures: *const Textures, prepared: *const Prepared, draw: *const LooseGround.Draw, shades: bool, scene: vk.DeviceAddress) SurfaceDrawing.Error!void {
+pub fn record(pass: *LooseGroundPass, sim: *const LooseGroundSim, surfaces: SurfaceDrawing, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, textures: *const Textures, prepared: *const Prepared, draw: *const LooseGround.Draw, shades: bool, scene: vk.DeviceAddress) SurfaceDrawing.Error!void {
     const pipeline = try surfaces.looseGroundPipeline(draw.material, shades) orelse {
         if (draw.material.shader == null and !pass.warned) {
             log.warn(.render, "loose ground's material has no shader; not drawing it (logged once)", .{});
@@ -304,6 +346,21 @@ pub fn record(pass: *LooseGroundPass, surfaces: SurfaceDrawing, vkd: vk.DevicePr
     const near, const far = prepared.tunnel_counts;
     if (near > 0) vkd.cmdDrawIndexed(command_buffer, tunnel_corners, near, index_count + rim_index_count, 0, 0);
     if (far > 0) vkd.cmdDrawIndexed(command_buffer, tunnel_far_corners, far, index_count + rim_index_count + tunnel_corners, 0, near);
+    const skin = if (sim.skin) |*skin| skin else return;
+    const skinned = pass.skinned.items[prepared.first_skinned..][0..prepared.skinned_count];
+    if (skinned.len == 0) return;
+    // Their backs are seen through holes in them.
+    vkd.cmdSetCullMode(command_buffer, .{});
+    for (skinned) |number| {
+        const piece = &skin.pieces[number];
+        if (piece.run_count > 0) vkd.cmdDrawIndexed(command_buffer, skin_index_count, piece.run_count, first_under, skin_edge_first, piece.first_run);
+    }
+    vkd.cmdSetCullMode(command_buffer, .{ .back = true });
+    vkd.cmdBindIndexBuffer(command_buffer, skin.indices.handle, 0, .uint16);
+    for (skinned) |number| {
+        const piece = &skin.pieces[number];
+        vkd.cmdDrawIndexed(command_buffer, piece.index_count, 1, piece.first_index, @intCast(skin_top_first + piece.first_vertex), 0);
+    }
 }
 
 test "a patch's triangles all face up, as the world's do, and cover it once whichever its step" {

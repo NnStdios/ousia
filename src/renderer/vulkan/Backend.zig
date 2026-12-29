@@ -46,6 +46,7 @@ const ParticleShape = @import("../ParticleShape.zig");
 const GroundFog = @import("../GroundFog.zig");
 const gpu_fault = @import("gpu_fault.zig");
 const LooseGround = @import("../LooseGround.zig");
+const LooseGroundSkin = @import("../LooseGroundSkin.zig");
 const GroundFogQuality = @import("../GroundFogQuality.zig");
 const Overlay = @import("../Overlay.zig");
 const ParticleWorld = @import("../ParticleWorld.zig");
@@ -76,7 +77,7 @@ pub const MeshError = Meshes.Error;
 /// Failures of `setGroundFogs`, logged before returning.
 pub const GroundFogError = GroundFogSim.SetError;
 /// See `Renderer.LooseGroundError`.
-pub const LooseGroundError = LooseGround.Error || GpuBuffer.Error || std.mem.Allocator.Error;
+pub const LooseGroundError = LooseGround.Error || LooseGroundSkin.Error || GpuBuffer.Error || std.mem.Allocator.Error;
 
 /// Failures of `setParticleWorld`, logged before returning.
 pub const ParticleWorldError = ParticleCollisions.Error;
@@ -403,6 +404,11 @@ pub fn stepGroundFog(backend: *Backend, seconds: f32, stirrers: []const GroundFo
 pub fn setLooseGround(backend: *Backend, ground: ?LooseGround) LooseGroundError!void {
     if (ground != null) try backend.recorder.scenes.loose_ground_pass.ready(backend.context, &backend.gpu_allocator, &backend.meshes.uploads);
     return backend.recorder.loose_ground.set(ground, backend.frames.submitted);
+}
+
+/// Gives it meshes for its sheets; see `Renderer.setLooseGroundSkin`.
+pub fn setLooseGroundSkin(backend: *Backend, skin: ?*const LooseGroundSkin) LooseGroundError!void {
+    return backend.recorder.loose_ground.setSkin(backend.context, &backend.gpu_allocator, &backend.meshes.uploads, skin, backend.frames.submitted);
 }
 
 /// Says how much of it each spot gets; see `Renderer.setLooseGroundShares`.

@@ -25,6 +25,8 @@ const Texture = @import("../Texture.zig");
 const LooseGroundPatches = @import("../LooseGroundPatches.zig");
 const LooseGroundTunnels = @import("../LooseGroundTunnels.zig");
 const LooseGroundTiles = @import("../LooseGroundTiles.zig");
+const LooseGroundSkin = @import("../LooseGroundSkin.zig");
+const LooseGroundSkinBuffers = @import("LooseGroundSkinBuffers.zig");
 const WorldPass = @import("WorldPass.zig");
 
 const Vec3 = core.math.Vec3;
@@ -147,6 +149,9 @@ pub const GpuGround = extern struct {
     touched: vk.DeviceAddress,
     laid_by_tile: vk.DeviceAddress = 0,
     slots_by_sheet: vk.DeviceAddress = 0,
+    skin_vertices: vk.DeviceAddress = 0,
+    skin_rings: vk.DeviceAddress = 0,
+    skin_runs: vk.DeviceAddress = 0,
     fine_from: f32,
     fine_to: f32,
     parts: u32,
@@ -225,6 +230,9 @@ shares_changed: bool = false,
 lightmaps: WorldPass.LightmapSlots = .{},
 made: ?Made = null,
 retired: Retired(Made) = .{},
+/// The meshes of its sheets; null without any.
+skin: ?LooseGroundSkinBuffers = null,
+retired_skins: Retired(LooseGroundSkinBuffers) = .{},
 /// `shapes_max` of them, one after the other; made with the first.
 shapes: ?GpuBuffer = null,
 layout: ?vk.DescriptorSetLayout = null,
@@ -253,6 +261,8 @@ pub fn deinit(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllo
     sim.shares.deinit(sim.gpa);
     if (sim.made) |*made| made.deinit(context, allocator);
     sim.retired.deinit(sim.gpa, context, allocator);
+    if (sim.skin) |*skin| skin.deinit(context, allocator);
+    sim.retired_skins.deinit(sim.gpa, context, allocator);
     if (sim.shapes) |*shapes| shapes.deinit(context, allocator);
     sim.programs.deinit(&context.device);
     if (sim.layout) |layout| vkd.destroyDescriptorSetLayout(layout, null);
@@ -266,6 +276,7 @@ pub fn deinit(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllo
 pub fn set(sim: *LooseGroundSim, ground: ?LooseGround, submitted: u64) (LooseGround.Error || std.mem.Allocator.Error)!void {
     if (ground) |*wanted| try wanted.validate();
     try sim.retired.reserve(sim.gpa, 1);
+    try sim.retired_skins.reserve(sim.gpa, 1);
     const plan: ?Plan = if (ground) |*wanted| new: {
         try sim.shares.resize(sim.gpa, wanted.samples.len);
         var tiles: LooseGroundTiles = try .init(sim.gpa, wanted.*);
@@ -281,9 +292,29 @@ pub fn set(sim: *LooseGroundSim, ground: ?LooseGround, submitted: u64) (LooseGro
     sim.plan = plan;
     if (sim.made) |made| sim.retired.add(made, submitted);
     sim.made = null;
+    sim.dropSkin(submitted);
     sim.ground = ground;
     sim.unlaid = true;
     sim.forgetPresses();
+}
+
+/// See `Renderer.setLooseGroundSkin`.
+pub fn setSkin(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllocator, uploads: *BufferUploads, skin: ?*const LooseGroundSkin, submitted: u64) (LooseGroundSkin.Error || GpuBuffer.Error || std.mem.Allocator.Error)!void {
+    try sim.retired_skins.reserve(sim.gpa, 1);
+    const made: ?LooseGroundSkinBuffers = if (skin) |wanted| new: {
+        const sheet_count = if (sim.ground) |*ground| ground.sheets.len else 0;
+        try wanted.validate(sheet_count);
+        if (wanted.pieces.len == 0) break :new null;
+        break :new try .init(sim.gpa, context, allocator, uploads, wanted);
+    } else null;
+    sim.dropSkin(submitted);
+    sim.skin = made;
+}
+
+/// Has room for it, by its callers.
+fn dropSkin(sim: *LooseGroundSim, submitted: u64) void {
+    if (sim.skin) |skin| sim.retired_skins.add(skin, submitted);
+    sim.skin = null;
 }
 
 /// See `Renderer.setLooseGroundShares`.
@@ -392,6 +423,7 @@ pub fn step(sim: *LooseGroundSim, seconds: f32, state: LooseGround.State) void {
 /// Frees what no frame in flight uses any more, `submitted` frames in.
 pub fn collect(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllocator, submitted: u64) void {
     sim.retired.collect(context, allocator, submitted);
+    sim.retired_skins.collect(context, allocator, submitted);
 }
 
 /// Readies what the frame about to be recorded does to the ground, seen from
@@ -482,6 +514,9 @@ pub fn gpuGround(sim: *const LooseGroundSim) ?GpuGround {
     return .{
         .bed = sim.gpuBed(),
         .touched = images.touched.address,
+        .skin_vertices = if (sim.skin) |*skin| skin.vertices.address else 0,
+        .skin_rings = if (sim.skin) |*skin| skin.rings.address else 0,
+        .skin_runs = if (sim.skin) |*skin| skin.runs.address else 0,
         .fine_from = if (sim.state.fine) ground.fine_reach * fine_fades_from else 0,
         .fine_to = if (sim.state.fine) ground.fine_reach else 0,
         .parts = ground.fine_parts,
@@ -653,5 +688,5 @@ const Recording = struct {
 comptime {
     std.debug.assert(@sizeOf(GpuPress) == 72 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 28);
     std.debug.assert(@sizeOf(GpuBed) == 56 and @offsetOf(Step, "samples") == 88 and @sizeOf(Step) == 160);
-    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 136 and @offsetOf(GpuGround, "laid") == 184 and @sizeOf(GpuSheet) == 32);
+    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 160 and @offsetOf(GpuGround, "laid") == 208 and @sizeOf(GpuSheet) == 32);
 }

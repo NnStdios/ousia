@@ -162,6 +162,8 @@ pub const State = struct {
     fine: bool = true,
     /// Whether it shades itself, in dents and behind rims.
     shades: bool = true,
+    /// How far from the camera sheets are drawn by the meshes of `Renderer.setLooseGroundSkin`, those that have one, m; 0 for none.
+    skin_reach: f32 = 0,
 
     /// With every value one that can be drawn.
     pub fn clamped(state: State) State {
@@ -173,6 +175,7 @@ pub const State = struct {
         result.bare_depth = finite(state.bare_depth, 0, depth_max);
         result.bare_seed = finite(state.bare_seed, 0, 1000);
         result.slide_degrees = finite(state.slide_degrees, 1, 89);
+        result.skin_reach = finite(state.skin_reach, 0, 1000);
         result.packed_slide_degrees = finite(state.packed_slide_degrees, result.slide_degrees, 89);
         return result;
     }

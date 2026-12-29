@@ -404,6 +404,29 @@ float4 shadedLip<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGroun
     return float4(shadeGround(draw.scene, surface, v.world, light, reflected, normal), 1.0);
 }
 
+// The rows round an edge of a sheet's own mesh. A shell: where a tunnel opens it one sees its other side.
+float4 shadedSkinEdge<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGround* ground)
+{
+    float3 eye = draw.scene.camera.xyz;
+    if (v.color.x <= 0.0 || isTunnelled(ground, v.world, no_tunnel, 0.0, eye))
+        discard;
+    v.lightmap_uv = skinLightPlace(ground.bed, place.sheet, v.lightmap_uv);
+    float3 normal = normalize(v.normal);
+    float3 facing = cross(ddy(v.world), ddx(v.world));
+    if (dot(facing, eye - v.world) * dot(facing, normal) < 0.0)
+        normal = -normal;
+    float depth = v.color.a;
+    v.color = float4(0.0, 0.0, 0.0, depth);
+    SurfaceInput input = worldInput<false>(v, true);
+    input.normal = normal;
+    input.loose = looseInput(ground, place.sheet, eye.xz, depth, 0.0, 0.0, 0.01);
+    Surface surface = S.surface(input);
+    surface.relief = noRelief();
+    float3 light = bakedLight(surface.normal, v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true);
+    float3 reflected = reflectedLight(draw.scene, surface, v.world, light, light);
+    return float4(shadeGround(draw.scene, surface, v.world, light, reflected, normal), 1.0);
+}
+
 // Loose ground as a game's shader draws it, which is given how it lies.
 public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace place)
 {
@@ -412,10 +435,16 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
         return shadedLip<S>(v, place, ground);
     if (place.tunnel == underside)
         return shadedUnderside<S>(v, place, ground);
-    if (place.tunnel != no_tunnel)
+    if (place.tunnel == skin_edge)
+        return shadedSkinEdge<S>(v, place, ground);
+    // Its own mesh ends where the floor does, so that needs no looking for.
+    bool is_skin = place.tunnel == skin_top;
+    if (place.tunnel != no_tunnel && !is_skin)
         return shadedTunnel<S>(v, place, ground);
     uint sheet = place.sheet;
     uint slots = place.slots;
+    if (is_skin)
+        v.lightmap_uv = skinLightPlace(ground.bed, sheet, v.lightmap_uv);
     float2 local = clamp(v.world.xz - ground.bed.sheets[sheet].corner, 0.0, ground.size);
     if (isTunnelled(ground, v.world, no_tunnel, tunnel_into, draw.scene.camera.xyz))
     {
@@ -439,8 +468,8 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     if (depth < loose_near_thin * loose_thin)
     {
         LooseSpot spot = untouchedAt(ground.bed, sheet, local, float2(1.0));
-        depth = spot.depth + drawn.x;
-        share = spot.share;
+        share = is_skin ? v.color.y : spot.share;
+        depth = (is_skin ? spot.full * share : spot.depth) + drawn.x;
         if (share <= 0.0 || depth < thinnestAt(share))
             discard;
     }
@@ -448,6 +477,7 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     WorldVertex own = v;
     float2 slope = v.normal.xz - float2(drawn.z, drawn.w) * seen * raisedSlope(depth, share);
     own.normal = normalize(float3(slope.x, 1.0, slope.y));
+    own.color = float4(0.0, 0.0, 0.0, v.color.a);
     SurfaceInput input = worldInput<false>(own, true);
     input.loose = looseInput(ground, sheet, draw.scene.camera.xz, v.color.a + drawn.x, drawn.x, saturate(drawn.y), cell);
     Surface surface = S.surface(input);

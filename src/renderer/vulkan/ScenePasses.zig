@@ -198,7 +198,7 @@ pub fn deinit(passes: *ScenePasses, context: *const Context, allocator: *GpuAllo
     passes.transparent_pass.deinit(passes.gpa);
     passes.subsurface.deinit(context, allocator, builder);
     passes.ground_fog_pass.deinit(context, allocator, builder);
-    passes.loose_ground_pass.deinit(context, allocator);
+    passes.loose_ground_pass.deinit(passes.gpa, context, allocator);
     passes.dynamic_lights.deinit();
     passes.reflection_probes.deinit();
     passes.scenes.deinit(passes.gpa);
@@ -208,6 +208,7 @@ pub fn deinit(passes: *ScenePasses, context: *const Context, allocator: *GpuAllo
 pub fn reset(passes: *ScenePasses) void {
     passes.scenes.clearRetainingCapacity();
     passes.transparent_pass.reset();
+    passes.loose_ground_pass.reset();
     passes.subsurface.pieces.clearRetainingCapacity();
 }
 
@@ -245,7 +246,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
     }, submitted) else 0) else 0;
     const ground_fog = if (passes.ground_fog) |sim| (if (list.ground_fog and light == .all) try passes.ground_fog_pass.prepare(arena, sim, frustum, brightness) else null) else null;
     const fogs: []const u8 = if (ground_fog) |*fog| (if (passes.ground_fog_pass.draws) std.mem.asBytes(&fog.constants) else &.{}) else &.{};
-    const loose_ground = if (passes.loose_ground) |sim| (if (list.loose_ground != null and light == .all) try passes.loose_ground_pass.prepare(arena, sim, list.loose_ground.?.tunnels, frustum, eyeOf(camera.view)) else null) else null;
+    const loose_ground = if (passes.loose_ground) |sim| (if (list.loose_ground != null and light == .all) try passes.loose_ground_pass.prepare(passes.gpa, arena, sim, list.loose_ground.?.tunnels, frustum, eyeOf(camera.view)) else null) else null;
     try passes.scenes.append(passes.gpa, .{
         .list = list,
         .camera = camera,
@@ -358,7 +359,7 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
         if (scene.loose_ground) |*prepared| {
             r.vkd.cmdSetViewport(r.command_buffer, 0, &.{scene_viewport});
             r.vkd.cmdSetScissor(r.command_buffer, 0, &.{scissor});
-            try passes.loose_ground_pass.record(surfaces, r.vkd, r.command_buffer, r.textures, prepared, &scene.list.loose_ground.?, passes.loose_ground.?.state.shades, scene.constants);
+            try passes.loose_ground_pass.record(passes.loose_ground.?, surfaces, r.vkd, r.command_buffer, r.textures, prepared, &scene.list.loose_ground.?, passes.loose_ground.?.state.shades, scene.constants);
             r.timers.mark(r.vkd, r.command_buffer, "loose_ground", "draw");
         }
         if (scene.list.world) |world| {

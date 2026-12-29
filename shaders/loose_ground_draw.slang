@@ -312,10 +312,78 @@ LooseVertex undersideAt(LooseGround* ground, LoosePatch patch, int2 corner)
     return output;
 }
 
+// From these vertices on they are those of the meshes that sheets have of their own (`LooseGroundSkin`), by their number
+// among all of them, and of the rows round the edges of those. Must match src/renderer/vulkan/LooseGroundPass.zig.
+static const uint skin_top_first = 1 << 24;
+static const uint skin_edge_first = 1 << 25;
+static const uint skin_rows = 13;
+// How far the last row lies in under the edge, and under the floor, m.
+static const float skin_closes = 0.004;
+static const float skin_under = 0.003;
+// How far a sheet's border hangs down, m, to hide what rounding leaves open there.
+static const float skin_seam_hangs = 0.08;
+
+LooseVertex skinVertexAt(SkinVertex v, SkinTop top, float3 world, float3 normal, float2 light_at, uint kind)
+{
+    WorldVertex surface;
+    surface.world = world;
+    surface.position = worldPosition(world);
+    surface.normal = normal;
+    surface.tangent = float4(1.0, 0.0, 0.0, 1.0);
+    surface.color = float4(top.height, top.share, top.full, top.depth);
+    surface.uv = world.xz;
+    // Of a triangle over two sheets each corner has its own, so it is only looked up per pixel.
+    surface.lightmap_uv = light_at;
+    LooseVertex output;
+    output.surface = surface;
+    output.place = { v.sheet(), top.slots, kind };
+    output.insides = { 1.0, 1.0 };
+    return output;
+}
+
+LooseVertex skinEdgeVertex(LooseGround* ground, SkinRun run, uint index)
+{
+    SkinRing ring = ground.skin_rings[run.first + min(index / skin_rows, run.count - 1)];
+    uint row = index % skin_rows;
+    SkinTop top = skinTopAt(ground, ring.vertex, worldCamera());
+    float3 normal = float3(-top.slope.x, 1.0, -top.slope.y);
+    float3 world = ring.vertex.at + float3(0.0, top.height, 0.0);
+    if (ring.isSeam())
+    {
+        float low = min(top.height, max(top.height - skin_seam_hangs, -skin_under));
+        world.y = ring.vertex.at.y + lerp(top.height, low, float(row) / float(skin_rows - 1));
+        return skinVertexAt(ring.vertex, top, world, normal, ring.vertex.lightAt(), skin_top);
+    }
+    float2 out_ = ring.out_();
+    float2 light_at = lerp(ring.vertex.lightAt(), ring.vertex.at.xz, smoothstep(0.1, 0.6, float(row) / float(skin_rows - 1)));
+    if (top.height > 0.0 && row > 0)
+    {
+        SkinRound round_ = skinRoundAt(ring, top);
+        const float apart = 0.03;
+        float share = float(row) / float(skin_rows - 2);
+        float2 past = row == skin_rows - 1 ? float2(-skin_closes, -skin_under) : round_.at(share);
+        world = ring.vertex.at + float3(out_.x * past.x, past.y, out_.y * past.x);
+        float2 way = round_.at(min(share + apart, 1.0)) - round_.at(max(min(share, 1.0) - apart, 0.0));
+        // Turned a quarter from the way down.
+        float3 side = float3(-out_.x * way.y, way.x, -out_.y * way.y);
+        side = normalize(side + float3(0.0, 1e-5, 0.0));
+        normal = normalize(lerp(normalize(normal), side, smoothstep(0.0, 0.35, share)));
+    }
+    return skinVertexAt(ring.vertex, top, world, normal, light_at, skin_edge);
+}
+
 [shader("vertex")]
 LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID)
 {
     LooseGround* ground = worldLooseGround();
+    if (vertex_index >= skin_edge_first)
+        return skinEdgeVertex(ground, ground.skin_runs[instance], vertex_index - skin_edge_first);
+    if (vertex_index >= skin_top_first)
+    {
+        SkinVertex v = ground.skin_vertices[vertex_index - skin_top_first];
+        SkinTop top = skinTopAt(ground, v, worldCamera());
+        return skinVertexAt(v, top, v.at + float3(0.0, top.height, 0.0), float3(-top.slope.x, 1.0, -top.slope.y), v.lightAt(), skin_top);
+    }
     if (vertex_index >= under_first)
     {
         uint own = vertex_index - under_first;
