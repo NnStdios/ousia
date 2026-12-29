@@ -162,7 +162,7 @@ fn add(found: *LooseGroundTunnels, ground: *const LooseGround, tunnel: *const Tu
                 const list = found.sheets.get(.{ x, z }) orelse continue;
                 for (list.items) |sheet| {
                     const outline = &ground.outlines[sheet];
-                    if (outline.covered == 0 or low[1] > outline.high + rise_most * found.depth or high[1] < outline.low) continue;
+                    if (outline.covered == 0 or low[1] > outline.high + rise_most * found.depth or high[1] < outline.low - LooseGround.lip_most) continue;
                     is_near = true;
                     try found.pieces.append(found.gpa, .{ .tunnel = index, .sheet = sheet, .start = shares[0] * length, .end = shares[1] * length });
                 }
@@ -220,6 +220,9 @@ test "a tunnel is drawn only where the ground may be, and found from every place
     try found.update(&ground, 0.4, &.{tunnel});
     try testing.expectEqual(before, found.pieces.items.len);
     try testing.expectEqual(0.02, found.tunnels.items[0].half_width);
+    // Below the floor it may still go through what hangs over its edge.
+    try found.update(&ground, 0.4, &.{.{ .from = .{ -0.3, 0.95, 0.5 }, .half_width = 0.02, .to = .{ 0, 0.95, 0.5 }, .is_closed = 1 }});
+    try testing.expect(found.pieces.items.len > 0);
     try found.update(&ground, 0.4, &.{});
     try testing.expectEqual(0, found.pieces.items.len);
     try testing.expectEqual(0, found.starts[bucket_count]);

@@ -31,6 +31,9 @@ fine_parts: u32 = 4,
 /// How far from the camera those go, m.
 fine_reach: f32 = 5,
 
+/// How far it hangs down over the edge of a floor at most, m. Must match `lip_hangs` in `shaders/loose_ground.slang`.
+pub const lip_most = 0.07;
+
 /// Squares between samples along each side of a sheet.
 pub const sheet_quads = 16;
 /// Samples along each side: those of its corners, and one more all around it, which the sheets beside it have too.

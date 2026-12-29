@@ -22,19 +22,12 @@ static const float slope_step = 0.02;
 // From this vertex on they are those of its sides at ledges, two for each square of a patch. Must match
 // `rim_first` in src/renderer/vulkan/LooseGroundPass.zig.
 static const uint rim_first = uint(corners_per_side * corners_per_side);
-// How far those go into the floor, m, and how steep they are shaded at their upper and lower end.
-static const float rim_dive = 0.002;
 // How far a side may go on past the other line that cuts the ground off, m, for both being the same to leave it.
 static const float rim_past = 0.0005;
-static const float2 rim_steep = float2(0.5, 2.0);
-// How far its lower end goes in over the floor, m, for an eye at least so far below that, m.
-static const float rim_under = 0.006;
-static const float rim_under_from = 0.3;
-// How far each side goes on over the next, m, for no pixel between the two to be left out, and more by how far it goes in.
-static const float2 rim_overlap = float2(0.0007, 0.3);
-// How far what lies at a ledge hangs down over it at most, m, for all that it is higher there than this, m.
-static const float overhang_most = 0.06;
-static const float overhang_full = 0.05;
+// How far each side goes on over the next, m, for no pixel between the two to be left out.
+static const float rim_overlap = 0.0007;
+// How far in under the edge the lip ends, m, which closes it where nothing is below that.
+static const float rim_closes = 0.004;
 struct LooseVertex
 {
     WorldVertex surface;
@@ -137,11 +130,14 @@ LooseCorner cornerAt(LooseGround* ground, LoosePatch patch, int2 corner)
     return found;
 }
 
-// Where the ground is cut off before a ledge, it gets a side there: a strip from where the cut goes through each
-// triangle of its mesh down to the floor, for one of the two lines and up to the other. Made of that triangle's own corners, so the two cannot come apart.
-// From `rim_hangs_from` on they are those of what hangs over from there, whose ragged end is found per pixel.
-static const uint rim_hangs_from = 12;
-static const uint rim_corners = 24;
+// Where the ground is cut off before a ledge, it wraps round that: a strip from where the cut goes through each triangle
+// of its mesh, for one of the two lines and up to the other. Made of that triangle's own corners, so the two cannot come
+// apart. So many corners along it, and down it, of which the last is back in under the edge. Must match
+// src/renderer/vulkan/LooseGroundPass.zig.
+static const uint rim_along = 5;
+static const uint rim_down = 9;
+static const uint rim_strip = rim_along * rim_down;
+static const uint rim_corners = 2 * rim_strip;
 
 LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
 {
@@ -149,9 +145,8 @@ LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
     uint line = (rim >> 6) & 1;
     int step = int(patch.step);
     int2 square = int2(rim & 7, (rim >> 3) & 7) * step;
-    bool hangs = index >= rim_hangs_from;
-    index %= rim_hangs_from;
-    bool second = index >= 6;
+    bool second = index >= rim_strip;
+    index %= rim_strip;
     LooseCorner corners[3];
     corners[0] = cornerAt(ground, patch, square + (second ? int2(step, 0) : int2(0, 0)));
     corners[1] = cornerAt(ground, patch, square + int2(0, step));
@@ -170,56 +165,65 @@ LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
             continue;
         ends[count++] = a.towards(b, from / (from - to));
     }
-    if (count < 2)
+    float2 others = float2(ends[0].insides[1 - line], ends[1].insides[1 - line]) + rim_past;
+    if (count < 2 || all(others < 0.0))
     {
         LooseVertex none = corners[0].asVertex(patch);
         none.surface.position = float4(0.0);
         none.insides = { -1.0, -1.0 };
         return none;
     }
-    // Out of the ground, seen from above, as the corner farthest from the cut says.
+    // Only up to where the other line cuts it off, and there right at that, for both to end at the same corner.
+    float2 reach = float2(0.0, 1.0);
+    if (others.x < 0.0)
+        reach.x = others.x / (others.x - others.y);
+    if (others.y < 0.0)
+        reach.y = others.x / (others.x - others.y);
+    float overlap = rim_overlap / max(length(ends[1].world.xz - ends[0].world.xz), rim_overlap);
+    reach += float2(-overlap, overlap);
+    // Seen from outside its corners go to the left.
     float2 along = ends[1].world.xz - ends[0].world.xz;
-    float2 out_ = normalize(float2(along.y, -along.x) + 1e-9);
-    float farthest = 0.0;
-    bool is_out = false;
-    for (uint i = 0; i < 3; i++)
+    LooseCorner middle = ends[0].towards(ends[1], 0.5);
+    float2 corner_of = ground.bed.sheets[patch.sheet].corner;
+    float2 out_ = lipAt(ground.bed, patch.sheet, middle.world.xz - corner_of, line, middle.floor, 0.0).out_;
+    if (dot(float2(along.y, -along.x), out_) < 0.0)
+        reach = reach.yx;
+    uint column = index / rim_down;
+    uint row = index % rim_down;
+    LooseCorner end = ends[0].towards(ends[1], lerp(reach.x, reach.y, float(column) / float(rim_along - 1)));
+    float high = max(end.world.y - end.floor, 0.0);
+    LooseLip there = lipAt(ground.bed, patch.sheet, end.world.xz - corner_of, line, end.floor, high);
+    LooseVertex output = end.asVertex(patch);
+    output.place.tunnel = lip;
+    output.insides = { 1.0, 1.0 };
+    float3 world;
+    float3 normal;
+    if (row == rim_down - 1)
     {
-        float away = dot(corners[i].world.xz - ends[0].world.xz, out_);
-        if (abs(away) <= abs(farthest))
-            continue;
-        farthest = away;
-        is_out = corners[i].insides[line] < 0.0;
+        world = float3(end.world.x - there.out_.x * rim_closes, end.floor - 2.0 * under_lift, end.world.z - there.out_.y * rim_closes);
+        normal = float3(-there.out_.x, -1.0, -there.out_.y);
     }
-    bool flipped = (farthest > 0.0) != is_out;
-    if (flipped)
-        out_ = -out_;
-    uint corner = index % 6;
-    // Two triangles, facing out: upper first, upper second, lower first, and lower first, upper second, lower second.
-    bool at_second = corner == 1 || corner == 4 || corner == 5;
-    bool lower = corner == 2 || corner == 3 || corner == 5;
-    uint which = at_second != flipped ? 1 : 0;
-    float under = rim_under * saturate((ends[which].floor - worldCamera().y) / rim_under_from);
-    float overlap = rim_overlap.x + rim_overlap.y * under;
-    LooseCorner end = ends[1 - which].towards(ends[which], 1.0 + overlap / max(length(along), overlap));
-    end.insides = float2(end.insides[1 - line] + rim_past, 1.0);
-    if (hangs)
+    else
     {
-        float high = max(end.world.y - end.floor, 0.0);
-        end.world.y = end.floor + (lower ? -overhang_most * saturate(high / overhang_full) : rim_dive);
-        end.slope -= out_ * rim_steep.y;
-        LooseVertex output = end.asVertex(patch);
-        output.surface.color.x = lower ? 1.0 : 0.0;
-        output.place.tunnel = overhang;
-        return output;
+        // Closer together at its end, where it turns in under itself.
+        float down = float(row) / float(rim_down - 2);
+        float share = 1.0 - (1.0 - down) * (1.0 - down * 0.5);
+        const float apart = 0.02;
+        world = there.at(share);
+        // A thin one has its top and its end at one place.
+        float3 below = there.at(min(share + apart, 1.0)) - there.at(share - (share + apart > 1.0 ? apart : 0.0)) - float3(0.0, 1e-5, 0.0);
+        float2 beside = float2(there.out_.y, -there.out_.x) * apart;
+        LooseLip next = there;
+        next.edge += float3(beside.x, 0.0, beside.y);
+        normal = normalize(cross(next.at(share) - world, below));
+        normal *= dot(normal.xz, there.out_) < 0.0 ? -1.0 : 1.0;
+        float3 top = normalize(float3(-end.slope.x, 1.0, -end.slope.y));
+        normal = normalize(lerp(top, normal, smoothstep(0.0, 0.3, share)));
     }
-    if (lower)
-    {
-        end.world.y = min(end.floor - rim_dive, end.world.y);
-        // From under a ledge one would see in between the two.
-        end.world.xz -= out_ * under;
-    }
-    end.slope -= out_ * (lower ? rim_steep.y : rim_steep.x);
-    return end.asVertex(patch);
+    output.surface.world = world;
+    output.surface.position = worldPosition(world);
+    output.surface.normal = normalize(normal);
+    return output;
 }
 
 // From this vertex on they are those of a tunnel's wall, `tunnel_around` for each ring of it, the last few of them for a

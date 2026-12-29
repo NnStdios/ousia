@@ -260,7 +260,7 @@ public struct LoosePlace
     public nointerpolation uint sheet : TEXCOORD2;
     // As `LoosePatch.slots`.
     public nointerpolation uint slots : TEXCOORD3;
-    // Which tunnel's wall it is, `no_tunnel`, `underside`, or `overhang`.
+    // Which tunnel's wall it is, `no_tunnel`, `underside`, or `lip`.
     public nointerpolation uint tunnel : TEXCOORD4;
 };
 
@@ -281,11 +281,15 @@ float4 shadedTunnel<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGr
     SurfaceInput input = worldInput<false>(v, true);
     input.loose = looseInput(ground, place.sheet, eye.xz, 0.0, 0.0, 0.0, 0.01);
     LooseTop top = looseTopAt(input, v.world.xz);
-    float under = top.top - v.world.y;
-    if (!top.is_there || under < -tunnel_over || v.world.y < top.floor - 0.01)
-        discard;
     LooseSpot spot = untouchedAt(ground.bed, place.sheet, local, float2(0.0));
-    if (isTunnelledOut(ground, v.world, place.tunnel, tunnel_into, eye, top.floor, spot.depth))
+    float under = top.top - v.world.y;
+    // Past the edge of the floor there is only what wraps round that.
+    bool in_lip = any(spot.insides <= 0.0);
+    if (in_lip)
+        under = insideLip(ground.bed, place.sheet, local, v.world.y);
+    else if (!top.is_there || v.world.y < top.floor - 0.01)
+        discard;
+    if (under < (in_lip ? 0.0 : -tunnel_over) || isTunnelledOut(ground, v.world, in_lip ? lip : place.tunnel, tunnel_into, eye, top.floor, spot.depth))
         discard;
     LooseTunnel tunnel = ground.tunnels[place.tunnel];
     input.loose.depth = v.world.y - top.floor;
@@ -296,7 +300,7 @@ float4 shadedTunnel<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGr
     Surface surface = S.surface(input);
     surface.relief = noRelief();
     float2 insides = spot.insides;
-    float deep = max(min(under, min(insides.x, insides.y)), 0.0) / (2.0 * tunnel.half_width);
+    float deep = max(in_lip ? under : min(under, min(insides.x, insides.y)), 0.0) / (2.0 * tunnel.half_width);
     float3 open = max(1.0 / (1.0 + tunnel_lost * deep), tunnel_light_least);
     // The baked light is that of the ground's top, by which way it faces there.
     float3 light = bakedLight(normalize(surface.normal + float3(0.0, 1.0, 0.0)), v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true);
@@ -330,24 +334,14 @@ float4 shadedUnderside<S : ISurfaceShader>(WorldVertex v, LoosePlace place, Loos
     return float4(shadeGround(draw.scene, surface, v.world, light, light, v.normal), 1.0);
 }
 
-// How many waves of its end go along 1 m of what hangs over a ledge, large ones and small.
-static const float2 overhang_waves = float2(4.3, 19.0);
-// How much of its length is there everywhere, over where it and the floor meet.
-static const float overhang_least = 0.12;
-
-// What hangs over the edge of a floor: down to a ragged end, where it turns under.
-float4 shadedOverhang<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGround* ground)
+// The lip in which it wraps round the edge of a floor.
+float4 shadedLip<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGround* ground)
 {
     float3 eye = draw.scene.camera.xyz;
-    float pixel = max(length(ddx(v.world)), length(ddy(v.world)));
-    float3 at = float3(v.world.x, 0.0, v.world.z);
-    float large = noisePairAt(at * overhang_waves.x, pixel * overhang_waves.x).x;
-    float small = noisePairAt(at.zyx * overhang_waves.y, pixel * overhang_waves.y).x;
-    float left = clamp(1.6 * large * large + 0.7 * (small - 0.35), overhang_least, 1.0) - v.color.x;
-    if (left <= 0.0 || isTunnelledOut(ground, v.world, overhang, tunnel_into, eye, v.world.y, 0.0))
+    if (isTunnelledOut(ground, v.world, lip, tunnel_into, eye, v.world.y, 0.0))
         discard;
     SurfaceInput input = worldInput<false>(v, true);
-    input.normal = normalize(normalize(v.normal) - float3(0.0, 1.2 * (1.0 - saturate(left / 0.3)), 0.0));
+    input.normal = normalize(v.normal);
     input.loose = looseInput(ground, place.sheet, eye.xz, v.color.a, 0.0, 0.0, 0.01);
     Surface surface = S.surface(input);
     surface.relief = noRelief();
@@ -360,8 +354,8 @@ float4 shadedOverhang<S : ISurfaceShader>(WorldVertex v, LoosePlace place, Loose
 public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace place)
 {
     LooseGround* ground = worldLooseGround();
-    if (place.tunnel == overhang)
-        return shadedOverhang<S>(v, place, ground);
+    if (place.tunnel == lip)
+        return shadedLip<S>(v, place, ground);
     if (place.tunnel == underside)
         return shadedUnderside<S>(v, place, ground);
     if (place.tunnel != no_tunnel)

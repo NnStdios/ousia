@@ -33,9 +33,12 @@ const index_count = count: {
     break :count count;
 };
 /// The first corner of the sides it gets where it ends at ledges, which come after those of a patch, and how many
-/// each square of a patch has. Must match `rim_first` in `shaders/loose_ground_draw.slang`.
+/// each square of a patch has: along the ledge, and down over it. Must match those in `shaders/loose_ground_draw.slang`.
 const rim_first = (patches_.quads + 3) * (patches_.quads + 3);
-const rim_corners = 24;
+const rim_along = 5;
+const rim_down = 9;
+const rim_corners = 2 * rim_along * rim_down;
+const rim_index_count = 2 * (rim_along - 1) * (rim_down - 1) * 6;
 /// Of a stretch of a tunnel's wall: its rings, the corners round each, and the first of them. Must match the same there.
 const tunnel_rings = 28;
 const tunnel_around = 14;
@@ -87,7 +90,7 @@ pub fn deinit(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAl
 /// Makes what every ground is drawn with. Call before the first is shown.
 pub fn ready(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAllocator, uploads: *BufferUploads) (GpuBuffer.Error || std.mem.Allocator.Error)!void {
     if (pass.indices != null) return;
-    var buffer: GpuBuffer = try .initFor(context, allocator, (index_count + rim_corners + tunnel_corners + tunnel_far_corners + under_index_count) * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
+    var buffer: GpuBuffer = try .initFor(context, allocator, (index_count + rim_index_count + tunnel_corners + tunnel_far_corners + under_index_count) * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
     errdefer buffer.deinit(context, allocator);
     const indices = patchIndices() ++ rimIndices() ++ tunnelIndices(tunnel_corners, &nearRings(), 1) ++ tunnelIndices(tunnel_far_corners, &far_rings, 2) ++ underIndices();
     try uploads.write(buffer.handle, 0, std.mem.sliceAsBytes(&indices));
@@ -138,9 +141,19 @@ fn underIndices() [under_index_count]u16 {
     return indices;
 }
 
-fn rimIndices() [rim_corners]u16 {
-    var indices: [rim_corners]u16 = undefined;
-    for (&indices, rim_first..) |*index, corner| index.* = @intCast(corner);
+/// Of the strips of both triangles of a square, facing out.
+fn rimIndices() [rim_index_count]u16 {
+    @setEvalBranchQuota(10000);
+    var indices: [rim_index_count]u16 = undefined;
+    var at: usize = 0;
+    for (0..2) |strip| for (0..rim_along - 1) |column| for (0..rim_down - 1) |row| {
+        const upper = rim_first + (strip * rim_along + column) * rim_down + row;
+        const beside = upper + rim_down;
+        for ([_]usize{ upper, beside, upper + 1, upper + 1, beside, beside + 1 }) |corner| {
+            indices[at] = @intCast(corner);
+            at += 1;
+        }
+    };
     return indices;
 }
 
@@ -276,16 +289,16 @@ pub fn record(pass: *LooseGroundPass, surfaces: SurfaceDrawing, vkd: vk.DevicePr
         first_index += indexCount(i);
         first_patch += count;
     }
-    var first_under: u32 = index_count + rim_corners + tunnel_corners + tunnel_far_corners;
+    var first_under: u32 = index_count + rim_index_count + tunnel_corners + tunnel_far_corners;
     for (prepared.under_counts, 0..) |count, i| {
         if (count > 0) vkd.cmdDrawIndexed(command_buffer, underCount(i), count, first_under, 0, first_patch);
         first_under += underCount(i);
         first_patch += count;
     }
-    if (prepared.rim_count > 0) vkd.cmdDrawIndexed(command_buffer, rim_corners, prepared.rim_count, index_count, 0, 0);
+    if (prepared.rim_count > 0) vkd.cmdDrawIndexed(command_buffer, rim_index_count, prepared.rim_count, index_count, 0, 0);
     const near, const far = prepared.tunnel_counts;
-    if (near > 0) vkd.cmdDrawIndexed(command_buffer, tunnel_corners, near, index_count + rim_corners, 0, 0);
-    if (far > 0) vkd.cmdDrawIndexed(command_buffer, tunnel_far_corners, far, index_count + rim_corners + tunnel_corners, 0, near);
+    if (near > 0) vkd.cmdDrawIndexed(command_buffer, tunnel_corners, near, index_count + rim_index_count, 0, 0);
+    if (far > 0) vkd.cmdDrawIndexed(command_buffer, tunnel_far_corners, far, index_count + rim_index_count + tunnel_corners, 0, near);
 }
 
 test "a patch's triangles all face up, as the world's do, and cover it once whichever its step" {
