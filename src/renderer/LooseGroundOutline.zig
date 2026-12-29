@@ -76,9 +76,13 @@ fn rimsOf(samples: *const [LooseGround.samples_per_sheet]LooseGround.Sample, by_
         var differs = !by_other;
         for (2 * bz..2 * bz + 3) |z| for (2 * bx..2 * bx + 3) |x| {
             const sample = &samples[LooseGround.sampleIndex(@intCast(x), @intCast(z))];
-            if (@as(f32, if (by_other) sample.inside_other else sample.inside) > -ledge_over) is_in = true else is_out = true;
+            const inside: f32 = if (by_other) sample.inside_other else sample.inside;
+            // Between the two it is either, by how the shader takes the ledge there.
+            is_in = is_in or inside >= -ledge_over;
+            is_out = is_out or inside < 0;
             differs = differs or sample.inside != sample.inside_other;
-            is_ledge = is_ledge or @abs(@min(sample.ledges[0].away, sample.ledges[1].away) - sample.insideOf()) < ledge_same;
+            is_ledge = is_ledge or sample.lip.out[0] != 0 or sample.lip.out[1] != 0 or
+                @abs(@min(sample.ledges[0].away, sample.ledges[1].away) - sample.insideOf()) < ledge_same;
         };
         if (is_in and is_out and is_ledge and differs) rims |= @as(u64, 1) << @intCast(bz * blocks + bx);
     };
