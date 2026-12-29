@@ -224,8 +224,16 @@ LooseVertex tunnelVertex(LooseGround* ground, LooseTunnelPiece piece, uint index
     WorldVertex surface;
     float wide = tunnelWidth(tunnel, middle, out_, worldCamera());
     surface.world = middle + out_ * (wide * (1.0 + tunnel_wider.x) + tunnel_wider.y);
-    surface.position = worldPosition(surface.world);
     surface.normal = -out_;
+    // Something of what lies there stays on the floor.
+    LooseSpot spot = untouchedAt(ground.bed, piece.sheet, clamp(surface.world.xz - sheet.corner, 0.0, ground.size), float2(0.0));
+    float bottom = sheet.base + spot.floor + tunnelBed(spot.depth);
+    if (surface.world.y < bottom)
+    {
+        surface.world.y = bottom;
+        surface.normal = float3(0.0, 1.0, 0.0);
+    }
+    surface.position = worldPosition(surface.world);
     surface.tangent = float4(way, 1.0);
     surface.color = float4(0.0);
     surface.uv = surface.world.xz;

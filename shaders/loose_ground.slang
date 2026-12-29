@@ -96,6 +96,15 @@ static const uint tunnel_buckets = 1024;
 static const float tunnel_torn = 0.011;
 static const float tunnel_lumps = 26.0;
 static const float2 tunnel_smooth = float2(4.0, 10.0);
+// What stays on the floor under one, m, or of all that lies there where that is less: a tunnel has a bottom of it.
+static const float tunnel_bed = 0.02;
+static const float tunnel_bed_share = 0.4;
+
+// How far over the floor the bottom of tunnels is at most, m, where `depth` m lie untouched.
+public float tunnelBed(float depth)
+{
+    return min(tunnel_bed, tunnel_bed_share * depth);
+}
 
 // Where a spot is as one tunnel sees it.
 public struct InTunnel
@@ -121,7 +130,7 @@ public InTunnel inTunnel(LooseTunnel tunnel, float3 position, float3 eye)
     float3 way = tunnel.to - tunnel.from;
     float length_ = max(length(way), 1e-4);
     way /= length_;
-    float along = max(dot(position - tunnel.from, way), 0.0);
+    float along = dot(position - tunnel.from, way);
     if (tunnel.is_closed != 0)
         along = min(along, length_);
     InTunnel found;
@@ -130,7 +139,8 @@ public InTunnel inTunnel(LooseTunnel tunnel, float3 position, float3 eye)
     float away = length(out_);
     found.out_ = out_ / max(away, 1e-5);
     found.off = away - tunnel.half_width - tunnel_torn;
-    if (tunnel.is_closed == 0 && along > length_)
+    // Where it is open it is cut off straight.
+    if (along < 0.0 || (tunnel.is_closed == 0 && along > length_))
         found.off = 1.0;
     // Only near its wall does it matter how uneven that is.
     if (found.off < 0.0)
@@ -189,8 +199,8 @@ uint tunnelBucket(float2 at)
 
 public static const uint no_tunnel = 0xffffffff;
 
-// Whether `position` is inside of any tunnel but `own`, at least `deep` m.
-public bool isTunnelled(LooseGround* ground, float3 position, uint own, float deep, float3 eye)
+// Whether `position` is inside of any tunnel with a lower number than `below` but `own`, at least `deep` m.
+public bool isTunnelled(LooseGround* ground, float3 position, uint own, float deep, float3 eye, uint below = no_tunnel)
 {
     if (ground.tunnels == nullptr)
         return false;
@@ -199,7 +209,7 @@ public bool isTunnelled(LooseGround* ground, float3 position, uint own, float de
     for (uint i = ground.tunnel_starts[bucket]; i < end; i++)
     {
         uint index = ground.tunnels_near[i];
-        if (index != own && inTunnel(ground.tunnels[index], position, eye).off < -deep)
+        if (index != own && index < below && inTunnel(ground.tunnels[index], position, eye).off < -deep)
             return true;
     }
     return false;

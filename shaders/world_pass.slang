@@ -266,6 +266,8 @@ public struct LoosePlace
 // How far a tunnel's wall goes on over the ground's surface, m, for no gap to be between the two, and how far that goes into it.
 static const float tunnel_over = 0.003;
 static const float tunnel_into = 0.0015;
+// So near the bottom, m, it is that of every tunnel there: only one is drawn.
+static const float tunnel_on_bed = 0.003;
 // How fast light is lost on its way into the ground, for each width of a tunnel: red first, as in snow.
 static const float3 tunnel_lost = float3(1.0, 0.72, 0.45);
 static const float3 tunnel_light_least = float3(0.2, 0.26, 0.33);
@@ -281,7 +283,11 @@ float4 shadedTunnel<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGr
     input.loose = looseInput(ground, place.sheet, eye.xz, 0.0, 0.0, 0.0, 0.01);
     LooseTop top = looseTopAt(input, v.world.xz);
     float under = top.top - v.world.y;
-    if (!top.is_there || under < -tunnel_over || v.world.y < top.floor - 0.01 || isTunnelled(ground, v.world, place.tunnel, tunnel_into, eye))
+    if (!top.is_there || under < -tunnel_over || v.world.y < top.floor - 0.01)
+        discard;
+    LooseSpot spot = untouchedAt(ground.bed, place.sheet, local, float2(0.0));
+    bool on_bed = v.world.y - top.floor < tunnelBed(spot.depth) + tunnel_on_bed;
+    if (isTunnelled(ground, v.world, place.tunnel, tunnel_into, eye, on_bed ? place.tunnel : no_tunnel))
         discard;
     LooseTunnel tunnel = ground.tunnels[place.tunnel];
     input.loose.depth = v.world.y - top.floor;
@@ -291,7 +297,7 @@ float4 shadedTunnel<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGr
     input.normal = normalize(normalize(v.normal) + 0.6 * facing);
     Surface surface = S.surface(input);
     surface.relief = noRelief();
-    float2 insides = untouchedAt(ground.bed, place.sheet, local, float2(0.0)).insides;
+    float2 insides = spot.insides;
     float deep = max(min(under, min(insides.x, insides.y)), 0.0) / (2.0 * tunnel.half_width);
     float3 open = max(1.0 / (1.0 + tunnel_lost * deep), tunnel_light_least);
     // The baked light is that of the ground's top, by which way it faces there.
@@ -306,11 +312,15 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     LooseGround* ground = worldLooseGround();
     if (place.tunnel != no_tunnel)
         return shadedTunnel<S>(v, place, ground);
-    if (isTunnelled(ground, v.world, no_tunnel, tunnel_into, draw.scene.camera.xyz))
-        discard;
     uint sheet = place.sheet;
     uint slots = place.slots;
     float2 local = clamp(v.world.xz - ground.bed.sheets[sheet].corner, 0.0, ground.size);
+    if (isTunnelled(ground, v.world, no_tunnel, tunnel_into, draw.scene.camera.xyz))
+    {
+        LooseSpot spot = untouchedAt(ground.bed, sheet, local, float2(0.0));
+        if (v.world.y - ground.bed.sheets[sheet].base - spot.floor > tunnelBed(spot.depth))
+            discard;
+    }
     LooseTiles tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz);
     float2 right = ddx(v.world.xz);
     float2 down = ddy(v.world.xz);
