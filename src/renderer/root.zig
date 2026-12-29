@@ -84,6 +84,9 @@ pub const particles_limit = @import("vulkan/ParticlePool.zig").particles_limit;
 pub const GroundFog = @import("GroundFog.zig");
 /// Snow or sand lying on a floor, which can be pressed into; see `Renderer.setLooseGround`.
 pub const LooseGround = @import("LooseGround.zig");
+/// Its surface as closed meshes, and what makes them; see `Renderer.setLooseGroundSkin`.
+pub const LooseGroundSkin = @import("LooseGroundSkin.zig");
+pub const LooseGroundSkinMaker = @import("LooseGroundSkinMaker.zig");
 /// How finely ground fog is drawn; see `Renderer.setGroundFogQuality`.
 pub const GroundFogQuality = @import("GroundFogQuality.zig");
 /// Content size and scale modes: how the game's content maps onto the window.
@@ -149,6 +152,9 @@ test {
     _ = @import("LooseGroundPatches.zig");
     _ = @import("LooseGroundTunnels.zig");
     _ = @import("LooseGroundOutline.zig");
+    _ = &LooseGroundSkin;
+    _ = &LooseGroundSkinMaker;
+    _ = @import("Triangulation.zig");
     _ = @import("ParticleBursts.zig");
     _ = @import("ParticleShapes.zig");
     std.testing.refAllDecls(ParticleWorld);
