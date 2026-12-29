@@ -27,6 +27,11 @@ static const float rim_dive = 0.002;
 // How far a side may go on past the other line that cuts the ground off, m, for both being the same to leave it.
 static const float rim_past = 0.0005;
 static const float2 rim_steep = float2(0.5, 2.0);
+// How far its lower end goes in over the floor, m, for an eye at least so far below that, m.
+static const float rim_under = 0.006;
+static const float rim_under_from = 0.3;
+// How far each side goes on over the next, m, for no pixel between the two to be left out, and more by how far it goes in.
+static const float2 rim_overlap = float2(0.0007, 0.3);
 struct LooseVertex
 {
     WorldVertex surface;
@@ -182,11 +187,18 @@ LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
     // Two triangles, facing out: upper first, upper second, lower first, and lower first, upper second, lower second.
     bool at_second = corner == 1 || corner == 4 || corner == 5;
     bool lower = corner == 2 || corner == 3 || corner == 5;
-    LooseCorner end = ends[at_second != flipped ? 1 : 0];
-    if (lower)
-        end.world.y = min(end.floor - rim_dive, end.world.y);
-    end.slope -= out_ * (lower ? rim_steep.y : rim_steep.x);
+    uint which = at_second != flipped ? 1 : 0;
+    float under = rim_under * saturate((ends[which].floor - worldCamera().y) / rim_under_from);
+    float overlap = rim_overlap.x + rim_overlap.y * under;
+    LooseCorner end = ends[1 - which].towards(ends[which], 1.0 + overlap / max(length(along), overlap));
     end.insides = float2(end.insides[1 - line] + rim_past, 1.0);
+    if (lower)
+    {
+        end.world.y = min(end.floor - rim_dive, end.world.y);
+        // From under a ledge one would see in between the two.
+        end.world.xz -= out_ * under;
+    }
+    end.slope -= out_ * (lower ? rim_steep.y : rim_steep.x);
     return end.asVertex(patch);
 }
 
@@ -225,9 +237,9 @@ LooseVertex tunnelVertex(LooseGround* ground, LooseTunnelPiece piece, uint index
     float wide = tunnelWidth(tunnel, middle, out_, worldCamera());
     surface.world = middle + out_ * (wide * (1.0 + tunnel_wider.x) + tunnel_wider.y);
     surface.normal = -out_;
-    // Something of what lies there stays on the floor.
+    // Something of what lies there stays on the floor, if it does not go down to that.
     LooseSpot spot = untouchedAt(ground.bed, piece.sheet, clamp(surface.world.xz - sheet.corner, 0.0, ground.size), float2(0.0));
-    float bottom = sheet.base + spot.floor + tunnelBed(spot.depth);
+    float bottom = sheet.base + spot.floor + tunnelBed(tunnel, surface.world, sheet.base + spot.floor, spot.depth);
     if (surface.world.y < bottom)
     {
         surface.world.y = bottom;

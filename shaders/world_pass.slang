@@ -266,8 +266,6 @@ public struct LoosePlace
 // How far a tunnel's wall goes on over the ground's surface, m, for no gap to be between the two, and how far that goes into it.
 static const float tunnel_over = 0.003;
 static const float tunnel_into = 0.0015;
-// So near the bottom, m, it is that of every tunnel there: only one is drawn.
-static const float tunnel_on_bed = 0.003;
 // How fast light is lost on its way into the ground, for each width of a tunnel: red first, as in snow.
 static const float3 tunnel_lost = float3(1.0, 0.72, 0.45);
 static const float3 tunnel_light_least = float3(0.2, 0.26, 0.33);
@@ -286,8 +284,7 @@ float4 shadedTunnel<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGr
     if (!top.is_there || under < -tunnel_over || v.world.y < top.floor - 0.01)
         discard;
     LooseSpot spot = untouchedAt(ground.bed, place.sheet, local, float2(0.0));
-    bool on_bed = v.world.y - top.floor < tunnelBed(spot.depth) + tunnel_on_bed;
-    if (isTunnelled(ground, v.world, place.tunnel, tunnel_into, eye, on_bed ? place.tunnel : no_tunnel))
+    if (isTunnelledOut(ground, v.world, place.tunnel, tunnel_into, eye, top.floor, spot.depth))
         discard;
     LooseTunnel tunnel = ground.tunnels[place.tunnel];
     input.loose.depth = v.world.y - top.floor;
@@ -318,7 +315,7 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     if (isTunnelled(ground, v.world, no_tunnel, tunnel_into, draw.scene.camera.xyz))
     {
         LooseSpot spot = untouchedAt(ground.bed, sheet, local, float2(0.0));
-        if (v.world.y - ground.bed.sheets[sheet].base - spot.floor > tunnelBed(spot.depth))
+        if (isTunnelledOut(ground, v.world, no_tunnel, tunnel_into, draw.scene.camera.xyz, ground.bed.sheets[sheet].base + spot.floor, spot.depth))
             discard;
     }
     LooseTiles tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz);

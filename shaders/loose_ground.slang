@@ -99,11 +99,20 @@ static const float2 tunnel_smooth = float2(4.0, 10.0);
 // What stays on the floor under one, m, or of all that lies there where that is less: a tunnel has a bottom of it.
 static const float tunnel_bed = 0.02;
 static const float tunnel_bed_share = 0.4;
+// But not where its middle is lower over the floor than the first, of its half width: it goes down to the floor there.
+static const float2 tunnel_to_floor = float2(0.6, 1.0);
+// So near the bottom, m, it is that of every tunnel there: only one is drawn.
+static const float tunnel_on_bed = 0.003;
 
-// How far over the floor the bottom of tunnels is at most, m, where `depth` m lie untouched.
-public float tunnelBed(float depth)
+// How far over the floor, which is at `floor_`, the bottom of `tunnel` is at least at `position`, m, where `depth` m lie
+// untouched: below 0 where it goes down to it.
+public float tunnelBed(LooseTunnel tunnel, float3 position, float floor_, float depth)
 {
-    return min(tunnel_bed, tunnel_bed_share * depth);
+    float3 way = tunnel.to - tunnel.from;
+    float share = saturate(dot(position - tunnel.from, way) / max(dot(way, way), 1e-8));
+    float middle = tunnel.from.y + share * way.y - floor_;
+    float left = smoothstep(tunnel_to_floor.x, tunnel_to_floor.y, middle / tunnel.half_width);
+    return lerp(-tunnel.half_width, min(tunnel_bed, tunnel_bed_share * depth), left);
 }
 
 // Where a spot is as one tunnel sees it.
@@ -199,8 +208,8 @@ uint tunnelBucket(float2 at)
 
 public static const uint no_tunnel = 0xffffffff;
 
-// Whether `position` is inside of any tunnel with a lower number than `below` but `own`, at least `deep` m.
-public bool isTunnelled(LooseGround* ground, float3 position, uint own, float deep, float3 eye, uint below = no_tunnel)
+// Whether `position` is inside of any tunnel but `own`, at least `deep` m, wherever its bottom is.
+public bool isTunnelled(LooseGround* ground, float3 position, uint own, float deep, float3 eye)
 {
     if (ground.tunnels == nullptr)
         return false;
@@ -209,7 +218,27 @@ public bool isTunnelled(LooseGround* ground, float3 position, uint own, float de
     for (uint i = ground.tunnel_starts[bucket]; i < end; i++)
     {
         uint index = ground.tunnels_near[i];
-        if (index != own && index < below && inTunnel(ground.tunnels[index], position, eye).off < -deep)
+        if (index != own && inTunnel(ground.tunnels[index], position, eye).off < -deep)
+            return true;
+    }
+    return false;
+}
+
+// The same, but not under the bottom of that tunnel, by `tunnelBed`. Where the bottoms of several meet that is so for
+// all but the one with the lowest number.
+public bool isTunnelledOut(LooseGround* ground, float3 position, uint own, float deep, float3 eye, float floor_, float depth)
+{
+    if (ground.tunnels == nullptr)
+        return false;
+    uint bucket = tunnelBucket(position.xz);
+    uint end = ground.tunnel_starts[bucket + 1];
+    for (uint i = ground.tunnel_starts[bucket]; i < end; i++)
+    {
+        uint index = ground.tunnels_near[i];
+        if (index == own || inTunnel(ground.tunnels[index], position, eye).off >= -deep)
+            continue;
+        float over = position.y - floor_ - tunnelBed(ground.tunnels[index], position, floor_, depth);
+        if (own == no_tunnel ? over > 0.0 : over > (index < own ? -tunnel_on_bed : tunnel_on_bed))
             return true;
     }
     return false;
