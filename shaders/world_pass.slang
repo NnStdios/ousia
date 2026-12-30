@@ -307,6 +307,8 @@ float4 shadedTunnel<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGr
 
 // How deep the ground is, m, that light comes down through as through a tunnel's wall one width thick.
 static const float under_light_depth = 0.12;
+// So far in from where the floor ends, m, that ends, or its side would be seen from beside the floor.
+static const float under_in = 0.01;
 
 // What lies on a floor, seen from below: flat, and lit by what comes down through it.
 float4 shadedUnderside<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGround* ground)
@@ -314,6 +316,8 @@ float4 shadedUnderside<S : ISurfaceShader>(WorldVertex v, LoosePlace place, Loos
     float3 eye = draw.scene.camera.xyz;
     float2 local = clamp(v.world.xz - ground.bed.sheets[place.sheet].corner, 0.0, ground.size);
     LooseSpot spot = untouchedAt(ground.bed, place.sheet, local, float2(1.0));
+    if (any(spot.insides < under_in))
+        discard;
     LooseTiles tiles = tilesAt(ground, place.sheet, place.slots, local, eye.xz);
     float pressed = tiles.touched ? tiles.readDrawn(ground, spot.depth, false).x : 0.0;
     float depth = spot.depth + pressed;

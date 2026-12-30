@@ -37,6 +37,8 @@ const Cell = struct {
     bend_length: f32,
     /// Which way it came to that, unit length; zero where it starts.
     into: Vec3,
+    /// Where in the cell it gets to: the middle, or beside that in a gap that is narrower than a cell.
+    at: Vec3,
     state: enum { unreached, open, settled, solid },
 };
 
@@ -46,6 +48,11 @@ fn isSooner(_: void, a: Waiting, b: Waiting) std.math.Order {
     return std.math.order(a.length, b.length);
 }
 
+/// Up to so far to either side of a cell's middle, of its size, a gap is looked for if that is solid; and half as far in x
+/// and z each for one that goes from corner to corner.
+const aside = 0.3;
+
+const diagonals = [_][3]i32{ .{ 1, 0, 1 }, .{ 1, 0, -1 }, .{ -1, 0, 1 }, .{ -1, 0, -1 } };
 const steps = [_][3]i32{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, -1, 0 }, .{ 0, 0, 1 }, .{ 0, 0, -1 } };
 
 gpa: std.mem.Allocator,
@@ -60,7 +67,7 @@ pub fn deinit(spread: *Spread) void {
 /// Forgets what was found and starts anew; `advance` does the work.
 pub fn begin(spread: *Spread, start: Start) std.mem.Allocator.Error!void {
     spread.start = start;
-    @memset(&spread.cells, .{ .length = std.math.inf(f32), .bend = start.from, .bend_length = 0, .into = .zero, .state = .unreached });
+    @memset(&spread.cells, .{ .length = std.math.inf(f32), .bend = start.from, .bend_length = 0, .into = .zero, .at = start.from, .state = .unreached });
     spread.waiting.clearRetainingCapacity();
     const first = indexOf(.{ middle, middle, middle });
     spread.cells[first].length = 0;
@@ -80,6 +87,12 @@ pub fn advance(spread: *Spread, world: *const CollisionWorld, rays_max: u32) std
             const to = placeBeside(next.cell, step) orelse continue;
             try spread.tryWay(world, next.cell, to, &rays);
         }
+        for (diagonals) |step| {
+            const to = placeBeside(next.cell, step) orelse continue;
+            // Elsewhere it gets there round the corner.
+            if (spread.isOpen(to) or spread.isOpen(placeBeside(next.cell, .{ step[0], 0, 0 }).?) or spread.isOpen(placeBeside(next.cell, .{ 0, 0, step[2] }).?)) continue;
+            try spread.tryGap(world, next.cell, to, &rays);
+        }
     }
     return spread.waiting.count() == 0;
 }
@@ -93,25 +106,68 @@ pub fn reached(spread: *const Spread) f32 {
 fn tryWay(spread: *Spread, world: *const CollisionWorld, from: u16, to: u16, rays: *u32) std.mem.Allocator.Error!void {
     const near = spread.cells[from];
     const cell = &spread.cells[to];
-    if (cell.state == .settled or cell.state == .solid) return;
-    const here = spread.positionOf(from);
+    if (cell.state == .settled) return;
+    if (cell.state == .solid) return spread.tryGap(world, from, to, rays);
+    const here = near.at;
     const there = spread.positionOf(to);
     const straight = near.bend_length + spread.lengthPast(near.into, there.sub(near.bend));
     if (straight >= cell.length - 1e-4) return;
     rays.* += 1;
-    if (isClear(world, near.bend, there)) return spread.reach(to, straight, near.bend, near.bend_length, near.into);
+    if (isClear(world, near.bend, there)) return spread.reach(to, there, straight, near.bend, near.bend_length, near.into);
     const came = here.sub(near.bend);
     const into = if (came.length() > 1e-6) came.normalized() else near.into;
     const bent = near.length + spread.lengthPast(into, there.sub(here));
     if (bent >= cell.length - 1e-4) return;
     rays.* += 2;
-    if (isClear(world, here, there)) return spread.reach(to, bent, here, near.length, into);
+    if (isClear(world, here, there)) return spread.reach(to, there, bent, here, near.length, into);
     // Of what is solid only the outside stops rays: none comes back from a spot that is
     // open and only behind it. What lies on the solid's face is as far as what is before it.
     if (cell.state == .unreached and isClear(world, there, here)) {
         cell.state = .solid;
         cell.length = near.length + there.sub(spread.start.from).length() - here.sub(spread.start.from).length();
+        return spread.tryGap(world, from, to, rays);
     }
+}
+
+/// Goes from the settled cell `from` into one next to it, whose middle is solid, if there is a gap between walls beside that.
+fn tryGap(spread: *Spread, world: *const CollisionWorld, from: u16, to: u16, rays: *u32) std.mem.Allocator.Error!void {
+    const here = spread.cells[from].at;
+    const step = spread.positionOf(to).sub(spread.positionOf(from));
+    if (step.y != 0) {
+        // Up and down in one that it is in already.
+        if (here.sub(spread.positionOf(from)).length() > 1e-3) _ = try spread.tryAt(world, from, to, here.add(step), rays);
+        return;
+    }
+    const is_diagonal = step.x != 0 and step.z != 0;
+    const farthest: f32 = if (is_diagonal) aside / 2.0 else aside;
+    for ([_]f32{ 0, farthest, -farthest }) |share| {
+        // The middle was tried.
+        if (share == 0 and !is_diagonal) continue;
+        const there = spread.positionOf(to).add(.{ .x = step.z * share, .y = 0, .z = -step.x * share });
+        if (try spread.tryAt(world, from, to, there, rays)) return;
+    }
+}
+
+/// Goes to `there` in the cell `to`, from right before it. Getting before it is no bend: that is only as cells are too
+/// large for the gap.
+fn tryAt(spread: *Spread, world: *const CollisionWorld, from: u16, to: u16, there: Vec3, rays: *u32) std.mem.Allocator.Error!bool {
+    const near = spread.cells[from];
+    const step = spread.positionOf(to).sub(spread.positionOf(from));
+    const before = there.sub(step);
+    rays.* += 2;
+    if (!isClear(world, near.at, before) or !isClear(world, before, there)) return false;
+    const came = near.at.sub(near.bend);
+    const into = if (came.length() > 1e-6) came.normalized() else near.into;
+    const length = near.length + spread.lengthPast(into, step);
+    try spread.reach(to, there, length, there, length, step.normalized());
+    return true;
+}
+
+fn isOpen(spread: *const Spread, cell: u16) bool {
+    return switch (spread.cells[cell].state) {
+        .open, .settled => true,
+        .unreached, .solid => false,
+    };
 }
 
 /// How long the way `past` a bend that it comes `into` is, m, with what that makes it longer.
@@ -122,9 +178,9 @@ fn lengthPast(spread: *const Spread, into: Vec3, past: Vec3) f32 {
     return length + spread.start.bend_length * turned;
 }
 
-fn reach(spread: *Spread, to: u16, length: f32, bend: Vec3, bend_length: f32, into: Vec3) std.mem.Allocator.Error!void {
+fn reach(spread: *Spread, to: u16, at: Vec3, length: f32, bend: Vec3, bend_length: f32, into: Vec3) std.mem.Allocator.Error!void {
     if (length > spread.start.reach) return;
-    spread.cells[to] = .{ .length = length, .bend = bend, .bend_length = bend_length, .into = into, .state = .open };
+    spread.cells[to] = .{ .length = length, .bend = bend, .bend_length = bend_length, .into = into, .at = at, .state = .open };
     try spread.waiting.push(spread.gpa, .{ .length = length, .cell = to });
 }
 
@@ -180,7 +236,13 @@ fn placeBeside(index: u16, step: [3]i32) ?u16 {
 
 const testing = std.testing;
 
-/// The faces of a box, which a ray from outside meets.
+/// Those of a box, which a ray from outside meets, by its corners: the first bit is x, then y and z.
+const box_faces = [_][3]u32{
+    .{ 0, 4, 6 }, .{ 0, 6, 2 }, .{ 1, 3, 7 }, .{ 1, 7, 5 },
+    .{ 0, 1, 5 }, .{ 0, 5, 4 }, .{ 2, 6, 7 }, .{ 2, 7, 3 },
+    .{ 0, 2, 3 }, .{ 0, 3, 1 }, .{ 4, 5, 7 }, .{ 4, 7, 6 },
+};
+
 fn addBox(world: *CollisionWorld, min: Vec3, max: Vec3) !void {
     var corners: [8]Vec3 = undefined;
     for (&corners, 0..) |*corner, i| corner.* = .{
@@ -188,11 +250,7 @@ fn addBox(world: *CollisionWorld, min: Vec3, max: Vec3) !void {
         .y = if (i & 2 == 0) min.y else max.y,
         .z = if (i & 4 == 0) min.z else max.z,
     };
-    try world.addMesh(&corners, &.{
-        .{ 0, 4, 6 }, .{ 0, 6, 2 }, .{ 1, 3, 7 }, .{ 1, 7, 5 },
-        .{ 0, 1, 5 }, .{ 0, 5, 4 }, .{ 2, 6, 7 }, .{ 2, 7, 3 },
-        .{ 0, 2, 3 }, .{ 0, 3, 1 }, .{ 4, 5, 7 }, .{ 4, 7, 6 },
-    });
+    try world.addMesh(&corners, &box_faces);
 }
 
 /// Spreads from just over the ground, 0.25 m a cell, on ground 1 m thick with `boxes` on it.
@@ -262,4 +320,48 @@ test "out of a gap it goes on straight, and the less to the side the sharper it 
         before = detour;
     }
     try testing.expect(before > 1);
+}
+
+test "it gets through a gap that is narrower than a cell and between the middles of two, but not through what is closed" {
+    for ([_]f32{ 0.55, 0.7 }) |begins| {
+        const spread = try spreadAmong(&.{
+            .{ .{ .x = -4, .y = -0.5, .z = 0.6 }, .{ .x = begins, .y = 4, .z = 1.8 } },
+            .{ .{ .x = 0.7, .y = -0.5, .z = 0.6 }, .{ .x = 4, .y = 4, .z = 1.8 } },
+        }, .{ .x = 0.5, .y = 0.1, .z = 0 }, 1.5);
+        defer free(spread);
+        const is_open = begins < 0.7;
+        for ([_]usize{ 4, 8 }) |far| {
+            const detour = spread.detourTo(.{ middle, middle, middle + far });
+            try testing.expectEqual(is_open, detour != null and detour.? < 0.2);
+        }
+    }
+}
+
+test "it gets along a narrow gap that lies across the grid" {
+    var world: CollisionWorld = .init(testing.allocator);
+    defer world.deinit();
+    try addBox(&world, .{ .x = -20, .y = -1, .z = -20 }, .{ .x = 20, .y = 0, .z = 20 });
+    // Two walls from corner to corner, 0.14 m apart, that begin 0.7 m off.
+    const along: Vec3 = .{ .x = @sqrt(0.5), .y = 0, .z = @sqrt(0.5) };
+    const across: Vec3 = .{ .x = -@sqrt(0.5), .y = 0, .z = @sqrt(0.5) };
+    for ([_][2]f32{ .{ 0.1, 6 }, .{ -6, -0.04 } }) |sides| try addTurnedBox(&world, along, across, .{ 0.7, 2.2 }, sides);
+    const spread = try testing.allocator.create(Spread);
+    spread.* = .{ .gpa = testing.allocator };
+    defer free(spread);
+    try spread.begin(.{ .from = .{ .x = 0, .y = 0.1, .z = 0 }, .cell_size = 0.25, .reach = 6, .bend_length = 1.5 });
+    while (!try spread.advance(&world, 100)) {}
+    for ([_]usize{ 4, 8 }) |far| {
+        const detour = spread.detourTo(.{ middle + far, middle, middle + far });
+        try testing.expect(detour != null and detour.? < 0.25);
+    }
+}
+
+/// 4 m high, from and to so far along two ways, m.
+fn addTurnedBox(world: *CollisionWorld, along: Vec3, across: Vec3, far: [2]f32, sides: [2]f32) !void {
+    var corners: [8]Vec3 = undefined;
+    for (&corners, 0..) |*corner, i| {
+        corner.* = along.scale(far[i & 1]).add(across.scale(sides[i >> 2]));
+        corner.y = if (i & 2 == 0) -0.5 else 4;
+    }
+    try world.addMesh(&corners, &box_faces);
 }

@@ -198,7 +198,8 @@ const Chain = struct {
 
 const none = std.math.maxInt(u32);
 
-/// Only reads what it is given, during the call. Any thread. `ground` need not be shown yet. Stops soon with
+/// Only reads what it is given, during the call. Any thread, and uses more of its own, at most half as many as there are
+/// cores: `gpa` and `floors` must be fine with that. `ground` need not be shown yet. Stops soon with
 /// `error.Stopped` once `is_stopped` is set, by any thread.
 pub fn make(gpa: std.mem.Allocator, ground: *const LooseGround, outlines: Outlines, floors: Floors, is_stopped: *const std.atomic.Value(bool)) (std.mem.Allocator.Error || error{Stopped})!Made {
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -215,26 +216,86 @@ pub fn make(gpa: std.mem.Allocator, ground: *const LooseGround, outlines: Outlin
     std.mem.sortUnstable(Chain, maker.chains.items, {}, Chain.isBefore);
 
     if (ground.sheets.len > std.math.maxInt(u24)) return error.OutOfMemory;
-    var built: Built = .{ .gpa = gpa, .by_sheet = try gpa.alloc(u32, ground.sheets.len) };
-    @memset(built.by_sheet, LooseGroundSkin.none);
-    errdefer built.deinit();
-    var filler: Filler = .{ .maker = &maker, .triangulation = .init(gpa), .built = &built, .spot_of_point = try maker.arena.alloc(u32, maker.points.items.len), .scratch = .init(gpa) };
-    defer filler.scratch.deinit();
-    defer filler.triangulation.deinit();
+    var job: Job = .{ .gpa = gpa, .maker = &maker, .is_stopped = is_stopped, .spot_of_point = try maker.arena.alloc(u32, maker.points.items.len) };
+    defer job.deinit();
+    try job.run();
     var failed: u32 = 0;
-    var first: usize = 0;
-    while (first < maker.chains.items.len) {
-        if (is_stopped.load(.monotonic)) return error.Stopped;
-        const tile = maker.chains.items[first].tile;
-        var end = first + 1;
-        while (end < maker.chains.items.len and std.meta.eql(maker.chains.items[end].tile, tile)) end += 1;
-        failed += try filler.fillTile(tile, maker.chains.items[first..end]);
-        first = end;
-    }
-    return .{ .gpa = gpa, .skin = try built.take(), .open_outlines = maker.open_outlines, .failed_pieces = failed };
+    for (job.parts.items) |*part| failed += part.failed;
+    return .{ .gpa = gpa, .skin = try Built.join(gpa, job.parts.items, ground.sheets.len), .open_outlines = maker.open_outlines, .failed_pieces = failed };
 }
 
-/// What the skin is made of, as it grows.
+/// Filling all tiles, split across threads. What comes of it does not depend on how many there are.
+const Job = struct {
+    gpa: std.mem.Allocator,
+    maker: *const LooseGroundSkinMaker,
+    is_stopped: *const std.atomic.Value(bool),
+    spot_of_point: []u32,
+    /// Of `tiles_at_once` tiles each, in their order.
+    parts: std.ArrayList(Built) = .empty,
+    /// By part, its first chain; one more at the end.
+    firsts: std.ArrayList(usize) = .empty,
+    next: std.atomic.Value(usize) = .init(0),
+    is_out_of_memory: std.atomic.Value(bool) = .init(false),
+
+    const threads_most = 8;
+    const tiles_at_once = 16;
+
+    fn deinit(job: *Job) void {
+        for (job.parts.items) |*part| part.deinit();
+        job.parts.deinit(job.gpa);
+        job.firsts.deinit(job.gpa);
+    }
+
+    fn run(job: *Job) (std.mem.Allocator.Error || error{Stopped})!void {
+        const chains = job.maker.chains.items;
+        var tiles: usize = 0;
+        for (chains, 0..) |*chain, number| {
+            if (number > 0 and std.meta.eql(chain.tile, chains[number - 1].tile)) continue;
+            if (tiles % tiles_at_once == 0) {
+                try job.firsts.append(job.gpa, number);
+                try job.parts.append(job.gpa, .{ .gpa = job.gpa });
+            }
+            tiles += 1;
+        }
+        try job.firsts.append(job.gpa, chains.len);
+        var threads: [threads_most - 1]std.Thread = undefined;
+        const spare = @min((std.Thread.getCpuCount() catch 1) / 2, threads_most) -| 1;
+        var started: usize = 0;
+        while (started < spare and started + 1 < job.parts.items.len) : (started += 1) {
+            // With fewer threads it only takes longer.
+            threads[started] = std.Thread.spawn(.{}, work, .{job}) catch break;
+        }
+        job.work();
+        for (threads[0..started]) |thread| thread.join();
+        if (job.is_out_of_memory.load(.monotonic)) return error.OutOfMemory;
+        if (job.is_stopped.load(.monotonic)) return error.Stopped;
+    }
+
+    fn work(job: *Job) void {
+        var filler: Filler = .{ .maker = job.maker, .triangulation = .init(job.gpa), .built = undefined, .spot_of_point = job.spot_of_point, .arena = .init(job.gpa), .scratch = .init(job.gpa) };
+        defer filler.deinit();
+        while (!job.is_out_of_memory.load(.monotonic)) {
+            const number = job.next.fetchAdd(1, .monotonic);
+            if (number >= job.parts.items.len) return;
+            filler.built = &job.parts.items[number];
+            job.fill(&filler, job.firsts.items[number], job.firsts.items[number + 1]) catch return job.is_out_of_memory.store(true, .monotonic);
+        }
+    }
+
+    fn fill(job: *const Job, filler: *Filler, from: usize, to: usize) std.mem.Allocator.Error!void {
+        const chains = job.maker.chains.items[from..to];
+        var first: usize = 0;
+        while (first < chains.len) {
+            if (job.is_stopped.load(.monotonic)) return;
+            var end = first + 1;
+            while (end < chains.len and std.meta.eql(chains[end].tile, chains[first].tile)) end += 1;
+            filler.built.failed += try filler.fillTile(chains[first].tile, chains[first..end]);
+            first = end;
+        }
+    }
+};
+
+/// Part of the skin, as it grows; all of its numbers are within the part.
 const Built = struct {
     gpa: std.mem.Allocator,
     vertices: std.ArrayList(Vertex) = .empty,
@@ -242,13 +303,17 @@ const Built = struct {
     rings: std.ArrayList(Ring) = .empty,
     runs: std.ArrayList(LooseGroundSkin.Run) = .empty,
     pieces: std.ArrayList(LooseGroundSkin.Piece) = .empty,
-    by_sheet: []u32,
+    of_sheets: std.ArrayList(OfSheet) = .empty,
+    /// Pieces that could not be.
+    failed: u32 = 0,
+
+    const OfSheet = struct { sheet: u32, piece: u32 };
 
     const names = .{ "vertices", "indices", "rings", "runs", "pieces" };
 
     fn deinit(built: *Built) void {
         inline for (names) |name| @field(built, name).deinit(built.gpa);
-        built.gpa.free(built.by_sheet);
+        built.of_sheets.deinit(built.gpa);
     }
 
     fn lengths(built: *const Built) [names.len]usize {
@@ -261,16 +326,45 @@ const Built = struct {
         inline for (names, to) |name, length| @field(built, name).shrinkRetainingCapacity(length);
     }
 
-    fn take(built: *Built) std.mem.Allocator.Error!LooseGroundSkin {
-        // All of them have room for themselves, so that none is lost if one fails.
-        inline for (names) |name| try @field(built, name).ensureTotalCapacityPrecise(built.gpa, @field(built, name).items.len);
+    /// All parts as one, in their order. Empties them on the way, as they are large; free them all the same.
+    fn join(gpa: std.mem.Allocator, parts: []Built, sheet_count: usize) std.mem.Allocator.Error!LooseGroundSkin {
+        const by_sheet = try gpa.alloc(u32, sheet_count);
+        errdefer gpa.free(by_sheet);
+        @memset(by_sheet, LooseGroundSkin.none);
+        var whole: Built = .{ .gpa = gpa };
+        errdefer whole.deinit();
+        inline for (names) |name| {
+            var length: usize = 0;
+            for (parts) |*part| length += @field(part, name).items.len;
+            // Its numbers are of 32 bits.
+            if (length > std.math.maxInt(u32)) return error.OutOfMemory;
+            try @field(whole, name).ensureTotalCapacityPrecise(gpa, length);
+        }
+        for (parts) |*part| {
+            const first_vertex: u32 = @intCast(whole.vertices.items.len);
+            const first_index: u32 = @intCast(whole.indices.items.len);
+            const first_ring: u32 = @intCast(whole.rings.items.len);
+            const first_run: u32 = @intCast(whole.runs.items.len);
+            const first_piece: u32 = @intCast(whole.pieces.items.len);
+            for (part.runs.items) |*run| run.first += first_ring;
+            for (part.pieces.items) |*piece| {
+                piece.first_vertex += first_vertex;
+                piece.first_index += first_index;
+                piece.first_run += first_run;
+            }
+            for (part.of_sheets.items) |of| by_sheet[of.sheet] = first_piece + of.piece;
+            inline for (names) |name| {
+                @field(whole, name).appendSliceAssumeCapacity(@field(part, name).items);
+                @field(part, name).clearAndFree(gpa);
+            }
+        }
         return .{
-            .vertices = try built.vertices.toOwnedSlice(built.gpa),
-            .indices = try built.indices.toOwnedSlice(built.gpa),
-            .rings = try built.rings.toOwnedSlice(built.gpa),
-            .runs = try built.runs.toOwnedSlice(built.gpa),
-            .pieces = try built.pieces.toOwnedSlice(built.gpa),
-            .by_sheet = built.by_sheet,
+            .vertices = try whole.vertices.toOwnedSlice(gpa),
+            .indices = try whole.indices.toOwnedSlice(gpa),
+            .rings = try whole.rings.toOwnedSlice(gpa),
+            .runs = try whole.runs.toOwnedSlice(gpa),
+            .pieces = try whole.pieces.toOwnedSlice(gpa),
+            .by_sheet = by_sheet,
         };
     }
 };
@@ -822,6 +916,8 @@ const Filler = struct {
     spot_of_point: []u32,
     /// The first of the points at the last spot.
     first_there: usize = 0,
+    /// For what it keeps from one to the next.
+    arena: std.heap.ArenaAllocator,
     /// For what only one sheet needs.
     scratch: std.heap.ArenaAllocator,
 
@@ -857,6 +953,12 @@ const Filler = struct {
     };
 
     const Border = struct { from: f32, to: f32, from_height: f32, to_height: ?f32 };
+
+    fn deinit(filler: *Filler) void {
+        filler.triangulation.deinit();
+        filler.scratch.deinit();
+        filler.arena.deinit();
+    }
 
     /// Fills all pieces there, and returns of how many nothing could be made.
     fn fillTile(filler: *Filler, tile: [2]i32, chains: []const Chain) std.mem.Allocator.Error!u32 {
@@ -969,7 +1071,7 @@ const Filler = struct {
             .first_run = first_run,
             .run_count = @as(u32, @intCast(built.runs.items.len)) - first_run,
         });
-        for (filler.sheets) |sheet| built.by_sheet[sheet] = number;
+        for (filler.sheets) |sheet| try built.of_sheets.append(built.gpa, .{ .sheet = sheet, .piece = number });
     }
 
     fn pointsOf(filler: *const Filler, chain: *const Chain) []const Point {
@@ -1202,8 +1304,8 @@ const Filler = struct {
     }
 
     fn addSpot(filler: *Filler, spot: Spot) std.mem.Allocator.Error!void {
-        try filler.cellAt(.{ spot.at.x, spot.at.z }).spots.append(filler.maker.arena, @intCast(filler.spots.items.len));
-        try filler.spots.append(filler.maker.arena, spot);
+        try filler.cellAt(.{ spot.at.x, spot.at.z }).spots.append(filler.arena.allocator(), @intCast(filler.spots.items.len));
+        try filler.spots.append(filler.arena.allocator(), spot);
     }
 
     fn cellAt(filler: *Filler, at: [2]f32) *Cell {
@@ -1220,8 +1322,8 @@ const Filler = struct {
     fn addLine(filler: *Filler, from: u32, to: u32) std.mem.Allocator.Error!void {
         const a = filler.spots.items[from].at;
         const b = filler.spots.items[to].at;
-        try filler.cellAt(.{ (a.x + b.x) / 2, (a.z + b.z) / 2 }).lines.append(filler.maker.arena, @intCast(filler.lines.items.len));
-        try filler.lines.append(filler.maker.arena, .{ from, to });
+        try filler.cellAt(.{ (a.x + b.x) / 2, (a.z + b.z) / 2 }).lines.append(filler.arena.allocator(), @intCast(filler.lines.items.len));
+        try filler.lines.append(filler.arena.allocator(), .{ from, to });
     }
 
     /// Of points at one place only the first is needed.
@@ -1363,7 +1465,7 @@ const Filler = struct {
                 @intFromFloat(@round((filler.corner[1] - spot.at.z - pull[1]) * grain)),
             };
         }
-        try filler.triangulation.make(points, filler.lines.items, &filler.triangles, filler.maker.arena);
+        try filler.triangulation.make(points, filler.lines.items, &filler.triangles, filler.arena.allocator());
         if (filler.triangles.items.len == 0) return error.NoFit;
     }
 
