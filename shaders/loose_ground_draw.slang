@@ -322,6 +322,9 @@ static const float skin_closes = 0.004;
 static const float skin_under = 0.003;
 // How far a sheet's border hangs down, m, to hide what rounding leaves open there.
 static const float skin_seam_hangs = 0.08;
+// So far past an edge, in samples, all of them round a spot have the light of what is below: nearer, how much of it there is
+// would go by where the edge lies between them, and corners would have more.
+static const float skin_light_past = 1.5;
 
 LooseVertex skinVertexAt(SkinVertex v, SkinTop top, float3 world, float3 normal, float2 light_at, uint kind)
 {
@@ -356,7 +359,8 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRun run, uint index)
     }
     SkinRound round_ = skinRoundAt(ring, top, ground.bed.overhang);
     float2 out_ = ring.out_();
-    float2 light_at = lerp(ring.vertex.lightAt(), ring.vertex.at.xz, smoothstep(0.1, 0.6, float(row) / float(skin_rows - 1)));
+    float2 light_below = ring.vertex.at.xz + out_ * skin_light_past * ground.bed.spacing * (1.0 - ring.gap());
+    float2 light_at = lerp(ring.vertex.lightAt(), light_below, smoothstep(0.1, 0.6, float(row) / float(skin_rows - 1)));
     if (top.height > 0.0 && row > 0)
     {
         const float apart = 0.03;

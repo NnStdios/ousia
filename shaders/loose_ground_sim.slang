@@ -291,6 +291,8 @@ static const float press_slope = 0.9;
 static const float press_height = 0.6;
 // Where a ball is less wide than this share of its width, it does nothing.
 static const float ball_least = 0.05;
+// Of what lay there untouched, how much still has to for a ball to pile up more on it.
+static const float ball_piles_from = 0.6;
 
 // How much narrower `press`, a ball, is for a spot of a floor `from` its middle, m, by how far round it is to there.
 float leftOfBall(Press press, float3 from)
@@ -369,6 +371,9 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         float to = max(-hole * shape.x, under - untouched);
         if (shape.x > 0.0 && hole > 0.0)
             height = min(height, lerp(height, to, saturate(shape.x * 8.0)));
+        // A blast in the hole of another one clears that, and piles up nothing in it.
+        if (press.ball != 0)
+            left = smoothstep(ball_piles_from, 1.0, left);
         // Nor where there is too little for a rim, which would only make it look deeper.
         left *= saturate((untouched - loose_thin) / (2.0 * loose_thin));
         // It piles up only what still lies over its bottom.
