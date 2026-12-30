@@ -58,7 +58,22 @@ const under_index_count = count: {
 
 /// The rows of corners round an edge of a `LooseGroundSkin`. Must match `skin_rows` in `shaders/loose_ground_draw.slang`.
 const skin_rows = 16;
-const skin_index_count = LooseGroundSkin.run_quads * (skin_rows - 1) * 6;
+/// Which of them are drawn, by how coarse the rest is: they slide together as corners do. Must match `skinRowAt` there.
+const skin_rows_drawn = [_][]const usize{ &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, &.{ 0, 2, 4, 6, 8, 10, 12, 14, 15 }, &.{ 0, 4, 8, 12, 14, 15 } };
+const skin_index_count = count: {
+    var count = 0;
+    for (0..skin_rows_drawn.len) |i| count += skinIndexCount(i);
+    break :count count;
+};
+
+fn skinIndexCount(which: usize) u32 {
+    return @intCast(LooseGroundSkin.run_quads * (skin_rows_drawn[which].len - 1) * 6);
+}
+
+/// Of `skin_rows_drawn`.
+fn skinRowsAt(level: u3) usize {
+    return @min(level -| 1, skin_rows_drawn.len - 1);
+}
 /// From these on they are numbers of the skin's own vertices, and of those rows. Must match the same there.
 const skin_top_first = 1 << 24;
 const skin_edge_first = 1 << 25;
@@ -76,7 +91,7 @@ fn indexCount(step_index: usize) u32 {
 /// The corners of a patch's triangles, made with the first ground.
 indices: ?GpuBuffer = null,
 /// Of all scenes of a frame, the pieces of the skin.
-skinned: std.ArrayList(u32) = .empty,
+skinned: std.ArrayList(patches_.Skinned) = .empty,
 warned: bool = false,
 
 /// What a scene draws of it.
@@ -172,15 +187,15 @@ fn rimIndices() [rim_index_count]u16 {
     return indices;
 }
 
-/// Of the rows along one run of a skin's edge, facing out.
+/// Of the rows along one run of a skin's edge, facing out, for each of `skin_rows_drawn`.
 fn skinIndices() [skin_index_count]u16 {
     @setEvalBranchQuota(10000);
     var indices: [skin_index_count]u16 = undefined;
     var at: usize = 0;
-    for (0..LooseGroundSkin.run_quads) |column| for (0..skin_rows - 1) |row| {
+    for (skin_rows_drawn) |rows| for (0..LooseGroundSkin.run_quads) |column| for (rows[0 .. rows.len - 1], rows[1..]) |row, next| {
         const upper = column * skin_rows + row;
-        const beside = upper + skin_rows;
-        for ([_]usize{ upper, upper + 1, beside, upper + 1, beside + 1, beside }) |corner| {
+        const lower = column * skin_rows + next;
+        for ([_]usize{ upper, lower, upper + skin_rows, lower, lower + skin_rows, upper + skin_rows }) |corner| {
             indices[at] = @intCast(corner);
             at += 1;
         }
@@ -230,9 +245,9 @@ pub fn prepare(pass: *LooseGroundPass, gpa: std.mem.Allocator, arena: *FrameAren
     var ground = sim.gpuGround() orelse return null;
     if (pass.indices == null) return null;
     const plan = &sim.plan.?;
-    plan.patches.skin_of = if (sim.skin) |*skin| skin.by_sheet else &.{};
-    plan.patches.skin_count = if (sim.skin) |*skin| skin.pieces.len else 0;
-    plan.patches.skin_reach = sim.state.skin_reach;
+    const skin = if (sim.skin) |*skin| (if (sim.state.has_skin) skin else null) else null;
+    plan.patches.skin_of = if (skin) |own| own.by_sheet else &.{};
+    plan.patches.skin_pieces = if (skin) |own| own.pieces else &.{};
     try plan.patches.select(&sim.ground.?, sim.state.depth, &plan.tiles, frustum, eye);
     var counts: [patches_.step_count]u32 = undefined;
     var total: usize = 0;
@@ -351,15 +366,20 @@ pub fn record(pass: *LooseGroundPass, sim: *const LooseGroundSim, surfaces: Surf
     if (skinned.len == 0) return;
     // Their backs are seen through holes in them.
     vkd.cmdSetCullMode(command_buffer, .{});
-    for (skinned) |number| {
-        const piece = &skin.pieces[number];
-        if (piece.run_count > 0) vkd.cmdDrawIndexed(command_buffer, skin_index_count, piece.run_count, first_under, skin_edge_first, piece.first_run);
+    for (skinned) |own| {
+        const level = &skin.pieces[own.piece].levels[own.level];
+        const rows = skinRowsAt(own.level);
+        var first_row = first_under;
+        for (0..rows) |i| first_row += skinIndexCount(i);
+        if (level.run_count > 0) vkd.cmdDrawIndexed(command_buffer, skinIndexCount(rows), level.run_count, first_row, skin_edge_first, level.first_run);
     }
     vkd.cmdSetCullMode(command_buffer, .{ .back = true });
     vkd.cmdBindIndexBuffer(command_buffer, skin.indices.handle, 0, .uint16);
-    for (skinned) |number| {
-        const piece = &skin.pieces[number];
-        vkd.cmdDrawIndexed(command_buffer, piece.index_count, 1, piece.first_index, @intCast(skin_top_first + piece.first_vertex), 0);
+    for (skinned) |own| {
+        const piece = &skin.pieces[own.piece];
+        const level = &piece.levels[own.level];
+        // What its corners slide onto is counted from the first of the piece.
+        vkd.cmdDrawIndexed(command_buffer, level.index_count, 1, level.first_index, @intCast(skin_top_first + piece.first_vertex), piece.first_vertex);
     }
 }
 

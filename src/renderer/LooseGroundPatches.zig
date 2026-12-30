@@ -82,16 +82,16 @@ slots: std.ArrayList(u32) = .empty,
 slots_by_sheet: std.ArrayList(u32) = .empty,
 /// Reused to go over the sheets from about the nearest: as found, and in that order.
 seen: std.ArrayList(Near) = .empty,
-/// The pieces of a `LooseGroundSkin` to draw instead of the sheets that `skin_of` has them for, as far as `skin_reach`,
-/// m; found with the others.
-skinned: std.ArrayList(u32) = .empty,
+/// The pieces of a `LooseGroundSkin` to draw instead of the sheets that `skin_of` has them for; found with the others.
+skinned: std.ArrayList(Skinned) = .empty,
 /// By piece, whether it is among those.
 is_skinned: std.ArrayList(bool) = .empty,
-/// `LooseGroundSkin.by_sheet`, of `skin_count` pieces, or empty. Set all of these before `select`.
+/// `LooseGroundSkin.by_sheet` and its pieces, or empty. Set both before `select`.
 skin_of: []const u32 = &.{},
-skin_count: usize = 0,
-skin_reach: f32 = 0,
+skin_pieces: []const LooseGroundSkin.Piece = &.{},
 near: std.ArrayList(Near) = .empty,
+
+pub const Skinned = struct { piece: u32, level: u3 };
 
 const Near = struct {
     sheet: u32,
@@ -124,7 +124,7 @@ pub fn select(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f
     for (&patches.under) |*list| list.clearRetainingCapacity();
     for (&patches.rims) |*list| list.clearRetainingCapacity();
     patches.skinned.clearRetainingCapacity();
-    try patches.is_skinned.resize(patches.gpa, patches.skin_count);
+    try patches.is_skinned.resize(patches.gpa, patches.skin_pieces.len);
     @memset(patches.is_skinned.items, false);
     patches.slots.clearRetainingCapacity();
     try patches.slots_by_sheet.resize(patches.gpa, ground.sheets.len);
@@ -182,9 +182,9 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
     const outline = &ground.outlines[near.sheet];
     const skin = if (near.sheet < patches.skin_of.len) patches.skin_of[near.sheet] else LooseGroundSkin.none;
     // A piece may be that of several sheets.
-    const has_skin = skin != LooseGroundSkin.none and (near.distance < patches.skin_reach or patches.is_skinned.items[skin]);
+    const has_skin = skin != LooseGroundSkin.none;
     if (has_skin) {
-        if (!patches.is_skinned.items[skin]) try patches.skinned.append(patches.gpa, skin);
+        if (!patches.is_skinned.items[skin]) try patches.skinned.append(patches.gpa, .{ .piece = skin, .level = patches.skin_pieces[skin].levelFrom(eye) });
         patches.is_skinned.items[skin] = true;
         // The rest is its underside.
         if (eye.y >= outline.high) return;

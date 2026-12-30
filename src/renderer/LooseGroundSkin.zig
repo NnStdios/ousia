@@ -1,8 +1,11 @@
 //! The surface of loose ground as closed meshes, one for each sheet in which a floor ends, or for several there that it joins: its top, and rows of corners
 //! that go round each edge from there and in under it. Made once by `LooseGroundSkinMaker`, for any depth: how high it
 //! lies and how far it stands out is worked out as it is drawn, from what each corner knows of the edges near it.
+//! Each is there in several levels, one coarser than the other. Between two of them corners slide onto others, by how far off each is
+//! by itself, so that nothing jumps and sheets next to each other need not know of one another.
 
 const std = @import("std");
+const core = @import("core");
 
 /// Plain data; see `Renderer.setLooseGroundSkin`.
 pub const LooseGroundSkin = @This();
@@ -20,6 +23,16 @@ pub const none = std.math.maxInt(u32);
 
 /// Pieces of an edge that are drawn as one, at most. Must match `skin_run` in `shaders/loose_ground_draw.slang`.
 pub const run_quads = 8;
+
+/// Of the finest first.
+pub const level_count = 6;
+
+/// From how far to how far off corners that the next level does not have slide, m, by level. The least between two is more
+/// than a piece is large, so that none slides onto one that itself is on its way. Must match `skin_slides` in
+/// `shaders/loose_ground.slang`.
+pub const slides = [level_count - 1][2]f32{ .{ 4, 6 }, .{ 9, 12 }, .{ 18, 24 }, .{ 36, 48 }, .{ 72, 96 } };
+/// So much farther off a piece has to be, m, for the eyes of a headset.
+const slides_past = 0.2;
 
 /// A corner of the top. Must match `SkinVertex` in `shaders/loose_ground.slang`.
 pub const Vertex = extern struct {
@@ -39,11 +52,14 @@ pub const Vertex = extern struct {
         /// How near a gap is that it closes, from 0 as far off as `gap_reach` to 255 at it. Those count for none of the others.
         gap: u8 = 0,
         /// The one that says how much lies there.
-        sheet: u24,
+        sheet: u21,
+        /// The last level that it is in, where it slides onto another; `stays` for none.
+        leaves: u3 = stays,
     },
     /// As `toward`, away from the gap.
     from_gap: [2]i8 = @splat(0),
-    padding: [2]u8 = @splat(0),
+    /// The vertex it slides onto then, from its piece's first.
+    onto: u16 = 0,
 
     /// Must match `SkinVertex.step` in `shaders/loose_ground.slang`.
     pub const Step = packed struct(u32) {
@@ -77,6 +93,7 @@ pub const Vertex = extern struct {
         }
     };
 
+    pub const stays = 7;
     pub const slope_most = 1.5;
     /// m.
     pub const gap_reach = 0.1;
@@ -84,7 +101,8 @@ pub const Vertex = extern struct {
 
 /// A corner of the top that lies on an edge. Must match `SkinRing` in `shaders/loose_ground.slang`.
 pub const Ring = extern struct {
-    vertex: Vertex,
+    /// Its number among all vertices.
+    vertex: u32,
     /// Away from the floor, along x and z, 127 long.
     out: [2]i8,
     /// How much of a wall is there, 255 for all, so that it neither stands out nor hangs down.
@@ -97,7 +115,8 @@ pub const Ring = extern struct {
     over: u8 = 0,
     /// How much of what wraps round it there is, 255 for all.
     wraps: u8 = 255,
-    padding: u8 = 0,
+    /// How many rings after it the one is that it slides onto at its run's level, 0 for none.
+    back: i8 = 0,
 
     pub const over_most = 1.0;
     pub const gap_most = 0.2;
@@ -108,15 +127,36 @@ pub const Ring = extern struct {
 pub const Run = extern struct {
     first: u32,
     /// At most `run_quads` + 1.
-    count: u32,
+    count: u16,
+    level: u16,
 };
 
 pub const Piece = struct {
     first_vertex: u32,
-    first_index: u32,
-    index_count: u32,
-    first_run: u32,
-    run_count: u32,
+    vertex_count: u32,
+    /// Round all of its vertices.
+    box: core.math.Aabb,
+    levels: [level_count]Level,
+
+    pub const Level = struct {
+        first_index: u32,
+        index_count: u32,
+        first_run: u32,
+        run_count: u32,
+    };
+
+    /// The coarsest whose corners are all where they belong, seen from `eye`.
+    pub fn levelFrom(piece: *const Piece, eye: core.math.Vec3) u3 {
+        const near = core.math.Vec3{
+            .x = std.math.clamp(eye.x, piece.box.min.x, piece.box.max.x),
+            .y = std.math.clamp(eye.y, piece.box.min.y, piece.box.max.y),
+            .z = std.math.clamp(eye.z, piece.box.min.z, piece.box.max.z),
+        };
+        const away = near.sub(eye).length();
+        var level: u3 = 0;
+        while (level < slides.len and away > slides[level][1] + slides_past) level += 1;
+        return level;
+    }
 };
 
 pub const Error = error{InvalidLooseGroundSkin};
@@ -125,17 +165,33 @@ pub const Error = error{InvalidLooseGroundSkin};
 /// the graphics card.
 pub fn validate(skin: *const LooseGroundSkin, sheet_count: usize) Error!void {
     for (skin.vertices) |*vertex| if (vertex.of.sheet >= sheet_count) return error.InvalidLooseGroundSkin;
-    for (skin.rings) |*ring| if (ring.vertex.of.sheet >= sheet_count) return error.InvalidLooseGroundSkin;
+    for (skin.rings) |*ring| if (ring.vertex >= skin.vertices.len) return error.InvalidLooseGroundSkin;
     if (skin.by_sheet.len != sheet_count) return error.InvalidLooseGroundSkin;
     for (skin.by_sheet) |number| if (number != none and number >= skin.pieces.len) return error.InvalidLooseGroundSkin;
     for (skin.runs) |run| {
-        if (run.count < 2 or run.count > run_quads + 1) return error.InvalidLooseGroundSkin;
+        if (run.count < 2 or run.count > run_quads + 1 or run.level >= level_count) return error.InvalidLooseGroundSkin;
         if (run.first > skin.rings.len or run.count > skin.rings.len - run.first) return error.InvalidLooseGroundSkin;
     }
-    for (skin.pieces) |piece| {
-        if (piece.first_index > skin.indices.len or piece.index_count > skin.indices.len - piece.first_index) return error.InvalidLooseGroundSkin;
-        if (piece.first_run > skin.runs.len or piece.run_count > skin.runs.len - piece.first_run) return error.InvalidLooseGroundSkin;
-        if (piece.first_vertex > skin.vertices.len) return error.InvalidLooseGroundSkin;
-        for (skin.indices[piece.first_index..][0..piece.index_count]) |index| if (index >= skin.vertices.len - piece.first_vertex) return error.InvalidLooseGroundSkin;
+    for (skin.rings, 0..) |*ring, i| {
+        const onto = @as(i64, @intCast(i)) + ring.back;
+        if (onto < 0 or onto >= skin.rings.len) return error.InvalidLooseGroundSkin;
     }
+    for (skin.pieces) |*piece| {
+        if (piece.first_vertex > skin.vertices.len or piece.vertex_count > skin.vertices.len - piece.first_vertex) return error.InvalidLooseGroundSkin;
+        for (skin.vertices[piece.first_vertex..][0..piece.vertex_count]) |*vertex| if (vertex.onto >= piece.vertex_count) return error.InvalidLooseGroundSkin;
+        for (piece.levels) |level| {
+            if (level.first_index > skin.indices.len or level.index_count > skin.indices.len - level.first_index) return error.InvalidLooseGroundSkin;
+            if (level.first_run > skin.runs.len or level.run_count > skin.runs.len - level.first_run) return error.InvalidLooseGroundSkin;
+            for (skin.indices[level.first_index..][0..level.index_count]) |index| if (index >= piece.vertex_count) return error.InvalidLooseGroundSkin;
+        }
+    }
+}
+
+test "a piece is drawn as coarse as the nearest of it allows, and those on their way are never two in a row" {
+    const piece: Piece = .{ .first_vertex = 0, .vertex_count = 0, .box = .{ .min = .{ .x = 0, .y = 0, .z = 0 }, .max = .{ .x = 1.28, .y = 0.1, .z = 1.28 } }, .levels = undefined };
+    try std.testing.expectEqual(0, piece.levelFrom(.{ .x = 0.5, .y = 1.6, .z = 0.5 }));
+    try std.testing.expectEqual(0, piece.levelFrom(.{ .x = 1.28 + 5.9, .y = 0, .z = 0.5 }));
+    try std.testing.expectEqual(1, piece.levelFrom(.{ .x = 1.28 + 6.3, .y = 0, .z = 0.5 }));
+    try std.testing.expectEqual(level_count - 1, piece.levelFrom(.{ .x = 0, .y = 200, .z = 0 }));
+    for (slides[0 .. slides.len - 1], slides[1..]) |before, after| try std.testing.expect(after[0] - before[1] >= 3);
 }

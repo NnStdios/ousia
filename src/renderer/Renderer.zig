@@ -439,7 +439,7 @@ pub fn setLooseGround(renderer: *Renderer, ground: ?LooseGround) LooseGroundErro
 }
 
 /// Gives the loose ground there is closed meshes that end just where its floors do, for the sheets that have one in `skin`:
-/// near the camera those are drawn by them, as far as `LooseGround.State.skin_reach` says. All of it is copied. Null, or
+/// those are drawn by them where `LooseGround.State.has_skin` says so. All of it is copied. Null, or
 /// another ground, takes them away.
 pub fn setLooseGroundSkin(renderer: *Renderer, skin: ?*const LooseGroundSkin) LooseGroundError!void {
     return renderer.backend.setLooseGroundSkin(skin);

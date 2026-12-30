@@ -215,7 +215,16 @@ public struct SkinVertex
     }
     public uint sheet()
     {
-        return gap_and_sheet >> 8;
+        return (gap_and_sheet >> 8) & 0x1fffff;
+    }
+    // How far it is on its way onto the vertex `onto`, counted from its piece's first, seen from so far off, m.
+    public float slide(float away)
+    {
+        return skinSlideAt(gap_and_sheet >> 29, away);
+    }
+    public uint onto()
+    {
+        return from_gap >> 16;
     }
 };
 
@@ -233,6 +242,15 @@ static const float skin_light_past = 1.5;
 // From how far down round an edge on it is lit as what is below, and from where on not at all as its top, of how high it is there.
 static const float2 round_light = float2(0.05, 0.8);
 static const uint skin_seam = 255;
+// `slides` in src/renderer/LooseGroundSkin.zig.
+static const uint skin_slide_count = 5;
+static const float2 skin_slides[skin_slide_count] = { float2(4.0, 6.0), float2(9.0, 12.0), float2(18.0, 24.0), float2(36.0, 48.0), float2(72.0, 96.0) };
+
+// How far what goes after `level` is on its way when it is `away` m off, 0 to 1.
+public float skinSlideAt(uint level, float away)
+{
+    return level < skin_slide_count ? smoothstep(skin_slides[level].x, skin_slides[level].y, away) : 0.0;
+}
 
 // Two signed bytes, the lowest first, 127 for 1.
 float2 signedPair(uint both)
@@ -244,7 +262,8 @@ float2 signedPair(uint both)
 // Must match `Ring` in src/renderer/LooseGroundSkin.zig.
 public struct SkinRing
 {
-    public SkinVertex vertex;
+    // Its number.
+    public uint vertex;
     uint out_wall_and_width;
     uint gap_and_over;
 
@@ -272,6 +291,11 @@ public struct SkinRing
     {
         return float((gap_and_over >> 16) & 0xff) / 255.0;
     }
+    // How many rings after it the one is that it slides onto, or 0.
+    public int back()
+    {
+        return int(gap_and_over) >> 24;
+    }
     // Whether no floor ends there, but the sheet.
     public bool isSeam()
     {
@@ -288,7 +312,16 @@ public struct SkinRing
 public struct SkinRun
 {
     public uint first;
-    public uint count;
+    uint count_and_level;
+
+    public uint count()
+    {
+        return count_and_level & 0xffff;
+    }
+    public uint level()
+    {
+        return count_and_level >> 16;
+    }
 };
 
 // Must match `GpuGround` in src/renderer/vulkan/LooseGroundSim.zig.
@@ -710,9 +743,9 @@ public float skinLitBelow(SkinRound round_, float y)
 // An edge that drops more is no mere step, m: `deep_from` in src/renderer/LooseGroundSkinMaker.zig.
 static const float skin_deep_from = 0.35;
 
-public SkinRound skinRoundAt(SkinRing ring, SkinTop top, float overhang)
+// At a ring, whose corner of the top is `at`.
+public SkinRound skinRoundAt(SkinRing ring, float3 at, SkinTop top, float overhang)
 {
-    float3 at = ring.vertex.at;
     float height = max(top.height, 0.0);
     float wide = noisePairAt(at * round_waves, 0.0).x;
     float ragged = 0.65 * noisePairAt(at.zyx * round_ragged.x, 0.0).x + 0.35 * noisePairAt(at * round_ragged.y, 0.0).x;

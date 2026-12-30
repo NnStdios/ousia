@@ -6,6 +6,7 @@ const std = @import("std");
 const core = @import("core");
 const LooseGround = @import("LooseGround.zig");
 const LooseGroundSkin = @import("LooseGroundSkin.zig");
+const LooseGroundSkinCoarser = @import("LooseGroundSkinCoarser.zig");
 const Triangulation = @import("Triangulation.zig");
 
 const Vec3 = core.math.Vec3;
@@ -215,7 +216,7 @@ pub fn make(gpa: std.mem.Allocator, ground: *const LooseGround, outlines: Outlin
     for (maker.chains.items) |*chain| chain.sheet = maker.sheetOf(chain);
     std.mem.sortUnstable(Chain, maker.chains.items, {}, Chain.isBefore);
 
-    if (ground.sheets.len > std.math.maxInt(u24)) return error.OutOfMemory;
+    if (ground.sheets.len > std.math.maxInt(u21)) return error.OutOfMemory;
     var job: Job = .{ .gpa = gpa, .maker = &maker, .is_stopped = is_stopped, .spot_of_point = try maker.arena.alloc(u32, maker.points.items.len) };
     defer job.deinit();
     try job.run();
@@ -346,11 +347,14 @@ const Built = struct {
             const first_ring: u32 = @intCast(whole.rings.items.len);
             const first_run: u32 = @intCast(whole.runs.items.len);
             const first_piece: u32 = @intCast(whole.pieces.items.len);
+            for (part.rings.items) |*ring| ring.vertex += first_vertex;
             for (part.runs.items) |*run| run.first += first_ring;
             for (part.pieces.items) |*piece| {
                 piece.first_vertex += first_vertex;
-                piece.first_index += first_index;
-                piece.first_run += first_run;
+                for (&piece.levels) |*level| {
+                    level.first_index += first_index;
+                    level.first_run += first_run;
+                }
             }
             for (part.of_sheets.items) |of| by_sheet[of.sheet] = first_piece + of.piece;
             inline for (names) |name| {
@@ -910,6 +914,10 @@ const Filler = struct {
     numbers: []u32 = &.{},
     /// By point of an outline.
     spot_of_point: []u32,
+    /// Of the piece, the rings, the vertex of each, and which of them go on along an edge.
+    rings: std.ArrayList(Ring) = .empty,
+    vertex_of: std.ArrayList(u16) = .empty,
+    along: std.ArrayList(LooseGroundSkinCoarser.Chain) = .empty,
     /// The first of the points at the last spot.
     first_there: usize = 0,
     /// For what it keeps from one to the next.
@@ -1052,22 +1060,62 @@ const Filler = struct {
         const built = filler.built;
         const first_vertex: u32 = @intCast(built.vertices.items.len);
         const first_index: u32 = @intCast(built.indices.items.len);
-        const first_run: u32 = @intCast(built.runs.items.len);
+        filler.rings.clearRetainingCapacity();
+        filler.vertex_of.clearRetainingCapacity();
+        filler.along.clearRetainingCapacity();
         for (areas) |*area| if (std.mem.indexOfScalar(u32, filler.sheets, area.sheet) != null) {
             if (area.is_open) return error.NoFit;
             try filler.fillArea(area, chains, first_vertex);
         };
-        const index_count = @as(u32, @intCast(built.indices.items.len)) - first_index;
-        if (index_count == 0) return;
+        if (built.indices.items.len == first_index) return;
+        const vertices = built.vertices.items[first_vertex..];
         const number: u32 = @intCast(built.pieces.items.len);
-        try built.pieces.append(built.gpa, .{
-            .first_vertex = first_vertex,
-            .first_index = first_index,
-            .index_count = index_count,
-            .first_run = first_run,
-            .run_count = @as(u32, @intCast(built.runs.items.len)) - first_run,
-        });
+        var piece: LooseGroundSkin.Piece = .{ .first_vertex = first_vertex, .vertex_count = @intCast(vertices.len), .box = boxOf(vertices), .levels = undefined };
+        try filler.fillLevels(&piece, vertices, first_index);
+        try built.pieces.append(built.gpa, piece);
         for (filler.sheets) |sheet| try built.of_sheets.append(built.gpa, .{ .sheet = sheet, .piece = number });
+    }
+
+    fn boxOf(vertices: []const Vertex) core.math.Aabb {
+        const first = vertices[0].at;
+        var box: core.math.Aabb = .{ .min = .{ .x = first[0], .y = first[1], .z = first[2] }, .max = .{ .x = first[0], .y = first[1], .z = first[2] } };
+        for (vertices) |*vertex| inline for (.{ "x", "y", "z" }, 0..) |name, axis| {
+            @field(box.min, name) = @min(@field(box.min, name), vertex.at[axis]);
+            @field(box.max, name) = @max(@field(box.max, name), vertex.at[axis]);
+        };
+        return box;
+    }
+
+    /// Adds the levels of a piece whose vertices and finest triangles are there, the latter from `first_index` on. What does not
+    /// change from one to the next is there once.
+    fn fillLevels(filler: *Filler, piece: *LooseGroundSkin.Piece, vertices: []Vertex, first_index: u32) std.mem.Allocator.Error!void {
+        const built = filler.built;
+        var coarser: LooseGroundSkinCoarser = try .init(filler.scratch.allocator(), filler.corner, vertices, built.indices.items[first_index..]);
+        for (filler.along.items) |chain| try coarser.addChain(filler.rings.items[chain.first..][0..chain.count], filler.vertex_of.items[chain.first..][0..chain.count]);
+        var was_changed = true;
+        for (&piece.levels, 0..) |*level, number| {
+            if (number > 0) level.* = piece.levels[number - 1];
+            if (number == 0) {
+                level.first_index = first_index;
+                level.index_count = @as(u32, @intCast(built.indices.items.len)) - first_index;
+            } else if (was_changed) {
+                level.first_index = @intCast(built.indices.items.len);
+                for (coarser.triangles.items) |corners| if (corners[0] != corners[1]) try built.indices.appendSlice(built.gpa, &corners);
+                level.index_count = @as(u32, @intCast(built.indices.items.len)) - level.first_index;
+            }
+            const is_changed = number + 1 < LooseGroundSkin.level_count and try coarser.coarsen(@intCast(number));
+            if (was_changed or is_changed) {
+                level.first_run = @intCast(built.runs.items.len);
+                for (coarser.chains.items) |chain| {
+                    const first: u32 = @intCast(built.rings.items.len);
+                    try built.rings.appendSlice(built.gpa, coarser.rings.items[chain.first..][0..chain.count]);
+                    try filler.addRuns(first, @intCast(number));
+                }
+                level.run_count = @as(u32, @intCast(built.runs.items.len)) - level.first_run;
+            }
+            if (is_changed) coarser.dropRings();
+            was_changed = is_changed;
+        }
     }
 
     fn pointsOf(filler: *const Filler, chain: *const Chain) []const Point {
@@ -1589,13 +1637,14 @@ const Filler = struct {
 
     /// Adds the rows that go round the edge at a chain, whose spots are the last ones written.
     fn addRings(filler: *Filler, chain: *const Chain, first_vertex: u32) Error!void {
-        const built = filler.built;
-        const first: u32 = @intCast(built.rings.items.len);
+        const arena = filler.arena.allocator();
+        const first: u32 = @intCast(filler.rings.items.len);
         for (filler.pointsOf(chain), chain.first..) |*point, number| {
-            // As the top has it, or the two would come apart.
-            const vertex = filler.writtenOf(filler.spot_of_point[number], first_vertex) orelse return error.NoFit;
-            try built.rings.append(built.gpa, .{
-                .vertex = vertex,
+            // The one of the top, or the two would come apart.
+            const vertex = filler.writtenOf(filler.spot_of_point[number]) orelse return error.NoFit;
+            try filler.vertex_of.append(arena, vertex);
+            try filler.rings.append(arena, .{
+                .vertex = first_vertex + vertex,
                 .out = .{ partOf(point.out[0]), partOf(point.out[1]) },
                 .wall = shareOf(point.wall),
                 .width = @intFromFloat(@round(std.math.clamp(point.width / Ring.gap_most, 0, 1) * 254)),
@@ -1604,34 +1653,38 @@ const Filler = struct {
                 .wraps = shareOf(point.wraps),
             });
         }
-        if (chain.is_closed) try built.rings.append(built.gpa, built.rings.items[first]);
-        try filler.addRuns(first);
+        if (chain.is_closed) {
+            try filler.vertex_of.append(arena, filler.vertex_of.items[first]);
+            try filler.rings.append(arena, filler.rings.items[first]);
+        }
+        try filler.along.append(arena, .{ .first = first, .count = @as(u32, @intCast(filler.rings.items.len)) - first });
     }
 
     /// The vertex of a spot of an outline, which is that of the first one at its place.
-    fn writtenOf(filler: *const Filler, spot: u32, first_vertex: u32) ?Vertex {
+    fn writtenOf(filler: *const Filler, spot: u32) ?u16 {
         const number = filler.numbers[filler.triangulation.firstAt(spot)];
-        return if (number == none) null else filler.built.vertices.items[first_vertex + number];
+        return if (number == none) null else @intCast(number);
     }
 
     /// The same where only the sheet ends, straight down, to hide the cracks that rounding may leave there.
     fn addSeam(filler: *Filler, seam: Seam, first_vertex: u32) Error!void {
-        const built = filler.built;
-        const first: u32 = @intCast(built.rings.items.len);
+        const arena = filler.arena.allocator();
+        const first: u32 = @intCast(filler.rings.items.len);
         for (seam.first..seam.end + 1) |i| {
             const spot: u32 = if (i < seam.end) @intCast(i) else seam.last;
-            const vertex = filler.writtenOf(spot, first_vertex) orelse return error.NoFit;
-            try built.rings.append(built.gpa, .{ .vertex = vertex, .out = .{ 0, 0 }, .wall = 255, .width = Ring.seam });
+            const vertex = filler.writtenOf(spot) orelse return error.NoFit;
+            try filler.vertex_of.append(arena, vertex);
+            try filler.rings.append(arena, .{ .vertex = first_vertex + vertex, .out = .{ 0, 0 }, .wall = 255, .width = Ring.seam });
         }
-        try filler.addRuns(first);
+        try filler.along.append(arena, .{ .first = first, .count = @as(u32, @intCast(filler.rings.items.len)) - first });
     }
 
-    fn addRuns(filler: *Filler, first: u32) std.mem.Allocator.Error!void {
+    fn addRuns(filler: *Filler, first: u32, level: u16) std.mem.Allocator.Error!void {
         const built = filler.built;
         const end: u32 = @intCast(built.rings.items.len);
         var at = first;
         while (at + 1 < end) : (at += LooseGroundSkin.run_quads) {
-            try built.runs.append(built.gpa, .{ .first = at, .count = @min(end - at, LooseGroundSkin.run_quads + 1) });
+            try built.runs.append(built.gpa, .{ .first = at, .count = @intCast(@min(end - at, LooseGroundSkin.run_quads + 1)), .level = level });
         }
     }
 };
@@ -1693,12 +1746,12 @@ const Tried = struct {
         return if (@abs(at[0] * rise - near) <= apart) at[0] * rise else null;
     }
 
-    /// The size of all triangles as seen from above, m^2; each of them must face up.
-    fn areaSeen(tried: *const Tried) !f32 {
+    /// The size of all triangles of a level as seen from above, m^2; each of them must face up.
+    fn areaSeen(tried: *const Tried, level: usize) !f32 {
         const skin = &tried.made.skin;
         var sum: f32 = 0;
         for (skin.pieces) |piece| {
-            const indices = skin.indices[piece.first_index..][0..piece.index_count];
+            const indices = skin.indices[piece.levels[level].first_index..][0..piece.levels[level].index_count];
             var i: usize = 0;
             while (i < indices.len) : (i += 3) {
                 const a = skin.vertices[piece.first_vertex + indices[i]].at;
@@ -1712,21 +1765,23 @@ const Tried = struct {
         return sum;
     }
 
-    /// Whether each side that a sheet leaves open at its border is there the other way in another.
-    fn expectSeamsMet(tried: *const Tried) !void {
+    /// How many of the sides that sheets leave open at their borders are not there the other way in another, at a level.
+    fn seamsUnmet(tried: *const Tried, level: usize) !u32 {
         const skin = &tried.made.skin;
         var sides: std.ArrayList([2][3]f32) = .empty;
         defer sides.deinit(testing.allocator);
-        for (skin.runs) |run| {
+        for (skin.pieces) |*piece| for (skin.runs[piece.levels[level].first_run..][0..piece.levels[level].run_count]) |run| {
             const rings = skin.rings[run.first..][0..run.count];
-            for (rings[0 .. rings.len - 1], rings[1..]) |*a, *b| if (a.width == Ring.seam) try sides.append(testing.allocator, .{ a.vertex.at, b.vertex.at });
-        }
+            for (rings[0 .. rings.len - 1], rings[1..]) |*a, *b| if (a.width == Ring.seam) try sides.append(testing.allocator, .{ skin.vertices[a.vertex].at, skin.vertices[b.vertex].at });
+        };
         try testing.expect(sides.items.len > 0);
+        var unmet: u32 = 0;
         for (sides.items) |side| {
             for (sides.items) |other| {
                 if (isSame(side[0], other[1]) and isSame(side[1], other[0])) break;
-            } else return error.TestExpectedEqual;
+            } else unmet += 1;
         }
+        return unmet;
     }
 
     fn isSame(a: [3]f32, b: [3]f32) bool {
@@ -1741,14 +1796,15 @@ test "the top of a crate is filled to its edges, which point away from it" {
     const skin = &tried.made.skin;
     try testing.expectEqual(0, tried.made.failed_pieces);
     try testing.expectEqual(1, skin.pieces.len);
-    try testing.expectApproxEqAbs(0.36, try tried.areaSeen(), 1e-3);
+    try testing.expectApproxEqAbs(0.36, try tried.areaSeen(0), 1e-3);
     for (skin.rings) |ring| {
-        const at = ring.vertex.at;
+        const vertex = &skin.vertices[ring.vertex];
+        const at = vertex.at;
         const out = [2]f32{ @floatFromInt(ring.out[0]), @floatFromInt(ring.out[1]) };
         try testing.expect((at[0] - 0.6) * out[0] + (at[2] - 0.6) * out[1] > 0);
         try testing.expectApproxEqAbs(at[0] * Tried.rise, at[1], 1e-3);
-        try testing.expect(ring.vertex.away < 0.01);
-        try testing.expectApproxEqAbs(1, @as(f32, ring.vertex.drop), 0.01);
+        try testing.expect(vertex.away < 0.01);
+        try testing.expectApproxEqAbs(1, @as(f32, vertex.drop), 0.01);
     }
 }
 
@@ -1761,15 +1817,54 @@ test "a floor over many sheets with a hole across their borders fits from sheet 
     try testing.expectEqual(0, tried.made.failed_pieces);
     try testing.expectEqual(0, tried.made.open_outlines);
     try testing.expectEqual(9, tried.made.skin.pieces.len);
-    try testing.expectApproxEqAbs(3.3 * 3.3 - 0.6 * 0.7, try tried.areaSeen(), 5e-3);
-    try tried.expectSeamsMet();
+    for (0..LooseGroundSkin.level_count) |level| {
+        try testing.expectApproxEqAbs(3.3 * 3.3 - 0.6 * 0.7, try tried.areaSeen(level), 5e-3);
+        // What hangs down there hides the few that differ farther off.
+        try testing.expect(try tried.seamsUnmet(level) <= @as(u32, if (level < 3) 0 else 10));
+    }
+}
+
+test "each level has fewer triangles, closed by its rings, and what it leaves out slides onto what the next one has" {
+    var tried: Tried = try .init(1, &.{ &.{ .{ 0.2, 0.2 }, .{ 0.2, 1 }, .{ 1, 1.1 }, .{ 1.1, 0.2 } }, &.{ .{ 0.5, 0.5 }, .{ 0.8, 0.5 }, .{ 0.65, 0.8 } } }, .ledge);
+    defer tried.deinit();
+    const skin = &tried.made.skin;
+    const piece = &skin.pieces[0];
+    const vertices = skin.vertices[piece.first_vertex..][0..piece.vertex_count];
+    var is_there: [LooseGroundSkin.level_count][4096]bool = @splat(@splat(false));
+    for (piece.levels, &is_there) |level, *own| for (skin.indices[level.first_index..][0..level.index_count]) |index| {
+        own[index] = true;
+    };
+    for (vertices, 0..) |*vertex, i| for (0..LooseGroundSkin.level_count) |level| {
+        try testing.expectEqual(level <= vertex.of.leaves, is_there[level][i]);
+        if (vertex.of.leaves == level) try testing.expect(is_there[level + 1][vertex.onto]);
+    };
+    for (piece.levels, 0..) |level, number| {
+        var sides: std.AutoHashMapUnmanaged([2][3]u32, void) = .empty;
+        defer sides.deinit(testing.allocator);
+        const indices = skin.indices[level.first_index..][0..level.index_count];
+        for (0..indices.len) |i| {
+            const next = if (i % 3 == 2) i - 2 else i + 1;
+            const side = [2][3]u32{ @bitCast(vertices[indices[i]].at), @bitCast(vertices[indices[next]].at) };
+            if (!sides.remove(.{ side[1], side[0] })) try sides.put(testing.allocator, side, {});
+        }
+        for (skin.runs[level.first_run..][0..level.run_count]) |run| {
+            const rings = skin.rings[run.first..][0..run.count];
+            for (rings[0 .. rings.len - 1], rings[1..]) |*a, *b| {
+                const side = [2][3]u32{ @bitCast(skin.vertices[a.vertex].at), @bitCast(skin.vertices[b.vertex].at) };
+                if (!std.meta.eql(side[0], side[1])) try testing.expect(sides.remove(side));
+            }
+        }
+        try testing.expectEqual(0, sides.count());
+        if (number > 0) try testing.expect(level.index_count < piece.levels[number - 1].index_count);
+    }
+    try testing.expect(piece.levels[3].index_count * 12 < piece.levels[0].index_count);
 }
 
 test "a slit in a floor with a step over it, whose two sides lie on each other, is cut" {
     var tried: Tried = try .init(1, &.{&.{ .{ 0.2, 0.2 }, .{ 0.2, 1 }, .{ 1, 1 }, .{ 1, 0.6 }, .{ 0.5, 0.6 }, .{ 0.95, 0.6 }, .{ 0.95, 0.2 } }}, .ledge);
     defer tried.deinit();
     try testing.expectEqual(0, tried.made.failed_pieces);
-    try testing.expectApproxEqAbs(0.8 * 0.4 + 0.75 * 0.4, try tried.areaSeen(), 3e-3);
+    try testing.expectApproxEqAbs(0.8 * 0.4 + 0.75 * 0.4, try tried.areaSeen(0), 3e-3);
 }
 
 test "two floors at one place that a gap parts are one piece, whose corners each know which of them they are on" {
@@ -1801,7 +1896,7 @@ test "two floors at one place that a gap parts are one piece, whose corners each
     try made.skin.validate(sheets.len);
     try testing.expectEqual(1, made.skin.pieces.len);
     try testing.expectEqualSlices(u32, &.{ 0, 0, LooseGroundSkin.none }, made.skin.by_sheet);
-    for (made.skin.vertices) |*vertex| if (@abs(vertex.at[0] - 0.6) > 1e-3) try testing.expectEqual(@as(u24, @intFromBool(vertex.at[0] > 0.6)), vertex.of.sheet);
+    for (made.skin.vertices) |*vertex| if (@abs(vertex.at[0] - 0.6) > 1e-3) try testing.expectEqual(@as(u21, @intFromBool(vertex.at[0] > 0.6)), vertex.of.sheet);
 }
 
 test "a corner at the edge of a step is on that step, not on the next one" {
@@ -1823,7 +1918,7 @@ test "a hole within a sheet that has no other edge is found, and without any the
     var tried: Tried = try .init(1, &.{&.{ .{ 0.4, 0.4 }, .{ 0.8, 0.4 }, .{ 0.8, 0.8 }, .{ 0.4, 0.8 } }}, .wall);
     defer tried.deinit();
     try testing.expectEqual(1, tried.made.skin.pieces.len);
-    try testing.expectApproxEqAbs(1.28 * 1.28 - 0.16, try tried.areaSeen(), 2e-3);
+    try testing.expectApproxEqAbs(1.28 * 1.28 - 0.16, try tried.areaSeen(0), 2e-3);
 
     var none_there: Tried = try .init(1, &.{}, .ledge);
     defer none_there.deinit();
@@ -1847,16 +1942,17 @@ test "steps and deep edges near each other are told apart, and a step knows of o
     var on_ramp: usize = 0;
     var on_stair: usize = 0;
     for (made.skin.rings) |*ring| {
-        const at = ring.vertex.at;
+        const vertex = &made.skin.vertices[ring.vertex];
+        const at = vertex.at;
         // Round a corner it goes over from one side to the other.
         if (@abs(at[0] - 0.2) < 1e-3 and at[2] > 0.25 and at[2] < 0.95) {
             // What it is away from the far side, 0.8 m off, and from the end at z = 1.
-            try testing.expect(ring.vertex.away > 0.04);
-            try testing.expectApproxEqAbs(0.05 + 0.05 * (at[2] - 0.2) / 0.8, ring.vertex.step.dropOf(), 0.002);
+            try testing.expect(vertex.away > 0.04);
+            try testing.expectApproxEqAbs(0.05 + 0.05 * (at[2] - 0.2) / 0.8, vertex.step.dropOf(), 0.002);
             on_ramp += 1;
         }
         if (@abs(at[2] - 0.2) < 1e-3 and at[0] > 0.25 and at[0] < 0.95) {
-            try testing.expectApproxEqAbs(@min(0.05 + drop_rises * (at[0] - 0.2), 0.2), ring.vertex.step.dropOf(), 0.01);
+            try testing.expectApproxEqAbs(@min(0.05 + drop_rises * (at[0] - 0.2), 0.2), vertex.step.dropOf(), 0.01);
             try testing.expectApproxEqAbs(0.2, @as(f32, @floatFromInt(ring.over)) / 255 * Ring.over_most, 0.01);
             on_stair += 1;
         }
@@ -1881,7 +1977,7 @@ test "what wraps round an edge ends toward a wall flush with it, but not toward 
         defer made.deinit();
         var ending: usize = 0;
         for (made.skin.rings) |*ring| {
-            const at = ring.vertex.at;
+            const at = made.skin.vertices[ring.vertex].at;
             const away = @min(std.math.hypot(at[0] - 0.2, at[2] - 0.2), std.math.hypot(at[0] - 0.2, at[2] - 1));
             if (!is_flush or away > flush_reach) try testing.expectEqual(255, ring.wraps);
             if (is_flush and away < 1e-3) try testing.expectEqual(0, ring.wraps);
