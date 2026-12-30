@@ -200,8 +200,9 @@ public struct SkinVertex
     // Where the light of its top is to be read, world x and z: not right at an edge, where that is of what is below.
     public float2 lightAt()
     {
-        float away = min(edge().x, (1.0 - gap()) * skin_gap_reach);
-        return at.xz + toward() * max(skin_light_in - away, 0.0);
+        float from_edge = skin_light_in - min(edge().x, (1.0 - gap()) * skin_gap_reach);
+        float from_step = skin_light_in - stepEdge().x;
+        return at.xz + (from_edge > from_step ? toward() * max(from_edge, 0.0) : stepToward() * max(from_step, 0.0));
     }
     // How near a gap is, up to 1 at it.
     float gap()
@@ -221,7 +222,7 @@ static const float skin_gap_most = 0.2;
 // `Vertex.gap_reach`, m.
 static const float skin_gap_reach = 0.1;
 // So far in from an edge, m, samples hold no light of what is below it.
-static const float skin_light_in = 0.1;
+static const float skin_light_in = 0.12;
 static const uint skin_seam = 255;
 
 // Two signed bytes, the lowest first, 127 for 1.
@@ -256,6 +257,11 @@ public struct SkinRing
     public float over()
     {
         return float((gap_and_over >> 8) & 0xff) / 255.0;
+    }
+    // How much of what wraps round it there is.
+    public float wraps()
+    {
+        return float((gap_and_over >> 16) & 0xff) / 255.0;
     }
     // Whether no floor ends there, but the sheet.
     public bool isSeam()
@@ -421,6 +427,15 @@ public struct LooseSpot
     float2 leasts;
     float2 ledges;
 
+    // How far off the next deep edge is, m, and whether that is behind.
+    public float offEdge()
+    {
+        return max(ledges.y, 0.0);
+    }
+    public bool isPastEdge()
+    {
+        return ledges.y < 0.0;
+    }
     // As a mesh with corners `spacing` m apart can show it: down to its least right where the floor ends.
     public LooseSpot onMesh(float spacing)
     {
@@ -656,13 +671,14 @@ public SkinRound skinRoundAt(SkinRing ring, SkinTop top, float overhang)
     found.height = height;
     found.out_ = min(min(round_out * overhang, round_most), min(round_out_share * overhang, round_out_share_most) * height) * pow(saturate(top.full / round_grown), round_grows) * (0.65 + 0.35 * wide) * free;
     found.hangs = round_hangs_least + min(min(round_hangs * overhang, round_most - round_hangs_least), round_hangs_share * overhang * top.full) * smoothstep(0.3, 0.75, ragged) * free;
-    found.hangs = min(found.hangs, round_hangs_by_out * found.out_);
+    found.hangs = min(found.hangs, round_hangs_by_out * found.out_) * ring.wraps();
+    found.out_ *= ring.wraps();
     float gap = ring.gap();
     found.out_ = lerp(found.out_, 0.5 * ring.width() + round_into_gap, gap);
     // Not into what lies on a floor that is hardly higher, which it is as high as there.
     float rise = ring.over();
     float into = rise > 0.0 ? round_into_wall * smoothstep(0.7, 1.2, rise / max(top.full, 1e-3)) : round_into_wall;
-    found.out_ = lerp(found.out_, into, ring.wall());
+    found.out_ = lerp(found.out_, into * ring.wraps(), ring.wall());
     found.hangs = lerp(found.hangs, min(round_sinks * ring.width() + round_sinks_more, round_sinks_share * top.full), gap);
     found.hangs = lerp(found.hangs, round_hangs_least, ring.wall());
     // Next to nothing has no side.

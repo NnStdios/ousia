@@ -307,6 +307,30 @@ float leftOfBall(Press press, float3 from)
     return spreadLeft(at, image.SampleLevel(clamp_sampler, at.below, 0.0).a, image.SampleLevel(clamp_sampler, at.above, 0.0).a, away);
 }
 
+// So near an edge that drops, m, what lies there is also open to what comes from below, past the edge by as much and
+// so far under it; and how much of that is left right at the edge, and at the end of its reach.
+static const float ball_edge_reach = 0.14;
+static const float ball_edge_past = 0.16;
+static const float ball_edge_under = 0.1;
+static const float2 ball_edge_left = float2(1.0, 0.6);
+
+// The same for a spot by an edge, `ledge` m from it, at `local` of the job's sheet: over the edge from below it would be a
+// sharp turn, but what hangs there is in the way.
+float leftPastEdge(Press press, float3 from, Job job, float2 local, float ledge)
+{
+    static const int2 ways[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+    LooseBed bed = constants.step.bed;
+    float size = float(sheet_side - 3) * bed.spacing;
+    float most = 0.0;
+    for (int i = 0; i < 4; i++)
+    {
+        float2 past = ball_edge_past * float2(ways[i]);
+        if (untouchedAt(bed, job.sheet, clamp(local + past, -bed.spacing, size + bed.spacing), float2(0.0)).isPastEdge())
+            most = max(most, leftOfBall(press, from + float3(past.x, -ball_edge_under, past.y)));
+    }
+    return most * lerp(ball_edge_left.x, ball_edge_left.y, saturate(ledge / ball_edge_reach));
+}
+
 // What `cell` is once `fill` more was laid on it.
 uint filled(uint cell, float fill)
 {
@@ -344,6 +368,9 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         if (press.ball != 0)
         {
             float narrowed = leftOfBall(press, from);
+            float ledge = spot.offEdge();
+            if (ledge < ball_edge_reach && press.spread != 0)
+                narrowed = max(narrowed, leftPastEdge(press, from, job, local, ledge));
             float radius = min(press.half_width, press.half_length) * narrowed;
             if (radius < 1e-3)
                 continue;

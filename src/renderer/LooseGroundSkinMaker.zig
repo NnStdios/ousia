@@ -38,6 +38,8 @@ pub const Floors = struct {
     context: *const anyopaque,
     /// The height of the floor at x and z that is the nearest to `near`, at most `apart` over or under it, all world m.
     heightAt: *const fn (context: *const anyopaque, at: [2]f32, near: f32, apart: f32) ?f32,
+    /// Whether at x and z something stands on, or higher than, a floor at `height`, world m.
+    isSolid: *const fn (context: *const anyopaque, at: [2]f32, height: f32) bool,
 };
 
 /// What was made, and of what nothing could be. Free with `deinit`.
@@ -57,6 +59,10 @@ pub const Made = struct {
 /// How far apart points are along edges that drop, and along walls, where little is to be seen of them, m.
 const ledge_step = 0.014;
 const wall_step = 0.056;
+/// So near where an edge meets what stands flush with it, m, what wraps round it gets less, to end there round.
+const flush_reach = 0.09;
+/// So far past an edge, and past its end, m, it is looked whether what stands there goes on.
+const flush_past = [2]f32{ 0.04, 0.02 };
 /// Up to a floor so much higher, m, there is snow against snow.
 const low_step = 0.12;
 /// Round a corner that sticks out, points for each quarter turn.
@@ -122,6 +128,8 @@ chains: std.ArrayList(Chain) = .empty,
 /// Of one line.
 cuts: std.ArrayList(Cut) = .empty,
 open_outlines: u32 = 0,
+/// Where edges end at what stands flush with them, by tile, in those near it, too.
+flush_at: std.AutoHashMapUnmanaged([2]i32, std.ArrayList(Vec3)) = .empty,
 
 const Line = struct {
     from: Vec3,
@@ -158,10 +166,13 @@ const Point = struct {
     step: f32 = 0,
     over: f32,
     width: f32,
+    /// How much of what wraps round there is, 0 to 1.
+    wraps: f32 = 1,
 
+    /// One that is both counts as each by its share, as what they take away adds up.
     fn dropBy(point: *Point, drop: f32) void {
-        point.drop = if (deepShare(drop) > 0) drop else 0;
-        point.step = if (deepShare(drop) < 1) drop else 0;
+        point.drop = deepShare(drop) * drop;
+        point.step = (1 - deepShare(drop)) * drop;
     }
 };
 
@@ -199,6 +210,7 @@ pub fn make(gpa: std.mem.Allocator, ground: *const LooseGround, outlines: Outlin
     }
     try maker.trace(outlines);
     maker.levelPoints();
+    maker.endFlush();
     for (maker.chains.items) |*chain| chain.sheet = maker.sheetOf(chain);
     std.mem.sortUnstable(Chain, maker.chains.items, {}, Chain.isBefore);
 
@@ -497,6 +509,8 @@ fn addCorner(maker: *LooseGroundSkinMaker, before: *const Line, line: *const Lin
     const b = pointOf(line);
     // To the left, with x to the right and z down, is toward the floor.
     const turned = std.math.atan2(a.out[1] * b.out[0] - a.out[0] * b.out[1], a.out[0] * b.out[0] + a.out[1] * b.out[1]);
+    const is_flush = maker.isFlush(before, line);
+    if (is_flush) try maker.noteFlush(line.from);
     if (turned < 0.02) {
         var point = b;
         const sum = [2]f32{ a.out[0] + b.out[0], a.out[1] + b.out[1] };
@@ -518,13 +532,51 @@ fn addCorner(maker: *LooseGroundSkinMaker, before: *const Line, line: *const Lin
         try maker.points.append(maker.arena, .{
             .at = line.from,
             .out = .{ @cos(angle), -@sin(angle) },
-            .wall = std.math.lerp(a.wall, b.wall, share),
+            .wall = if (is_flush) @floor(std.math.lerp(a.wall, b.wall, share)) else std.math.lerp(a.wall, b.wall, share),
             .gap = std.math.lerp(a.gap, b.gap, share),
             .drop = if (a.drop == 0) b.drop else if (b.drop == 0) a.drop else std.math.lerp(a.drop, b.drop, share),
             .step = if (a.step == 0) b.step else if (b.step == 0) a.step else std.math.lerp(a.step, b.step, share),
             .over = if (a.over == 0) b.over else if (b.over == 0) a.over else std.math.lerp(a.over, b.over, share),
             .width = @max(a.width, b.width),
         });
+    }
+}
+
+/// Whether one of the two, which follow each other, drops and the other is the side of something that does not go on past that edge.
+fn isFlush(maker: *const LooseGroundSkinMaker, before: *const Line, after: *const Line) bool {
+    const is_first = before.past == .ledge;
+    const ledge = if (is_first) before else after;
+    const wall = if (is_first) after else before;
+    if (ledge.past != .ledge or wall.past != .wall) return false;
+    // What lies on a floor that is hardly higher goes on there.
+    const rise = if (is_first) wall.size[0] else wall.size[1];
+    if (rise > 0 and rise < rise_counts[0]) return false;
+    const end = if (is_first) ledge.to else ledge.from;
+    const out = ledge.out();
+    const length = ledge.length() * @as(f32, if (is_first) 1 else -1);
+    const way = [2]f32{ (ledge.to.x - ledge.from.x) / length, (ledge.to.z - ledge.from.z) / length };
+    return !maker.floors.isSolid(maker.floors.context, .{ end.x + flush_past[0] * out[0] + flush_past[1] * way[0], end.z + flush_past[0] * out[1] + flush_past[1] * way[1] }, end.y);
+}
+
+fn noteFlush(maker: *LooseGroundSkinMaker, at: Vec3) std.mem.Allocator.Error!void {
+    var z = maker.tileAt(1, at.z - flush_reach);
+    while (z <= maker.tileAt(1, at.z + flush_reach)) : (z += 1) {
+        var x = maker.tileAt(0, at.x - flush_reach);
+        while (x <= maker.tileAt(0, at.x + flush_reach)) : (x += 1) {
+            const entry = try maker.flush_at.getOrPutValue(maker.arena, .{ x, z }, .empty);
+            try entry.value_ptr.append(maker.arena, at);
+        }
+    }
+}
+
+/// Has what wraps round edges get less toward where they end at something flush with them.
+fn endFlush(maker: *LooseGroundSkinMaker) void {
+    for (maker.points.items) |*point| {
+        const near = maker.flush_at.get(.{ maker.tileAt(0, point.at.x), maker.tileAt(1, point.at.z) }) orelse continue;
+        for (near.items) |end| {
+            const away = @min(point.at.sub(end).length() / flush_reach, 1);
+            point.wraps = @min(point.wraps, @sqrt(away * (2 - away)));
+        }
     }
 }
 
@@ -716,11 +768,11 @@ fn nearAt(maker: *const LooseGroundSkinMaker, near: []const u32, at: Vec3, slope
         const drop = line.sizeAt(@floatCast((past - begins) / length));
         const deep = deepShare(drop);
         sum += own * deep;
-        drops += own * deep * drop;
+        drops += own * deep * deep * drop;
         // Not for what lies at its foot.
         const step = own * (1 - deep) * (1 - smoothstep(0.3 * drop, 0.7 * drop + 1e-4, higher));
         steps += step;
-        step_drops += step * drop;
+        step_drops += step * (1 - deep) * drop;
     }
     return .{
         .away = awayBy(sum),
@@ -1448,6 +1500,7 @@ const Filler = struct {
                 .width = @intFromFloat(@round(std.math.clamp(point.width / Ring.gap_most, 0, 1) * 254)),
                 .gap = shareOf(point.gap),
                 .over = shareOf(point.over / Ring.over_most),
+                .wraps = shareOf(point.wraps),
             });
         }
         if (chain.is_closed) try built.rings.append(built.gpa, built.rings.items[first]);
@@ -1484,6 +1537,14 @@ const Filler = struct {
 
 const testing = std.testing;
 
+fn isNowhere(_: *const anyopaque, _: [2]f32, _: f32) bool {
+    return false;
+}
+
+fn isEverywhere(_: *const anyopaque, _: [2]f32, _: f32) bool {
+    return true;
+}
+
 /// A floor that rises a little along x, with corners given counterclockwise as seen from below, and what is made of it.
 const Tried = struct {
     arena: std.heap.ArenaAllocator,
@@ -1516,7 +1577,7 @@ const Tried = struct {
             }
         }
         const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = sheets, .samples = samples, .outlines = &.{} };
-        var made = try make(testing.allocator, &ground, .{ .points = points.items, .edges = edges.items }, .{ .context = &rise, .heightAt = heightAt }, &.init(false));
+        var made = try make(testing.allocator, &ground, .{ .points = points.items, .edges = edges.items }, .{ .context = &rise, .heightAt = heightAt, .isSolid = isNowhere }, &.init(false));
         errdefer made.deinit();
         try made.skin.validate(sheets.len);
         return .{ .arena = arena, .made = made };
@@ -1634,7 +1695,7 @@ test "two floors at one place that a gap parts are one piece, whose corners each
             return 0;
         }
     };
-    var made = try make(testing.allocator, &ground, .{ .points = &points, .edges = &edges }, .{ .context = &ground, .heightAt = flat.heightAt }, &.init(false));
+    var made = try make(testing.allocator, &ground, .{ .points = &points, .edges = &edges }, .{ .context = &ground, .heightAt = flat.heightAt, .isSolid = isNowhere }, &.init(false));
     defer made.deinit();
     try made.skin.validate(sheets.len);
     try testing.expectEqual(1, made.skin.pieces.len);
@@ -1680,7 +1741,7 @@ test "steps and deep edges near each other are told apart, and a step knows of o
             return 0;
         }
     };
-    var made = try make(testing.allocator, &ground, .{ .points = &points, .edges = &edges }, .{ .context = &ground, .heightAt = flat.heightAt }, &.init(false));
+    var made = try make(testing.allocator, &ground, .{ .points = &points, .edges = &edges }, .{ .context = &ground, .heightAt = flat.heightAt, .isSolid = isNowhere }, &.init(false));
     defer made.deinit();
     var on_ramp: usize = 0;
     var on_stair: usize = 0;
@@ -1700,4 +1761,45 @@ test "steps and deep edges near each other are told apart, and a step knows of o
         }
     }
     try testing.expect(on_ramp > 20 and on_stair > 20);
+}
+
+test "what wraps round an edge ends toward a wall flush with it, but not toward one that goes on past it" {
+    var samples: [LooseGround.samples_per_sheet]LooseGround.Sample = @splat(.{ .height = 0, .inside = 1, .inside_other = 1, .light = .{ 0, 0 } });
+    const sheets = [_]LooseGround.Sheet{.{ .at = .{ 0, 0 }, .base = 0 }};
+    const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &.{} };
+    const points = [_]Vec3{ .{ .x = 0.2, .y = 0, .z = 0.2 }, .{ .x = 0.2, .y = 0, .z = 1 }, .{ .x = 1, .y = 0, .z = 1 }, .{ .x = 1, .y = 0, .z = 0.2 } };
+    // A wall at x = 0.2.
+    const edges = [_]Edge{ .{ .from = 0, .to = 1, .past = .wall }, .{ .from = 1, .to = 2, .past = .ledge, .size = @splat(1) }, .{ .from = 2, .to = 3, .past = .ledge, .size = @splat(1) }, .{ .from = 3, .to = 0, .past = .ledge, .size = @splat(1) } };
+    const flat = struct {
+        fn heightAt(_: *const anyopaque, _: [2]f32, _: f32, _: f32) ?f32 {
+            return 0;
+        }
+    };
+    for ([_]bool{ true, false }) |is_flush| {
+        var made = try make(testing.allocator, &ground, .{ .points = &points, .edges = &edges }, .{ .context = &ground, .heightAt = flat.heightAt, .isSolid = if (is_flush) isNowhere else isEverywhere }, &.init(false));
+        defer made.deinit();
+        var ending: usize = 0;
+        for (made.skin.rings) |*ring| {
+            const at = ring.vertex.at;
+            const away = @min(std.math.hypot(at[0] - 0.2, at[2] - 0.2), std.math.hypot(at[0] - 0.2, at[2] - 1));
+            if (!is_flush or away > flush_reach) try testing.expectEqual(255, ring.wraps);
+            if (is_flush and away < 1e-3) try testing.expectEqual(0, ring.wraps);
+            // Nothing between an edge and a wall that would stick out from there.
+            if (is_flush and away < 1e-3) try testing.expect(ring.wall == 0 or ring.wall == 255);
+            ending += @intFromBool(ring.wraps < 255);
+        }
+        try testing.expect(if (is_flush) ending > 20 else ending == 0);
+    }
+}
+
+test "an edge between a step and a deep one takes away no more than either" {
+    var before: f32 = 0;
+    for (0..100) |i| {
+        const drop = 0.01 * @as(f32, @floatFromInt(i));
+        var point: Point = .{ .at = .zero, .out = .{ 1, 0 }, .wall = 0, .gap = 0, .over = drop, .width = 0 };
+        point.dropBy(drop);
+        try testing.expectApproxEqAbs(drop, point.drop + point.step, 1e-5);
+        try testing.expect(@abs(point.drop - before) < 0.08);
+        before = point.drop;
+    }
 }
