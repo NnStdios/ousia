@@ -74,11 +74,14 @@ const straight_most = 0.0015;
 const straight_up_most = 0.003;
 /// So far off it may be how far one drops, m, if that is less than ten times as much.
 const size_same = 0.004;
-/// The snow at an edge is as high as at one near it that drops less, and less so by this much for each m between them: so
+/// The snow at a step is as high as at one near it that drops less, and less so by this much for each m between them: so
 /// that it meets that of a floor beside it, whichever is higher.
 const drop_rises = 1.5;
 /// Next to a floor that is higher by the first, m, it is as high as at a wall, and that no more counts by the second.
 const rise_counts = [2]f32{ 0.3, 0.5 };
+/// An edge that drops less than the first, m, is only a step, down which what lies there goes on; one that drops more than
+/// the second is a deep one, however much lies there. In between it counts as both.
+const deep_from = [2]f32{ 0.35, 0.6 };
 const short_most = 0.003;
 /// How far from a ledge it is told how far that is, m, and from where on less and less.
 const ledge_reach = 1.2;
@@ -149,12 +152,23 @@ const Point = struct {
     /// 0 to 1.
     wall: f32,
     gap: f32,
-    /// How far it drops as what lies there is to know, m, and how far right past the edge, or how much higher the next
-    /// floor is behind a wall, and how wide a gap is.
-    drop: f32,
+    /// How far it drops as what lies there is to know, m, if it is a deep edge and if it is a step, or else 0; how far
+    /// right past the edge, or how much higher the next floor is behind a wall; and how wide a gap is.
+    drop: f32 = 0,
+    step: f32 = 0,
     over: f32,
     width: f32,
+
+    fn dropBy(point: *Point, drop: f32) void {
+        point.drop = if (deepShare(drop) > 0) drop else 0;
+        point.step = if (deepShare(drop) < 1) drop else 0;
+    }
 };
+
+/// How much an edge that drops so far, m, is a deep one, 0 to 1; the rest is a step.
+fn deepShare(drop: f32) f32 {
+    return @floatCast(smoothstep(deep_from[0], deep_from[1], drop));
+}
 
 /// Consecutive points of an outline inside of one tile, the square of a sheet.
 const Chain = struct {
@@ -457,7 +471,7 @@ fn findCuts(maker: *LooseGroundSkinMaker, line: *const Line) std.mem.Allocator.E
 fn pointOn(line: *const Line, share: f32) Point {
     var point = pointOf(line);
     point.at = line.from.add(line.to.sub(line.from).scale(share));
-    if (line.past == .ledge) point.drop = line.sizeAt(share);
+    if (line.past == .ledge) point.dropBy(line.sizeAt(share));
     if (line.past == .gap) point.width = line.sizeAt(share);
     point.over = if (line.past == .gap) 0 else line.sizeAt(share);
     return point;
@@ -465,15 +479,16 @@ fn pointOn(line: *const Line, share: f32) Point {
 
 /// One of a line, as at its start.
 fn pointOf(line: *const Line) Point {
-    return .{
+    var point: Point = .{
         .at = line.from,
         .out = line.out(),
         .wall = if (line.past == .wall) 1 else 0,
         .gap = if (line.past == .gap) 1 else 0,
-        .drop = if (line.past == .ledge) line.size[0] else 0,
         .over = if (line.past == .gap) 0 else line.size[0],
         .width = if (line.past == .gap) line.size[0] else 0,
     };
+    if (line.past == .ledge) point.dropBy(line.size[0]);
+    return point;
 }
 
 /// Where `line` begins after `before`: round corners that stick out go several points, all at the same place.
@@ -490,6 +505,7 @@ fn addCorner(maker: *LooseGroundSkinMaker, before: *const Line, line: *const Lin
         point.wall = @min(a.wall, b.wall);
         point.gap = @max(a.gap, b.gap);
         point.drop = @max(a.drop, b.drop);
+        point.step = @max(a.step, b.step);
         point.over = @max(a.over, b.over);
         point.width = @max(a.width, b.width);
         return maker.points.append(maker.arena, point);
@@ -505,6 +521,7 @@ fn addCorner(maker: *LooseGroundSkinMaker, before: *const Line, line: *const Lin
             .wall = std.math.lerp(a.wall, b.wall, share),
             .gap = std.math.lerp(a.gap, b.gap, share),
             .drop = if (a.drop == 0) b.drop else if (b.drop == 0) a.drop else std.math.lerp(a.drop, b.drop, share),
+            .step = if (a.step == 0) b.step else if (b.step == 0) a.step else std.math.lerp(a.step, b.step, share),
             .over = if (a.over == 0) b.over else if (b.over == 0) a.over else std.math.lerp(a.over, b.over, share),
             .width = @max(a.width, b.width),
         });
@@ -618,12 +635,12 @@ fn follow(maker: *const LooseGroundSkinMaker, from: Vec3, to: [2]f32) f32 {
     return height;
 }
 
-/// Has what lies at each point of an edge be as high as what lies past others near it.
+/// Has what lies at each point of a step be as high as what lies past others near it.
 fn levelPoints(maker: *LooseGroundSkinMaker) void {
     for (maker.points.items) |*point| {
-        if (point.drop == 0) continue;
+        if (point.step == 0) continue;
         const near = maker.lines_near.get(.{ maker.tileAt(0, point.at.x), maker.tileAt(1, point.at.z) }) orelse continue;
-        point.drop = @min(point.drop, maker.dropNear(near.items, point.at, .{ 0, 0 }));
+        point.step = @min(point.step, maker.dropNear(near.items, point.at, .{ 0, 0 }));
     }
 }
 
@@ -651,8 +668,11 @@ fn dropNear(maker: *const LooseGroundSkinMaker, near: []const u32, at: Vec3, slo
 
 /// What a spot knows of the edges near it.
 const Near = struct {
+    /// Of deep ones.
     away: f32,
     drop: f32,
+    step_away: f32,
+    step_drop: f32,
     /// How far off gaps are.
     gap: f32,
 
@@ -666,6 +686,8 @@ const Near = struct {
 fn nearAt(maker: *const LooseGroundSkinMaker, near: []const u32, at: Vec3, slope: [2]f32) Near {
     var sum: f64 = 0;
     var drops: f64 = 0;
+    var steps: f64 = 0;
+    var step_drops: f64 = 0;
     var gaps: f64 = 0;
     for (near) |number| {
         const line = &maker.lines.items[number];
@@ -682,7 +704,8 @@ fn nearAt(maker: *const LooseGroundSkinMaker, near: []const u32, at: Vec3, slope
         if (away > ledge_reach) continue;
         const place = [2]f64{ from[0] + (past - begins) * way[0], from[1] + (past - begins) * way[1] };
         const height = line.from.y + (line.to.y - line.from.y) * (past - begins) / length;
-        const apart = @abs(height - at.y - slope[0] * place[0] - slope[1] * place[1]) / (0.04 + 0.3 * away);
+        const higher = height - at.y - slope[0] * place[0] - slope[1] * place[1];
+        const apart = @abs(higher) / (0.06 + 0.3 * away);
         const weight = (1 - smoothstep(1, 2, apart)) * (1 - smoothstep(ledge_fades, ledge_reach, away));
         if (weight <= 0) continue;
         const own = weight * (upTo(ends, @max(off, 0.004)) - upTo(begins, @max(off, 0.004)));
@@ -690,12 +713,20 @@ fn nearAt(maker: *const LooseGroundSkinMaker, near: []const u32, at: Vec3, slope
             gaps += own;
             continue;
         }
-        sum += own;
-        drops += own * line.sizeAt(@floatCast((past - begins) / length));
+        const drop = line.sizeAt(@floatCast((past - begins) / length));
+        const deep = deepShare(drop);
+        sum += own * deep;
+        drops += own * deep * drop;
+        // Not for what lies at its foot.
+        const step = own * (1 - deep) * (1 - smoothstep(0.3 * drop, 0.7 * drop + 1e-4, higher));
+        steps += step;
+        step_drops += step * drop;
     }
     return .{
         .away = awayBy(sum),
-        .drop = if (sum > 0) @min(@as(f32, @floatCast(drops / sum)), maker.dropNear(near, at, slope)) else 0,
+        .drop = if (sum > 0) @floatCast(drops / sum) else 0,
+        .step_away = awayBy(steps),
+        .step_drop = if (steps > 0) @min(@as(f32, @floatCast(step_drops / steps)), maker.dropNear(near, at, slope)) else 0,
         .gap = awayBy(gaps),
     };
 }
@@ -1359,14 +1390,19 @@ const Filler = struct {
         const at = spot.at;
         const near = maker.nearAt(filler.near, at, slope);
         const apart = 0.002;
-        var toward: [2]f32 = undefined;
-        for (&toward, [_]Vec3{ .{ .x = apart, .y = slope[0] * apart, .z = 0 }, .{ .x = 0, .y = slope[1] * apart, .z = apart } }) |*way, step| {
-            way.* = if (near.least() >= drop_most) 0 else (maker.nearAt(filler.near, at.add(step), slope).least() - maker.nearAt(filler.near, at.sub(step), slope).least()) / (2 * apart);
-        }
+        var toward: [2]f32 = @splat(0);
+        var from_step: [2]f32 = @splat(0);
+        if (@min(near.least(), near.step_away) < drop_most) for (&toward, &from_step, [_]Vec3{ .{ .x = apart, .y = slope[0] * apart, .z = 0 }, .{ .x = 0, .y = slope[1] * apart, .z = apart } }) |*way, *step_way, by| {
+            const after = maker.nearAt(filler.near, at.add(by), slope);
+            const before = maker.nearAt(filler.near, at.sub(by), slope);
+            if (near.least() < drop_most) way.* = (after.least() - before.least()) / (2 * apart);
+            if (near.step_away < drop_most) step_way.* = (after.step_away - before.step_away) / (2 * apart);
+        };
         var vertex: Vertex = .{
             .at = .{ at.x, at.y, at.z },
             .away = @floatCast(near.away),
             .drop = @floatCast(near.drop),
+            .step = .of(near.step_away, near.step_drop, from_step),
             .toward = .{ partOf(toward[0]), partOf(toward[1]) },
             .slope = .{ partOf(slope[0] / Vertex.slope_most), partOf(slope[1] / Vertex.slope_most) },
             .of = .{
@@ -1378,10 +1414,13 @@ const Filler = struct {
         return vertex;
     }
 
-    /// Right on a ledge it is that one alone that counts.
+    /// Right on an edge it is that one alone that counts of its kind.
     fn onEdge(vertex: *Vertex, point: *const Point) void {
         vertex.of.gap = @max(vertex.of.gap, shareOf(point.gap));
-        vertex.toward = .{ partOf(-point.out[0]), partOf(-point.out[1]) };
+        const inward = [2]f32{ -point.out[0], -point.out[1] };
+        if (point.step > 0) vertex.step = .of(0, point.step, inward);
+        if (point.drop == 0 and point.gap == 0) return;
+        vertex.toward = .{ partOf(inward[0]), partOf(inward[1]) };
         if (point.gap == 1) return;
         vertex.away = 0;
         if (point.drop > 0) vertex.drop = @floatCast(point.drop);
@@ -1629,13 +1668,13 @@ test "a hole within a sheet that has no other edge is found, and without any the
     try testing.expectEqual(0, none_there.made.skin.pieces.len);
 }
 
-test "an edge drops as far as one beside it that drops less, near that, and its rim still knows how far it does" {
+test "steps and deep edges near each other are told apart, and a step knows of one beside it that drops less" {
     var samples: [LooseGround.samples_per_sheet]LooseGround.Sample = @splat(.{ .height = 0, .inside = 1, .inside_other = 1, .light = .{ 0, 0 } });
     const sheets = [_]LooseGround.Sheet{.{ .at = .{ 0, 0 }, .base = 0 }};
     const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &.{} };
     const points = [_]Vec3{ .{ .x = 0.2, .y = 0, .z = 0.2 }, .{ .x = 0.2, .y = 0, .z = 1 }, .{ .x = 1, .y = 0, .z = 1 }, .{ .x = 1, .y = 0, .z = 0.2 } };
-    // The side at x = 0.2 is beside a ramp, 0.05 to 0.1 m lower.
-    const edges = [_]Edge{ .{ .from = 0, .to = 1, .past = .ledge, .size = .{ 0.05, 0.1 } }, .{ .from = 1, .to = 2, .past = .ledge, .size = @splat(0.8) }, .{ .from = 2, .to = 3, .past = .ledge, .size = @splat(0.8) }, .{ .from = 3, .to = 0, .past = .ledge, .size = @splat(0.8) } };
+    // The side at x = 0.2 is beside a ramp, 0.05 to 0.1 m lower, that at z = 0.2 on a stair, and the others drop far.
+    const edges = [_]Edge{ .{ .from = 0, .to = 1, .past = .ledge, .size = .{ 0.05, 0.1 } }, .{ .from = 1, .to = 2, .past = .ledge, .size = @splat(0.8) }, .{ .from = 2, .to = 3, .past = .ledge, .size = @splat(0.8) }, .{ .from = 3, .to = 0, .past = .ledge, .size = @splat(0.2) } };
     const flat = struct {
         fn heightAt(_: *const anyopaque, _: [2]f32, _: f32, _: f32) ?f32 {
             return 0;
@@ -1643,15 +1682,22 @@ test "an edge drops as far as one beside it that drops less, near that, and its 
     };
     var made = try make(testing.allocator, &ground, .{ .points = &points, .edges = &edges }, .{ .context = &ground, .heightAt = flat.heightAt }, &.init(false));
     defer made.deinit();
-    var compared: usize = 0;
+    var on_ramp: usize = 0;
+    var on_stair: usize = 0;
     for (made.skin.rings) |*ring| {
         const at = ring.vertex.at;
-        const out = [2]f32{ at[0] - 0.2, at[2] - 0.2 };
-        // Round the corner it goes over from one side to the other.
-        if (@abs(at[2] - 0.2) > 1e-3 or out[0] < 1e-3 or ring.out[1] > -120) continue;
-        try testing.expectApproxEqAbs(@min(0.05 + drop_rises * out[0], 0.8), @as(f32, ring.vertex.drop), 0.01);
-        try testing.expectApproxEqAbs(0.8, @as(f32, @floatFromInt(ring.over)) / 255 * Ring.over_most, 0.01);
-        compared += 1;
+        // Round a corner it goes over from one side to the other.
+        if (@abs(at[0] - 0.2) < 1e-3 and at[2] > 0.25 and at[2] < 0.95) {
+            // What it is away from the far side, 0.8 m off, and from the end at z = 1.
+            try testing.expect(ring.vertex.away > 0.04);
+            try testing.expectApproxEqAbs(0.05 + 0.05 * (at[2] - 0.2) / 0.8, ring.vertex.step.dropOf(), 0.002);
+            on_ramp += 1;
+        }
+        if (@abs(at[2] - 0.2) < 1e-3 and at[0] > 0.25 and at[0] < 0.95) {
+            try testing.expectApproxEqAbs(@min(0.05 + drop_rises * (at[0] - 0.2), 0.2), ring.vertex.step.dropOf(), 0.01);
+            try testing.expectApproxEqAbs(0.2, @as(f32, @floatFromInt(ring.over)) / 255 * Ring.over_most, 0.01);
+            on_stair += 1;
+        }
     }
-    try testing.expect(compared > 20);
+    try testing.expect(on_ramp > 20 and on_stair > 20);
 }

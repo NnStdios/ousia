@@ -167,6 +167,7 @@ public struct SkinVertex
     float y;
     float z;
     uint away_and_drop;
+    uint step;
     uint toward_and_slope;
     uint gap_and_sheet;
 
@@ -174,10 +175,19 @@ public struct SkinVertex
     {
         get { return float3(x, y, z); }
     }
-    // How far off the edges are, and how far it drops there, m.
+    // How far off the deep edges are, and how far it drops there, m.
     float2 edge()
     {
         return f16tof32(uint2(away_and_drop & 0xffff, away_and_drop >> 16));
+    }
+    // The same of steps, and which way is away from them.
+    float2 stepEdge()
+    {
+        return float2(step & 0x3ff, (step >> 10) & 0x3ff) / 1023.0 * skin_step_most;
+    }
+    float2 stepToward()
+    {
+        return float2(int2(int(step << 6) >> 26, int(step) >> 26)) / 31.0;
     }
     float2 toward()
     {
@@ -206,6 +216,7 @@ public struct SkinVertex
 
 // `Vertex.slope_most`, and `Ring.gap_most` and `Ring.seam` there.
 static const float skin_slope_most = 1.5;
+static const float2 skin_step_most = float2(1.25, 0.75);
 static const float skin_gap_most = 0.2;
 // `Vertex.gap_reach`, m.
 static const float skin_gap_reach = 0.1;
@@ -506,6 +517,8 @@ public struct SkinTop
     public float depth;
     public float full;
     public float share;
+    // What would lie there but for steps, m: as high as that it goes on past them.
+    public float beside;
     // Over the floor, m, with what was pressed in.
     public float height;
     // How it rises along x and z, but for what was pressed in.
@@ -522,6 +535,19 @@ float2 fullSlope(LooseBed bed, uint sheet, float2 local, float2 uneven_left, flo
     return select(abs(after) < abs(before), after, before) / skin_apart;
 }
 
+// The share of `full` that lies `edge.x` m from edges that drop `edge.y` m, and how fast it grows away from them, 1/m.
+// As `sharesBy`, but by how far off the edges truly are.
+float2 skinShareBy(float2 edge, float full)
+{
+    float least = max(saturate(1.0 - edge.y / max(full, 1e-4)), clamp(rim_least / max(full, 1e-4), rim_share, 0.5));
+    float reach = min(ledge_least + ledge_slope * min(full, edge.y), ledge_most);
+    float past = 1.0 - saturate(edge.x / reach);
+    if (past <= 0.0 || edge.y <= 0.0)
+        return float2(1.0, 0.0);
+    float bend = max(2.0 - 1.5 * least, 1.05);
+    return float2(least + (1.0 - least) * (1.0 - pow(past, bend)), (1.0 - least) * bend * pow(past, bend - 1.0) / reach);
+}
+
 public SkinTop skinTopAt(LooseGround* ground, SkinVertex v, float3 eye)
 {
     LooseBed bed = ground.bed;
@@ -531,16 +557,21 @@ public SkinTop skinTopAt(LooseGround* ground, SkinVertex v, float3 eye)
     SkinTop found;
     LooseSpot spot = untouchedAt(bed, sheet, local, uneven_left);
     float full = spot.full;
-    // As `sharesBy`, but by how far off the edges truly are.
-    float2 edge = v.edge();
-    float least = max(saturate(1.0 - edge.y / max(full, 1e-4)), clamp(rim_least / max(full, 1e-4), rim_share, 0.5));
-    float reach = min(ledge_least + ledge_slope * min(full, edge.y), ledge_most);
-    float past = 1.0 - saturate(edge.x / reach);
-    float bend = max(2.0 - 1.5 * least, 1.05);
-    float share = least + (1.0 - least) * (1.0 - pow(past, bend));
+    float2 deep = skinShareBy(v.edge(), full);
+    float2 steps = skinShareBy(v.stepEdge(), full);
+    // Past a step it goes on as high as before it, by what it is there by the deep edges alone.
+    float share = deep.x + steps.x - 1.0;
+    float thinnest = clamp(rim_least / max(full, 1e-4), rim_share, 0.5);
+    float2 steep = deep.y * v.toward() + steps.y * v.stepToward();
+    if (share < thinnest)
+    {
+        share = thinnest;
+        steep = 0.0;
+    }
     float sags = 1.0 - (1.0 - gap_share) * smoothstep(0.0, 1.0, v.gap());
     share *= sags;
-    float steep = past > 0.0 ? (1.0 - least) * bend * pow(past, bend - 1.0) / reach * sags : 0.0;
+    steep *= sags;
+    found.beside = full * deep.x * sags;
     spot.share = share;
     spot.depth = full * share;
     found.full = full;
@@ -550,7 +581,7 @@ public SkinTop skinTopAt(LooseGround* ground, SkinVertex v, float3 eye)
     LooseTiles tiles = tilesAt(ground, sheet, found.slots, clamp(local, 0.0, ground.size), eye.xz);
     float pressed = tiles.touched ? tiles.readDrawn(ground, spot.depth, false).x : 0.0;
     found.height = meshHeight(spot, max(spot.depth + pressed, 0.0));
-    found.slope = v.slope() + share * fullSlope(bed, sheet, local, uneven_left, full) + full * steep * v.toward();
+    found.slope = v.slope() + share * fullSlope(bed, sheet, local, uneven_left, full) + full * steep;
     return found;
 }
 
@@ -560,6 +591,11 @@ static const float round_out = 0.08;
 static const float round_out_share = 0.55;
 // However much it sticks. The first must match `skin_wraps_most` in src/renderer/LooseGround.zig.
 static const float round_most = 0.25;
+// How much has to lie there for it to stand out in full, m, and how late it begins to: a thin layer ends flush with what it
+// lies on. It hangs down no farther than this times as far as it stands out.
+static const float round_grown = 0.3;
+static const float round_grows = 1.6;
+static const float round_hangs_by_out = 1.3;
 static const float round_out_share_most = 1.0;
 static const float round_into_wall = 0.02;
 // How far it goes in over the next floor at a gap, m, past its middle.
@@ -604,6 +640,9 @@ public struct SkinRound
     }
 };
 
+// An edge that drops more is no mere step, m: `deep_from` in src/renderer/LooseGroundSkinMaker.zig.
+static const float skin_deep_from = 0.35;
+
 public SkinRound skinRoundAt(SkinRing ring, SkinTop top, float overhang)
 {
     float3 at = ring.vertex.at;
@@ -611,11 +650,13 @@ public SkinRound skinRoundAt(SkinRing ring, SkinTop top, float overhang)
     float wide = noisePairAt(at * round_waves, 0.0).x;
     float ragged = 0.65 * noisePairAt(at.zyx * round_ragged.x, 0.0).x + 0.35 * noisePairAt(at * round_ragged.y, 0.0).x;
     // What lies on the next floor covers it as high as it reaches there.
-    float free = saturate((height + ring.over() - top.full) / max(rim_share * top.full, 1e-3));
+    float level = lerp(top.beside, top.full, smoothstep(skin_deep_from - 0.05, skin_deep_from, ring.over()));
+    float free = saturate((height + ring.over() - level) / max(rim_share * top.full, 1e-3));
     SkinRound found;
     found.height = height;
-    found.out_ = min(min(round_out * overhang, round_most), min(round_out_share * overhang, round_out_share_most) * height) * (0.65 + 0.35 * wide) * free;
+    found.out_ = min(min(round_out * overhang, round_most), min(round_out_share * overhang, round_out_share_most) * height) * pow(saturate(top.full / round_grown), round_grows) * (0.65 + 0.35 * wide) * free;
     found.hangs = round_hangs_least + min(min(round_hangs * overhang, round_most - round_hangs_least), round_hangs_share * overhang * top.full) * smoothstep(0.3, 0.75, ragged) * free;
+    found.hangs = min(found.hangs, round_hangs_by_out * found.out_);
     float gap = ring.gap();
     found.out_ = lerp(found.out_, 0.5 * ring.width() + round_into_gap, gap);
     // Not into what lies on a floor that is hardly higher, which it is as high as there.
