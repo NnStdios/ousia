@@ -56,9 +56,12 @@ pub const Ring = extern struct {
     width: u8,
     /// How much of a gap is there, 255 for all; the rest is a ledge.
     gap: u8 = 0,
-    padding: [3]u8 = @splat(0),
+    /// How far the floor drops right past the edge, or how much higher the next one is at a wall, 0 for none near, 255 for `over_most` or more; `Vertex.drop` may be less, near where it does.
+    over: u8 = 0,
+    padding: [2]u8 = @splat(0),
 
-    pub const gap_most = 0.1;
+    pub const over_most = 1.0;
+    pub const gap_most = 0.2;
     pub const seam = 255;
 };
 

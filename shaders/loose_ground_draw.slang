@@ -354,11 +354,11 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRun run, uint index)
         world.y = ring.vertex.at.y + lerp(top.height, low, float(row) / float(skin_rows - 1));
         return skinVertexAt(ring.vertex, top, world, normal, ring.vertex.lightAt(), skin_top);
     }
+    SkinRound round_ = skinRoundAt(ring, top, ground.bed.overhang);
     float2 out_ = ring.out_();
     float2 light_at = lerp(ring.vertex.lightAt(), ring.vertex.at.xz, smoothstep(0.1, 0.6, float(row) / float(skin_rows - 1)));
     if (top.height > 0.0 && row > 0)
     {
-        SkinRound round_ = skinRoundAt(ring, top);
         const float apart = 0.03;
         float share = float(row) / float(skin_rows - 2);
         float2 past = row == skin_rows - 1 ? float2(-skin_closes, -skin_under) : round_.at(share);
@@ -369,7 +369,12 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRun run, uint index)
         side = normalize(side + float3(0.0, 1e-5, 0.0));
         normal = normalize(lerp(normalize(normal), side, smoothstep(0.0, 0.35, share)));
     }
-    return skinVertexAt(ring.vertex, top, world, normal, light_at, skin_edge);
+    LooseVertex output = skinVertexAt(ring.vertex, top, world, normal, light_at, skin_edge);
+    // What `SkinNear` needs.
+    output.surface.color.y = ring.vertex.at.y;
+    output.surface.uv = ring.vertex.at.xz;
+    output.surface.tangent = float4(out_, round_.out_, round_.hangs);
+    return output;
 }
 
 [shader("vertex")]

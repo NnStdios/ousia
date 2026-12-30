@@ -25,8 +25,10 @@ pub const Edge = struct {
     from: u32,
     to: u32,
     past: Past,
-    /// How far the floor drops there, or how wide the gap is, m.
-    size: f32 = 0,
+    /// At both its ends how far the floor drops there, or how wide the gap is, m, of which it goes over
+    /// half; at a wall how much higher the next floor
+    /// is, or 0 for none that is near.
+    size: [2]f32 = @splat(0),
 };
 
 pub const Past = enum { ledge, wall, gap };
@@ -55,6 +57,8 @@ pub const Made = struct {
 /// How far apart points are along edges that drop, and along walls, where little is to be seen of them, m.
 const ledge_step = 0.014;
 const wall_step = 0.056;
+/// Up to a floor so much higher, m, there is snow against snow.
+const low_step = 0.12;
 /// Round a corner that sticks out, points for each quarter turn.
 const corner_points = 10;
 /// How far in from a ledge two rows of points follow it, m.
@@ -68,6 +72,13 @@ const apart_least = 0.0135;
 /// Points of an outline as near as this to a straight line are left out, m, and pieces shorter than the other.
 const straight_most = 0.0015;
 const straight_up_most = 0.003;
+/// So far off it may be how far one drops, m, if that is less than ten times as much.
+const size_same = 0.004;
+/// The snow at an edge is as high as at one near it that drops less, and less so by this much for each m between them: so
+/// that it meets that of a floor beside it, whichever is higher.
+const drop_rises = 1.5;
+/// Next to a floor that is higher by the first, m, it is as high as at a wall, and that no more counts by the second.
+const rise_counts = [2]f32{ 0.3, 0.5 };
 const short_most = 0.003;
 /// How far from a ledge it is told how far that is, m, and from where on less and less.
 const ledge_reach = 1.2;
@@ -113,7 +124,7 @@ const Line = struct {
     from: Vec3,
     to: Vec3,
     past: Past,
-    size: f32,
+    size: [2]f32,
 
     fn length(line: *const Line) f32 {
         return std.math.hypot(line.to.x - line.from.x, line.to.z - line.from.z);
@@ -124,6 +135,11 @@ const Line = struct {
         const size = line.length();
         return .{ -(line.to.z - line.from.z) / size, (line.to.x - line.from.x) / size };
     }
+
+    /// How far it drops `share` of the way along, m, or how wide the gap is there.
+    fn sizeAt(line: *const Line, share: f32) f32 {
+        return std.math.lerp(line.size[0], line.size[1], share);
+    }
 };
 
 /// One on an outline.
@@ -133,8 +149,10 @@ const Point = struct {
     /// 0 to 1.
     wall: f32,
     gap: f32,
-    /// m, whichever of the two it is.
+    /// How far it drops as what lies there is to know, m, and how far right past the edge, or how much higher the next
+    /// floor is behind a wall, and how wide a gap is.
     drop: f32,
+    over: f32,
     width: f32,
 };
 
@@ -166,6 +184,7 @@ pub fn make(gpa: std.mem.Allocator, ground: *const LooseGround, outlines: Outlin
         try entry.value_ptr.append(maker.arena, @intCast(number));
     }
     try maker.trace(outlines);
+    maker.levelPoints();
     for (maker.chains.items) |*chain| chain.sheet = maker.sheetOf(chain);
     std.mem.sortUnstable(Chain, maker.chains.items, {}, Chain.isBefore);
 
@@ -267,7 +286,7 @@ fn trace(maker: *LooseGroundSkinMaker, outlines: Outlines) std.mem.Allocator.Err
             const edge = outlines.edges[number];
             const from = outlines.points[edge.from];
             const to = outlines.points[edge.to];
-            if (from.x != to.x or from.z != to.z) try round.append(arena, .{ .from = from, .to = to, .past = edge.past, .size = @min(edge.size, drop_most) });
+            if (from.x != to.x or from.z != to.z) try round.append(arena, .{ .from = from, .to = to, .past = edge.past, .size = .{ @min(edge.size[0], drop_most), @min(edge.size[1], drop_most) } });
             // Of several that go on from there the one that turns to the floor's side the most keeps to one floor.
             const back = [2]f32{ from.x - to.x, from.z - to.z };
             var best: ?u32 = null;
@@ -314,6 +333,7 @@ fn straightened(maker: *LooseGroundSkinMaker, round: []const Line) std.mem.Alloc
         while (i + count < round.len and isOneLine(round, first + i, count + 1)) count += 1;
         var line = round[(first + i) % round.len];
         line.to = round[(first + i + count - 1) % round.len].to;
+        line.size[1] = round[(first + i + count - 1) % round.len].size[1];
         i += count;
         if (line.length() < short_most) {
             // The one before goes on up to there.
@@ -332,15 +352,18 @@ fn isOneLine(round: []const Line, first: usize, count: usize) bool {
     if (count > round.len) return false;
     const from = round[first % round.len];
     const last = round[(first + count - 1) % round.len];
-    if (last.past != from.past or @abs(last.size - from.size) > 0.1 * @max(from.size, 0.02)) return false;
+    if (last.past != from.past) return false;
     const way = last.to.sub(from.from);
     const length = std.math.hypot(way.x, way.z);
     if (length < short_most) return false;
     var before: f32 = 0;
     for (0..count - 1) |i| {
-        const at = round[(first + i) % round.len].to.sub(from.from);
+        const line = &round[(first + i) % round.len];
+        const at = line.to.sub(from.from);
         const along = (at.x * way.x + at.z * way.z) / length;
         if (along < before or along > length) return false;
+        const size = std.math.lerp(from.size[0], last.size[1], along / length);
+        for ([_]f32{ line.size[1], round[(first + i + 1) % round.len].size[0] }) |own| if (@abs(own - size) > @max(0.1 * size, size_same)) return false;
         before = along;
         if (@abs(at.x * way.z - at.z * way.x) / length > straight_most or @abs(at.y - way.y * along / length) > straight_up_most) return false;
     }
@@ -352,7 +375,7 @@ fn layPoints(maker: *LooseGroundSkinMaker, round: []const Line) std.mem.Allocato
     const arena = maker.arena;
     const first_line: u32 = @intCast(maker.lines.items.len);
     try maker.lines.appendSlice(arena, round);
-    for (round, first_line..) |*line, number| if (line.past != .wall) try maker.noteNear(line, @intCast(number));
+    for (round, first_line..) |*line, number| if (line.past != .wall or @max(line.size[0], line.size[1]) > 0) try maker.noteNear(line, @intCast(number));
 
     const first_chain = maker.chains.items.len;
     var tile = [2]i32{ maker.tileAt(0, round[0].from.x), maker.tileAt(1, round[0].from.z) };
@@ -361,7 +384,9 @@ fn layPoints(maker: *LooseGroundSkinMaker, round: []const Line) std.mem.Allocato
     for (round, 0..) |*line, i| {
         try maker.addCorner(&round[(i + round.len - 1) % round.len], line);
         const length = line.length();
-        const step: f32 = if (line.past == .wall) wall_step else ledge_step;
+        // What meets over a low step has to be as fine on both sides of it.
+        const is_low = @max(line.size[0], line.size[1]) > 0 and @min(line.size[0], line.size[1]) < low_step;
+        const step: f32 = if (line.past == .wall and !is_low) wall_step else ledge_step;
         const pieces = @max(@round(length / step), 1);
         try maker.findCuts(line);
         const cuts = maker.cuts.items;
@@ -432,24 +457,28 @@ fn findCuts(maker: *LooseGroundSkinMaker, line: *const Line) std.mem.Allocator.E
 fn pointOn(line: *const Line, share: f32) Point {
     var point = pointOf(line);
     point.at = line.from.add(line.to.sub(line.from).scale(share));
+    if (line.past == .ledge) point.drop = line.sizeAt(share);
+    if (line.past == .gap) point.width = line.sizeAt(share);
+    point.over = if (line.past == .gap) 0 else line.sizeAt(share);
     return point;
 }
 
-/// The first of a line.
+/// One of a line, as at its start.
 fn pointOf(line: *const Line) Point {
     return .{
         .at = line.from,
         .out = line.out(),
         .wall = if (line.past == .wall) 1 else 0,
         .gap = if (line.past == .gap) 1 else 0,
-        .drop = if (line.past == .ledge) line.size else 0,
-        .width = if (line.past == .gap) line.size else 0,
+        .drop = if (line.past == .ledge) line.size[0] else 0,
+        .over = if (line.past == .gap) 0 else line.size[0],
+        .width = if (line.past == .gap) line.size[0] else 0,
     };
 }
 
 /// Where `line` begins after `before`: round corners that stick out go several points, all at the same place.
 fn addCorner(maker: *LooseGroundSkinMaker, before: *const Line, line: *const Line) std.mem.Allocator.Error!void {
-    const a = pointOf(before);
+    const a = pointOn(before, 1);
     const b = pointOf(line);
     // To the left, with x to the right and z down, is toward the floor.
     const turned = std.math.atan2(a.out[1] * b.out[0] - a.out[0] * b.out[1], a.out[0] * b.out[0] + a.out[1] * b.out[1]);
@@ -461,6 +490,7 @@ fn addCorner(maker: *LooseGroundSkinMaker, before: *const Line, line: *const Lin
         point.wall = @min(a.wall, b.wall);
         point.gap = @max(a.gap, b.gap);
         point.drop = @max(a.drop, b.drop);
+        point.over = @max(a.over, b.over);
         point.width = @max(a.width, b.width);
         return maker.points.append(maker.arena, point);
     }
@@ -475,6 +505,7 @@ fn addCorner(maker: *LooseGroundSkinMaker, before: *const Line, line: *const Lin
             .wall = std.math.lerp(a.wall, b.wall, share),
             .gap = std.math.lerp(a.gap, b.gap, share),
             .drop = if (a.drop == 0) b.drop else if (b.drop == 0) a.drop else std.math.lerp(a.drop, b.drop, share),
+            .over = if (a.over == 0) b.over else if (b.over == 0) a.over else std.math.lerp(a.over, b.over, share),
             .width = @max(a.width, b.width),
         });
     }
@@ -587,6 +618,37 @@ fn follow(maker: *const LooseGroundSkinMaker, from: Vec3, to: [2]f32) f32 {
     return height;
 }
 
+/// Has what lies at each point of an edge be as high as what lies past others near it.
+fn levelPoints(maker: *LooseGroundSkinMaker) void {
+    for (maker.points.items) |*point| {
+        if (point.drop == 0) continue;
+        const near = maker.lines_near.get(.{ maker.tileAt(0, point.at.x), maker.tileAt(1, point.at.z) }) orelse continue;
+        point.drop = @min(point.drop, maker.dropNear(near.items, point.at, .{ 0, 0 }));
+    }
+}
+
+/// How far it drops at `at` at most, m, by the edges near it that drop less.
+fn dropNear(maker: *const LooseGroundSkinMaker, near: []const u32, at: Vec3, slope: [2]f32) f32 {
+    var least: f32 = drop_most;
+    for (near) |number| {
+        const line = &maker.lines.items[number];
+        if (line.past == .gap) continue;
+        const way = [2]f32{ line.to.x - line.from.x, line.to.z - line.from.z };
+        const from = [2]f32{ line.from.x - at.x, line.from.z - at.z };
+        const share = std.math.clamp(-(from[0] * way[0] + from[1] * way[1]) / (way[0] * way[0] + way[1] * way[1]), 0, 1);
+        const place = [2]f32{ from[0] + way[0] * share, from[1] + way[1] * share };
+        const away = std.math.hypot(place[0], place[1]);
+        if (away * drop_rises >= least) continue;
+        const height = std.math.lerp(line.from.y, line.to.y, share);
+        if (@abs(height - at.y - slope[0] * place[0] - slope[1] * place[1]) > 0.04 + 0.6 * away) continue;
+        const size = line.sizeAt(share);
+        if (line.past == .wall and size == 0) continue;
+        const drop: f32 = if (line.past == .ledge) size else @floatCast(drop_most * smoothstep(rise_counts[0], rise_counts[1], size));
+        least = @min(least, drop + drop_rises * away);
+    }
+    return least;
+}
+
 /// What a spot knows of the edges near it.
 const Near = struct {
     away: f32,
@@ -607,6 +669,7 @@ fn nearAt(maker: *const LooseGroundSkinMaker, near: []const u32, at: Vec3, slope
     var gaps: f64 = 0;
     for (near) |number| {
         const line = &maker.lines.items[number];
+        if (line.past == .wall) continue;
         const length: f64 = line.length();
         const way = [2]f64{ (line.to.x - line.from.x) / length, (line.to.z - line.from.z) / length };
         const from = [2]f64{ line.from.x - at.x, line.from.z - at.z };
@@ -628,11 +691,11 @@ fn nearAt(maker: *const LooseGroundSkinMaker, near: []const u32, at: Vec3, slope
             continue;
         }
         sum += own;
-        drops += own * line.size;
+        drops += own * line.sizeAt(@floatCast((past - begins) / length));
     }
     return .{
         .away = awayBy(sum),
-        .drop = if (sum > 0) @floatCast(drops / sum) else 0,
+        .drop = if (sum > 0) @min(@as(f32, @floatCast(drops / sum)), maker.dropNear(near, at, slope)) else 0,
         .gap = awayBy(gaps),
     };
 }
@@ -1345,6 +1408,7 @@ const Filler = struct {
                 .wall = shareOf(point.wall),
                 .width = @intFromFloat(@round(std.math.clamp(point.width / Ring.gap_most, 0, 1) * 254)),
                 .gap = shareOf(point.gap),
+                .over = shareOf(point.over / Ring.over_most),
             });
         }
         if (chain.is_closed) try built.rings.append(built.gpa, built.rings.items[first]);
@@ -1409,7 +1473,7 @@ const Tried = struct {
             const first: u32 = @intCast(points.items.len);
             for (round, 0..) |corner, i| {
                 try points.append(gpa, .{ .x = corner[0], .y = corner[0] * rise, .z = corner[1] });
-                try edges.append(gpa, .{ .from = first + @as(u32, @intCast(i)), .to = first + @as(u32, @intCast((i + 1) % round.len)), .past = past, .size = 1 });
+                try edges.append(gpa, .{ .from = first + @as(u32, @intCast(i)), .to = first + @as(u32, @intCast((i + 1) % round.len)), .past = past, .size = @splat(1) });
             }
         }
         const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = sheets, .samples = samples, .outlines = &.{} };
@@ -1525,7 +1589,7 @@ test "two floors at one place that a gap parts are one piece, whose corners each
     }
     const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = samples, .outlines = &.{} };
     const points = [_]Vec3{ .{ .x = 0.2, .y = 0, .z = 0.2 }, .{ .x = 0.2, .y = 0, .z = 1 }, .{ .x = 1, .y = 0, .z = 1 }, .{ .x = 1, .y = 0, .z = 0.2 } };
-    const edges = [_]Edge{ .{ .from = 0, .to = 1, .past = .ledge, .size = 1 }, .{ .from = 1, .to = 2, .past = .ledge, .size = 1 }, .{ .from = 2, .to = 3, .past = .ledge, .size = 1 }, .{ .from = 3, .to = 0, .past = .ledge, .size = 1 } };
+    const edges = [_]Edge{ .{ .from = 0, .to = 1, .past = .ledge, .size = @splat(1) }, .{ .from = 1, .to = 2, .past = .ledge, .size = @splat(1) }, .{ .from = 2, .to = 3, .past = .ledge, .size = @splat(1) }, .{ .from = 3, .to = 0, .past = .ledge, .size = @splat(1) } };
     const flat = struct {
         fn heightAt(_: *const anyopaque, _: [2]f32, _: f32, _: f32) ?f32 {
             return 0;
@@ -1563,4 +1627,31 @@ test "a hole within a sheet that has no other edge is found, and without any the
     var none_there: Tried = try .init(1, &.{}, .ledge);
     defer none_there.deinit();
     try testing.expectEqual(0, none_there.made.skin.pieces.len);
+}
+
+test "an edge drops as far as one beside it that drops less, near that, and its rim still knows how far it does" {
+    var samples: [LooseGround.samples_per_sheet]LooseGround.Sample = @splat(.{ .height = 0, .inside = 1, .inside_other = 1, .light = .{ 0, 0 } });
+    const sheets = [_]LooseGround.Sheet{.{ .at = .{ 0, 0 }, .base = 0 }};
+    const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &.{} };
+    const points = [_]Vec3{ .{ .x = 0.2, .y = 0, .z = 0.2 }, .{ .x = 0.2, .y = 0, .z = 1 }, .{ .x = 1, .y = 0, .z = 1 }, .{ .x = 1, .y = 0, .z = 0.2 } };
+    // The side at x = 0.2 is beside a ramp, 0.05 to 0.1 m lower.
+    const edges = [_]Edge{ .{ .from = 0, .to = 1, .past = .ledge, .size = .{ 0.05, 0.1 } }, .{ .from = 1, .to = 2, .past = .ledge, .size = @splat(0.8) }, .{ .from = 2, .to = 3, .past = .ledge, .size = @splat(0.8) }, .{ .from = 3, .to = 0, .past = .ledge, .size = @splat(0.8) } };
+    const flat = struct {
+        fn heightAt(_: *const anyopaque, _: [2]f32, _: f32, _: f32) ?f32 {
+            return 0;
+        }
+    };
+    var made = try make(testing.allocator, &ground, .{ .points = &points, .edges = &edges }, .{ .context = &ground, .heightAt = flat.heightAt }, &.init(false));
+    defer made.deinit();
+    var compared: usize = 0;
+    for (made.skin.rings) |*ring| {
+        const at = ring.vertex.at;
+        const out = [2]f32{ at[0] - 0.2, at[2] - 0.2 };
+        // Round the corner it goes over from one side to the other.
+        if (@abs(at[2] - 0.2) > 1e-3 or out[0] < 1e-3 or ring.out[1] > -120) continue;
+        try testing.expectApproxEqAbs(@min(0.05 + drop_rises * out[0], 0.8), @as(f32, ring.vertex.drop), 0.01);
+        try testing.expectApproxEqAbs(0.8, @as(f32, @floatFromInt(ring.over)) / 255 * Ring.over_most, 0.01);
+        compared += 1;
+    }
+    try testing.expect(compared > 20);
 }

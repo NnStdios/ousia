@@ -33,6 +33,8 @@ fine_reach: f32 = 5,
 
 /// How far it hangs down over the edge of a floor at most, m. Must match `lip_hangs` in `shaders/loose_ground.slang`.
 pub const lip_most = 0.07;
+/// The same for a sheet's own mesh, and how far it stands out past the edge. Must match `round_most` there.
+pub const skin_wraps_most = 0.25;
 
 /// Squares between samples along each side of a sheet.
 pub const sheet_quads = 16;
@@ -148,6 +150,8 @@ pub const State = struct {
     laid: f32 = 0,
     /// The share of `depth` by which it is thinner in places, 0 to 1.
     unevenness: f32 = 0.3,
+    /// How far it wraps round the edges of floors by the meshes of `Renderer.setLooseGroundSkin`, of what it does as a rule; what it stands out and hangs down there is `skin_wraps_most`, m, at most.
+    overhang: f32 = 1,
     /// The share of the ground, in patches, where `bare_depth`, m, less lies than elsewhere; which ones is up to `bare_seed`. As `patchesAt` in `shaders/ousia_noise.slang` has them, for overlays to agree.
     bare_share: f32 = 0,
     bare_depth: f32 = 0,
@@ -171,6 +175,7 @@ pub const State = struct {
         result.depth = finite(state.depth, 0, depth_max);
         result.laid = finite(state.laid, 0, std.math.floatMax(f32));
         result.unevenness = finite(state.unevenness, 0, 1);
+        result.overhang = finite(state.overhang, 0, 10);
         result.bare_share = finite(state.bare_share, 0, 1);
         result.bare_depth = finite(state.bare_depth, 0, depth_max);
         result.bare_seed = finite(state.bare_seed, 0, 1000);

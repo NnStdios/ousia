@@ -105,7 +105,7 @@ const GpuBed = extern struct {
     bare_seed: f32,
     cliffs: u32,
     lips: u32,
-    padding: u32 = 0,
+    overhang: f32,
 };
 
 /// Must match `Step` in `shaders/loose_ground_sim.slang`.
@@ -492,6 +492,7 @@ fn gpuBed(sim: *const LooseGroundSim) GpuBed {
         .sheets = made.sheets.address,
         .depth = sim.state.depth,
         .unevenness = sim.state.unevenness,
+        .overhang = sim.state.overhang,
         .spacing = sim.ground.?.spacing,
         .floors = made.images.descriptor(.floors),
         .shares = made.images.descriptor(.shares),
