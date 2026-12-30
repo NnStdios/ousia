@@ -11,6 +11,7 @@ const core = @import("core");
 const Frustum = @import("Frustum.zig");
 const LooseGround = @import("LooseGround.zig");
 const LooseGroundOutline = @import("LooseGroundOutline.zig");
+const LooseGroundPiles = @import("LooseGroundPiles.zig");
 const LooseGroundSkin = @import("LooseGroundSkin.zig");
 const LooseGroundTiles = @import("LooseGroundTiles.zig");
 
@@ -89,6 +90,8 @@ is_skinned: std.ArrayList(bool) = .empty,
 /// `LooseGroundSkin.by_sheet` and its pieces, or empty. Set both before `select`.
 skin_of: []const u32 = &.{},
 skin_pieces: []const LooseGroundSkin.Piece = &.{},
+/// How what lies there bends. Told of changes and stepped by whoever has the shares; freed here.
+piles: LooseGroundPiles = .{},
 near: std.ArrayList(Near) = .empty,
 
 pub const Skinned = struct { piece: u32, level: u3 };
@@ -116,6 +119,7 @@ pub fn deinit(patches: *LooseGroundPatches) void {
     patches.skinned.deinit(patches.gpa);
     patches.is_skinned.deinit(patches.gpa);
     patches.near.deinit(patches.gpa);
+    patches.piles.deinit(patches.gpa);
 }
 
 /// Lists the patches that `frustum` may see from `eye`, the ground lying up to `depth` deep.
@@ -190,8 +194,10 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
         if (eye.y >= outline.high) return;
     }
     const is_touched = slots != LooseGroundTiles.none;
-    const plain = reachesOf(outline, reach_untouched);
-    const touched = if (is_touched) reachesOf(outline, reach_touched) else plain;
+    var errors = patches.piles.errorsOf(near.sheet, depth);
+    for (&errors, outline.errors) |*err, of_floor| err.* += of_floor;
+    const plain = reachesOf(&errors, reach_untouched);
+    const touched = if (is_touched) reachesOf(&errors, reach_touched) else plain;
     const reaches = if (is_touched) &touched else &plain;
     var size: u5 = size_max;
     while (size > whole and near.distance < reaches[size - 1]) size -= 1;
@@ -222,13 +228,13 @@ const reaches_even: [size_max + 1]f32 = made: {
     break :made reaches;
 };
 
-/// How far from the camera patches of each size go.
-fn reachesOf(outline: *const LooseGroundOutline, scale: f32) [size_max + 1]f32 {
+/// How far from the camera patches of each size go, `errors` being as `LooseGroundOutline.errors`.
+fn reachesOf(errors: *const @FieldType(LooseGroundOutline, "errors"), scale: f32) [size_max + 1]f32 {
     var reaches: [size_max + 1]f32 = undefined;
     var least: f32 = 0;
     for (&reaches, 0..) |*reach, size| {
         // With every sample, a patch is one size below the first that leaves some out.
-        const err = if (size + 1 >= whole and size + 1 - whole < outline.errors.len) outline.errors[size + 1 - whole] else 0;
+        const err = if (size + 1 >= whole and size + 1 - whole < errors.len) errors[size + 1 - whole] else 0;
         reach.* = @max(scale * reaches_even[size], err * reach_per_error, least * 1.3);
         least = reach.*;
     }
@@ -425,7 +431,7 @@ test "a size only starts where the corners of the one below have moved onto its 
     const eye: Vec3 = .{ .x = 3, .y = 1.7, .z = 3 };
     var scene: Scene = try .init(24, press, eye);
     defer scene.deinit();
-    const reaches = reachesOf(&scene.ground.outlines[0], reach_untouched);
+    const reaches = reachesOf(&scene.ground.outlines[0].errors, reach_untouched);
     var sizes: std.EnumSet(enum { small, large }) = .empty;
     for (scene.patches.by_step) |list| for (list.items) |patch| {
         const smallest = scene.ground.sheetSize() / (1 << whole) / quads;

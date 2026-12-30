@@ -248,6 +248,7 @@ pub fn prepare(pass: *LooseGroundPass, gpa: std.mem.Allocator, arena: *FrameAren
     const skin = if (sim.skin) |*skin| (if (sim.state.has_skin) skin else null) else null;
     plan.patches.skin_of = if (skin) |own| own.by_sheet else &.{};
     plan.patches.skin_pieces = if (skin) |own| own.pieces else &.{};
+    plan.patches.piles.step(sim.shares.items);
     try plan.patches.select(&sim.ground.?, sim.state.depth, &plan.tiles, frustum, eye);
     var counts: [patches_.step_count]u32 = undefined;
     var total: usize = 0;

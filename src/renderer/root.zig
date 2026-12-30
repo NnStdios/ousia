@@ -150,6 +150,7 @@ test {
     _ = &LooseGround;
     _ = @import("LooseGroundTiles.zig");
     _ = @import("LooseGroundPatches.zig");
+    _ = @import("LooseGroundPiles.zig");
     _ = @import("LooseGroundTunnels.zig");
     _ = @import("LooseGroundOutline.zig");
     _ = &LooseGroundSkin;

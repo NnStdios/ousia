@@ -158,6 +158,9 @@ const Line = struct {
 const Point = struct {
     at: Vec3,
     out: [2]f32,
+    /// How what lies there falls away from the floor, 1 for as steep as by one straight edge; null for just as `out`.
+    /// Round a corner that sticks out all have the same, of both sides.
+    falls: ?[2]f32 = null,
     /// 0 to 1.
     wall: f32,
     gap: f32,
@@ -630,6 +633,7 @@ fn addCorner(maker: *LooseGroundSkinMaker, before: *const Line, line: *const Lin
         try maker.points.append(maker.arena, .{
             .at = line.from,
             .out = .{ @cos(angle), -@sin(angle) },
+            .falls = .{ (a.out[0] + b.out[0]) / 2, (a.out[1] + b.out[1]) / 2 },
             .wall = if (is_flush) @floor(std.math.lerp(a.wall, b.wall, share)) else std.math.lerp(a.wall, b.wall, share),
             .gap = std.math.lerp(a.gap, b.gap, share),
             .drop = if (a.drop == 0) b.drop else if (b.drop == 0) a.drop else std.math.lerp(a.drop, b.drop, share),
@@ -1622,7 +1626,8 @@ const Filler = struct {
         if (point.step > 0) vertex.step = .of(0, point.step, inward);
         if (point.gap > 0) vertex.from_gap = .{ partOf(inward[0]), partOf(inward[1]) };
         if (point.gap == 1 or (point.drop == 0 and point.gap == 0)) return;
-        vertex.toward = .{ partOf(inward[0]), partOf(inward[1]) };
+        const falls = point.falls orelse point.out;
+        vertex.toward = .{ partOf(-falls[0]), partOf(-falls[1]) };
         vertex.away = 0;
         if (point.drop > 0) vertex.drop = @floatCast(point.drop);
     }
@@ -1806,6 +1811,19 @@ test "the top of a crate is filled to its edges, which point away from it" {
         try testing.expect(vertex.away < 0.01);
         try testing.expectApproxEqAbs(1, @as(f32, vertex.drop), 0.01);
     }
+}
+
+test "what lies at a corner of a crate falls away to both of its sides alike" {
+    var tried: Tried = try .init(1, &.{&.{ .{ 0.3, 0.3 }, .{ 0.3, 0.9 }, .{ 0.9, 0.9 }, .{ 0.9, 0.3 } }}, .ledge);
+    defer tried.deinit();
+    var corners: u32 = 0;
+    for (tried.made.skin.vertices) |*vertex| {
+        const ways = [2]f32{ if (vertex.at[0] < 0.6) 1 else -1, if (vertex.at[2] < 0.6) 1 else -1 };
+        if (@abs(@abs(vertex.at[0] - 0.6) - 0.3) > 1e-4 or @abs(@abs(vertex.at[2] - 0.6) - 0.3) > 1e-4) continue;
+        for (vertex.toward, ways) |toward, way| try testing.expectApproxEqAbs(63.5 * way, @as(f32, @floatFromInt(toward)), 1.5);
+        corners += 1;
+    }
+    try testing.expectEqual(4, corners);
 }
 
 test "a floor over many sheets with a hole across their borders fits from sheet to sheet" {

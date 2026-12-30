@@ -78,7 +78,7 @@ struct LooseCorner
         surface.uv = world.xz;
         surface.lightmap_uv = light_place;
         output.surface = surface;
-        output.place = { patch.sheet, patch.slots, no_tunnel };
+        output.place = { patch.sheet, patch.slots, no_tunnel, 0.0 };
         output.insides = { insides.x, insides.y };
         return output;
     }
@@ -277,7 +277,7 @@ LooseVertex tunnelVertex(LooseGround* ground, LooseTunnelPiece piece, uint index
     surface.lightmap_uv = sheetPlace(ground.bed, piece.sheet, clamp(surface.world.xz - sheet.corner, 0.0, ground.size));
     LooseVertex output;
     output.surface = surface;
-    output.place = { piece.sheet, no_slot, piece.tunnel };
+    output.place = { piece.sheet, no_slot, piece.tunnel, 0.0 };
     output.insides = { 1.0, 1.0 };
     return output;
 }
@@ -335,7 +335,7 @@ LooseVertex skinVertexAt(SkinVertex v, SkinTop top, float3 world, float3 normal,
     surface.lightmap_uv = light_at;
     LooseVertex output;
     output.surface = surface;
-    output.place = { v.sheet(), top.slots, kind };
+    output.place = { v.sheet(), top.slots, kind, 0.0 };
     output.insides = { 1.0, 1.0 };
     return output;
 }
@@ -352,13 +352,14 @@ LooseVertex slid(LooseVertex from, LooseVertex to, float share)
     output.surface.uv = lerp(from.surface.uv, to.surface.uv, share);
     output.surface.lightmap_uv = lerp(from.surface.lightmap_uv, to.surface.lightmap_uv, share);
     output.place = from.place;
+    output.place.falls = lerp(from.place.falls, to.place.falls, share);
     return output;
 }
 
 LooseVertex skinTopVertex(LooseGround* ground, SkinVertex v)
 {
     SkinTop top = skinTopAt(ground, v, worldCamera());
-    return skinVertexAt(v, top, v.at + float3(0.0, top.height, 0.0), float3(-top.slope.x, 1.0, -top.slope.y), v.lightAt(), skin_top);
+    return skinVertexAt(v, top, v.at + float3(0.0, top.height, 0.0), float3(-top.slope.x, 1.0, -top.slope.y), skinLightAt(ground, v), skin_top);
 }
 
 // The vertex `number` of a piece whose first is `first`.
@@ -392,7 +393,7 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRing ring, float row)
     {
         float low = min(top.height, max(top.height - skin_seam_hangs, -skin_under));
         world.y = v.at.y + lerp(top.height, low, row / float(skin_rows - 1));
-        return skinVertexAt(v, top, world, normal, v.lightAt(), skin_top);
+        return skinVertexAt(v, top, world, normal, skinLightAt(ground, v), skin_top);
     }
     SkinRound round_ = skinRoundAt(ring, v.at, top, ground.bed.overhang);
     float2 out_ = ring.out_();
@@ -406,13 +407,14 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRing ring, float row)
         // Turned a quarter from the way down.
         float3 side = float3(-out_.x * way.y, way.x, -out_.y * way.y);
         side = normalize(side + float3(0.0, 1e-5, 0.0));
-        normal = normalize(lerp(normalize(normal), side, smoothstep(0.0, 0.35, share)));
+        normal = normalize(lerp(normalize(normal), side, smoothstep(0.0, 0.2, share)));
     }
-    LooseVertex output = skinVertexAt(v, top, world, normal, v.lightAt(), skin_edge);
+    LooseVertex output = skinVertexAt(v, top, world, normal, skinLightAt(ground, v), skin_edge);
     // What `SkinNear` needs.
     output.surface.color.y = v.at.y;
     output.surface.uv = v.at.xz;
     output.surface.tangent = float4(out_ * (1.0 - 0.99 * ring.gap()), round_.out_, round_.hangs);
+    output.place.falls = round_.falls;
     return output;
 }
 

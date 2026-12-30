@@ -198,12 +198,6 @@ public struct SkinVertex
     {
         return signedPair(toward_and_slope >> 16) * skin_slope_most;
     }
-    // Where the light of its top is to be read, world x and z: not right at an edge, where that is of what is below.
-    public float2 lightAt()
-    {
-        float from_gap = gap() > 0.0 ? skin_light_in - (1.0 - gap()) * skin_gap_reach : 0.0;
-        return at.xz + toward() * max(skin_light_in - edge().x, 0.0) + stepToward() * max(skin_light_in - stepEdge().x, 0.0) + fromGap() * from_gap;
-    }
     // How near a gap is, up to 1 at it, and which way is away from it.
     float gap()
     {
@@ -681,6 +675,8 @@ public static const float round_closes = 0.004;
 static const float round_out_at = 0.4;
 static const float round_lowest_at = 0.75;
 static const float round_fullness = 0.85;
+// The most that it falls by going on as steep as its top, of how high it is over its farthest out.
+static const float round_falls_most = 0.8;
 
 // A section through it: from the top round to its lowest, and from there back up to the side of what it lies on.
 public struct SkinRound
@@ -688,6 +684,8 @@ public struct SkinRound
     public float height;
     public float out_;
     public float hangs;
+    // How much lower than right at the edge it is at its farthest out if it only goes on as steep as its top does, m.
+    public float falls;
 
     // How far out, and how high over the floor, `share` of the way round.
     public float2 at(float share)
@@ -698,7 +696,7 @@ public struct SkinRound
         if (share < round_out_at)
         {
             float angle = share / round_out_at * quarter;
-            return float2(out_ * sin(angle), middle + (height - middle) * cos(angle));
+            return float2(out_ * sin(angle), middle + falls * (1.0 - sin(angle)) + (height - middle - falls) * cos(angle));
         }
         if (share < round_lowest_at)
         {
@@ -717,8 +715,10 @@ public struct SkinRound
         float middle = round_middle * height;
         if (y >= middle)
         {
-            float level = (y - middle) / max(height - middle, 1e-5);
-            return float2(0.0, out_ * sqrt(saturate(1.0 - level * level)));
+            // The angle that `at` has this height at.
+            float left = height - middle - falls;
+            float angle = acos(clamp((y - middle - falls) / max(length(float2(left, falls)), 1e-5), -1.0, 1.0)) - atan2(falls, max(left, 1e-5));
+            return float2(0.0, out_ * sin(clamp(angle, 0.0, 0.5 * 3.14159265)));
         }
         float lowest = round_lowest * out_;
         float deep = pow(saturate((middle - y) / max(middle + hangs, 1e-5)), 1.0 / round_fullness);
@@ -727,6 +727,40 @@ public struct SkinRound
         return float2(under > 0.0 ? max(lowest - (lowest + round_closes) * sqrt(saturate(1.0 - under * under)), 0.0) : 0.0, far);
     }
 };
+
+// How far `local` is from where the floor of a sheet ends at a ledge, m, less than 0 past it.
+float edgeAway(LooseBed bed, uint sheet, float2 local)
+{
+    float2 place = sheetPlace(bed, sheet, local);
+    float4 floor_ = textures[NonUniformResourceIndex(bed.floors)].SampleLevel(clamp_sampler, place, 0.0);
+    return min(floor_.z, textures[NonUniformResourceIndex(bed.cliffs)].SampleLevel(clamp_sampler, place, 0.0).x);
+}
+
+// Where the light of the top of a sheet's own mesh is to be read for `at`, world x and z: not right at a ledge, where that
+// is of what is below, nor by either one at a corner.
+public float2 skinLightAt(LooseGround* ground, SkinVertex v)
+{
+    if (min(v.edge().x, v.stepEdge().x) >= skin_light_in && v.gap() <= 0.0)
+        return v.at.xz;
+    const float apart = 0.02;
+    // One from each edge near it, and one more, as what is known of how far off those are is rounded at corners.
+    const uint steps = 3;
+    LooseBed bed = ground.bed;
+    uint sheet = v.sheet();
+    float2 from = v.at.xz - bed.sheets[sheet].corner;
+    float2 local = from;
+    for (uint i = 0; i < steps; i++)
+    {
+        float lacks = skin_light_in - edgeAway(bed, sheet, local);
+        if (lacks < 0.002)
+            break;
+        float2 inward = float2(
+            edgeAway(bed, sheet, local + float2(apart, 0.0)) - edgeAway(bed, sheet, local - float2(apart, 0.0)),
+            edgeAway(bed, sheet, local + float2(0.0, apart)) - edgeAway(bed, sheet, local - float2(0.0, apart)));
+        local += lacks * inward / max(length(inward), 0.2 * apart);
+    }
+    return v.at.xz + local - from;
+}
 
 // Where the light of what is below `edge` is to be read, world x and z, `out_` being away from its floor, and shorter near a gap.
 public float2 skinLightBelow(LooseBed bed, float2 edge, float2 out_)
@@ -770,6 +804,7 @@ public SkinRound skinRoundAt(SkinRing ring, float3 at, SkinTop top, float overha
     float left = saturate(height / loose_thin);
     found.out_ *= left;
     found.hangs *= left;
+    found.falls = clamp(-dot(top.slope, ring.out_()) * found.out_, 0.0, round_falls_most * (1.0 - round_middle) * height);
     return found;
 }
 
@@ -1155,7 +1190,7 @@ public struct LooseTiles
         float reaches = laidShare(ground.bed, depth);
         float4 found = float4(0.0);
         if (coarse != no_slot && share < 1.0)
-            found = laidOver(readLoose(ground.drawn, coarse_at), coarse_since * reaches) * (1.0 - share);
+            found = laidOver(smoothly ? readLooseSmoothly(ground.drawn, coarse_at) : readLoose(ground.drawn, coarse_at), coarse_since * reaches) * (1.0 - share);
         if (fine != no_slot && share > 0.0)
             found += laidOver(smoothly ? readLooseSmoothly(ground.drawn, fine_at) : readLoose(ground.drawn, fine_at), fine_since * reaches) * share;
         return found;
@@ -1165,7 +1200,7 @@ public struct LooseTiles
     {
         float4 found = float4(0.0);
         if (coarse != no_slot && share < 1.0)
-            found = readLoose(image, coarse_at) * (1.0 - share);
+            found = (smoothly ? readLooseSmoothly(image, coarse_at) : readLoose(image, coarse_at)) * (1.0 - share);
         if (fine != no_slot && share > 0.0)
             found += (smoothly ? readLooseSmoothly(image, fine_at) : readLoose(image, fine_at)) * share;
         return found;

@@ -284,7 +284,7 @@ pub fn set(sim: *LooseGroundSim, ground: ?LooseGround, submitted: u64) (LooseGro
         var tunnels: LooseGroundTunnels = .init(sim.gpa);
         errdefer tunnels.deinit();
         try tunnels.setGround(wanted);
-        break :new .{ .tiles = tiles, .patches = .{ .gpa = sim.gpa }, .tunnels = tunnels };
+        break :new .{ .tiles = tiles, .patches = .{ .gpa = sim.gpa, .piles = try .init(sim.gpa, wanted.sheets.len) }, .tunnels = tunnels };
     } else null;
     // None lies anywhere until it is said how much.
     @memset(sim.shares.items, 0);
@@ -321,6 +321,7 @@ fn dropSkin(sim: *LooseGroundSim, submitted: u64) void {
 pub fn setShares(sim: *LooseGroundSim, shares: []const u8) void {
     if (sim.ground == null or shares.len != sim.shares.items.len) return;
     if (std.mem.eql(u8, sim.shares.items, shares)) return;
+    if (sim.plan) |*plan| plan.patches.piles.note(sim.shares.items, shares);
     @memcpy(sim.shares.items, shares);
     sim.shares_changed = true;
 }

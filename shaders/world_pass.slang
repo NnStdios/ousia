@@ -250,8 +250,11 @@ public float4 shadedWorld<S : ISurfaceShader, let detailed : bool, let masked : 
 
 // Farther cells than this, in pixels each, show no slope of their own, or they would flicker.
 static const float loose_cell_pixels_min = 0.7;
-// Cells larger than this, in pixels, are blended smoothly.
-static const float loose_smooth_pixels = 3.0;
+// The most spots that what was pressed in is looked at for one pixel, along how it is seen: far off a pixel is much longer
+// than it is wide.
+static const uint loose_looks_most = 4;
+// What is seen flatter than this, as the sine, is looked at as if it were not.
+static const float loose_flattest = 0.08;
 
 // Whose patch a pixel of loose ground is of. Never blended, not even between equal corners: seen from the
 // edge up close that divides by next to nothing, and what is read by such an index lies outside of all memory.
@@ -262,6 +265,8 @@ public struct LoosePlace
     public nointerpolation uint slots : TEXCOORD3;
     // Which tunnel's wall it is, `no_tunnel`, `underside`, or `lip`.
     public nointerpolation uint tunnel : TEXCOORD4;
+    // `SkinRound.falls`, blended.
+    public float falls : TEXCOORD5;
 };
 
 // How far a tunnel's wall goes on over the ground's surface, m, for no gap to be between the two, and how far that goes into it.
@@ -446,7 +451,7 @@ float4 shadedSkinEdge<S : ISurfaceShader>(WorldVertex v, LoosePlace place, Loose
     float3 open = float3(1.0);
     bool is_inside = false;
     float2 below = skinLightBelow(ground.bed, v.uv, v.tangent.xy);
-    SkinRound round_ = { v.color.x, v.tangent.z, v.tangent.w };
+    SkinRound round_ = { v.color.x, v.tangent.z, v.tangent.w, place.falls };
     float lit_below = skinLitBelow(round_, v.world.y - v.color.y);
     if (is_near)
     {
@@ -490,6 +495,84 @@ float4 shadedSkinEdge<S : ISurfaceShader>(WorldVertex v, LoosePlace place, Loose
     return float4(shadeGround(draw.scene, surface, v.world, light, reflected, normal), 1.0);
 }
 
+// What was pressed in, as one pixel shows it.
+struct LoosePressed
+{
+    float4 drawn;
+    float4 even;
+    float4 odd;
+
+    [mutating] void add(LooseGround* ground, LooseTiles tiles, float depth, bool smoothly)
+    {
+        if (!tiles.touched)
+            return;
+        drawn += tiles.readDrawn(ground, depth, smoothly);
+        if (ground.shades == 0)
+            return;
+        even += tiles.read(ground.even, smoothly);
+        odd += tiles.read(ground.odd, smoothly);
+    }
+};
+
+// How far what was pressed in may be from a sheet's own mesh, m, for that to be right; how far it is looked for along the
+// line of sight at most, m, in how many steps; and as how steep the line counts at least, as the sine.
+static const float loose_met = 0.0015;
+static const float loose_march = 0.35;
+static const uint loose_marches = 7;
+static const float loose_march_flattest = 0.15;
+
+// The surface of loose ground along a line of sight, from what is drawn of a sheet's own mesh on.
+struct PressedSight
+{
+    LooseGround* ground;
+    LoosePlace place;
+    float2 local;
+    float3 along;
+    // Of what is drawn: how high it is over the floor, how much lies there untouched, the share that is left by ledges, and
+    // how what lies there untouched rises.
+    float height;
+    float depth;
+    float share;
+    float2 slope;
+
+    // How high the line is over the surface so far on, m.
+    float over(float t)
+    {
+        float2 moved = along.xz * t;
+        LooseTiles tiles = tilesAt(ground, place.sheet, place.slots, clamp(local + moved, 0.0, ground.size), draw.scene.camera.xz);
+        float pressed = tiles.touched ? tiles.readDrawn(ground, depth, false).x : 0.0;
+        return height + along.y * t - raisedBy(max(depth + pressed, 0.0), share) - dot(slope, moved);
+    }
+};
+
+// How far on along the line of sight, m, the ground's surface truly is: the mesh is too coarse for steep sides, and changes
+// as one moves, which would show in their light.
+float pressedAhead(PressedSight sight)
+{
+    float here = sight.over(0.0);
+    if (abs(here) < loose_met)
+        return 0.0;
+    float reach = clamp(1.3 * here / max(abs(sight.along.y), loose_march_flattest), -loose_march, loose_march);
+    float before = 0.0;
+    float over_before = here;
+    for (uint i = 1; i <= loose_marches; i++)
+    {
+        float next = reach * float(i) / float(loose_marches);
+        float over_next = sight.over(next);
+        if ((over_next > 0.0) != (here > 0.0))
+        {
+            float met = lerp(before, next, over_before / (over_before - over_next));
+            float over_met = sight.over(met);
+            if ((over_met > 0.0) != (here > 0.0))
+                return lerp(before, met, over_before / (over_before - over_met));
+            return lerp(met, next, over_met / (over_met - over_next));
+        }
+        before = next;
+        over_before = over_next;
+    }
+    return 0.0;
+}
+
 // Loose ground as a game's shader draws it, which is given how it lies.
 public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace place)
 {
@@ -516,15 +599,37 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
             discard;
     }
     LooseTiles tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz);
-    float2 right = ddx(v.world.xz);
-    float2 down = ddy(v.world.xz);
-    float pixel = sqrt(max(abs(right.x * down.y - right.y * down.x), 1e-12));
+    float3 along = v.world - draw.scene.camera.xyz;
+    float away = max(length(along), 1e-3);
+    along /= away;
+    if (is_skin && tiles.touched)
+    {
+        PressedSight sight = { ground, place, local, along, v.color.x, v.color.a, v.color.y, -v.normal.xz / max(v.normal.y, 0.1) };
+        local = clamp(local + along.xz * pressedAhead(sight), 0.0, ground.size);
+        tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz);
+    }
     float cell = cellSize(ground, tiles.share);
-    bool smoothly = cell > loose_smooth_pixels * pixel;
+    // Not by how the mesh lies in it, or the sides of a hole would change from one triangle to the next as one moves.
+    float across = max(length(ddx(along)), length(ddy(along))) * away;
+    float lengthways = across / max(abs(along.y), loose_flattest);
+    uint looks = clamp(uint(ceil(lengthways / cell)), 1, loose_looks_most);
     // Most of it is untouched as a rule, and costs no more than a floor there.
-    float4 drawn = float4(0.0);
-    if (tiles.touched)
-        drawn = tiles.readDrawn(ground, v.color.a, smoothly);
+    LoosePressed pressed = { float4(0.0), float4(0.0), float4(0.0) };
+    if (tiles.touched && looks == 1)
+        pressed.add(ground, tiles, v.color.a, true);
+    else if (tiles.touched)
+    {
+        float2 reach = along.xz / max(length(along.xz), 1e-3) * lengthways;
+        for (uint i = 0; i < looks; i++)
+        {
+            float2 there = clamp(local + reach * ((float(i) + 0.5) / float(looks) - 0.5), 0.0, ground.size);
+            pressed.add(ground, tilesAt(ground, sheet, slots, there, draw.scene.camera.xz), v.color.a, false);
+        }
+        pressed.drawn /= float(looks);
+        pressed.even /= float(looks);
+        pressed.odd /= float(looks);
+    }
+    float4 drawn = pressed.drawn;
     // Where it ends is found per pixel, not where the mesh does, so that it is round and stays in place.
     float depth = v.color.a + drawn.x;
     float share = 1.0;
@@ -536,7 +641,7 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
         if (share <= 0.0 || depth < thinnestAt(share))
             discard;
     }
-    float seen = saturate(cell / (pixel * loose_cell_pixels_min) - 0.5);
+    float seen = saturate(cell / (max(across, lengthways / float(looks)) * loose_cell_pixels_min) - 0.5);
     WorldVertex own = v;
     float2 slope = v.normal.xz - float2(drawn.z, drawn.w) * seen * raisedSlope(depth, share);
     own.normal = normalize(float3(slope.x, 1.0, slope.y));
@@ -548,11 +653,9 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     surface.relief = noRelief();
     if (tiles.touched && ground.shades != 0)
     {
-        float4 even = tiles.read(ground.even, smoothly);
-        float4 odd = tiles.read(ground.odd, smoothly);
-        surface.relief = reliefOf(even * seen, odd * seen, float3(0.0, 1.0, 0.0), float4(1.0, 0.0, 0.0, -1.0));
+        surface.relief = reliefOf(pressed.even * seen, pressed.odd * seen, float3(0.0, 1.0, 0.0), float4(1.0, 0.0, 0.0, -1.0));
         // The share of an even sky that is left over the horizons.
-        open = 1.0 - (dot(even, even) + dot(odd, odd)) * seen / 8.0;
+        open = 1.0 - (dot(pressed.even, pressed.even) + dot(pressed.odd, pressed.odd)) * seen / 8.0;
     }
     float3 light = bakedLight(surface.normal, v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true);
     float3 reflected = reflectedLight(draw.scene, surface, v.world, light, light);
