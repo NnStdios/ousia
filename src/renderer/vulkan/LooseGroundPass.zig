@@ -57,7 +57,7 @@ const under_index_count = count: {
 };
 
 /// The rows of corners round an edge of a `LooseGroundSkin`. Must match `skin_rows` in `shaders/loose_ground_draw.slang`.
-const skin_rows = 13;
+const skin_rows = 16;
 const skin_index_count = LooseGroundSkin.run_quads * (skin_rows - 1) * 6;
 /// From these on they are numbers of the skin's own vertices, and of those rows. Must match the same there.
 const skin_top_first = 1 << 24;

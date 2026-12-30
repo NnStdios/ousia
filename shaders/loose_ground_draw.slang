@@ -316,15 +316,11 @@ LooseVertex undersideAt(LooseGround* ground, LoosePatch patch, int2 corner)
 // among all of them, and of the rows round the edges of those. Must match src/renderer/vulkan/LooseGroundPass.zig.
 static const uint skin_top_first = 1 << 24;
 static const uint skin_edge_first = 1 << 25;
-static const uint skin_rows = 13;
-// How far the last row lies in under the edge, and under the floor, m.
-static const float skin_closes = 0.004;
+static const uint skin_rows = 16;
+// How far under the floor the last row lies, m.
 static const float skin_under = 0.003;
 // How far a sheet's border hangs down, m, to hide what rounding leaves open there.
 static const float skin_seam_hangs = 0.08;
-// So far past an edge, in samples, all of them round a spot have the light of what is below: nearer, how much of it there is
-// would go by where the edge lies between them, and corners would have more.
-static const float skin_light_past = 1.5;
 
 LooseVertex skinVertexAt(SkinVertex v, SkinTop top, float3 world, float3 normal, float2 light_at, uint kind)
 {
@@ -359,13 +355,11 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRun run, uint index)
     }
     SkinRound round_ = skinRoundAt(ring, top, ground.bed.overhang);
     float2 out_ = ring.out_();
-    float2 light_below = ring.vertex.at.xz + out_ * skin_light_past * ground.bed.spacing * (1.0 - ring.gap());
-    float2 light_at = lerp(ring.vertex.lightAt(), light_below, smoothstep(0.1, 0.6, float(row) / float(skin_rows - 1)));
     if (top.height > 0.0 && row > 0)
     {
         const float apart = 0.03;
         float share = float(row) / float(skin_rows - 2);
-        float2 past = row == skin_rows - 1 ? float2(-skin_closes, -skin_under) : round_.at(share);
+        float2 past = row == skin_rows - 1 ? float2(-round_closes, -skin_under) : round_.at(share);
         world = ring.vertex.at + float3(out_.x * past.x, past.y, out_.y * past.x);
         float2 way = round_.at(min(share + apart, 1.0)) - round_.at(max(min(share, 1.0) - apart, 0.0));
         // Turned a quarter from the way down.
@@ -373,11 +367,11 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRun run, uint index)
         side = normalize(side + float3(0.0, 1e-5, 0.0));
         normal = normalize(lerp(normalize(normal), side, smoothstep(0.0, 0.35, share)));
     }
-    LooseVertex output = skinVertexAt(ring.vertex, top, world, normal, light_at, skin_edge);
+    LooseVertex output = skinVertexAt(ring.vertex, top, world, normal, ring.vertex.lightAt(), skin_edge);
     // What `SkinNear` needs.
     output.surface.color.y = ring.vertex.at.y;
     output.surface.uv = ring.vertex.at.xz;
-    output.surface.tangent = float4(out_, round_.out_, round_.hangs);
+    output.surface.tangent = float4(out_ * (1.0 - 0.99 * ring.gap()), round_.out_, round_.hangs);
     return output;
 }
 

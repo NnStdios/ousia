@@ -31,7 +31,7 @@ pub const Vertex = extern struct {
     drop: f16,
     /// The same of steps, down which what lies there goes on.
     step: Step = .{},
-    /// Which way `away` grows, along x and z, 127 for as much as one goes; or away from a gap, where one is nearer.
+    /// Which way `away` grows, along x and z, 127 for as much as one goes.
     toward: [2]i8,
     /// How the floor rises, along x and z, 127 for `slope_most`.
     slope: [2]i8,
@@ -41,6 +41,9 @@ pub const Vertex = extern struct {
         /// The one that says how much lies there.
         sheet: u24,
     },
+    /// As `toward`, away from the gap.
+    from_gap: [2]i8 = @splat(0),
+    padding: [2]u8 = @splat(0),
 
     /// Must match `SkinVertex.step` in `shaders/loose_ground.slang`.
     pub const Step = packed struct(u32) {

@@ -821,10 +821,6 @@ const Near = struct {
     step_drop: f32,
     /// How far off gaps are.
     gap: f32,
-
-    fn least(near: Near) f32 {
-        return @min(near.away, near.gap);
-    }
 };
 
 /// Smooth everywhere: the sum over all of the lines, piece by piece, of one over the distance to the fourth. For one
@@ -1546,10 +1542,12 @@ const Filler = struct {
         const apart = 0.002;
         var toward: [2]f32 = @splat(0);
         var from_step: [2]f32 = @splat(0);
-        if (@min(near.least(), near.step_away) < drop_most) for (&toward, &from_step, [_]Vec3{ .{ .x = apart, .y = slope[0] * apart, .z = 0 }, .{ .x = 0, .y = slope[1] * apart, .z = apart } }) |*way, *step_way, by| {
+        var from_gap: [2]f32 = @splat(0);
+        if (@min(near.away, near.gap, near.step_away) < drop_most) for (&toward, &from_step, &from_gap, [_]Vec3{ .{ .x = apart, .y = slope[0] * apart, .z = 0 }, .{ .x = 0, .y = slope[1] * apart, .z = apart } }) |*way, *step_way, *gap_way, by| {
             const after = maker.nearAt(filler.near, at.add(by), slope);
             const before = maker.nearAt(filler.near, at.sub(by), slope);
-            if (near.least() < drop_most) way.* = (after.least() - before.least()) / (2 * apart);
+            if (near.away < drop_most) way.* = (after.away - before.away) / (2 * apart);
+            if (near.gap < drop_most) gap_way.* = (after.gap - before.gap) / (2 * apart);
             if (near.step_away < drop_most) step_way.* = (after.step_away - before.step_away) / (2 * apart);
         };
         var vertex: Vertex = .{
@@ -1563,6 +1561,7 @@ const Filler = struct {
                 .gap = shareOf(1 - @min(near.gap / Vertex.gap_reach, 1)),
                 .sheet = @intCast(maker.sheetAt(filler.sheets, at) orelse filler.sheets[0]),
             },
+            .from_gap = .{ partOf(from_gap[0]), partOf(from_gap[1]) },
         };
         if (filler.isLedge(spot.*)) onEdge(&vertex, &maker.points.items[spot.point]);
         return vertex;
@@ -1573,9 +1572,9 @@ const Filler = struct {
         vertex.of.gap = @max(vertex.of.gap, shareOf(point.gap));
         const inward = [2]f32{ -point.out[0], -point.out[1] };
         if (point.step > 0) vertex.step = .of(0, point.step, inward);
-        if (point.drop == 0 and point.gap == 0) return;
+        if (point.gap > 0) vertex.from_gap = .{ partOf(inward[0]), partOf(inward[1]) };
+        if (point.gap == 1 or (point.drop == 0 and point.gap == 0)) return;
         vertex.toward = .{ partOf(inward[0]), partOf(inward[1]) };
-        if (point.gap == 1) return;
         vertex.away = 0;
         if (point.drop > 0) vertex.drop = @floatCast(point.drop);
     }

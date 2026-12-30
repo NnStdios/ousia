@@ -445,15 +445,16 @@ float4 shadedSkinEdge<S : ISurfaceShader>(WorldVertex v, LoosePlace place, Loose
         discard;
     float3 open = float3(1.0);
     bool is_inside = false;
+    float2 below = skinLightBelow(ground.bed, v.uv, v.tangent.xy);
+    SkinRound round_ = { v.color.x, v.tangent.z, v.tangent.w };
+    float lit_below = skinLitBelow(round_, v.world.y - v.color.y);
     if (is_near)
     {
         SkinNear near;
         near.ground = ground;
         near.edge = float3(v.uv.x, v.color.y, v.uv.y);
         near.out_ = v.tangent.xy / max(length(v.tangent.xy), 1e-3);
-        near.round_.height = v.color.x;
-        near.round_.out_ = v.tangent.z;
-        near.round_.hangs = v.tangent.w;
+        near.round_ = round_;
         near.depth = v.color.w;
         near.full = v.color.z;
         near.eye = eye;
@@ -482,6 +483,9 @@ float4 shadedSkinEdge<S : ISurfaceShader>(WorldVertex v, LoosePlace place, Loose
     surface.relief = noRelief();
     float3 lit_from = is_inside ? normalize(surface.normal + float3(0.0, 1.0, 0.0)) : surface.normal;
     float3 light = bakedLight(lit_from, v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true) * open;
+    // Mixed from both, not read between them: samples there would show as teeth along the edge.
+    if (!is_inside)
+        light = lerp(light, bakedLight(lit_from, skinLightPlace(ground.bed, place.sheet, below), ground.light, ground.sky_color, ground.sky_direction, true), lit_below);
     float3 reflected = reflectedLight(draw.scene, surface, v.world, light, light);
     return float4(shadeGround(draw.scene, surface, v.world, light, reflected, normal), 1.0);
 }

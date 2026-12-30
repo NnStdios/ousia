@@ -170,6 +170,7 @@ public struct SkinVertex
     uint step;
     uint toward_and_slope;
     uint gap_and_sheet;
+    uint from_gap;
 
     public property float3 at
     {
@@ -200,14 +201,17 @@ public struct SkinVertex
     // Where the light of its top is to be read, world x and z: not right at an edge, where that is of what is below.
     public float2 lightAt()
     {
-        float from_edge = skin_light_in - min(edge().x, (1.0 - gap()) * skin_gap_reach);
-        float from_step = skin_light_in - stepEdge().x;
-        return at.xz + (from_edge > from_step ? toward() * max(from_edge, 0.0) : stepToward() * max(from_step, 0.0));
+        float from_gap = gap() > 0.0 ? skin_light_in - (1.0 - gap()) * skin_gap_reach : 0.0;
+        return at.xz + toward() * max(skin_light_in - edge().x, 0.0) + stepToward() * max(skin_light_in - stepEdge().x, 0.0) + fromGap() * from_gap;
     }
-    // How near a gap is, up to 1 at it.
+    // How near a gap is, up to 1 at it, and which way is away from it.
     float gap()
     {
         return float(gap_and_sheet & 0xff) / 255.0;
+    }
+    float2 fromGap()
+    {
+        return signedPair(from_gap);
     }
     public uint sheet()
     {
@@ -223,6 +227,11 @@ static const float skin_gap_most = 0.2;
 static const float skin_gap_reach = 0.1;
 // So far in from an edge, m, samples hold no light of what is below it.
 static const float skin_light_in = 0.12;
+// So far past an edge, in samples, all of them round a spot have the light of what is below: nearer, how much of it there is
+// would go by where the edge lies between them, and corners would have more.
+static const float skin_light_past = 1.5;
+// From how far down round an edge on it is lit as what is below, and from where on not at all as its top, of how high it is there.
+static const float2 round_light = float2(0.05, 0.8);
 static const uint skin_seam = 255;
 
 // Two signed bytes, the lowest first, 127 for 1.
@@ -584,8 +593,10 @@ public SkinTop skinTopAt(LooseGround* ground, SkinVertex v, float3 eye)
         steep = 0.0;
     }
     float sags = 1.0 - (1.0 - gap_share) * smoothstep(0.0, 1.0, v.gap());
+    // It rises again away from there.
+    float2 sag_steep = (1.0 - gap_share) * 6.0 * v.gap() * (1.0 - v.gap()) / skin_gap_reach * v.fromGap();
+    steep = steep * sags + share * sag_steep;
     share *= sags;
-    steep *= sags;
     found.beside = full * deep.x * sags;
     spot.share = share;
     spot.depth = full * share;
@@ -627,7 +638,18 @@ static const float round_hangs_share = 0.2;
 static const float round_waves = 2.3;
 static const float2 round_ragged = float2(4.1, 6.2);
 
-// A section through it.
+// How high the farthest out of it is, of how high it lies there, and how far out the lowest of it is, of how far it stands out.
+static const float round_middle = 0.3;
+static const float round_lowest = 0.45;
+// How much higher than its lowest it meets the side of what it lies on, of how far it hangs down, and how far it goes in there, m.
+static const float round_meets = 0.45;
+public static const float round_closes = 0.004;
+// How far round the farthest out and the lowest of it are, and how full it is between them, below 1 for more than a round.
+static const float round_out_at = 0.4;
+static const float round_lowest_at = 0.75;
+static const float round_fullness = 0.85;
+
+// A section through it: from the top round to its lowest, and from there back up to the side of what it lies on.
 public struct SkinRound
 {
     public float height;
@@ -637,23 +659,53 @@ public struct SkinRound
     // How far out, and how high over the floor, `share` of the way round.
     public float2 at(float share)
     {
-        float angle = share * 0.98 * 3.14159265;
-        float middle = 0.3 * height;
-        float level = cos(angle);
-        float y = level >= 0.0 ? middle + (height - middle) * pow(level, 0.8) : middle - (middle + hangs) * pow(-level, 0.7);
-        return float2(out_ * pow(max(sin(angle), 0.0), 0.75), y);
+        const float quarter = 0.5 * 3.14159265;
+        float middle = round_middle * height;
+        float lowest = round_lowest * out_;
+        if (share < round_out_at)
+        {
+            float angle = share / round_out_at * quarter;
+            return float2(out_ * sin(angle), middle + (height - middle) * cos(angle));
+        }
+        if (share < round_lowest_at)
+        {
+            float angle = (share - round_out_at) / (round_lowest_at - round_out_at) * quarter;
+            return float2(lowest + (out_ - lowest) * pow(max(cos(angle), 0.0), round_fullness), middle - (middle + hangs) * pow(max(sin(angle), 0.0), round_fullness));
+        }
+        float angle = min((share - round_lowest_at) / (1.0 - round_lowest_at), 1.0) * quarter;
+        return float2(lowest - (lowest + round_closes) * sin(angle), hangs * (round_meets * (1.0 - cos(angle)) - 1.0));
     }
 
-    // How far out it is at the height `y` over the floor, m; below 0 where there is none of it.
-    public float outAt(float y)
+    // From how far out to how far there is some of it at the height `y` over the floor, m; none where the second is not more.
+    public float2 rangeAt(float y)
     {
         if (y >= height || y <= -hangs)
-            return -1.0;
-        float middle = 0.3 * height;
-        float level = y >= middle ? pow((y - middle) / max(height - middle, 1e-5), 1.25) : pow((middle - y) / max(middle + hangs, 1e-5), 1.0 / 0.7);
-        return out_ * pow(saturate(1.0 - level * level), 0.375);
+            return float2(0.0, -1.0);
+        float middle = round_middle * height;
+        if (y >= middle)
+        {
+            float level = (y - middle) / max(height - middle, 1e-5);
+            return float2(0.0, out_ * sqrt(saturate(1.0 - level * level)));
+        }
+        float lowest = round_lowest * out_;
+        float deep = pow(saturate((middle - y) / max(middle + hangs, 1e-5)), 1.0 / round_fullness);
+        float far = lowest + (out_ - lowest) * pow(saturate(1.0 - deep * deep), 0.5 * round_fullness);
+        float under = saturate(1.0 - (y + hangs) / max(round_meets * hangs, 1e-5));
+        return float2(under > 0.0 ? max(lowest - (lowest + round_closes) * sqrt(saturate(1.0 - under * under)), 0.0) : 0.0, far);
     }
 };
+
+// Where the light of what is below `edge` is to be read, world x and z, `out_` being away from its floor, and shorter near a gap.
+public float2 skinLightBelow(LooseBed bed, float2 edge, float2 out_)
+{
+    return edge + out_ * skin_light_past * bed.spacing;
+}
+
+// How much of that light there is at the height `y` over the floor, m; the rest is that of its top.
+public float skinLitBelow(SkinRound round_, float y)
+{
+    return smoothstep(round_light.x, round_light.y, (round_.height - y) / max(round_.height + round_.hangs, 1e-4));
+}
 
 // An edge that drops more is no mere step, m: `deep_from` in src/renderer/LooseGroundSkinMaker.zig.
 static const float skin_deep_from = 0.35;
@@ -870,7 +922,8 @@ public struct SkinNear : INearEdge
         }
         else
         {
-            spot.is_solid = round_.outAt(over) > past;
+            float2 range = round_.rangeAt(over);
+            spot.is_solid = past >= range.x && past < range.y;
             spot.deep = 0.0;
         }
         if (!spot.is_solid && spot.is_past)
