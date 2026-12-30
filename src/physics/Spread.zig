@@ -25,7 +25,7 @@ pub const Start = struct {
     cell_size: f32,
     /// As far as it goes, m, bends included.
     reach: f32,
-    /// How much longer each bend makes the way, m.
+    /// How much longer a bend by a right angle makes the way, m: hardly for a slight one, and twice that straight back.
     bend_length: f32 = 0,
 };
 
@@ -35,6 +35,8 @@ const Cell = struct {
     /// The last bend on the way, or where it starts, and how long the way to that is.
     bend: Vec3,
     bend_length: f32,
+    /// Which way it came to that, unit length; zero where it starts.
+    into: Vec3,
     state: enum { unreached, open, settled, solid },
 };
 
@@ -58,7 +60,7 @@ pub fn deinit(spread: *Spread) void {
 /// Forgets what was found and starts anew; `advance` does the work.
 pub fn begin(spread: *Spread, start: Start) std.mem.Allocator.Error!void {
     spread.start = start;
-    @memset(&spread.cells, .{ .length = std.math.inf(f32), .bend = start.from, .bend_length = 0, .state = .unreached });
+    @memset(&spread.cells, .{ .length = std.math.inf(f32), .bend = start.from, .bend_length = 0, .into = .zero, .state = .unreached });
     spread.waiting.clearRetainingCapacity();
     const first = indexOf(.{ middle, middle, middle });
     spread.cells[first].length = 0;
@@ -94,15 +96,16 @@ fn tryWay(spread: *Spread, world: *const CollisionWorld, from: u16, to: u16, ray
     if (cell.state == .settled or cell.state == .solid) return;
     const here = spread.positionOf(from);
     const there = spread.positionOf(to);
-    const straight = near.bend_length + there.sub(near.bend).length();
+    const straight = near.bend_length + spread.lengthPast(near.into, there.sub(near.bend));
     if (straight >= cell.length - 1e-4) return;
     rays.* += 1;
-    if (isClear(world, near.bend, there)) return spread.reach(to, straight, near.bend, near.bend_length);
-    const bend_length = near.length + spread.start.bend_length;
-    const bent = bend_length + spread.start.cell_size;
+    if (isClear(world, near.bend, there)) return spread.reach(to, straight, near.bend, near.bend_length, near.into);
+    const came = here.sub(near.bend);
+    const into = if (came.length() > 1e-6) came.normalized() else near.into;
+    const bent = near.length + spread.lengthPast(into, there.sub(here));
     if (bent >= cell.length - 1e-4) return;
     rays.* += 2;
-    if (isClear(world, here, there)) return spread.reach(to, bent, here, bend_length);
+    if (isClear(world, here, there)) return spread.reach(to, bent, here, near.length, into);
     // Of what is solid only the outside stops rays: none comes back from a spot that is
     // open and only behind it. What lies on the solid's face is as far as what is before it.
     if (cell.state == .unreached and isClear(world, there, here)) {
@@ -111,9 +114,17 @@ fn tryWay(spread: *Spread, world: *const CollisionWorld, from: u16, to: u16, ray
     }
 }
 
-fn reach(spread: *Spread, to: u16, length: f32, bend: Vec3, bend_length: f32) std.mem.Allocator.Error!void {
+/// How long the way `past` a bend that it comes `into` is, m, with what that makes it longer.
+fn lengthPast(spread: *const Spread, into: Vec3, past: Vec3) f32 {
+    const length = past.length();
+    if (length < 1e-6) return 0;
+    const turned = if (into.length() == 0) 0 else 1 - into.dot(past) / length;
+    return length + spread.start.bend_length * turned;
+}
+
+fn reach(spread: *Spread, to: u16, length: f32, bend: Vec3, bend_length: f32, into: Vec3) std.mem.Allocator.Error!void {
     if (length > spread.start.reach) return;
-    spread.cells[to] = .{ .length = length, .bend = bend, .bend_length = bend_length, .state = .open };
+    spread.cells[to] = .{ .length = length, .bend = bend, .bend_length = bend_length, .into = into, .state = .open };
     try spread.waiting.push(spread.gpa, .{ .length = length, .cell = to });
 }
 
@@ -185,7 +196,7 @@ fn addBox(world: *CollisionWorld, min: Vec3, max: Vec3) !void {
 }
 
 /// Spreads from just over the ground, 0.25 m a cell, on ground 1 m thick with `boxes` on it.
-fn spreadAmong(boxes: []const [2]Vec3, from: Vec3) !*Spread {
+fn spreadAmong(boxes: []const [2]Vec3, from: Vec3, bend_length: f32) !*Spread {
     var world: CollisionWorld = .init(testing.allocator);
     defer world.deinit();
     try addBox(&world, .{ .x = -20, .y = -1, .z = -20 }, .{ .x = 20, .y = 0, .z = 20 });
@@ -193,7 +204,7 @@ fn spreadAmong(boxes: []const [2]Vec3, from: Vec3) !*Spread {
     const spread = try testing.allocator.create(Spread);
     spread.* = .{ .gpa = testing.allocator };
     errdefer free(spread);
-    try spread.begin(.{ .from = from, .cell_size = 0.25, .reach = 6 });
+    try spread.begin(.{ .from = from, .cell_size = 0.25, .reach = 6, .bend_length = bend_length });
     while (!try spread.advance(&world, 100)) {}
     return spread;
 }
@@ -204,7 +215,7 @@ fn free(spread: *Spread) void {
 }
 
 test "over open ground the way is straight to everywhere, and no farther than the ground's face" {
-    const spread = try spreadAmong(&.{}, .{ .x = 0, .y = 0.1, .z = 0 });
+    const spread = try spreadAmong(&.{}, .{ .x = 0, .y = 0.1, .z = 0 }, 1);
     defer free(spread);
     for (0..side) |x| for (0..side) |z| {
         for (middle..side) |y| try testing.expectApproxEqAbs(0, spread.detourTo(.{ x, y, z }).?, 1e-3);
@@ -216,7 +227,7 @@ test "over open ground the way is straight to everywhere, and no farther than th
 }
 
 test "behind a wall it goes round its end, and not through it" {
-    const spread = try spreadAmong(&.{.{ .{ .x = 0.55, .y = -0.5, .z = -1 }, .{ .x = 0.65, .y = 8, .z = 20 } }}, .{ .x = 0, .y = 0.1, .z = 0 });
+    const spread = try spreadAmong(&.{.{ .{ .x = 0.55, .y = -0.5, .z = -1 }, .{ .x = 0.65, .y = 8, .z = 20 } }}, .{ .x = 0, .y = 0.1, .z = 0 }, 0);
     defer free(spread);
     try testing.expectApproxEqAbs(0, spread.detourTo(.{ middle + 2, middle, middle }).?, 1e-3);
     // Straight it is 1 m, and round the end at z = -1 about 1.14 + 1.06.
@@ -228,9 +239,27 @@ test "behind a wall it goes round its end, and not through it" {
 test "nothing of it gets into a closed room or through a floor" {
     const spread = try spreadAmong(&.{
         .{ .{ .x = -20, .y = 1.0, .z = -20 }, .{ .x = 20, .y = 1.1, .z = 20 } },
-    }, .{ .x = 0, .y = 1.2, .z = 0 });
+    }, .{ .x = 0, .y = 1.2, .z = 0 }, 0);
     defer free(spread);
     try testing.expectApproxEqAbs(0, spread.detourTo(.{ middle + 3, middle, middle }).?, 1e-3);
     try testing.expectEqual(null, spread.detourTo(.{ middle, middle - 2, middle }));
     try testing.expectEqual(null, spread.detourTo(.{ middle + 5, middle - 4, middle }));
+}
+
+test "out of a gap it goes on straight, and the less to the side the sharper it has to turn" {
+    // Two boxes 0.3 m apart, whose gap ends at z = 1.
+    const spread = try spreadAmong(&.{
+        .{ .{ .x = 0.15, .y = -0.5, .z = -1 }, .{ .x = 4, .y = 4, .z = 1 } },
+        .{ .{ .x = -4, .y = -0.5, .z = -1 }, .{ .x = -0.15, .y = 4, .z = 1 } },
+    }, .{ .x = 0, .y = 0.1, .z = 0 }, 1.5);
+    defer free(spread);
+    try testing.expectApproxEqAbs(0, spread.detourTo(.{ middle, middle, middle + 11 }).?, 1e-3);
+    // From one place to the next at the same distance from the gap's end, ever farther round.
+    var before: f32 = 0;
+    for ([_][2]usize{ .{ 1, 10 }, .{ 3, 9 }, .{ 5, 7 }, .{ 6, 5 } }) |at| {
+        const detour = spread.detourTo(.{ middle + at[0], middle, middle + at[1] }).?;
+        try testing.expect(detour > before - 0.02 and detour < before + 1);
+        before = detour;
+    }
+    try testing.expect(before > 1);
 }
