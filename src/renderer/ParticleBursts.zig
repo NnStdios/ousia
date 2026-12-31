@@ -253,7 +253,7 @@ fn cloud(bursts: *const ParticleBursts, played: Played) Aabb {
     const emitter = played.burst.emitter;
     const seconds = @min(bursts.secondsSincePlayed(played), emitter.lifetime_seconds.max);
     const half_diagonal = 0.71; // of a square 1 m wide, rounded up
-    const margin = @max(largest(emitter.size_start), largest(emitter.size_end)) * half_diagonal + cloud_slack;
+    const margin = @max(largest(emitter.size_start), largest(emitter.size_end)) * @max(emitter.landed_growth, 1) * half_diagonal + streakOf(emitter) + cloud_slack;
     if (played.stopped_at != null) {
         // One at rest stands on its lower side.
         const every_side: Vec3 = .{ .x = 2 * margin, .y = 2 * margin, .z = 2 * margin };
@@ -271,6 +271,13 @@ fn cloud(bursts: *const ParticleBursts, played: Played) Aabb {
     box.min.y -= @max(fall, 0);
     box.max.y += @max(-fall, 0);
     return box;
+}
+
+/// How long the longest of them are drawn, m.
+fn streakOf(emitter: ParticleEmitter) f32 {
+    if (emitter.streak_seconds == 0) return 0;
+    const falling = @abs(emitter.gravity) * if (emitter.drag > 0) @min(1 / emitter.drag, emitter.lifetime_seconds.max) else emitter.lifetime_seconds.max;
+    return emitter.streak_seconds * (largest(emitter.speed) + emitter.wind.length() + falling);
 }
 
 fn largest(range: ParticleEmitter.Range) f32 {

@@ -30,9 +30,8 @@ static const float swing = 0.35;
 // by one moving nearly along it.
 static const float solid_look_ahead = 0.2;
 
-// Parts of a life in which one appears and vanishes.
+// Part of a life in which one appears; it vanishes in the last `vanishing`.
 static const float appearing = 0.12;
-static const float vanishing = 0.25;
 // Of the reach, from where on they fade sideways, and how far they do from the box's top and bottom.
 static const float fading_from = 0.7;
 static const float fading_height = 0.15;

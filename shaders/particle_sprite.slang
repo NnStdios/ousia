@@ -111,6 +111,18 @@ float leftBySolid(VertexOutput input)
     return lerp(1.0, left, smoothstep(free, 1.2 * free, end));
 }
 
+// Draws one that is `half_size` wide along `streak`, `particleStreak`, seen from `toward`, unless it flies straight at the eye.
+void stretch(float3 streak, float3 toward, float half_size, inout float3 middle, inout float3 right, inout float3 up)
+{
+    middle += streak;
+    float3 seen = streak - toward * dot(streak, toward);
+    float along = length(seen);
+    if (along < 1e-4)
+        return;
+    up = seen * (1.0 + half_size / along);
+    right = cross(toward, seen / along) * half_size;
+}
+
 // The mean light on a small ball in the open. Suns casting no shadows are
 // in what was baked, if anything was.
 float3 weatherLight(ParticleKind kind)
@@ -136,7 +148,7 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
     ParticleState particle = draw.particles[draw.visible[vertex_index / 6]];
     ParticleKind kind = draw.kinds[particleKind(particle)];
     float2 corner = corners[vertex_index % 6];
-    float half_size = particleSize(particle) * 0.5;
+    float half_size = particleSize(particle) * landedGrowth(particle, kind) * 0.5;
     float sine = sin(particle.rotation);
     float cosine = cos(particle.rotation);
     // The view matrix's columns are the camera's axes in world space.
@@ -149,6 +161,9 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
     // One held by a wall would be half in it, and is raised by half its size only from a floor.
     if ((particle.kind & particle_resting) != 0)
         middle += normalize(draw.scene.camera.xyz - particle.position) * half_size;
+    float3 streak = particleStreak(particle, kind);
+    if (any(streak != 0.0))
+        stretch(streak, normalize(draw.scene.camera.xyz - particle.position), half_size, middle, right, up);
     float3 world = middle + right * corner.x + up * corner.y;
     float4 color = particleColor(particle, kind);
     if (kind.weather != 0)

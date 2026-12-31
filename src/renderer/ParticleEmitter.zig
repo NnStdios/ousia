@@ -75,6 +75,11 @@ fade: ?Fade = null,
 /// How long it lies where it landed, s, fading all the while; 0 for the rest
 /// of its life. Only as `Weather`.
 landed_seconds: f32 = 0,
+/// How many times its size it gets there meanwhile, as a splash does; 1 stays as it is.
+landed_growth: f32 = 1,
+/// Drawn along the way it flies, as long as it gets in this time, s, and `size_start` wide, as what is too fast to be
+/// seen as a dot: rain, sparks. 0 is a square that faces the eye.
+streak_seconds: f32 = 0,
 /// Whether it must be drawn far to near. While nothing alive needs that, no
 /// particle is sorted, which is most of what very many of them cost; those
 /// that overlap may then swap from frame to frame, so turn it off for small or

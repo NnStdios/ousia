@@ -155,8 +155,8 @@ public float fractalNoise(float3 p, uint octaves)
     return sum / (1.0 - 2.0 * strength);
 }
 
-// Random numbers from whole ones (PCG, Jarzynski and Olano 2020).
-float3 hash(int3 cell)
+// Random numbers from whole ones, from 0 up to but not including 1 (PCG, Jarzynski and Olano 2020).
+public float3 hash(int3 cell)
 {
     uint3 v = uint3(cell) * 1664525u + 1013904223u;
     v.x += v.y * v.z;

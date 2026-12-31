@@ -39,6 +39,7 @@ struct ViewConstants
 {
     ParticleState* particles;
     uint* alive;
+    ParticleKind* kinds;
     ParticleCounters* counters;
     Viewpoint* viewpoint;
     uint* keys;
@@ -66,8 +67,10 @@ void view(uint3 thread : SV_DispatchThreadID)
     // One may be born and die within a long frame.
     if (isParticleDead(particle) || (particle.kind & particle_hidden) != 0)
         return;
-    float radius = particleRadius(particleSize(particle));
-    float4 position = float4(particleMiddle(particle), 1.0);
+    ParticleKind kind = view_pass.kinds[particleKind(particle)];
+    float3 streak = particleStreak(particle, kind);
+    float radius = particleRadius(particleSize(particle) * landedGrowth(particle, kind)) + length(streak);
+    float4 position = float4(particleMiddle(particle) + streak, 1.0);
     for (uint i = 0; i < 5; i++)
     {
         if (dot(view_pass.viewpoint.planes[i], position) < -radius)

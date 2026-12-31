@@ -76,6 +76,11 @@ public struct ParticleKind
     public float standoff;
     // The share of its life over which it comes into sight.
     public float appear_share;
+    // Drawn as long as the way it flies in this time, seconds; 0 for a square.
+    public float streak_seconds;
+    // How many times its size one gets while it fades where it landed.
+    public float landed_growth;
+    public float2 padding;
 };
 
 // Particles to be born; ranges are the least and the most. Must match
@@ -237,6 +242,26 @@ public float particleSize(ParticleState particle)
 {
     float2 sizes = unpackHalf2x16ToFloat(particle.sizes);
     return lerp(sizes.x, sizes.y, particle.age / particle.lifetime);
+}
+
+// The last part of a life of weather, in which it vanishes, and all that is left to one that landed.
+public static const float vanishing = 0.25;
+
+// How many times its size a particle is drawn, by how long ago it landed.
+public float landedGrowth(ParticleState particle, ParticleKind kind)
+{
+    if (kind.landed_seconds <= 0.0 || (particle.kind & (particle_resting | particle_landed)) == 0)
+        return 1.0;
+    float gone = saturate(1.0 - (1.0 - particle.age / particle.lifetime) / vanishing);
+    // Fast at first, as what splashes.
+    return lerp(1.0, kind.landed_growth, sqrt(gone));
+}
+
+// Half of the way it is drawn along, metres, from its front to its middle; nothing for a square, and for one that landed.
+public float3 particleStreak(ParticleState particle, ParticleKind kind)
+{
+    bool is_still = (particle.kind & (particle_resting | particle_landed)) != 0;
+    return is_still ? float3(0.0) : -0.5 * kind.streak_seconds * particle.velocity;
 }
 
 // The middle of what is drawn: one at rest stands on what it rests on.

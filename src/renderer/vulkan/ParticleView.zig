@@ -76,6 +76,7 @@ const Crossing = extern struct {
 const Constants = extern struct {
     particles: vk.DeviceAddress,
     alive: vk.DeviceAddress,
+    kinds: vk.DeviceAddress,
     counters: vk.DeviceAddress,
     viewpoint: vk.DeviceAddress,
     keys: vk.DeviceAddress,
@@ -295,6 +296,7 @@ pub fn record(view: *ParticleView, vkd: vk.DeviceProxy, command_buffer: vk.Comma
         const constants: Constants = .{
             .particles = living.particles,
             .alive = living.alive,
+            .kinds = living.kinds,
             .counters = living.counters,
             .viewpoint = scene.viewpoint,
             .keys = input.keys,

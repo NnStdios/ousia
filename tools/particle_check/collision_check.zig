@@ -34,6 +34,10 @@ pub const Kind = extern struct {
     has_light: u32 = 0,
     fade_reach: f32 = 0,
     fade_exponent: f32 = 1,
+    standoff: f32 = 0,
+    appear_share: f32 = 0,
+    streak_seconds: f32 = 0,
+    landed_growth: f32 = 1,
     padding: [2]u32 = @splat(0),
 };
 
