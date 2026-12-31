@@ -921,7 +921,8 @@ const Filler = struct {
     maker: *const LooseGroundSkinMaker,
     triangulation: Triangulation,
     built: *Built,
-    /// Those of the piece.
+    /// All in the tile, and those of the piece.
+    sheets_there: []const u32 = &.{},
     sheets: []const u32 = &.{},
     corner: [2]f32 = undefined,
     far_corner: [2]f32 = undefined,
@@ -992,6 +993,7 @@ const Filler = struct {
         const built = filler.built;
         const sheets = maker.sheets_at.get(tile) orelse return 0;
         _ = filler.scratch.reset(.retain_capacity);
+        filler.sheets_there = sheets.items;
         inline for (0..2) |axis| {
             filler.corner[axis] = maker.borderAt(axis, tile[axis]);
             filler.far_corner[axis] = maker.borderAt(axis, tile[axis] + 1);
@@ -1057,11 +1059,30 @@ const Filler = struct {
     }
 
     fn isWhole(filler: *const Filler, sheet: u32) bool {
-        const samples = filler.maker.ground.samplesOf(sheet);
+        const ground = filler.maker.ground;
+        const samples = ground.samplesOf(sheet);
+        const corner = ground.cornerOf(&ground.sheets[sheet]);
         for (0..LooseGround.sheet_quads + 1) |z| for (0..LooseGround.sheet_quads + 1) |x| {
-            if (samples[LooseGround.sampleIndex(@intCast(x), @intCast(z))].insideOf() < 0) return false;
+            if (samples[LooseGround.sampleIndex(@intCast(x), @intCast(z))].insideOf() >= 0) continue;
+            if (!filler.goesOnBare(sheet, .{ corner[0] + ground.spacing * @as(f32, @floatFromInt(x)), corner[1] + ground.spacing * @as(f32, @floatFromInt(z)) })) return false;
         };
         return true;
+    }
+
+    /// Whether the floor of a sheet goes on at a spot past the sheet's end, as nothing gets there to lie on it: a mesh can
+    /// go on, too, and is under the floor by itself.
+    fn goesOnBare(filler: *const Filler, number: u32, at: [2]f32) bool {
+        const maker = filler.maker;
+        const height = maker.heightOn(number, at);
+        for (filler.sheets_there) |other| {
+            if (other != number and maker.offFrom(other, .{ .x = at[0], .y = height, .z = at[1] }) < own_height and maker.blended(other, at, LooseGround.Sample.insideOf) > 0) return false;
+        }
+        // Right at its edge there is none, but there is to one side.
+        for ([_][2]f32{ .{ 0, 0 }, .{ -1, 0 }, .{ 1, 0 }, .{ 0, -1 }, .{ 0, 1 } }) |to| {
+            const spot = [2]f32{ at[0] + to[0] * inside_least, at[1] + to[1] * inside_least };
+            if (maker.floors.heightAt(maker.floors.context, spot, height, own_height) != null) return true;
+        }
+        return false;
     }
 
     fn joinAlong(filler: *const Filler, joined: []u32, sheets: []const u32, own: usize, chain: *const Chain) void {
@@ -1638,8 +1659,8 @@ const Filler = struct {
                 numbers[corner] = @as(u32, @intCast(built.vertices.items.len)) - first_vertex;
                 if (numbers[corner] > std.math.maxInt(u16)) return error.NoFit;
                 const vertex = filler.vertexAt(&spots[corner], slope);
-                // The floor goes on there, but what lies on it does not.
-                if (filler.maker.blended(vertex.of.sheet, .{ vertex.at[0], vertex.at[2] }, LooseGround.Sample.insideOf) < -past_most) return error.NoFit;
+                const at = [2]f32{ vertex.at[0], vertex.at[2] };
+                if (filler.maker.blended(vertex.of.sheet, at, LooseGround.Sample.insideOf) < -past_most and !filler.goesOnBare(vertex.of.sheet, at)) return error.NoFit;
                 try built.vertices.append(built.gpa, vertex);
             }
             try built.indices.append(built.gpa, @intCast(numbers[corner]));
@@ -1994,6 +2015,26 @@ test "a corner at the edge of a step is on that step, not on the next one" {
     for ([_]f32{ 0.5, 0.6, 0.62 }) |x| try testing.expectEqual(1, maker.sheetAt(&.{ 0, 1 }, .{ .x = x, .y = 0.2, .z = 0.5 }));
     for ([_]f32{ 0.58, 0.6, 0.7 }) |x| try testing.expectEqual(0, maker.sheetAt(&.{ 0, 1 }, .{ .x = x, .y = 0, .z = 0.5 }));
     try testing.expectEqual(null, maker.sheetAt(&.{ 0, 1 }, .{ .x = 0.5, .y = 1, .z = 0.5 }));
+}
+
+test "a sheet that ends as nothing gets any farther has a mesh if its floor goes on, and none if that does not" {
+    var samples: [LooseGround.samples_per_sheet]LooseGround.Sample = undefined;
+    for (&samples, 0..) |*sample, i| {
+        const x = (@as(f32, @floatFromInt(i % LooseGround.sheet_side)) - 1) * 0.08;
+        sample.* = .{ .height = 0, .inside = @floatCast(0.6 - x), .inside_other = 1, .light = .{ 0, 0 } };
+    }
+    const sheets = [_]LooseGround.Sheet{.{ .at = .{ 0, 0 }, .base = 0 }};
+    const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &.{} };
+    const floor = struct {
+        fn heightAt(goes_on: *const anyopaque, at: [2]f32, _: f32, _: f32) ?f32 {
+            return if (at[0] < 0.6 or @as(*const bool, @ptrCast(goes_on)).*) 0 else null;
+        }
+    };
+    for ([_]bool{ true, false }) |goes_on| {
+        var made = try make(testing.allocator, &ground, .{ .points = &.{}, .edges = &.{} }, .{ .context = &goes_on, .heightAt = floor.heightAt, .isSolid = isNowhere }, &.init(false));
+        defer made.deinit();
+        try testing.expectEqual(@intFromBool(goes_on), made.skin.pieces.len);
+    }
 }
 
 test "a hole within a sheet that has no other edge is found, and one without any is whole and fits those next to it" {
