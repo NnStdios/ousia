@@ -108,6 +108,8 @@ by_distance: std.ArrayList(u32) = .empty,
 free: std.ArrayList(u32) = .empty,
 /// By sheet, the places of the presses that reach it, the oldest first.
 pressed: std.AutoArrayHashMapUnmanaged(u32, std.ArrayList(u32)) = .empty,
+/// By sheet, a bit for each of its fine parts that any of those reached or lies beside, near the camera or not.
+pressed_parts: []u64,
 /// By place of a press, which one it is of all there ever were.
 sequences: []u32,
 newest: u32 = 0,
@@ -140,7 +142,10 @@ pub fn init(gpa: std.mem.Allocator, ground: LooseGround) std.mem.Allocator.Error
     const sequences = try gpa.alloc(u32, LooseGround.places_max);
     errdefer gpa.free(sequences);
     @memset(sequences, 0);
-    var result: LooseGroundTiles = .{ .gpa = gpa, .ground = ground, .bounds = bounds, .next_there = next_there, .tiles = tiles, .slots = slots, .sequences = sequences };
+    const pressed_parts = try gpa.alloc(u64, ground.sheets.len);
+    errdefer gpa.free(pressed_parts);
+    @memset(pressed_parts, 0);
+    var result: LooseGroundTiles = .{ .gpa = gpa, .ground = ground, .bounds = bounds, .next_there = next_there, .tiles = tiles, .slots = slots, .sequences = sequences, .pressed_parts = pressed_parts };
     errdefer result.by_distance.deinit(gpa);
     try result.by_distance.ensureTotalCapacity(gpa, slots_max);
     errdefer result.places.deinit(gpa);
@@ -175,6 +180,7 @@ pub fn deinit(tiles: *LooseGroundTiles) void {
     tiles.places.deinit(gpa);
     gpa.free(tiles.slots);
     gpa.free(tiles.sequences);
+    gpa.free(tiles.pressed_parts);
     tiles.by_distance.deinit(gpa);
     tiles.free.deinit(gpa);
     tiles.stamped.deinit(gpa);
@@ -187,6 +193,7 @@ pub fn deinit(tiles: *LooseGroundTiles) void {
 pub fn smooth(tiles: *LooseGroundTiles) void {
     for (tiles.pressed.values()) |*list| list.deinit(tiles.gpa);
     tiles.pressed.clearRetainingCapacity();
+    @memset(tiles.pressed_parts, 0);
     tiles.clear();
 }
 
@@ -227,6 +234,7 @@ pub fn leave(tiles: *LooseGroundTiles, old: *const Press, index: u32, more: ?*co
         if (!covered) tiles.makeStale(sheet, old);
         if (list.items.len > 0) continue;
         list.deinit(tiles.gpa);
+        tiles.pressed_parts[sheet] = 0;
         tiles.pressed.swapRemoveAt(place);
     }
 }
@@ -263,14 +271,11 @@ fn slotAt(tiles: *const LooseGroundTiles, key: Key) u32 {
     return tiles.slots[key.index()];
 }
 
-/// The fine parts of `sheet`, a bit each, row by row, into which anything was pressed
-/// or slid; all of them where it is known only for the whole sheet, as that is too far away for fine ones.
+/// The fine parts of `sheet`, a bit each, row by row, into which anything was pressed or slid, all of them where that is not known.
+/// Not by which have fine tiles: those come and go with the camera, and the mesh of all others would jump each time.
 pub fn touchedParts(tiles: *const LooseGroundTiles, sheet: u32) u64 {
     if (tiles.slotOf(sheet, null) == none) return 0;
-    var touched: u64 = 0;
-    for (0..tiles.ground.fine_parts * tiles.ground.fine_parts) |part| {
-        if (tiles.slotOf(sheet, part) != none) touched |= @as(u64, 1) << @intCast(part);
-    }
+    const touched = tiles.pressed_parts[sheet];
     return if (touched == 0) std.math.maxInt(u64) else touched;
 }
 
@@ -361,6 +366,8 @@ fn take(tiles: *LooseGroundTiles, press: *const Press, index: u32, moment: *cons
     while (under.next()) |sheet| {
         const entry = try tiles.pressed.getOrPutValue(tiles.gpa, sheet, .empty);
         try entry.value_ptr.append(tiles.gpa, index);
+        tiles.notePressed(sheet, press);
+        for (tiles.ground.sheets[sheet].links) |beside| if (beside != Sheet.none) tiles.notePressed(beside, press);
         try tiles.ensure(.{ .sheet = sheet, .part = 0 });
         if (moment.fine) try tiles.ensureParts(sheet, press, moment);
     }
@@ -422,6 +429,19 @@ fn ensureParts(tiles: *LooseGroundTiles, sheet: u32, press: *const Press, moment
         const key: Key = .{ .sheet = sheet, .part = @intCast(part + 1) };
         if (tiles.isNear(key, moment.eye, 0) and tiles.reaches(press, key)) try tiles.ensure(key);
     }
+}
+
+/// Notes which parts of `sheet` have `press` in them or beside them, as what is steep slides on into those.
+fn notePressed(tiles: *LooseGroundTiles, sheet: u32, press: *const Press) void {
+    const corner = tiles.ground.cornerOf(&tiles.ground.sheets[sheet]);
+    const size = tiles.partSize();
+    const out = press.reachOut() + size;
+    const parts = tiles.ground.fine_parts;
+    for (0..parts) |z| for (0..parts) |x| {
+        const at = [2]f32{ corner[0] + size * @as(f32, @floatFromInt(x)), corner[1] + size * @as(f32, @floatFromInt(z)) };
+        if (press.at.x + out < at[0] or press.at.x - out > at[0] + size or press.at.z + out < at[1] or press.at.z - out > at[1] + size) continue;
+        tiles.pressed_parts[sheet] |= @as(u64, 1) << @intCast(z * parts + x);
+    };
 }
 
 /// Once the camera moved, makes the fine tiles that came near, and frees those that are no more.
@@ -922,4 +942,21 @@ test "what is pressed in is shown bit by bit, but what a new tile finds there at
         try tiles.plan(&presses, &.{}, .{ .eye = near, .steps = 0, .seconds = 0.1 });
     }
     try testing.expectEqual(3, frames);
+}
+
+test "which parts were pressed into does not go by where the camera is" {
+    const ground = try testGround();
+    defer freeGround(&ground);
+    var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
+    defer tiles.deinit();
+    const presses = [_]Press{testPress(0.2, 0)};
+    try tiles.plan(&presses, placesFrom(0, 1), .{ .eye = far, .steps = 0, .seconds = 1 });
+    const from_far = tiles.touchedParts(0);
+    try testing.expect(from_far != 0 and @popCount(from_far) < 16);
+    const at = presses[0].at;
+    for ([_]f32{ 5.2, 4.8, 3, 0 }) |away| {
+        try tiles.plan(&presses, &.{}, .{ .eye = .{ .x = at.x + away, .y = at.y, .z = at.z }, .steps = 0, .seconds = 1 });
+        try testing.expectEqual(from_far, tiles.touchedParts(0));
+        for (0..16) |part| if (tiles.slotOf(0, part) != none) try testing.expect(from_far >> @intCast(part) & 1 != 0);
+    }
 }

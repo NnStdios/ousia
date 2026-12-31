@@ -42,6 +42,8 @@ const reach_touched: f32 = 2.4;
 const morph_share: f32 = 1 - 1 / reach_growth;
 /// How far away a patch may be wrong by 1 m, m: about two pixels of a high picture.
 const reach_per_error: f32 = 400;
+/// The most of a size's way that may pass before its corners move, for them not to jump.
+const morph_latest: f32 = 0.7;
 
 /// One patch; must match `LoosePatch` in `shaders/loose_ground.slang`.
 pub const Patch = extern struct {
@@ -292,6 +294,9 @@ const Selection = struct {
         const side = s.sideOf(@min(size, whole));
         // The largest have none to move onto.
         const reach = if (size == size_max) 1e6 else reaches[size];
+        // Not on its way yet where it takes over from smaller ones, whose corners are right on its own by then.
+        const before = if (size == 0) 0 else reaches[size - 1] + side * std.math.sqrt2;
+        const from = @min(@max(reach * (1 - morph_share), before), std.math.lerp(if (size == 0) 0 else reaches[size - 1], reach, morph_latest));
         if (!s.has_skin) try s.addRims(at, side, step);
         const patch: Patch = .{
             .sheet = s.sheet,
@@ -299,7 +304,7 @@ const Selection = struct {
             .corner = at,
             .spacing = side / quads,
             .step = @as(u32, 1) << step,
-            .morph_from = reach * (1 - morph_share),
+            .morph_from = from,
             .morph_to = reach,
         };
         if (!s.has_skin) try s.patches.by_step[step].append(s.patches.gpa, patch);
@@ -438,6 +443,7 @@ test "a size only starts where the corners of the one below have moved onto its 
         const size: usize = std.math.log2_int(u32, @intFromFloat(@round(patch.spacing * @as(f32, @floatFromInt(patch.step)) / smallest)));
         if (size < size_max) try testing.expectEqual(reaches[size], patch.morph_to);
         if (size == 0) continue;
+        try testing.expect(patch.morph_from >= reaches[size - 1] and patch.morph_from < patch.morph_to);
         sizes.insert(if (size > whole) .large else .small);
         const from = scene.ground.cornerOf(&scene.ground.sheets[patch.sheet]);
         const side = patch.spacing * quads;
@@ -488,4 +494,25 @@ test "only squares near where the ground ends at a ledge get a side" {
         count += 1;
     };
     try testing.expect(count >= 16);
+}
+
+test "what was pressed in only gets finer as one walks up to it, though its fine tiles come one by one" {
+    const press: LooseGround.Press = .{ .at = .{ .x = 9.6, .y = 0, .z = 3.2 }, .half_width = 0.5, .half_length = 0.5, .share = 1 };
+    var scene: Scene = try .init(10, press, .{ .x = 0.5, .y = 1.7, .z = 3.2 });
+    defer scene.deinit();
+    const spots = [_][2]f32{ .{ 9.3, 2.9 }, .{ 9.3, 3.5 }, .{ 9.9, 2.9 }, .{ 9.9, 3.5 }, .{ 9.6, 3.2 } };
+    var before: [spots.len]f32 = @splat(std.math.inf(f32));
+    var x: f32 = 0.5;
+    while (x < 8) : (x += 0.05) {
+        const eye: Vec3 = .{ .x = x, .y = 1.7, .z = 3.2 };
+        try scene.tiles.plan(&.{press}, &.{}, .{ .eye = eye, .steps = 0, .seconds = 1 });
+        try scene.patches.select(&scene.ground, 0.2, &scene.tiles, open, eye);
+        for (spots, &before) |spot, *apart| {
+            const patch = try scene.over(spot[0], spot[1]);
+            const now = patch.spacing * @as(f32, @floatFromInt(patch.step));
+            try testing.expect(now <= apart.* * 1.001);
+            apart.* = now;
+        }
+    }
+    try testing.expect(before[4] < 0.03);
 }

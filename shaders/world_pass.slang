@@ -252,7 +252,7 @@ public float4 shadedWorld<S : ISurfaceShader, let detailed : bool, let masked : 
 static const float loose_cell_pixels_min = 0.7;
 // The most spots that what was pressed in is looked at for one pixel, along how it is seen: far off a pixel is much longer
 // than it is wide.
-static const uint loose_looks_most = 4;
+static const uint loose_looks = 4;
 // What is seen flatter than this, as the sine, is looked at as if it were not.
 static const float loose_flattest = 0.08;
 
@@ -502,15 +502,15 @@ struct LoosePressed
     float4 even;
     float4 odd;
 
-    [mutating] void add(LooseGround* ground, LooseTiles tiles, float depth, bool smoothly)
+    [mutating] void add(LooseGround* ground, LooseTiles tiles, float depth, bool smoothly, float weight)
     {
         if (!tiles.touched)
             return;
-        drawn += tiles.readDrawn(ground, depth, smoothly);
+        drawn += weight * tiles.readDrawn(ground, depth, smoothly);
         if (ground.shades == 0)
             return;
-        even += tiles.read(ground.even, smoothly);
-        odd += tiles.read(ground.odd, smoothly);
+        even += weight * tiles.read(ground.even, smoothly);
+        odd += weight * tiles.read(ground.odd, smoothly);
     }
 };
 
@@ -612,22 +612,20 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     // Not by how the mesh lies in it, or the sides of a hole would change from one triangle to the next as one moves.
     float across = max(length(ddx(along)), length(ddy(along))) * away;
     float lengthways = across / max(abs(along.y), loose_flattest);
-    uint looks = clamp(uint(ceil(lengthways / cell)), 1, loose_looks_most);
+    // Mixed, not one or the other: the two are not as soft, which would show where one goes over into the other.
+    float many = saturate(lengthways / cell - 1.0);
     // Most of it is untouched as a rule, and costs no more than a floor there.
     LoosePressed pressed = { float4(0.0), float4(0.0), float4(0.0) };
-    if (tiles.touched && looks == 1)
-        pressed.add(ground, tiles, v.color.a, true);
-    else if (tiles.touched)
+    if (tiles.touched && many < 1.0)
+        pressed.add(ground, tiles, v.color.a, true, 1.0 - many);
+    if (tiles.touched && many > 0.0)
     {
         float2 reach = along.xz / max(length(along.xz), 1e-3) * lengthways;
-        for (uint i = 0; i < looks; i++)
+        for (uint i = 0; i < loose_looks; i++)
         {
-            float2 there = clamp(local + reach * ((float(i) + 0.5) / float(looks) - 0.5), 0.0, ground.size);
-            pressed.add(ground, tilesAt(ground, sheet, slots, there, draw.scene.camera.xz), v.color.a, false);
+            float2 there = clamp(local + reach * ((float(i) + 0.5) / float(loose_looks) - 0.5), 0.0, ground.size);
+            pressed.add(ground, tilesAt(ground, sheet, slots, there, draw.scene.camera.xz), v.color.a, false, many / float(loose_looks));
         }
-        pressed.drawn /= float(looks);
-        pressed.even /= float(looks);
-        pressed.odd /= float(looks);
     }
     float4 drawn = pressed.drawn;
     // Where it ends is found per pixel, not where the mesh does, so that it is round and stays in place.
@@ -641,7 +639,7 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
         if (share <= 0.0 || depth < thinnestAt(share))
             discard;
     }
-    float seen = saturate(cell / (max(across, lengthways / float(looks)) * loose_cell_pixels_min) - 0.5);
+    float seen = saturate(cell / (max(across, lengthways / lerp(1.0, float(loose_looks), many)) * loose_cell_pixels_min) - 0.5);
     WorldVertex own = v;
     float2 slope = v.normal.xz - float2(drawn.z, drawn.w) * seen * raisedSlope(depth, share);
     own.normal = normalize(float3(slope.x, 1.0, slope.y));
