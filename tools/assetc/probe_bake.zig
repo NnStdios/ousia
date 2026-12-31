@@ -211,12 +211,15 @@ fn trace(input: Input, params: Params, point: Vec3, random: std.Random) struct {
                 const incoming = sampleImage(lightmap, surface.uv);
                 for (arriving[0..3], surface.color, incoming) |*out, c, l| out.* = c * l;
             }
+            const glow = scene.glowOf(hit.triangle);
             if (input.live_sky) {
                 if (input.sky_lightmap) |sky| {
                     arriving[3..9].* = lightmap_bake.bouncedSkyMoment(surface.color, sky.sample(surface.uv));
                     arriving[9..11].* = sky.sourcesOf(surface.uv, arriving[0..3].*);
                 }
+                arriving[9] += lightmap_bake.luminance(glow);
             }
+            for (arriving[0..3], glow) |*out, g| out.* += g;
         } else {
             arriving[0..3].* = scene.sky_color;
             arriving[10] = lightmap_bake.luminance(scene.sky_color);

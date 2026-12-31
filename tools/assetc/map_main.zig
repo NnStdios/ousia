@@ -68,13 +68,17 @@ fn writeMap(arena: std.mem.Allocator, io: std.Io, input: [:0]const u8, output_fo
     if (dep_file) |path| try model_output.writeDepFile(arena, io, path, output_folder, map_file, input, inputs.items);
 }
 
-/// Per material, how the bakers' rays see it: its base colour times its
-/// texture's average, and how much of it is there.
+/// Per material, how the bakers' rays see it: its base colour and what it gives off, times their
+/// textures' averages, and how much of it is there.
 fn materialLooks(arena: std.mem.Allocator, textures: model_output.Textures) ![]const RayScene.Look {
     const looks = try arena.alloc(RayScene.Look, textures.set.materials.len);
     for (looks, textures.set.materials) |*look, material| {
         look.* = .{ .color = material.base_color.value, .cover = coverOf(material, textures), .double_sided = material.double_sided != 0 };
         for (&look.color) |*channel| channel.* *= material.base_weight.value;
+        for (&look.glow, material.emission_color.value) |*channel, color| channel.* = color * material.emission_luminance.value;
+        if (material.emission_color.texture != core.material_format.none) {
+            for (&look.glow, textures.colors[material.emission_color.texture]) |*channel, a| channel.* *= a;
+        }
         if (material.base_color.texture == core.material_format.none) continue;
         for (&look.color, textures.colors[material.base_color.texture]) |*channel, a| channel.* *= a;
     }
@@ -105,6 +109,7 @@ test {
     _ = @import("Bvh.zig");
     _ = @import("lightmap_bake.zig");
     _ = @import("lightmap_uv.zig");
+    _ = @import("light_sources.zig");
     _ = @import("seams.zig");
     _ = @import("reflection_probe_place.zig");
 }

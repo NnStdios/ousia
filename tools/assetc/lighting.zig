@@ -18,6 +18,7 @@ const lightmap_uv = @import("lightmap_uv.zig");
 const openness_bake = @import("openness_bake.zig");
 const probe_bake = @import("probe_bake.zig");
 const reflection_probe_place = @import("reflection_probe_place.zig");
+const light_sources = @import("light_sources.zig");
 const seams = @import("seams.zig");
 const srgbToLinear = @import("mipmaps.zig").srgbToLinear;
 const format = core.map_format;
@@ -135,12 +136,20 @@ pub fn apply(
         defer allocator.free(full_path);
         var light = try loadImage(allocator, full_path, diagnostics);
         errdefer light.deinit(allocator);
-        var traced = try lightmap_bake.bake(allocator, .{ .rays = &rays, .atlas = .{ .width = light.width, .height = light.height }, .live_sky = true }, settings.bake);
+        var traced = try lightmap_bake.bake(allocator, .{ .rays = &rays, .atlas = .{ .width = light.width, .height = light.height }, .live_sky = true }, tracedAs(settings.bake));
         traced.light.deinit(allocator);
-        break :baked .{ .light = light, .sky = traced.sky };
+        try light_sources.weigh(allocator, light, &traced.sky.?, traced.sources);
+        break :baked .{ .light = light, .sky = traced.sky, .sources = traced.sources };
     };
     defer baked.deinit(allocator);
-    if (settings.mode == .external) try seams.close(allocator, map, &baked.light);
+    if (settings.mode == .external) {
+        const sky_image = &baked.sky.?;
+        try seams.close(allocator, map, .{ baked.light.width, baked.light.height }, &.{
+            .{ .texels = baked.light.texels },
+            .{ .texels = sky_image.color },
+            .{ .texels = sky_image.direction, .least = -1 },
+        });
+    }
     const image = baked.light;
     const probes = try probe_bake.bake(allocator, .{ .rays = &rays, .lightmap = image, .live_sky = has_sky_answers, .sky_lightmap = baked.sky }, settings.probes, diagnostics);
     const ktx2 = try encodeLight(allocator, image);
@@ -246,6 +255,14 @@ fn storeProbes(allocator: std.mem.Allocator, map: *Map, probes: probe_bake.Resul
     allocator.free(map.probes);
     map.probe_grids = grids;
     map.probes = probes.probes;
+}
+
+/// How a map with a lightmap from elsewhere is traced. More rays go to its lamps: how much of the light is theirs shows
+/// on smooth light, where noise is seen at once.
+fn tracedAs(params: lightmap_bake.Params) lightmap_bake.Params {
+    var traced = params;
+    traced.aimed_ray_divisor = 1;
+    return traced;
 }
 
 /// Adds automatically placed reflection probes after `map`'s hand-placed ones.

@@ -44,7 +44,7 @@ A surface's colour is its material's base colour times its base colour image tim
 
 - **Image:** add an **Image Texture** node (PNG or JPEG) and feed it into the Principled BSDF's Base Color. The GLB embeds the image; the build converts it to a texture in `<name>/`. Textures repeat, so UVs may run past 0..1; give every textured mesh a UV map.
 - **Vertex colours:** add a **Color Attribute** to a mesh and feed it into Base Color through a **Color Attribute** node (what Blender's Vertex Paint mode shows). To use both, join them with a **Mix** node (Color, Multiply, factor 1): the exporter writes that as the image with vertex colours.
-- **Everything else:** normal maps, metallic and roughness, emission, alpha masks, OpenPBR BSDF nodes, and MaterialX (`maps/<name>.mtlx`) work as on models; see `doc/MODELS.md`. Tick **Tangents** in the export settings when using normal maps. Lightmaps hold no direction, so normal maps only show under dynamic lights. Emission lights nothing else, and an alpha mask's holes still cast a solid shadow in the bake.
+- **Everything else:** normal maps, metallic and roughness, emission, alpha masks, OpenPBR BSDF nodes, and MaterialX (`maps/<name>.mtlx`) work as on models; see `doc/MODELS.md`. Tick **Tangents** in the export settings when using normal maps. Lightmaps hold no direction, so normal maps only show under dynamic lights. What glows lights what is around it when the map is baked, as a lamp does, but nothing that is lit live, and an alpha mask's holes still cast a solid shadow in the bake.
 - **Baked materials:** procedural OpenPBR materials are baked as they are exported. On a map, pick **Tile** or **Unique** in the material's Ousia panel. Tile suits most surfaces; Unique gives every object images of its own, which adds up.
 - Surfaces with no material at all show a 1 m grid, so they are easy to spot.
 
@@ -165,7 +165,7 @@ All optional. Add them under **Scene Properties > Custom Properties > New**, the
 
 | Property | Type | Default | Meaning |
 |---|---|---|---|
-| `sky_light` | String | `live` | `live`: the game's sky lights the map as it changes (above). `baked`: `sky_color` is baked in. With `lighting` `external` this does nothing: the image is taken to hold the light of sun and sky on a clear day, and what each spot sees of the sky is stored beside it, and how much of its light is from the scene's lamps, so that clouds can dim the rest. |
+| `sky_light` | String | `live` | `live`: the game's sky lights the map as it changes (above). `baked`: `sky_color` is baked in. With `lighting` `external` this does nothing: the image is taken to hold the light of sun and sky on a clear day, and what each spot sees of the sky is stored beside it, and how much of its light is from the scene's lamps and from what glows, so that clouds can dim the rest. How strong those were in the image is worked out from it. |
 | `sky_color` | Float Array, 3, subtype Linear Color | black | With `sky_light` `baked`: light from the sky, where rays leave the map. About `0.2 0.3 0.45` for a clear day. |
 | `sky_haze` | Float | 1 | How hazy the live sky starts: 1 is a clear day, more is whiter and hazier. |
 | `sky_ground_color` | Float Array, 3, subtype Linear Color | `0.3 0.3 0.3` | Colour of the ground below the live sky's horizon, which also lights the sky from below. |

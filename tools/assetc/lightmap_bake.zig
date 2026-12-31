@@ -129,10 +129,13 @@ pub const SkyMoment = [6]f32;
 pub const Result = struct {
     light: Image,
     sky: ?SkyImage = null,
+    /// And what of the light of each is from where; empty without.
+    sources: []Sources = &.{},
 
     pub fn deinit(result: *Result, allocator: std.mem.Allocator) void {
         result.light.deinit(allocator);
         if (result.sky) |*sky| sky.deinit(allocator);
+        allocator.free(result.sources);
         result.* = undefined;
     }
 };
@@ -212,7 +215,9 @@ pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params) Error!Re
     for (texels, total.texels) |*out, value| out.* = .{ value[0], value[1], value[2], 1 };
     const light: Image = .{ .width = input.atlas.width, .height = input.atlas.height, .texels = texels };
     if (!input.live_sky) return .{ .light = light };
-    return .{ .light = light, .sky = try skyImage(allocator, sky_total, sources_total, input.atlas) };
+    const sources = try allocator.dupe(Sources, sources_total.texels);
+    errdefer allocator.free(sources);
+    return .{ .light = light, .sky = try skyImage(allocator, sky_total, sources_total, input.atlas), .sources = sources };
 }
 
 /// `layer`'s moments as colours and directions, and what of the light is from lamps.
@@ -393,7 +398,7 @@ const Job = struct {
         const thread_count = std.Thread.getCpuCount() catch 1;
         var threads: [256]std.Thread = undefined;
         const spawned = @min(thread_count, threads.len) - 1;
-        var bright: BrightSpots = if (pass == .gather) try .init(allocator, job.scene.input.rays, job.scene.samples, job.previous.texels) else .{};
+        var bright: BrightSpots = if (pass == .gather) try .init(allocator, job.scene.input.rays, if (job.params.bounces == 0) &.{} else job.scene.samples, job.previous.texels) else .{};
         defer bright.deinit(allocator);
         const aims = try allocator.alloc(BrightSpots.Aim, spawned + 1);
         defer allocator.free(aims);
@@ -545,7 +550,7 @@ fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: Sk
     var sky: SkyMoment = @splat(0);
     var sources: Sources = @splat(0);
     var back_faces: u32 = 0;
-    aim.turnTo(origin, sample.normal, rays, if (params.bounces == 0) 0 else rays / @max(params.aimed_ray_divisor, 1));
+    aim.turnTo(origin, sample.normal, rays, rays / @max(params.aimed_ray_divisor, 1));
     const turn: Vec2 = .{ .x = random.float(f32), .y = random.float(f32) };
     for (0..rays) |i| {
         const at = evenPoint(@intCast(i), turn);
@@ -561,23 +566,30 @@ fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: Sk
             back_faces += 1;
             continue;
         }
+        if (scene_rays.triangle_glows.len > 0) {
+            const glow = scene_rays.glowOf(hit.triangle);
+            const kept = aim.keptOfGlow(hit.triangle, direction, hit.distance);
+            for (&sum, glow) |*s, g| s.* += g * kept;
+            sources[0] += luminance(glow) * kept;
+        }
         if (params.bounces == 0) continue;
         const point = origin.add(direction.scale(hit.distance));
         const surface = scene_rays.surfaceAt(hit.triangle, point);
         // Unfiltered, as `BrightSpots` takes a texel to be one light all over.
         const texel = texelAt(scene.input.atlas, surface.uv);
-        const incoming = aim.less(texel, direction, hit.distance, previous.texels[texel]);
-        for (&sum, surface.color, incoming) |*s, c, l| s.* += c * l;
+        const kept = aim.kept(texel, direction, hit.distance);
+        for (&sum, surface.color, previous.texels[texel]) |*s, c, l| s.* += c * l * kept;
         if (!live_sky) continue;
         addSkyMoment(&sky, bouncedSkyMoment(surface.color, sky_previous.sample(scene.input.atlas, surface.uv)));
-        for (&sources, sources_previous.sample(scene.input.atlas, surface.uv)) |*s, from| s.* += from * luminance(surface.color);
+        for (&sources, sources_previous.texels[texel]) |*s, from| s.* += from * luminance(surface.color) * kept;
     }
     const count: f32 = @floatFromInt(rays);
     const inside = bounce == 0 and @as(f32, @floatFromInt(back_faces)) > params.inside_share_max * count;
     for (&sky) |*m| m.* /= count;
-    for (&sources) |*s| s.* /= count;
     // Cosine-weighted rays: the average is already the irradiance over pi.
-    var light = aim.gather(scene_rays, sample.face_normal, random);
+    const aimed = aim.gather(scene_rays, sample.face_normal, if (live_sky) sources_previous.texels else &.{}, random);
+    for (&sources, aimed.sources) |*s, more| s.* = s.* / count + more;
+    var light = aimed.light;
     for (&light, sum) |*out, s| out.* = @max(0, out.* + s / count);
     return .{ .light = light, .sky = sky, .sources = sources, .inside = inside };
 }
@@ -1090,6 +1102,36 @@ test "a lamp's bright spot on a ceiling leaves no dots on the floor" {
     try testing.expectApproxEqRel(sums[0], sums[2], 0.01);
     try testing.expect(worst[1] < 0.1);
     try testing.expect(worst[1] < worst[0] / 3);
+}
+
+test "what glows lights what is around it, as lamps do, and its own lightmap leaves that out" {
+    const allocator = testing.allocator;
+    var charted = try testScene(allocator, 1, &.{ 0, 0.02 });
+    defer charted.deinit(allocator);
+    const map: Map = .{
+        .vertices = charted.vertices,
+        .indices = charted.indices,
+        .surfaces = &.{ .{ .first_index = 0, .index_count = 6, .material = 0 }, .{ .first_index = 6, .index_count = 6, .material = 1 } },
+    };
+    // Black but for its glow, close above the floor.
+    const looks = [_]RayScene.Look{ .{ .color = @splat(0) }, .{ .color = @splat(0), .glow = .{ 0.5, 0.25, 0 } } };
+    var result = try testSkyBake(allocator, &map, charted.atlas, &looks, .{ .bounces = 1, .gather_rays = 2048 });
+    defer result.deinit(allocator);
+    const triangles = triangleSlice(charted);
+    const lit = try coveredRange(allocator, charted, result.light, triangles[0..2]);
+    try testing.expectApproxEqAbs(0.5, lit[0], 0.02);
+    const own = try coveredRange(allocator, charted, result.light, triangles[2..4]);
+    try testing.expect(own[0] < 0.02);
+    var covered: std.bit_set.Dynamic = try .initEmpty(allocator, result.light.texels.len);
+    defer covered.deinit(allocator);
+    const normals = [_]Vec3{ .{ .x = 0, .y = 1, .z = 0 }, .{ .x = 0, .y = 1, .z = 0 } };
+    const floor = try rasterize(allocator, &map, triangles[0..2], &normals, charted.atlas, &covered);
+    defer allocator.free(floor);
+    for (floor) |sample| {
+        try testing.expectApproxEqAbs(1, result.sky.?.direction[sample.texel][3], 1e-3);
+        // All that rays aimed at it brought is from there, too.
+        try testing.expectApproxEqRel(luminance(result.light.texels[sample.texel][0..3].*), result.sources[sample.texel][0], 1e-3);
+    }
 }
 
 test "a floor under a sheet with holes gets the light the holes let through" {

@@ -41,6 +41,8 @@ sheer: ?Part,
 triangles: [][3]u32,
 /// Per triangle, as those below.
 triangle_colors: []Rgb,
+/// Per triangle, `Look.glow`; empty where nothing glows.
+triangle_glows: []Rgb,
 /// The share of rays each stops, 1 for solid ones.
 covers: []f32,
 /// Whether each is a sheet to be seen from both sides, not a wall's outside.
@@ -59,6 +61,12 @@ pub const Look = struct {
     /// The share of it that is there: less than 1 with holes.
     cover: f32 = 1,
     double_sided: bool = false,
+    /// What it gives off by itself, linear, averaged over its texture.
+    glow: Rgb = @splat(0),
+
+    fn isGlowing(look: Look) bool {
+        return std.mem.max(f32, &look.glow) > 0;
+    }
 };
 
 /// Some of the scene's triangles in a tree of their own.
@@ -89,6 +97,12 @@ pub fn init(allocator: std.mem.Allocator, map: *const Map, looks: []const Look, 
     const triangle_colors = try allocator.alloc(Rgb, triangles.len);
     errdefer allocator.free(triangle_colors);
     @memset(triangle_colors, @splat(1));
+    const glows = for (map.surfaces) |surface| {
+        if (surface.material != format.none and looks[surface.material].isGlowing()) break true;
+    } else false;
+    const triangle_glows = try allocator.alloc(Rgb, if (glows) triangles.len else 0);
+    errdefer allocator.free(triangle_glows);
+    @memset(triangle_glows, @splat(0));
     const covers = try allocator.alloc(f32, triangles.len);
     errdefer allocator.free(covers);
     @memset(covers, 1);
@@ -100,6 +114,7 @@ pub fn init(allocator: std.mem.Allocator, map: *const Map, looks: []const Look, 
         const look = looks[surface.material];
         const first = surface.first_index / 3;
         const count = surface.index_count / 3;
+        if (look.isGlowing()) @memset(triangle_glows[first..][0..count], look.glow);
         @memset(triangle_colors[first..][0..count], look.color);
         @memset(covers[first..][0..count], look.cover);
         @memset(two_sided[first..][0..count], look.double_sided or look.cover < 1);
@@ -126,6 +141,7 @@ pub fn init(allocator: std.mem.Allocator, map: *const Map, looks: []const Look, 
         .sheer = sheer,
         .triangles = triangles,
         .triangle_colors = triangle_colors,
+        .triangle_glows = triangle_glows,
         .covers = covers,
         .two_sided = two_sided,
         .vertex_colors = vertex_colors,
@@ -138,6 +154,7 @@ pub fn deinit(scene: *RayScene, allocator: std.mem.Allocator) void {
     if (scene.sheer) |*sheer| sheer.deinit(allocator);
     allocator.free(scene.triangles);
     allocator.free(scene.triangle_colors);
+    allocator.free(scene.triangle_glows);
     allocator.free(scene.covers);
     allocator.free(scene.two_sided);
     allocator.free(scene.vertex_colors);
@@ -198,6 +215,11 @@ fn nearestSheet(scene: *const RayScene, origin: Vec3, direction: Vec3, distance_
 
 /// A spot on a triangle: its linear colour and lightmap UV.
 pub const Surface = struct { color: Rgb, uv: Vec2 };
+
+/// What `triangle` gives off by itself.
+pub fn glowOf(scene: *const RayScene, triangle: u32) Rgb {
+    return if (scene.triangle_glows.len > 0) scene.triangle_glows[triangle] else @splat(0);
+}
 
 /// The surface of `triangle` at `point`, which lies on it.
 pub fn surfaceAt(scene: *const RayScene, triangle: u32, point: Vec3) Surface {

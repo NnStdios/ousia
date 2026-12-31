@@ -1,15 +1,13 @@
-//! Closes the seams of a lightmap. Each piece of floor or wall has light of
+//! Closes the seams of what is kept like a lightmap. Each piece of floor or wall has light of
 //! its own, worked out apart from that of the one beside it, so that a shadow
 //! that goes over both may jump where they meet: here both sides give way until
 //! they agree.
 
 const std = @import("std");
 const core = @import("core");
-const lightmap_bake = @import("lightmap_bake.zig");
 const Vec2 = core.math.Vec2;
 const Vec3 = core.math.Vec3;
 const Map = core.map_format.Map;
-const Image = lightmap_bake.Image;
 
 /// How far apart both sides are compared along an edge, m.
 const step = 0.08;
@@ -37,19 +35,19 @@ const Spot = struct {
     const across = 4;
     const taps = across * across;
 
-    fn init(image: *const Image, uv: Vec2) Spot {
+    fn init(size: [2]u32, uv: Vec2) Spot {
         var first: [2]i32 = undefined;
         var shares: [2][across]f32 = undefined;
-        for (&first, &shares, [_]f32{ uv.x, uv.y }, [_]u32{ image.width, image.height }) |*low, *weights, at, size| {
-            const texel = at * @as(f32, @floatFromInt(size)) - 0.5;
+        for (&first, &shares, [_]f32{ uv.x, uv.y }, size) |*low, *weights, at, count| {
+            const texel = at * @as(f32, @floatFromInt(count)) - 0.5;
             low.* = @as(i32, @intFromFloat(@floor(texel))) - 1;
             weights.* = spline(texel - @floor(texel));
         }
         var spot: Spot = undefined;
         for (&spot.texels, &spot.weights, 0..) |*texel, *weight, i| {
-            const x = std.math.clamp(first[0] + @as(i32, @intCast(i % across)), 0, @as(i32, @intCast(image.width)) - 1);
-            const y = std.math.clamp(first[1] + @as(i32, @intCast(i / across)), 0, @as(i32, @intCast(image.height)) - 1);
-            texel.* = @as(u32, @intCast(y)) * image.width + @as(u32, @intCast(x));
+            const x = std.math.clamp(first[0] + @as(i32, @intCast(i % across)), 0, @as(i32, @intCast(size[0])) - 1);
+            const y = std.math.clamp(first[1] + @as(i32, @intCast(i / across)), 0, @as(i32, @intCast(size[1])) - 1);
+            texel.* = @as(u32, @intCast(y)) * size[0] + @as(u32, @intCast(x));
             weight.* = shares[0][i % across] * shares[1][i / across];
         }
         return spot;
@@ -62,17 +60,17 @@ const Spot = struct {
         return .{ (1 - 3 * f + 3 * f2 - f3) / 6, (4 - 6 * f2 + 3 * f3) / 6, (1 + 3 * f + 3 * f2 - 3 * f3) / 6, f3 / 6 };
     }
 
-    fn light(spot: *const Spot, image: *const Image) [3]f32 {
-        var sum: [3]f32 = @splat(0);
-        for (spot.texels, spot.weights) |texel, weight| for (&sum, image.texels[texel][0..3]) |*to, value| {
+    fn read(spot: *const Spot, texels: []const [4]f32) [4]f32 {
+        var sum: [4]f32 = @splat(0);
+        for (spot.texels, spot.weights) |texel, weight| for (&sum, texels[texel]) |*to, value| {
             to.* += weight * value;
         };
         return sum;
     }
 
-    fn add(spot: *const Spot, image: *Image, amount: [3]f32) void {
-        for (spot.texels, spot.weights) |texel, weight| for (image.texels[texel][0..3], amount) |*value, more| {
-            value.* = @max(value.* + weight * more, 0);
+    fn add(spot: *const Spot, layer: Layer, amount: [4]f32) void {
+        for (spot.texels, spot.weights) |texel, weight| for (&layer.texels[texel], amount) |*value, more| {
+            value.* = @max(value.* + weight * more, layer.least);
         };
     }
 
@@ -90,24 +88,27 @@ const Corner = struct {
     uv: Vec2,
 };
 
-/// Changes `image`, the light of `map` by its lightmap UVs, right beside its seams.
-pub fn close(allocator: std.mem.Allocator, map: *const Map, image: *Image) error{OutOfMemory}!void {
+/// Texels by the lightmap UVs of a map, and the least that any of their numbers can be.
+pub const Layer = struct { texels: [][4]f32, least: f32 = 0 };
+
+/// Changes each of `layers`, `size` texels each way, right beside the seams of `map`.
+pub fn close(allocator: std.mem.Allocator, map: *const Map, size: [2]u32, layers: []const Layer) error{OutOfMemory}!void {
     var arena_state: std.heap.ArenaAllocator = .init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const seams = try find(arena, map, image);
-    for (0..rounds) |_| for (seams) |*seam| {
-        const lights = [2][3]f32{ seam.sides[0].light(image), seam.sides[1].light(image) };
+    const seams = try find(arena, map, size);
+    for (layers) |layer| for (0..rounds) |_| for (seams) |*seam| {
+        const has = [2][4]f32{ seam.sides[0].read(layer.texels), seam.sides[1].read(layer.texels) };
         const weight = seam.sides[0].weigh() + seam.sides[1].weigh();
-        var amount: [3]f32 = undefined;
-        for (&amount, lights[0], lights[1]) |*to, a, b| to.* = relax * (b - a) / weight;
-        seam.sides[0].add(image, amount);
+        var amount: [4]f32 = undefined;
+        for (&amount, has[0], has[1]) |*to, a, b| to.* = relax * (b - a) / weight;
+        seam.sides[0].add(layer, amount);
         for (&amount) |*value| value.* = -value.*;
-        seam.sides[1].add(image, amount);
+        seam.sides[1].add(layer, amount);
     };
 }
 
-fn find(arena: std.mem.Allocator, map: *const Map, image: *const Image) error{OutOfMemory}![]Seam {
+fn find(arena: std.mem.Allocator, map: *const Map, size: [2]u32) error{OutOfMemory}![]Seam {
     const grid = try gridOf(arena, map);
     var seams: std.ArrayList(Seam) = .empty;
     for (0..map.indices.len / 3) |index| {
@@ -128,9 +129,9 @@ fn find(arena: std.mem.Allocator, map: *const Map, image: *const Image) error{Ou
                     // Each pair once, from whichever has the edge.
                     if (other == index) continue;
                     const there = uvOn(&cornersOf(map, other), normal, at) orelse continue;
-                    const apart = [2]f32{ (there.x - uv.x) * @as(f32, @floatFromInt(image.width)), (there.y - uv.y) * @as(f32, @floatFromInt(image.height)) };
+                    const apart = [2]f32{ (there.x - uv.x) * @as(f32, @floatFromInt(size[0])), (there.y - uv.y) * @as(f32, @floatFromInt(size[1])) };
                     if (std.math.hypot(apart[0], apart[1]) < same_place) continue;
-                    try seams.append(arena, .{ .sides = .{ .init(image, uv), .init(image, there) } });
+                    try seams.append(arena, .{ .sides = .{ .init(size, uv), .init(size, there) } });
                 }
             }
         }
@@ -237,18 +238,15 @@ const TestFloors = struct {
         return .{ .vertices = &floors.vertices, .indices = &indices };
     }
 
-    fn image(floors: *TestFloors) Image {
-        return .{ .width = 16, .height = 8, .texels = &floors.texels };
-    }
+    const size = [2]u32{ 16, 8 };
 
     /// The most that both sides differ by along the seam.
     fn off(floors: *TestFloors) f32 {
-        const shown = floors.image();
         var most: f32 = 0;
         for (0..41) |i| {
             const v = (1.5 + 5 * @as(f32, @floatFromInt(i)) / 40) / 8;
-            const a = Spot.init(&shown, .{ .x = 6.5 / 16.0, .y = v }).light(&shown);
-            const b = Spot.init(&shown, .{ .x = 9.5 / 16.0, .y = v }).light(&shown);
+            const a = Spot.init(size, .{ .x = 6.5 / 16.0, .y = v }).read(&floors.texels);
+            const b = Spot.init(size, .{ .x = 9.5 / 16.0, .y = v }).read(&floors.texels);
             for (a, b) |left, right| most = @max(most, @abs(left - right));
         }
         return most;
@@ -261,8 +259,7 @@ test "a shadow that jumps where two floors meet goes on, and stays as it was awa
         const before = floors.texels;
         const first = floors.off();
         try testing.expect(first > 0.4);
-        var image = floors.image();
-        try close(testing.allocator, &floors.map(), &image);
+        try close(testing.allocator, &floors.map(), TestFloors.size, &.{.{ .texels = &floors.texels }});
         try testing.expect(floors.off() < 0.05 * first);
         for (before, floors.texels, 0..) |was, now, i| {
             const column = i % 16;
@@ -275,7 +272,6 @@ test "a shadow that jumps where two floors meet goes on, and stays as it was awa
 test "what stands up from a floor keeps light of its own" {
     var floors: TestFloors = .init(5);
     const before = floors.texels;
-    var image = floors.image();
-    try close(testing.allocator, &floors.map(), &image);
+    try close(testing.allocator, &floors.map(), TestFloors.size, &.{.{ .texels = &floors.texels }});
     try testing.expectEqualSlices([4]f32, &before, &floors.texels);
 }
