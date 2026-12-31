@@ -28,6 +28,21 @@ layer_count: u8 = 2,
 /// The scene's lightmap already holds this sky's light, as it is without
 /// clouds: how spots answer the sky counts only as far as clouds hide it.
 is_baked: bool = false,
+/// Light that comes and goes at once, on top of it all; changing it costs next to nothing.
+flash: Flash = .{},
+
+/// Lightning: it lights everything that sees the sky, casts no shadows, and shows in clouds. The
+/// default is none.
+pub const Flash = struct {
+    /// Linear RGB: the mean over the sky.
+    light: [3]f32 = @splat(0),
+    /// Unit length, toward where it is brightest: there the clouds' base is lit, and a bolt comes down from there.
+    direction: Vec3 = .{ .x = 0, .y = 1, .z = 0 },
+    /// How bright a bolt from there to the horizon is, 0 to 1; 0 is none.
+    bolt: f32 = 0,
+    /// Another shape of bolt for each, up to 65535.
+    seed: u32 = 0,
+};
 
 pub const Layer = union(enum) {
     /// An unused slot.
@@ -210,9 +225,10 @@ pub fn changesAtmosphere(previous: Sky, next: Sky) bool {
     return !std.meta.eql(a, b);
 }
 
-/// Whether `next` lights and looks as `previous`, but for where its clouds are.
+/// Whether `next` lights and looks as `previous`, but for where its clouds are and its flash.
 pub fn onlyDrifts(previous: Sky, next: Sky) bool {
     var moved = previous;
+    moved.flash = next.flash;
     for (moved.layers[0..moved.layer_count], next.layers[0..moved.layer_count]) |*layer, wanted| {
         if (layer.* == .clouds and wanted == .clouds) layer.clouds.drift = wanted.clouds.drift;
     }
@@ -267,6 +283,7 @@ test "clouds that only drift leave the light as it is" {
     sky.layers[2] = .{ .clouds = .{} };
     var later = sky;
     later.layers[2].clouds.drift = .{ 3, 1 };
+    later.flash.light = @splat(1);
     try testing.expect(sky.onlyDrifts(later));
     later.layers[2].clouds.cover = 0.6;
     try testing.expect(!sky.onlyDrifts(later));

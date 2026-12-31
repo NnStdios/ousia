@@ -122,6 +122,10 @@ public struct SkyLight
     public float share;
     public uint padding2;
     public SkySun suns[sky_suns_max];
+    // Lightning: rgb is the mean over the sky, w how bright its bolt is.
+    public float4 flash;
+    // Toward where it is brightest; w is the bolt's seed.
+    public float4 flash_direction;
 };
 
 // Must match `Sky.layers_max` in src/renderer/Sky.zig: every layer may be a sun.
@@ -340,7 +344,7 @@ public float3 meanOpenLight(SkyLight* sky, bool has_sky, bool shadowed_apart)
     // A sphere's mean of a light's cosine is a quarter.
     if (!has_sky)
         return 0.5 * (ground_ambient + sky_ambient) + 0.25 * sun_color;
-    float3 light = sky.ambient.rgb;
+    float3 light = sky.ambient.rgb + sky.flash.rgb;
     for (uint i = 0; i < sky.sun_count; i++)
     {
         if (!shadowed_apart || sky.suns[i].light.w == 0.0)
@@ -356,12 +360,18 @@ public float3 skyRadiance(SkyLight* sky, float3 d)
     return max(sky.ambient.rgb + d.x * sky.directional[0].rgb + d.y * sky.directional[1].rgb + d.z * sky.directional[2].rgb, 0.0);
 }
 
+// The light of lightning from along `d`, as for `skyRadiance`: more from its own side.
+float3 flashRadiance(SkyLight* sky, float3 d)
+{
+    return sky.flash.rgb * max(1.0 + 1.4 * dot(d, sky.flash_direction.xyz), 0.0);
+}
+
 // The sky's light on a surface facing `n` (unit length) that sees all of
 // it: a cosine-weighted mean of the sky over the hemisphere, whose mean
 // direction is 2/3 of the normal.
 public float3 openSkyLight(SkyLight* sky, float3 n)
 {
-    return skyRadiance(sky, n * (2.0 / 3.0));
+    return skyRadiance(sky, n * (2.0 / 3.0)) + flashRadiance(sky, n * (2.0 / 3.0));
 }
 
 // The light the sky gives a spot whose bake found it sees `color` of the
@@ -372,7 +382,7 @@ public float3 skyResponse(Scene* scene, float3 color, float3 direction)
     if (scene.has_sky == 0)
         return float3(0.0);
     SkyLight* sky = scene.sky;
-    return color * skyRadiance(sky, direction) * sky.share;
+    return color * (skyRadiance(sky, direction) * sky.share + flashRadiance(sky, direction));
 }
 
 // `baked` light at a spot whose bake found it sees `color` of the sky, as

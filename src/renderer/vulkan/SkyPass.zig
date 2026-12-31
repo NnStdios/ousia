@@ -34,6 +34,23 @@ const Light = extern struct {
     share: f32,
     padding: u32 = 0,
     suns: [Sky.layers_max]Sun,
+    /// Written by the CPU, unlike the rest.
+    flash: Flash,
+};
+
+/// The end of `SkyLight` in `shaders/scene.slang`.
+const Flash = extern struct {
+    /// w is how bright its bolt is.
+    light: [4]f32,
+    /// w is the seed.
+    direction: [4]f32,
+
+    fn of(flash: Sky.Flash) Flash {
+        return .{
+            .light = flash.light ++ [1]f32{flash.bolt},
+            .direction = .{ flash.direction.x, flash.direction.y, flash.direction.z, @floatFromInt(flash.seed) },
+        };
+    }
 };
 
 /// Must match `SkySun` in `shaders/scene.slang`.
@@ -280,6 +297,7 @@ pub fn update(pass: *SkyPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuf
     if (!pass.images_ready) pass.readyImages(vkd, command_buffer);
     const layers = layersOf(sky, textures);
     vkd.cmdUpdateBuffer(command_buffer, pass.buffer, @offsetOf(Data, "sky"), @sizeOf(Layers), &layers);
+    vkd.cmdUpdateBuffer(command_buffer, pass.buffer, @offsetOf(Data, "light") + @offsetOf(Light, "flash"), @sizeOf(Flash), &Flash.of(sky.flash));
     barrier.memory(vkd, command_buffer, .{
         .src_stage_mask = .{ .all_transfer = true },
         .src_access_mask = .{ .transfer_write = true },
@@ -510,6 +528,6 @@ fn failed(what: []const u8, err: anyerror) Error {
 }
 
 comptime {
-    std.debug.assert(@sizeOf(Light) == 336 and @sizeOf(Atmosphere) == 96 and @sizeOf(Layer) == 128 and @sizeOf(Layers) == 1136);
+    std.debug.assert(@sizeOf(Light) == 368 and @offsetOf(Light, "flash") == 336 and @sizeOf(Atmosphere) == 96 and @sizeOf(Layer) == 128 and @sizeOf(Layers) == 1136);
     std.debug.assert(std.enums.values(Table).len == Textures.sky_tables);
 }

@@ -543,6 +543,7 @@ float3 cloudsOver(SkyData* data, uint index, float3 direction, float3 behind, bo
     // The share of the light from behind that comes straight through, and of what is scattered below.
     float straight = 0.0;
     float scattered = 0.0;
+    float3 flash = float3(0.0);
     if (drawn && direction.y > 0.0)
     {
         float r = data.sky.atmosphere.bottom + data.sky.atmosphere.view_height;
@@ -557,6 +558,7 @@ float3 cloudsOver(SkyData* data, uint index, float3 direction, float3 behind, bo
         float hidden = (1.0 - exp(-distance / seen_far)) * (1.0 - smoothstep(0.6, 1.0, layer.opacity));
         straight = lerp(straight, 1.0, hidden);
         scattered *= 1.0 - hidden;
+        flash = data.light.flash.rgb * (1.0 - straight) * flashIn(data.light, direction, depth / layer.optical_depth);
     }
     else
     {
@@ -569,8 +571,18 @@ float3 cloudsOver(SkyData* data, uint index, float3 direction, float3 behind, bo
         return behind * (straight + scattered);
     // An overcast sky is three times as bright straight up as at the horizon (CIE).
     float3 below = suns / pi * (9.0 / 7.0) * (1.0 + 2.0 * direction.y) / 3.0;
-    return behind * (straight + scattered) + below * scattered;
+    return behind * (straight + scattered) + below * scattered + flash;
 }
+
+// How bright the clouds along `direction` are lit by lightning of the mean 1 inside of them, where they are
+// `thick`, a share of the thickest.
+float flashIn(SkyLight light, float3 direction, float thick)
+{
+    float toward = max(dot(direction, light.flash_direction.xyz), 0.0);
+    // What is thick stays darker, so that the clouds' shape shows.
+    return (0.5 + 1.2 * pow(toward, 5.0) + 2.6 * pow(toward, 60.0)) * exp(-1.6 * thick);
+}
+
 
 // The average of what `cloudsOver` finds over all the clouds of a layer:
 // what comes straight through, and what is scattered below.
@@ -723,6 +735,74 @@ void computeLight(uint3 thread : SV_GroupThreadID)
     data.light.share = data.sky.is_baked != 0 ? 1.0 - baked_through : 1.0;
 }
 
+// From -1 to 1, by whole `n` and `seed`.
+float boltRandom(float n, float seed)
+{
+    return 2.0 * frac(sin(n * 127.1 + seed * 0.3183) * 43758.5453) - 1.0;
+}
+
+// How far to the side a bolt is where it came the share `down` of its way, in lengths of it.
+float boltSide(float down, float seed)
+{
+    float side = 0.0;
+    float reach = 0.075;
+    float bends = 5.0;
+    for (uint octave = 0; octave < 4; octave++)
+    {
+        float at = down * bends;
+        side += reach * lerp(boltRandom(floor(at), seed + float(octave) * 31.0), boltRandom(floor(at) + 1.0, seed + float(octave) * 31.0), frac(at));
+        reach *= 0.42;
+        bends *= 2.7;
+    }
+    return side;
+}
+
+// How bright a line `half_width` wide is `off` from its middle, with a glow, where a pixel is `pixel` wide.
+float boltLine(float off, float half_width, float pixel)
+{
+    float core = saturate((half_width - off) / pixel + 0.5) * min(2.0 * half_width / pixel, 1.0);
+    return core + 0.12 * exp(-off / (14.0 * half_width));
+}
+
+// The bolt of lightning along `direction`, seen in pixels `footprint` radians wide.
+float3 boltLight(SkyLight light, float3 direction, float footprint)
+{
+    if (light.flash.w <= 0.0 || direction.y <= 0.0)
+        return float3(0.0);
+    static const uint branches = 4;
+    float3 to = light.flash_direction.xyz;
+    float2 ahead = normalize(to.xz);
+    float along = dot(direction.xz, ahead);
+    if (along <= 0.0)
+        return float3(0.0);
+    // Angles from where it hits the ground.
+    float aside = atan2(direction.x * ahead.y - direction.z * ahead.x, along) * length(direction.xz);
+    float height = asin(direction.y);
+    float top = asin(to.y);
+    // What is high up is near.
+    float half_width = 0.0008 + 0.0022 * top;
+    float down = 1.0 - height / top;
+    if (down < 0.0 || abs(aside) > 0.6 * top)
+        return float3(0.0);
+    float seed = light.flash_direction.w;
+    // It comes out of the clouds.
+    float shown = smoothstep(0.0, 0.12, down);
+    float sum = boltLine(abs(aside - top * boltSide(down, seed)) * 0.8, half_width, footprint);
+    for (uint i = 0; i < branches; i++)
+    {
+        float branch = seed + 101.0 * float(i + 1);
+        float from = 0.1 + 0.6 * abs(boltRandom(1.0, branch));
+        float reach = 0.15 + 0.2 * abs(boltRandom(2.0, branch));
+        float past = down - from;
+        if (past < 0.0 || past > reach)
+            continue;
+        float lean = 0.7 * boltRandom(3.0, branch);
+        float side = boltSide(from, seed) + lean * past + 0.6 * (boltSide(down, branch) - boltSide(from, branch));
+        sum += 0.45 * (1.0 - past / reach) * boltLine(abs(aside - top * side) * 0.8, 0.6 * half_width, footprint);
+    }
+    return 14.0 * light.flash.w * shown * sum * float3(0.86, 0.9, 1.0);
+}
+
 struct SkyVertex
 {
     float4 position : SV_Position;
@@ -748,7 +828,7 @@ float4 fragmentMain(SkyVertex v) : SV_Target
     float3 view_direction = float3(v.ndc / scene.projection_scale, 1.0);
     float3 direction = normalize(mul((float3x3)scene.view, view_direction));
     float footprint = max(length(ddx(direction)), length(ddy(direction)));
-    float3 light = skyLight(constants.sky, direction, true, footprint);
+    float3 light = skyLight(constants.sky, direction, true, footprint) + boltLight(constants.sky.light, direction, footprint);
     return float4(min(light, half_float_max_sky) * scene.brightness, 1.0);
 }
 
