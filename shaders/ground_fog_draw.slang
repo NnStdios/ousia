@@ -158,6 +158,8 @@ float slope(float own, int2 pixel, int2 way)
 
 // How far apart depths may be for the fog before them to be taken as the same, m.
 static const float same_depth = 0.01;
+// As much farther for each m, in haze, which is thin.
+static const float same_depth_haze = 0.03;
 // The least of a pixel's fog that must come from neighbours that fit.
 static const float fitting_min = 0.1;
 
@@ -192,7 +194,7 @@ float4 fragmentHalved(float4 position : SV_Position) : SV_Target
         float stored = textures[constants.half_depth].Load(int3(at, 0)).x;
         float expected_reach = expected > 0.0 ? min(constants.depth_scale * metres / expected, span.y) : span.y;
         float its_reach = stored > 0.0 ? min(constants.depth_scale * metres / stored, span.y) : span.y;
-        bool fits = abs(expected - own) <= one_surface * own && abs(its_reach - expected_reach) <= same_depth;
+        bool fits = abs(expected - own) <= one_surface * own && abs(its_reach - expected_reach) <= same_depth + (constants.fogs.haze.density > 0.0 ? same_depth_haze * expected_reach : 0.0);
         float2 weights = lerp(1.0 - share, share, float2(way));
         float weight = fits ? weights.x * weights.y : 0.0;
         fog += weight * textures[constants.half_fog].Load(int3(at, 0));

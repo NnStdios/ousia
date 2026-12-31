@@ -3,6 +3,7 @@
 //! quads over it. Reuse one list across frames with `reset`, so steady
 //! frames allocate nothing.
 
+const Haze = @import("Haze.zig");
 const std = @import("std");
 const math = @import("core").math;
 const Aabb = math.Aabb;
@@ -416,6 +417,8 @@ particles: bool = false,
 /// Whether the 3D scene shows the fogs of `Renderer.setGroundFogs`, where it
 /// is drawn with its world and all its light.
 ground_fog: bool = false,
+/// Between the camera and what it sees in the 3D scene, where that is drawn with its world and all its light.
+haze: ?Haze = null,
 /// Shows the ground of `Renderer.setLooseGround`, where the 3D scene is drawn
 /// with its world and all its light. Casts no shadows and shows in no reflection.
 loose_ground: ?LooseGround.Draw = null,
@@ -470,6 +473,7 @@ pub fn reset(list: *DrawList, clear_color: Color) void {
     list.clip = null;
     list.particles = false;
     list.ground_fog = false;
+    list.haze = null;
     list.loose_ground = null;
     list.quads.clearRetainingCapacity();
     list.backdrops.clearRetainingCapacity();

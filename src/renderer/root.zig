@@ -82,6 +82,8 @@ pub const particles_max_default = @import("vulkan/ParticlePool.zig").particles_m
 pub const particles_limit = @import("vulkan/ParticlePool.zig").particles_limit;
 /// Fog lying over the ground, which what moves through it stirs; see `Renderer.setGroundFogs`.
 pub const GroundFog = @import("GroundFog.zig");
+/// Haze in the open air; see `DrawList.haze`.
+pub const Haze = @import("Haze.zig");
 /// Snow or sand lying on a floor, which can be pressed into; see `Renderer.setLooseGround`.
 pub const LooseGround = @import("LooseGround.zig");
 /// Its surface as closed meshes, and what makes them; see `Renderer.setLooseGroundSkin`.

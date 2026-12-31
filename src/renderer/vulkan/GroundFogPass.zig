@@ -10,6 +10,7 @@ const shaders = @import("shaders");
 const DrawList = @import("../DrawList.zig");
 const Frustum = @import("../Frustum.zig");
 const GroundFog = @import("../GroundFog.zig");
+const Haze = @import("../Haze.zig");
 const GroundFogQuality = @import("../GroundFogQuality.zig");
 const DynamicLights = @import("../DynamicLights.zig");
 const depth = @import("depth.zig");
@@ -61,6 +62,49 @@ pub const GpuFogs = extern struct {
     share: f32,
     brightness: f32,
     fogs: [GroundFog.fogs_max]GpuFog,
+    haze: GpuHaze = .{},
+};
+
+/// Must match `DrawnHaze` in `shaders/ground_fogs.slang`.
+const GpuHaze = extern struct {
+    light: [3]f32 = @splat(0),
+    /// 0 without haze.
+    density: f32 = 0,
+    top: f32 = 0,
+    bottom: f32 = 0,
+    slice_height: f32 = 1,
+    cell_size: f32 = 1,
+    corner: [2]f32 = @splat(0),
+    per_metre: [2]f32 = @splat(0),
+    lower: u32 = 0,
+    upper: u32 = 0,
+    has_cover: u32 = 0,
+    has_light: u32 = 0,
+    /// 0 without.
+    sky: vk.DeviceAddress = 0,
+    has_sky: u32 = 0,
+    padding: u32 = 0,
+
+    fn of(haze: Haze, textures: *const Textures, sky: vk.DeviceAddress) GpuHaze {
+        var gpu: GpuHaze = .{
+            .light = haze.baked_light orelse @splat(0),
+            .density = haze.density,
+            .top = haze.top,
+            .has_light = @intFromBool(haze.baked_light != null),
+            .sky = sky,
+            .has_sky = @intFromBool(sky != 0),
+        };
+        const cover = haze.cover orelse return gpu;
+        gpu.lower = textures.descriptorIndex(cover.textures[0]) orelse return gpu;
+        gpu.upper = textures.descriptorIndex(cover.textures[1]) orelse return gpu;
+        gpu.has_cover = 1;
+        gpu.bottom = cover.bottom;
+        gpu.slice_height = cover.slice_height;
+        gpu.cell_size = cover.cell_size;
+        gpu.corner = cover.corner;
+        gpu.per_metre = .{ 1 / cover.size[0], 1 / cover.size[1] };
+        return gpu;
+    }
 };
 
 /// Must match `GroundFogDrawConstants` in `shaders/ground_fog_draw.slang`.
@@ -132,17 +176,18 @@ pub fn deinit(pass: *GroundFogPass, context: *const Context, allocator: *GpuAllo
     pass.halved.free(builder);
 }
 
-/// Writes what of the fogs of `sim`, readied for the frame, `frustum` can
-/// see; null when that is none. `brightness` scales their light.
-pub fn prepare(pass: *const GroundFogPass, arena: *FrameArena, sim: *const GroundFogSim, frustum: Frustum, brightness: f32) FrameArena.Error!?Prepared {
-    if (sim.prepared == null) return null;
+/// Writes what of the fogs of `shown`, readied for the frame, `frustum` can
+/// see, and the `haze`; null when that is none. `brightness` scales their light, and `sky` is
+/// a `SkyLight`, or 0.
+pub fn prepare(pass: *const GroundFogPass, arena: *FrameArena, shown: ?*const GroundFogSim, haze: ?Haze, textures: *const Textures, sky: vk.DeviceAddress, frustum: Frustum, brightness: f32) FrameArena.Error!?Prepared {
+    const ready = if (shown) |sim| (if (sim.prepared != null) sim else null) else null;
     var prepared: Prepared = .{
-        .constants = .{ .count = 0, .steps = pass.quality.steps, .share = sim.steps.share(), .brightness = brightness, .fogs = undefined },
+        .constants = .{ .count = 0, .steps = pass.quality.steps, .share = if (ready) |sim| sim.steps.share() else 0, .brightness = brightness, .fogs = undefined, .haze = if (haze) |air| .of(air, textures, sky) else .{} },
         .fogs = 0,
         .boxes = undefined,
         .count = 0,
     };
-    for (sim.fogs.items) |*fog| {
+    if (ready) |sim| for (sim.fogs.items) |*fog| {
         const box = fog.fog.bounds();
         if (!frustum.intersects(box)) continue;
         const cells = fog.grid;
@@ -160,8 +205,8 @@ pub fn prepare(pass: *const GroundFogPass, arena: *FrameArena, sim: *const Groun
             .light = images.descriptor(.light),
         };
         prepared.count += 1;
-    }
-    if (prepared.count == 0) return null;
+    };
+    if (prepared.count == 0 and prepared.constants.haze.density == 0) return null;
     prepared.constants.count = @intCast(prepared.count);
     prepared.fogs = (try arena.write(std.mem.asBytes(&prepared.constants))).address;
     return prepared;
@@ -279,7 +324,8 @@ const push_constant_stages: vk.ShaderStageFlags = .{ .fragment = true };
 
 /// The pixels the fogs' boxes may cover, where the scene is drawn.
 fn areaOf(prepared: *const Prepared, r: Recording) PixelRect {
-    var area: PixelRect = .empty;
+    const extent = r.rendering.extent;
+    var area: PixelRect = if (prepared.constants.haze.density > 0) .{ .x0 = 0, .y0 = 0, .x1 = @intCast(extent.width), .y1 = @intCast(extent.height) } else .empty;
     for (prepared.boxes[0..prepared.count]) |box| area = area.merged(.of(box, .identity, r.view_projection, r.viewport, r.rendering.extent));
     const x0 = r.scissor.offset.x;
     const y0 = r.scissor.offset.y;
@@ -334,7 +380,8 @@ const Rays = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(GpuFog) == 80 and @offsetOf(GpuFog, "corner") == 48 and @sizeOf(GpuFogs) == 16 + 80 * GroundFog.fogs_max);
+    std.debug.assert(@sizeOf(GpuFog) == 80 and @offsetOf(GpuFog, "corner") == 48 and @offsetOf(GpuFogs, "haze") == 16 + 80 * GroundFog.fogs_max);
+    std.debug.assert(@sizeOf(GpuHaze) == 80 and @offsetOf(GpuHaze, "corner") == 32 and @offsetOf(GpuHaze, "sky") == 64);
     std.debug.assert(@offsetOf(Constants, "fogs") == 64 and @offsetOf(Constants, "last") == 88 and @sizeOf(Constants) == 112);
 }
 

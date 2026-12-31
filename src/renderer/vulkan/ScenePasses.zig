@@ -244,7 +244,8 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .lights = if (passes.dynamic_lights_max == 0) &.{} else list.lights.items,
         .casts = light_shadows.casts,
     }, submitted) else 0) else 0;
-    const ground_fog = if (passes.ground_fog) |sim| (if (list.ground_fog and light == .all) try passes.ground_fog_pass.prepare(arena, sim, frustum, brightness) else null) else null;
+    const sky_light = if (passes.sky) |sky| sky.lightAddress() else 0;
+    const ground_fog = if (light == .all) try passes.ground_fog_pass.prepare(arena, if (list.ground_fog) passes.ground_fog else null, list.haze, textures, sky_light, frustum, brightness) else null;
     const fogs: []const u8 = if (ground_fog) |*fog| (if (passes.ground_fog_pass.draws) std.mem.asBytes(&fog.constants) else &.{}) else &.{};
     const loose_ground = if (passes.loose_ground) |sim| (if (list.loose_ground != null and light == .all) try passes.loose_ground_pass.prepare(passes.gpa, arena, sim, list.loose_ground.?.tunnels, frustum, eyeOf(camera.view)) else null) else null;
     try passes.scenes.append(passes.gpa, .{
@@ -257,7 +258,7 @@ pub fn prepare(passes: *ScenePasses, context: *const Context, allocator: *GpuAll
         .has_traced = traced != 0,
         .fogs_blended = fogs.len != 0,
         .scattering = passes.scatteringOf(list),
-        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, if (passes.sky) |sky| sky.lightAddress() else 0, sun_shadows, light_shadows, traced, try passes.overlaysFor(arena, textures, list), fogs, brightness, @floatCast(list.time_seconds)),
+        .constants = try scene_constants.write(arena, camera.view, projection, &passes.dynamic_lights, passes.reflection_probes.probes.items, passes.layer_tables, sky_light, sun_shadows, light_shadows, traced, try passes.overlaysFor(arena, textures, list), fogs, brightness, @floatCast(list.time_seconds)),
         .draws = draws,
         .skinned = skinned,
         .sprites = try passes.sprite_pass.prepare(arena, textures, list.sprites.items, passes.transparent_pass.order(transparent)),

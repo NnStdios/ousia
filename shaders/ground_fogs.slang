@@ -23,6 +23,30 @@ public struct DrawnGroundFog
     uint padding2;
 };
 
+// Must match `GpuHaze` in src/renderer/vulkan/GroundFogPass.zig, and `Haze` in src/renderer/Haze.zig.
+public struct DrawnHaze
+{
+    // Baked round the view, for a scene without a sky.
+    public float3 baked_light;
+    // Light lost per metre; 0 without haze.
+    public float density;
+    public float top;
+    public float bottom;
+    public float slice_height;
+    public float cell_size;
+    // World x and z of the first cell's outer corner, and texture coordinates over metres.
+    public float2 corner;
+    public float2 per_metre;
+    // Slots in `textures`.
+    public uint lower;
+    public uint upper;
+    public uint has_cover;
+    public uint has_light;
+    public SkyLight* sky;
+    public uint has_sky;
+    uint padding;
+};
+
 // Must match `GpuFogs` in src/renderer/vulkan/GroundFogPass.zig.
 public struct GroundFogs
 {
@@ -34,6 +58,7 @@ public struct GroundFogs
     // Multiplies the light; see `Scene.brightness`.
     public float brightness;
     public DrawnGroundFog fogs[4];
+    public DrawnHaze haze;
 };
 
 // Must match `drawn_levels` in shaders/ground_fog_sim.slang, less one.
@@ -58,11 +83,81 @@ struct DrawnField : IGroundFogField
     }
 };
 
+// Haze farther off is as thick as makes no difference, m.
+static const float haze_far = 600.0;
+static const uint haze_steps = 10;
+// They grow with distance from this far before the camera, m.
+static const float haze_growth_start = 6.0;
+
+// From where to where a ray from `origin` along `direction` is below the top of `haze`.
+float2 hazeSpan(DrawnHaze* haze, float3 origin, float3 direction)
+{
+    float2 span = float2(0.0, haze_far);
+    float to_top = (haze.top - origin.y) / (abs(direction.y) < 1e-6 ? 1e-6 : direction.y);
+    if (origin.y > haze.top)
+        span = direction.y < 0.0 ? float2(to_top, to_top + haze_far) : float2(0.0);
+    else if (direction.y > 0.0)
+        span.y = min(span.y, to_top);
+    return span;
+}
+
+// The share of the air around `at` that has nothing over it, the mean over about `width` metres.
+float openAt(DrawnHaze* haze, float3 at, float width)
+{
+    if (haze.has_cover == 0)
+        return 1.0;
+    float2 place = (at.xz - haze.corner) * haze.per_metre;
+    if (any(place < 0.0) || any(place > 1.0))
+        return 1.0;
+    float level = log2(max(width / haze.cell_size, 1.0));
+    float slice = clamp((at.y - haze.bottom) / haze.slice_height, 0.0, 7.0);
+    float4 lower = saturate(1.0 - abs(slice - float4(0.0, 1.0, 2.0, 3.0)));
+    float4 upper = saturate(1.0 - abs(slice - float4(4.0, 5.0, 6.0, 7.0)));
+    return dot(lower, textures[NonUniformResourceIndex(haze.lower)].SampleLevel(clamp_sampler, place, level))
+        + dot(upper, textures[NonUniformResourceIndex(haze.upper)].SampleLevel(clamp_sampler, place, level));
+}
+
+// What a bit of haze gives off: as bright as the mean of the sky, which is about that of the horizon it
+// fades into, in the colour of the sky above, as the ground's is in the mean. Without a sky, what was baked.
+float3 hazeLight(DrawnHaze* haze)
+{
+    if (haze.has_sky == 0 && haze.has_light != 0)
+        return haze.baked_light;
+    float3 mean = meanOpenLight(haze.sky, haze.has_sky != 0, false);
+    if (haze.has_sky == 0)
+        return mean;
+    static const float3 brightness = float3(0.2126, 0.7152, 0.0722);
+    float3 above = openSkyLight(haze.sky, float3(0.0, 1.0, 0.0));
+    return above * dot(mean, brightness) / max(dot(above, brightness), 1e-6);
+}
+
+// What the haze adds and takes away along `length` metres from `origin` along unit `direction`, in `steps` steps.
+GroundFogSeen hazeAlong(GroundFogs* fogs, float3 origin, float3 direction, float length_, uint steps)
+{
+    DrawnHaze* haze = &fogs.haze;
+    float2 span = hazeSpan(haze, origin, direction);
+    span.y = min(span.y, length_);
+    if (span.y <= span.x)
+        return noGroundFog();
+    float growth = pow((span.y + haze_growth_start) / (span.x + haze_growth_start), 1.0 / float(steps));
+    float across = length(direction.xz);
+    float from = span.x;
+    float open = 0.0;
+    for (uint i = 0; i < steps; i++)
+    {
+        float to = i + 1 == steps ? span.y : (from + haze_growth_start) * growth - haze_growth_start;
+        open += (to - from) * openAt(haze, origin + direction * (0.5 * (from + to)), (to - from) * across);
+        from = to;
+    }
+    float passed = exp(-haze.density * open);
+    return { (1.0 - passed) * fogs.brightness * hazeLight(haze), passed };
+}
+
 // Where along a ray from `origin` along `direction` the first of `fogs`
 // begins and the last ends; nothing when the second is not larger.
 public float2 groundFogsSpan(GroundFogs* fogs, float3 origin, float3 direction)
 {
-    float2 all = float2(1e30, 0.0);
+    float2 all = fogs.haze.density > 0.0 ? hazeSpan(&fogs.haze, origin, direction) : float2(1e30, 0.0);
     for (uint i = 0; i < fogs.count; i++)
     {
         float2 span = groundFogSpan(fogs.fogs[i].box, origin, direction);
@@ -102,6 +197,9 @@ public GroundFogSeen groundFogsAlong(GroundFogs* fogs, float3 origin, float3 dir
         GroundFogBox box = { fog.box.low, fog.box.density, fog.box.high };
         seen = groundFogBehind(seen, groundFogWithin(field, box, origin, direction, span, steps));
     }
+    // There is little haze within what ground fog there is, so it is taken as behind that.
+    if (fogs.haze.density > 0.0)
+        seen = groundFogBehind(seen, hazeAlong(fogs, origin, direction, length, min(steps, haze_steps)));
     return seen;
 }
 
