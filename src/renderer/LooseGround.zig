@@ -28,8 +28,8 @@ outlines: []const Outline,
 /// How many times finer cells are near the camera than elsewhere, where a
 /// sheet has 32 along each side: a power of 2.
 fine_parts: u32 = 4,
-/// How far from the camera those go, m.
-fine_reach: f32 = 5,
+/// How far from the camera those go, m, for 4 of them; see `fineReach`.
+fine_reach: f32 = 10,
 
 /// How far it hangs down over the edge of a floor at most, m. Must match `lip_hangs` in `shaders/loose_ground.slang`.
 pub const lip_most = 0.07;
@@ -47,6 +47,8 @@ pub const sheets_max = 16384;
 pub const share_most = 2;
 /// The most of `fine_parts`.
 pub const fine_parts_max = 8;
+/// m
+const fine_reach_most = 16;
 /// The deepest it may lie or be piled up, m.
 pub const depth_max = 2;
 
@@ -148,8 +150,11 @@ pub const State = struct {
     /// How much was ever added on top of what lies in the open, m, best growing a little every
     /// frame. What was pressed fills in by it, slower where less of the ground lies.
     laid: f32 = 0,
-    /// The share of `depth` by which it is thinner in places, 0 to 1.
-    unevenness: f32 = 0.3,
+    /// The share of `depth` by which it is thinner in places, 0 to 1, where it is as wavy as a rule.
+    unevenness: f32 = 0.35,
+    /// How wavy it is, of that, where it is the least and where the most, which goes over into each other every few
+    /// metres: 0 for flat. Its edges by the meshes of `Renderer.setLooseGroundSkin` go by it too.
+    waviness: [2]f32 = .{ 1, 1 },
     /// How far it wraps round the edges of floors by the meshes of `Renderer.setLooseGroundSkin`, of what it does as a rule; what it stands out and hangs down there is `skin_wraps_most`, m, at most.
     overhang: f32 = 1,
     /// The share of the ground, in patches, where `bare_depth`, m, less lies than elsewhere; which ones is up to `bare_seed`. As `patchesAt` in `shaders/ousia_noise.slang` has them, for overlays to agree.
@@ -175,6 +180,8 @@ pub const State = struct {
         result.depth = finite(state.depth, 0, depth_max);
         result.laid = finite(state.laid, 0, std.math.floatMax(f32));
         result.unevenness = finite(state.unevenness, 0, 1);
+        for (&result.waviness) |*wavy| wavy.* = finite(wavy.*, 0, 10);
+        result.waviness[1] = @max(result.waviness[0], result.waviness[1]);
         result.overhang = finite(state.overhang, 0, 10);
         result.bare_share = finite(state.bare_share, 0, 1);
         result.bare_depth = finite(state.bare_depth, 0, depth_max);
@@ -188,14 +195,21 @@ pub const State = struct {
     /// and patches, but untouched and far from any ledge. As `untouchedAt` in `shaders/loose_ground.slang` has it up close.
     pub fn depthAt(state: *const State, share: f32, at: Vec3) f32 {
         const turned: [3]f32 = .{ 0.8 * at.x - 0.6 * at.z, 2.3 * at.y, 0.6 * at.x + 0.8 * at.z };
-        var bumps: [2]f32 = undefined;
-        for (&bumps, [2]f32{ 0.8, 2.9 }, [2]f32{ 0, 17 }) |*bump, scale, offset| {
-            bump.* = noise.noiseAt(.{ turned[0] * scale + offset, turned[1] * scale + offset, turned[2] * scale + offset });
-        }
-        const full = state.depth * share * (1 - state.unevenness * (0.75 * bumps[0] + 0.25 * bumps[1]));
+        const large = noise.noisePairAt(.{ turned[0] * 0.8, turned[1] * 0.8, turned[2] * 0.8 });
+        const small = noise.noiseAt(.{ turned[0] * 2.9 + 17, turned[1] * 2.9 + 17, turned[2] * 2.9 + 17 });
+        const full = state.depth * share * (1 - state.thinnerBy(large[1]) * (0.55 * large[0] + 0.45 * small));
         if (state.bare_depth <= 0 or full <= 0) return full;
         return @max(full - state.bare_depth * noise.patchesAt(.{ at.x, at.y, at.z }, state.bare_share, state.bare_seed), 0);
     }
+
+    /// The share by which it is thinner at most, by a noise.
+    fn thinnerBy(state: *const State, wavers: f32) f32 {
+        const over = std.math.clamp((wavers - 0.3) / 0.4, 0, 1);
+        return @min(state.unevenness * std.math.lerp(state.waviness[0], state.waviness[1], over * over * (3 - 2 * over)), thinner_most);
+    }
+
+    /// However wavy, some is left everywhere. Must match `thinner_most` in `shaders/loose_ground.slang`.
+    const thinner_most = 0.85;
 
     fn finite(value: f32, low: f32, high: f32) f32 {
         return if (std.math.isNan(value)) low else std.math.clamp(value, low, high);
@@ -361,7 +375,7 @@ pub fn validate(ground: *const LooseGround) Error!void {
     for (ground.origin) |value| if (!std.math.isFinite(value)) return error.InvalidLooseGround;
     if (!(ground.spacing >= 0.01 and ground.spacing <= 1)) return error.InvalidLooseGround;
     if (!std.math.isPowerOfTwo(ground.fine_parts) or ground.fine_parts > fine_parts_max) return error.InvalidLooseGround;
-    if (!(ground.fine_reach > 0 and ground.fine_reach <= 16)) return error.InvalidLooseGround;
+    if (!(ground.fine_reach > 0 and ground.fine_reach <= fine_reach_most)) return error.InvalidLooseGround;
     if (ground.sheets.len > sheets_max or ground.samples.len != ground.sheets.len * samples_per_sheet or ground.outlines.len != ground.sheets.len) return error.InvalidLooseGround;
     for (ground.sheets, 0..) |*sheet, i| {
         if (!std.math.isFinite(sheet.base)) return error.InvalidLooseGround;
@@ -373,6 +387,11 @@ pub fn validate(ground: *const LooseGround) Error!void {
             if (other.links[Sheet.opposite(side)] != i) return error.InvalidLooseGround;
         }
     }
+}
+
+/// How far from the camera finer cells go, m: nearer the smaller they are, so that there are about as many.
+pub fn fineReach(ground: *const LooseGround) f32 {
+    return @min(ground.fine_reach * 4 / @as(f32, @floatFromInt(ground.fine_parts)), fine_reach_most);
 }
 
 /// Of a sheet, m.
@@ -454,6 +473,31 @@ test "what lies at a spot is as high as it is drawn, and ends where the floor do
     try testing.expect(before > 3.25 + 0.1 and before < 3.25 + 0.15);
     try testing.expectEqual(null, ground.topAt(0, &shares, 0.503, 0.3, &state));
     try testing.expectEqual(null, ground.topAt(0, &shares, -0.01, 0.3, &state));
+}
+
+test "how wavy it lies stays between the least and the most asked for, and never bares the floor" {
+    const spread = struct {
+        fn of(waviness: [2]f32) [2]f32 {
+            const state = (State{ .depth = 0.4, .waviness = waviness }).clamped();
+            var low = std.math.floatMax(f32);
+            var high: f32 = 0;
+            for (0..4000) |i| {
+                const along = 0.13 * @as(f32, @floatFromInt(i));
+                const depth = state.depthAt(1, .{ .x = along, .y = 1.5, .z = 0.37 * along });
+                low = @min(low, depth);
+                high = @max(high, depth);
+            }
+            return .{ low, high };
+        }
+    }.of;
+    try testing.expectEqual([2]f32{ 0.4, 0.4 }, spread(.{ 0, 0 }));
+    const least = spread(.{ 0.5, 0.5 });
+    const most = spread(.{ 1.6, 1.6 });
+    const both = spread(.{ 0.5, 1.6 });
+    try testing.expect(most[0] < least[0] - 0.03);
+    try testing.expect(both[0] >= most[0] and both[0] < least[0]);
+    try testing.expect(both[1] <= 0.4);
+    try testing.expect(spread(.{ 10, 10 })[0] > 0.05);
 }
 
 test "states no renderer can draw are made ones it can" {

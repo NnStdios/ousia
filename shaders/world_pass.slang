@@ -249,7 +249,7 @@ public float4 shadedWorld<S : ISurfaceShader, let detailed : bool, let masked : 
 }
 
 // Farther cells than this, in pixels each, show no slope of their own, or they would flicker.
-static const float loose_cell_pixels_min = 0.7;
+static const float loose_cell_pixels_min = 0.3;
 // The most spots that what was pressed in is looked at for one pixel, along how it is seen: far off a pixel is much longer
 // than it is wide.
 static const uint loose_looks = 4;
@@ -598,20 +598,22 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
         if (isTunnelledOut(ground, v.world, no_tunnel, tunnel_into, draw.scene.camera.xyz, ground.bed.sheets[sheet].base + spot.floor, spot.depth))
             discard;
     }
-    LooseTiles tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz);
     float3 along = v.world - draw.scene.camera.xyz;
     float away = max(length(along), 1e-3);
     along /= away;
+    // How much of the ground a pixel covers, m: not by how the mesh lies in it, or the sides of a hole would change from one
+    // triangle to the next as one moves.
+    float across = max(length(ddx(along)), length(ddy(along))) * away;
+    float lengthways = across / max(abs(along.y), loose_flattest);
+    float apart = max(across, lengthways / float(loose_looks));
+    LooseTiles tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz, apart);
     if (is_skin && tiles.touched)
     {
         PressedSight sight = { ground, place, local, along, v.color.x, v.color.a, v.color.y, -v.normal.xz / max(v.normal.y, 0.1) };
         local = clamp(local + along.xz * pressedAhead(sight), 0.0, ground.size);
-        tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz);
+        tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz, apart);
     }
     float cell = cellSize(ground, tiles.share);
-    // Not by how the mesh lies in it, or the sides of a hole would change from one triangle to the next as one moves.
-    float across = max(length(ddx(along)), length(ddy(along))) * away;
-    float lengthways = across / max(abs(along.y), loose_flattest);
     // Mixed, not one or the other: the two are not as soft, which would show where one goes over into the other.
     float many = saturate(lengthways / cell - 1.0);
     // Most of it is untouched as a rule, and costs no more than a floor there.
@@ -624,7 +626,7 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     for (uint i = 0; i < looks; i++)
     {
         float2 there = clamp(local + reach * ((float(i) + 0.5) / float(looks) - 0.5), 0.0, ground.size);
-        pressed.add(ground, tilesAt(ground, sheet, slots, there, draw.scene.camera.xz), v.color.a, false, many / float(looks));
+        pressed.add(ground, tilesAt(ground, sheet, slots, there, draw.scene.camera.xz, apart), v.color.a, false, many / float(looks));
     }
     float4 drawn = pressed.drawn;
     // Where it ends is found per pixel, not where the mesh does, so that it is round and stays in place.

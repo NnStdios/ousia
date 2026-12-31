@@ -455,14 +455,21 @@ fn followEye(tiles: *LooseGroundTiles, presses: []const Press, moment: *const Mo
     // It may list some of those.
     tiles.by_distance.clearRetainingCapacity();
     if (!moment.fine) return;
-    const reach = tiles.ground.fine_reach + tiles.ground.sheetSize();
+    const reach = tiles.ground.fineReach() + tiles.ground.sheetSize();
     for (tiles.pressed.keys(), tiles.pressed.values()) |sheet, list| {
         // It may have had to go while farther away.
         try tiles.ensure(.{ .sheet = sheet, .part = 0 });
         const corner = tiles.ground.cornerOf(&tiles.ground.sheets[sheet]);
         const half = tiles.ground.sheetSize() / 2;
         if (@abs(corner[0] + half - moment.eye.x) > reach + half or @abs(corner[1] + half - moment.eye.z) > reach + half) continue;
-        for (list.items) |index| try tiles.ensureParts(sheet, &presses[index], moment);
+        for (0..tiles.ground.fine_parts * tiles.ground.fine_parts) |part| {
+            const key: Key = .{ .sheet = sheet, .part = @intCast(part + 1) };
+            if (tiles.pressed_parts[sheet] >> @intCast(part) & 1 == 0 or tiles.slotAt(key) != none or !tiles.isNear(key, moment.eye, 0)) continue;
+            for (list.items) |index| if (tiles.reaches(&presses[index], key)) {
+                try tiles.ensure(key);
+                break;
+            };
+        }
     }
 }
 
@@ -487,7 +494,7 @@ fn partOf(tiles: *const LooseGroundTiles, key: Key) [2]u32 {
 /// Whether any of a fine tile is within the reach of fine ones, and `slack` m.
 fn isNear(tiles: *const LooseGroundTiles, key: Key, eye: Vec3, slack: f32) bool {
     const corner, const size = tiles.squareOf(key);
-    const reach = tiles.ground.fine_reach + slack;
+    const reach = tiles.ground.fineReach() + slack;
     const x = @max(corner[0] - eye.x, eye.x - corner[0] - size);
     const z = @max(corner[1] - eye.z, eye.z - corner[1] - size);
     return @max(x, z) <= reach and tiles.apartInHeight(key, eye) <= reach_height;

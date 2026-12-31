@@ -106,6 +106,7 @@ const GpuBed = extern struct {
     cliffs: u32,
     lips: u32,
     overhang: f32,
+    waviness: [2]f32,
 };
 
 /// Must match `Step` in `shaders/loose_ground_sim.slang`.
@@ -494,6 +495,7 @@ fn gpuBed(sim: *const LooseGroundSim) GpuBed {
         .depth = sim.state.depth,
         .unevenness = sim.state.unevenness,
         .overhang = sim.state.overhang,
+        .waviness = sim.state.waviness,
         .spacing = sim.ground.?.spacing,
         .floors = made.images.descriptor(.floors),
         .shares = made.images.descriptor(.shares),
@@ -519,8 +521,8 @@ pub fn gpuGround(sim: *const LooseGroundSim) ?GpuGround {
         .skin_vertices = if (sim.skin) |*skin| skin.vertices.address else 0,
         .skin_rings = if (sim.skin) |*skin| skin.rings.address else 0,
         .skin_runs = if (sim.skin) |*skin| skin.runs.address else 0,
-        .fine_from = if (sim.state.fine) ground.fine_reach * fine_fades_from else 0,
-        .fine_to = if (sim.state.fine) ground.fine_reach else 0,
+        .fine_from = if (sim.state.fine) ground.fineReach() * fine_fades_from else 0,
+        .fine_to = if (sim.state.fine) ground.fineReach() else 0,
         .parts = ground.fine_parts,
         .part_size = size / @as(f32, @floatFromInt(ground.fine_parts)),
         .size = size,
@@ -689,6 +691,6 @@ const Recording = struct {
 
 comptime {
     std.debug.assert(@sizeOf(GpuPress) == 72 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 28);
-    std.debug.assert(@sizeOf(GpuBed) == 56 and @offsetOf(Step, "samples") == 88 and @sizeOf(Step) == 160);
-    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 160 and @offsetOf(GpuGround, "laid") == 208 and @sizeOf(GpuSheet) == 32);
+    std.debug.assert(@sizeOf(GpuBed) == 64 and @offsetOf(Step, "samples") == 96 and @sizeOf(Step) == 168);
+    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 168 and @offsetOf(GpuGround, "laid") == 216 and @sizeOf(GpuSheet) == 32);
 }

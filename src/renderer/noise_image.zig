@@ -31,6 +31,15 @@ fn random(at: [2]u32, which: u32) u8 {
 
 /// `noisePairAt(p, 0).x` of `shaders/ousia_noise.slang`, for what must know where it draws something; 0 to 1.
 pub fn noiseAt(p: [3]f32) f32 {
+    return noisesAt(1, p)[0];
+}
+
+/// All of `noisePairAt(p, 0)`, as `noiseAt`.
+pub fn noisePairAt(p: [3]f32) [2]f32 {
+    return noisesAt(2, p);
+}
+
+fn noisesAt(comptime count: usize, p: [3]f32) [count]f32 {
     var cell: [3]i64 = undefined;
     var part: [3]f32 = undefined;
     for (p, &cell, &part) |value, *whole, *f| {
@@ -38,7 +47,7 @@ pub fn noiseAt(p: [3]f32) f32 {
         const over = value - @floor(value);
         f.* = over * over * (3 - 2 * over);
     }
-    var sum: f32 = 0;
+    var sums: [count]f32 = @splat(0);
     for (0..8) |corner| {
         var weight: f32 = 1;
         var texel: [2]i64 = .{ cell[0], cell[1] };
@@ -47,9 +56,10 @@ pub fn noiseAt(p: [3]f32) f32 {
             weight *= if (step == 1) part[axis] else 1 - part[axis];
             if (axis < 2) texel[axis] += step else for (&texel, layer_offset) |*to, offset| to.* += offset * (cell[2] + step);
         }
-        sum += weight * @as(f32, @floatFromInt(random(.{ @intCast(@mod(texel[0], size)), @intCast(@mod(texel[1], size)) }, 0)));
+        const at = [2]u32{ @intCast(@mod(texel[0], size)), @intCast(@mod(texel[1], size)) };
+        for (&sums, 0..) |*sum, which| sum.* += weight * @as(f32, @floatFromInt(random(at, @intCast(which)))) / 255;
     }
-    return sum / 255;
+    return sums;
 }
 
 /// `patchesAt` of `shaders/ousia_noise.slang` for a `spacing` of 0.
@@ -75,6 +85,9 @@ test "noise has the image's values where its cells meet, the layer after above t
         const y: usize = @intCast(@mod(cell[1] + 17 * cell[2], size));
         const texel = pixels[(y * size + x) * 4 ..][0..4];
         try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(texel[0])) / 255, noiseAt(p), 1e-5);
+        const pair = noisePairAt(p);
+        try std.testing.expectEqual(noiseAt(p), pair[0]);
+        try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(texel[2])) / 255, pair[1], 1e-5);
         try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(texel[1])) / 255, noiseAt(.{ p[0], p[1], p[2] + 1 }), 1e-5);
         for (0..3) |axis| {
             var before = p;

@@ -58,6 +58,8 @@ public struct LooseBed
     public uint lips;
     // How far it wraps round edges by its own mesh, of what it does as a rule.
     public float overhang;
+    // Where it is the least wavy and where the most, of what it is as a rule.
+    public float2 waviness;
 };
 
 // Must match `Patch` in src/renderer/LooseGroundPatches.zig.
@@ -523,8 +525,17 @@ public float2 skinLightPlace(LooseBed bed, uint sheet, float2 light_at)
 // each is gone before the mesh is too coarse for it, or it would change shape as one gets nearer.
 public float2 unevenLeft(float away)
 {
-    return 1.0 - smoothstep(float2(8.0, 2.5), float2(24.0, 7.0), float2(away));
+    return 1.0 - smoothstep(float2(8.0, 4.0), float2(24.0, 13.0), float2(away));
 }
+
+// How wavy what lies there is, by `wavers`, a noise with cells of about a metre.
+float wavinessBy(LooseBed bed, float wavers)
+{
+    return lerp(bed.waviness.x, bed.waviness.y, smoothstep(0.3, 0.7, wavers));
+}
+
+// However wavy, some is left everywhere. Must match `thinner_most` in src/renderer/LooseGround.zig.
+static const float thinner_most = 0.85;
 
 // The share of `full` that lies `ledges` m from where it ends at ledges as deep as `drops`, `leasts` right there.
 // Where much is left there it gets thin in a straight line, so that over the steps of a stair it is a slope. Must
@@ -549,8 +560,10 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
     // Two sizes of unevenness, turned so that no cell of the noise lines up with a
     // wall, and with the height, so that floors above each other are not alike.
     float3 turned = float3(0.8 * at.x - 0.6 * at.y, 2.3 * world.y, 0.6 * at.x + 0.8 * at.y);
-    float2 bumps = float2(noisePairAt(turned * 0.8, 0.0).x, noisePairAt(turned * 2.9 + 17.0, 0.0).x);
-    float uneven = 1.0 - bed.unevenness * dot(float2(0.75, 0.25), lerp(float2(0.5), bumps, uneven_left));
+    float2 large = noisePairAt(turned * 0.8, 0.0);
+    float2 bumps = float2(large.x, noisePairAt(turned * 2.9 + 17.0, 0.0).x);
+    float thinner = min(bed.unevenness * wavinessBy(bed, large.y), thinner_most);
+    float uneven = 1.0 - thinner * dot(float2(0.55, 0.45), lerp(float2(0.5), bumps, uneven_left));
     float full = bed.depth * share * uneven;
     if (bed.bare_depth > 0.0 && full > 0.0)
         full = max(full - bed.bare_depth * patchesAt(world, bed.bare_share, bed.bare_seed, 0.0), 0.0);
@@ -758,20 +771,27 @@ public float skinLitBelow(SkinRound round_, float y)
 // An edge that drops more is no mere step, m: `deep_from` in src/renderer/LooseGroundSkinMaker.zig.
 static const float skin_deep_from = 0.35;
 
+// By how much less it stands out and hangs down in places, where it is as wavy as a rule, and at most.
+static const float2 round_wavers = float2(0.45, 0.7);
+static const float round_wavers_most = 0.9;
+
 // At a ring, whose corner of the top is `at`.
-public SkinRound skinRoundAt(SkinRing ring, float3 at, SkinTop top, float overhang)
+public SkinRound skinRoundAt(LooseBed bed, SkinRing ring, float3 at, SkinTop top)
 {
+    float overhang = bed.overhang;
     float height = max(top.height, 0.0);
-    float wide = noisePairAt(at * round_waves, 0.0).x;
+    float2 wide = noisePairAt(at * round_waves, 0.0);
     float ragged = 0.65 * noisePairAt(at.zyx * round_ragged.x, 0.0).x + 0.35 * noisePairAt(at * round_ragged.y, 0.0).x;
+    float2 less = min(round_wavers * wavinessBy(bed, wide.y), round_wavers_most) * smoothstep(0.15, 0.85, float2(1.0 - wide.x, 1.0 - ragged));
     // What lies on the next floor covers it as high as it reaches there.
     float level = lerp(top.beside, top.full, smoothstep(skin_deep_from - 0.05, skin_deep_from, ring.over()));
     float free = saturate((height + ring.over() - level) / max(rim_share * top.full, 1e-3));
     SkinRound found;
     found.height = height;
-    found.out_ = min(min(round_out * overhang, round_most), min(round_out_share * overhang, round_out_share_most) * height) * pow(saturate(top.full / round_grown), round_grows) * (0.65 + 0.35 * wide) * free;
-    found.hangs = round_hangs_least + min(min(round_hangs * overhang, round_most - round_hangs_least), round_hangs_share * overhang * top.full) * smoothstep(0.3, 0.75, ragged) * free;
-    found.hangs = min(found.hangs, round_hangs_by_out * found.out_) * ring.wraps();
+    found.out_ = min(min(round_out * overhang, round_most), min(round_out_share * overhang, round_out_share_most) * height) * pow(saturate(top.full / round_grown), round_grows) * (1.0 - less.x) * free;
+    found.hangs = round_hangs_least + min(min(round_hangs * overhang, round_most - round_hangs_least), round_hangs_share * overhang * top.full) * free;
+    // The waves last, or it would hang down in a straight line wherever how far it stands out is the least.
+    found.hangs = min(found.hangs, round_hangs_by_out * found.out_) * (1.0 - less.y) * ring.wraps();
     found.out_ *= ring.wraps();
     float gap = ring.gap();
     found.out_ = lerp(found.out_, 0.5 * ring.width() + round_into_gap, gap);
@@ -1209,6 +1229,15 @@ uint checkedSlot(uint slot)
 // The tiles over `local`, m from the corner of a sheet whose slots start at `slots`, the camera being at `eye`.
 public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 local, float2 eye)
 {
+    return tilesAt(ground, sheet, slots, local, eye, 0.0);
+}
+
+// Between how many fine cells lying between two looks at them the coarse ones, each about the middle of those, show instead.
+static const float2 fine_cells_most = float2(1.0, 2.2);
+
+// The same for looks that are `apart`, m.
+public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 local, float2 eye, float apart)
+{
     LooseTiles at;
     at.share = 0.0;
     at.coarse = no_slot;
@@ -1224,6 +1253,7 @@ public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 lo
     {
         float2 away = abs(local + ground.bed.sheets[sheet].corner - eye);
         at.share = 1.0 - smoothstep(ground.fine_from, ground.fine_to, max(away.x, away.y));
+        at.share *= 1.0 - smoothstep(fine_cells_most.x, fine_cells_most.y, apart * float(tile_cells) / ground.part_size);
     }
     int2 part = clamp(int2(floor(local / ground.part_size)), 0, int(ground.parts) - 1);
     if (at.share > 0.0)

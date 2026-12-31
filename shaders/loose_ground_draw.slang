@@ -395,7 +395,7 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRing ring, float row)
         world.y = v.at.y + lerp(top.height, low, row / float(skin_rows - 1));
         return skinVertexAt(v, top, world, normal, v.lightAt(), skin_top);
     }
-    SkinRound round_ = skinRoundAt(ring, v.at, top, ground.bed.overhang);
+    SkinRound round_ = skinRoundAt(ground.bed, ring, v.at, top);
     float2 out_ = ring.out_();
     if (top.height > 0.0 && row > 0.0)
     {
