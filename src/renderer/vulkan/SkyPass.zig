@@ -30,7 +30,9 @@ const Light = extern struct {
     ambient: [4]f32,
     directional: [3][4]f32,
     sun_count: u32,
-    padding: [3]u32 = @splat(0),
+    baked_through: f32,
+    share: f32,
+    padding: u32 = 0,
     suns: [Sky.layers_max]Sun,
 };
 
@@ -72,9 +74,16 @@ const Layer = extern struct {
     direction: [3]f32 = @splat(0),
     use: Use = .unbaked_only,
     world_to_image: [3][4]f32 = @splat(@splat(0)),
+    baked: u32 = 0,
+    optical_depth: f32 = 0,
+    height: f32 = 0,
+    colored: f32 = 0,
+    drift: [2]f32 = @splat(0),
+    light_gain: f32 = 0,
+    padding2: u32 = 0,
 
     /// Must match the `layer_` constants in `shaders/sky.slang`.
-    const Kind = enum(u32) { none, atmosphere, image, sun };
+    const Kind = enum(u32) { none, atmosphere, image, sun, clouds };
 
     /// `Sky.Sun.use`: from `first_shadowed` on, the sun's shadow slot. Must
     /// match the `use_` constants in `shaders/sky.slang`.
@@ -96,7 +105,8 @@ const Layers = extern struct {
     atmosphere: Atmosphere,
     has_atmosphere: u32,
     count: u32,
-    padding: [2]u32 = @splat(0),
+    is_baked: u32,
+    padding: u32 = 0,
     layers: [Sky.layers_max]Layer,
 };
 
@@ -256,6 +266,7 @@ pub fn update(pass: *SkyPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuf
     if (pass.made) |made| {
         if (std.meta.eql(made, sky)) return;
     }
+    const only_drifts = if (pass.made) |made| made.onlyDrifts(sky) else false;
     const remake_tables = if (pass.made) |made| !pass.tables_made or sky.changesAtmosphere(made) else true;
     pass.made = sky;
 
@@ -275,6 +286,15 @@ pub fn update(pass: *SkyPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuf
         .dst_stage_mask = .{ .compute_shader = true },
         .dst_access_mask = .{ .shader_storage_read = true },
     });
+    if (only_drifts) {
+        barrier.memory(vkd, command_buffer, .{
+            .src_stage_mask = .{ .all_transfer = true },
+            .src_access_mask = .{ .transfer_write = true },
+            .dst_stage_mask = .{ .vertex_shader = true, .fragment_shader = true, .compute_shader = true },
+            .dst_access_mask = .{ .shader_storage_read = true },
+        });
+        return;
+    }
     if (layers.has_atmosphere == 0) {
         pass.tables_made = false;
     } else {
@@ -333,6 +353,7 @@ fn layersOf(sky: Sky, textures: *const Textures) Layers {
         .atmosphere = atmosphereOf(sky.atmosphere() orelse .{}),
         .has_atmosphere = @intFromBool(sky.atmosphere() != null),
         .count = 0,
+        .is_baked = @intFromBool(sky.is_baked),
         .layers = @splat(.{}),
     };
     var has_atmosphere = false;
@@ -362,6 +383,16 @@ fn layersOf(sky: Sky, textures: *const Textures) Layers {
                 .sun_cos_radius = @cos(std.math.degreesToRadians(sun.angular_diameter_degrees) / 2),
                 .direction = .{ sun.direction.x, sun.direction.y, sun.direction.z },
                 .use = .of(&sky, i),
+                .baked = @intFromBool(sun.baked),
+            },
+            .clouds => |clouds| .{
+                .kind = .clouds,
+                .opacity = std.math.clamp(clouds.cover, 0, 1),
+                .optical_depth = @max(clouds.optical_depth, 0),
+                .height = @max(clouds.height, 0.1),
+                .colored = std.math.clamp(clouds.sun_color_share, 0, 1),
+                .drift = clouds.drift,
+                .light_gain = @max(clouds.light_gain, 0),
             },
         };
         out.layers[out.count] = written;
@@ -479,6 +510,6 @@ fn failed(what: []const u8, err: anyerror) Error {
 }
 
 comptime {
-    std.debug.assert(@sizeOf(Light) == 336 and @sizeOf(Atmosphere) == 96 and @sizeOf(Layer) == 96 and @sizeOf(Layers) == 880);
+    std.debug.assert(@sizeOf(Light) == 336 and @sizeOf(Atmosphere) == 96 and @sizeOf(Layer) == 128 and @sizeOf(Layers) == 1136);
     std.debug.assert(std.enums.values(Table).len == Textures.sky_tables);
 }

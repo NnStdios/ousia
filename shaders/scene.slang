@@ -116,8 +116,10 @@ public struct SkyLight
     public float4 directional[3];
     // Soft suns are in `ambient` and `directional` instead.
     public uint sun_count;
-    public uint padding0;
-    public uint padding1;
+    // How much of the light of what is baked into the scene clouds let through; see `bakedUnderSky`.
+    public float baked_through;
+    // How much of the answers to this sky counts: less than 1 where the scene's lightmap has its light.
+    public float share;
     public uint padding2;
     public SkySun suns[sky_suns_max];
 };
@@ -370,7 +372,21 @@ public float3 skyResponse(Scene* scene, float3 color, float3 direction)
     if (scene.has_sky == 0)
         return float3(0.0);
     SkyLight* sky = scene.sky;
-    return color * skyRadiance(sky, direction);
+    return color * skyRadiance(sky, direction) * sky.share;
+}
+
+// `baked` light at a spot whose bake found it sees `color` of the sky, as
+// clouds in front of a sun in that light leave it. The bake does not say
+// what of it is the sun's, so all of it dims where much sky is seen.
+public float3 bakedUnderSky(Scene* scene, float3 baked, float3 color)
+{
+    return scene.has_sky == 0 ? baked : baked * bakedKept(scene.sky, dot(color, float3(1.0 / 3.0)));
+}
+
+// How much of the baked light clouds leave at a spot seeing `seen` of the sky, 0 to 1.
+public float bakedKept(SkyLight* sky, float seen)
+{
+    return lerp(1.0, sky.baked_through, smoothstep(0.0, 0.08, seen));
 }
 
 uint tileOf(float ndc, uint count)
@@ -872,9 +888,11 @@ float probeAmbient(Scene* scene, ReflectionProbe* probe, float3 n)
     float3 own = float3(probe.ambient[faces.x], probe.ambient[faces.y], probe.ambient[faces.z]);
     if (scene.has_sky != 0)
     {
-        own.x += probe.sky[faces.x].w * luminance(skyRadiance(scene.sky, probe.sky[faces.x].xyz));
-        own.y += probe.sky[faces.y].w * luminance(skyRadiance(scene.sky, probe.sky[faces.y].xyz));
-        own.z += probe.sky[faces.z].w * luminance(skyRadiance(scene.sky, probe.sky[faces.z].xyz));
+        for (uint axis = 0; axis < 3; axis++)
+        {
+            float4 seen = probe.sky[faces[axis]];
+            own[axis] = own[axis] * bakedKept(scene.sky, seen.w) + seen.w * luminance(skyRadiance(scene.sky, seen.xyz)) * scene.sky.share;
+        }
     }
     return dot(weights, own);
 }
@@ -958,7 +976,7 @@ float3 ambientLight(DrawData* data, Scene* scene, float3 n)
 // Face `face` of the ambient cube, its answer to the sky included.
 float3 ambientFace(DrawData* data, Scene* scene, uint face)
 {
-    return data.ambient[face].rgb + skyResponse(scene, data.sky_color[face].rgb, data.sky_direction[face].xyz);
+    return bakedUnderSky(scene, data.ambient[face].rgb, data.sky_color[face].rgb) + skyResponse(scene, data.sky_color[face].rgb, data.sky_direction[face].xyz);
 }
 
 float3 bakedModelLight(DrawData* data, Scene* scene, float3 n)

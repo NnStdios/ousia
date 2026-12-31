@@ -133,7 +133,7 @@ float3 weatherLight(ParticleKind kind)
     float3 light = kind.light;
     if (draw.scene.has_sky == 0)
         return light;
-    light += sky.ambient.rgb;
+    light = light * sky.baked_through + sky.ambient.rgb * sky.share;
     for (uint i = 0; i < sky.sun_count; i++)
     {
         if (sky.suns[i].light.w != 0.0)

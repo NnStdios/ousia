@@ -99,7 +99,7 @@ float3 bakedLight(float3 normal, float2 uv, uint lightmap, uint sky_color, uint 
         return light;
     float3 color = plain ? textures[NonUniformResourceIndex(sky_color)].SampleLevel(clamp_sampler, uv, 0.0).rgb : lightmapRead(sky_color, uv);
     float3 direction = textures[NonUniformResourceIndex(sky_direction)].SampleLevel(clamp_sampler, uv, 0.0).rgb * 2.0 - 1.0;
-    return light + skyResponse(draw.scene, color, direction);
+    return bakedUnderSky(draw.scene, light, color) + skyResponse(draw.scene, color, direction);
 }
 
 void worldLight(WorldVertex v, Surface surface, out float3 light, out float3 reflected)

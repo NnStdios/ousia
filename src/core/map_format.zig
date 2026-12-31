@@ -56,13 +56,13 @@ pub const Surface = extern struct {
 pub const Material = material_format.Material;
 
 /// A baked lightmap image, by path, with how its texels answer the sky
-/// when the sky is `SkyLight.live`.
+/// when the sky is not `SkyLight.baked`.
 pub const Lightmap = extern struct {
-    /// The light from the map's own lights (and with a `SkyLight.baked`
-    /// sky, from the sky): linear RGB, as a white surface gives it off.
+    /// The light from the map's own lights (and unless the sky is
+    /// `SkyLight.live`, from the sky): linear RGB, as a white surface gives it off.
     texture: Str,
     /// Per texel, the share of the sky it sees (linear RGB, bounces
-    /// included); empty when the sky is baked into `texture`.
+    /// included); empty when the sky is only baked into `texture`.
     sky_color: Str = .empty,
     /// Per texel, its mean direction to the sky it sees, stored linear as
     /// 0.5 + 0.5 * xyz; empty when `sky_color` is.
@@ -198,6 +198,10 @@ pub const SkyLight = enum(u32) {
     /// The lightmap and probes store how each spot answers the sky, so the
     /// map follows the sky live as the game changes it.
     live,
+    /// Baked into the lightmap and probes along with the sun's, as other
+    /// tools' lightmaps have it, but how each spot answers the sky is stored
+    /// too: clouds that hide the sky it was baked under can take its place.
+    replaceable,
 };
 
 /// The map's sky as its author set it, for the game to start from; the

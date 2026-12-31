@@ -25,7 +25,7 @@ float4 sampleNoise(float2 p)
 }
 
 // How much of a pattern to show where a pixel spans `width` cells.
-float detailLeft(float width)
+public float detailLeft(float width)
 {
     return 1.0 - smoothstep(0.5, 1.5, width);
 }
@@ -115,6 +115,15 @@ public float noiseExact(float3 p)
     float2 high = lerp(loadNoise(at + int2(0, 1)), loadNoise(at + int2(1, 1)), f.x);
     float2 layers = lerp(low, high, f.y);
     return lerp(0.5, lerp(layers.x, layers.y, f.z), detailLeft(pixelWidth(p)));
+}
+
+// Two noises that have nothing to do with each other, exact as `noiseExact` and without its fading.
+public float2 noisePairExact(float2 p)
+{
+    float2 cell = floor(p);
+    float2 f = eased(p - cell);
+    int2 at = int2(cell);
+    return lerp(lerp(loadNoise(at), loadNoise(at + int2(1, 0)), f.x), lerp(loadNoise(at + int2(0, 1)), loadNoise(at + int2(1, 1)), f.x), f.y);
 }
 
 float2 loadNoise(int2 at)

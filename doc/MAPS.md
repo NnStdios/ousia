@@ -165,7 +165,7 @@ All optional. Add them under **Scene Properties > Custom Properties > New**, the
 
 | Property | Type | Default | Meaning |
 |---|---|---|---|
-| `sky_light` | String | `live` | `live`: the game's sky lights the map as it changes (above). `baked`: `sky_color` is baked in. `lighting` other than `bake` always bakes it. |
+| `sky_light` | String | `live` | `live`: the game's sky lights the map as it changes (above). `baked`: `sky_color` is baked in. With `lighting` `external` this does nothing: the image is taken to hold the light of sun and sky on a clear day, and what each spot sees of the sky is stored beside it, so that clouds can dim it. |
 | `sky_color` | Float Array, 3, subtype Linear Color | black | With `sky_light` `baked`: light from the sky, where rays leave the map. About `0.2 0.3 0.45` for a clear day. |
 | `sky_haze` | Float | 1 | How hazy the live sky starts: 1 is a clear day, more is whiter and hazier. |
 | `sky_ground_color` | Float Array, 3, subtype Linear Color | `0.3 0.3 0.3` | Colour of the ground below the live sky's horizon, which also lights the sky from below. |

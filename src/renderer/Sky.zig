@@ -25,6 +25,9 @@ pub const shadowed_suns_max = 4;
 /// `layers[0..layer_count]` are drawn, farthest first; see `active`.
 layers: [layers_max]Layer = defaultLayers(),
 layer_count: u8 = 2,
+/// The scene's lightmap already holds this sky's light, as it is without
+/// clouds: how spots answer the sky counts only as far as clouds hide it.
+is_baked: bool = false,
 
 pub const Layer = union(enum) {
     /// An unused slot.
@@ -32,6 +35,7 @@ pub const Layer = union(enum) {
     atmosphere: Atmosphere,
     image: Image,
     sun: Sun,
+    clouds: Clouds,
 };
 
 /// The planet's air, scattering the light of every sun in the sky. A sky
@@ -92,6 +96,28 @@ pub const Image = struct {
     }
 };
 
+/// A layer of clouds over the whole scene, lit by the suns behind it, whose
+/// light it dims. It lights the scene evenly, as clouds of its cover do on
+/// average: no shadow of a single cloud passes over the ground.
+pub const Clouds = struct {
+    /// How much of the sky they cover: 0 is none, 1 all of it.
+    cover: f32 = 0.5,
+    /// How thick they are, as an optical depth: 5 is a thin veil with the
+    /// sun showing through, 20 a grey day, 60 rain about to fall.
+    optical_depth: f32 = 20,
+    /// Of their undersides above the scene's origin, km.
+    height: f32 = 1.5,
+    /// How much of the suns' colour they take on, 0 to 1: real ones all of
+    /// it, less keeps them grey under a sun coloured for its look.
+    sun_color_share: f32 = 1,
+    /// Multiplies the light they give the scene, but not how they look: eyes
+    /// get used to a grey day, a picture that is always exposed alike does not.
+    light_gain: f32 = 1,
+    /// How far they have drifted, km along x and z. Changing only this is
+    /// nearly free and lights nothing anew, so it may change every frame.
+    drift: [2]f32 = .{ 0, 0 },
+};
+
 /// A sun: a disc drawn in the sky and a light on the scene.
 pub const Sun = struct {
     /// Unit length, toward the sun; below the horizon an atmosphere hides it.
@@ -105,6 +131,9 @@ pub const Sun = struct {
     /// How it lights the scene. Its disc, and the light an atmosphere
     /// scatters from it, are the same for all.
     use: Use = .unbaked_only,
+    /// It is also in the scene's lightmap, whose light then dims outdoors
+    /// where clouds in front of this sun do. Lamps baked outdoors dim with it.
+    baked: bool = false,
 
     pub const Use = enum {
         /// Lights directly, without shadows, only what has no baked light:
@@ -181,6 +210,15 @@ pub fn changesAtmosphere(previous: Sky, next: Sky) bool {
     return !std.meta.eql(a, b);
 }
 
+/// Whether `next` lights and looks as `previous`, but for where its clouds are.
+pub fn onlyDrifts(previous: Sky, next: Sky) bool {
+    var moved = previous;
+    for (moved.layers[0..moved.layer_count], next.layers[0..moved.layer_count]) |*layer, wanted| {
+        if (layer.* == .clouds and wanted == .clouds) layer.clouds.drift = wanted.clouds.drift;
+    }
+    return std.meta.eql(moved, next);
+}
+
 /// The matrix turning a direction in an image into the world, rows first:
 /// yaw about +Y times pitch about +X times roll about +Z, so roll turns the
 /// image first and yaw last. Angles in degrees.
@@ -222,6 +260,17 @@ test "only the atmosphere's own parameters remake its tables" {
     var hazy = noon;
     hazy.layers[0].atmosphere.mie_scattering *= 4;
     try testing.expect(noon.changesAtmosphere(hazy));
+}
+
+test "clouds that only drift leave the light as it is" {
+    var sky: Sky = .{ .layer_count = 3 };
+    sky.layers[2] = .{ .clouds = .{} };
+    var later = sky;
+    later.layers[2].clouds.drift = .{ 3, 1 };
+    try testing.expect(sky.onlyDrifts(later));
+    later.layers[2].clouds.cover = 0.6;
+    try testing.expect(!sky.onlyDrifts(later));
+    try testing.expect(!sky.onlyDrifts(.{}));
 }
 
 test "a sky gaining an atmosphere remakes the tables, losing one does not" {

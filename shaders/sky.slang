@@ -7,6 +7,7 @@
 // Distances are in km; the planet's centre is straight below the scene's
 // origin, `view_height` under it, and +Y is up.
 
+import ousia_noise;
 import scene;
 
 static const float pi = 3.14159265358979;
@@ -39,6 +40,7 @@ struct Atmosphere
 static const uint layer_atmosphere = 1;
 static const uint layer_image = 2;
 static const uint layer_sun = 3;
+static const uint layer_clouds = 4;
 
 // Must match `Layer.Use` in src/renderer/vulkan/SkyPass.zig.
 static const uint use_soft = 1;
@@ -52,7 +54,7 @@ struct SkyLayer
     // Image: its slot in `textures`; 1 to pick mip levels when drawing it.
     uint image;
     uint mipmaps;
-    // Image: how much it covers what is behind it.
+    // Image: how much it covers what is behind it; clouds: how much of the sky they cover.
     float opacity;
     // Image: its tint; sun: its illuminance.
     float3 color;
@@ -64,6 +66,16 @@ struct SkyLayer
     uint use;
     // Image: rows of the matrix turning a world direction into the image's (xyz).
     float4 world_to_image[3];
+    // Sun: 1 when it is in the scene's lightmap too.
+    uint baked;
+    // Clouds: their optical depth, their height, how much of the suns' colour they take on, how far
+    // they drifted along x and z, and how much more they light the scene than they show.
+    float optical_depth;
+    float height;
+    float colored;
+    float2 drift;
+    float light_gain;
+    uint padding2;
 };
 
 // Must match `layers_max` in src/renderer/Sky.zig.
@@ -76,7 +88,9 @@ struct SkyLayers
     // 1 when one of the layers is the atmosphere.
     uint has_atmosphere;
     uint count;
-    uint2 padding;
+    // 1 when the scene's lightmap holds this sky's light, without clouds.
+    uint is_baked;
+    uint padding;
     SkyLayer layers[layers_max];
 };
 
@@ -471,6 +485,108 @@ float3 sunDisc(SkyLayer layer, float3 direction)
     return layer.color * limb / solid_angle;
 }
 
+// How thick the clouds are, as an optical depth, where their pattern is
+// `n`, 0 to 1: a layer covering more has less of it cut away.
+float cloudDepth(SkyLayer layer, float n)
+{
+    static const float none_from = 1.05;
+    static const float all_from = -0.7;
+    return layer.optical_depth * max(n - lerp(none_from, all_from, layer.opacity), 0.0);
+}
+
+// How much of the light on top of a cloud of optical `depth` comes out
+// below it, scattered every way.
+float cloudThrough(float depth)
+{
+    static const float forward = 0.85;
+    return 1.0 / (1.0 + 0.75 * (1.0 - forward) * depth);
+}
+
+// The clouds' pattern at `p`, km, 0 to 1, in the detail a pixel of `width` km shows.
+float cloudPattern(float2 p, float width)
+{
+    float2 warp = noisePairExact(p * 0.21) - 0.5;
+    p = p * 0.38 + warp * 0.7;
+    width *= 0.38;
+    float sum = 0.0;
+    float amplitude = 0.5;
+    for (uint octave = 0; octave < 6; octave++)
+    {
+        sum += amplitude * detailLeft(width) * (noisePairExact(p).x - 0.5);
+        p = float2(1.62 * p.x - 1.22 * p.y, 1.22 * p.x + 1.62 * p.y) + 17.3;
+        width *= 2.03;
+        amplitude *= 0.6;
+    }
+    return saturate(0.5 + 1.5 * sum);
+}
+
+// What the suns behind layer `clouds` give the top of it, on a level surface.
+float3 sunsOver(SkyData* data, uint clouds)
+{
+    float3 sum = float3(0.0);
+    for (uint i = 0; i < clouds; i++)
+    {
+        SkyLayer layer = data.sky.layers[i];
+        if (layer.kind == layer_sun)
+            sum += layer.color * max(layer.direction.y, 0.0) * transmittanceBetween(data, i + 1, clouds, layer.direction);
+    }
+    return sum;
+}
+
+// `behind`, the light from along unit `direction`, with the clouds of layer
+// `index` in front of it: drawn cloud by cloud, or else as their average.
+float3 cloudsOver(SkyData* data, uint index, float3 direction, float3 behind, bool drawn, float footprint)
+{
+    SkyLayer layer = data.sky.layers[index];
+    float3 suns = sunsOver(data, index);
+    suns = lerp(float3(luminance(suns)), suns, layer.colored);
+    // The share of the light from behind that comes straight through, and of what is scattered below.
+    float straight = 0.0;
+    float scattered = 0.0;
+    if (drawn && direction.y > 0.0)
+    {
+        float r = data.sky.atmosphere.bottom + data.sky.atmosphere.view_height;
+        float down = r * direction.y;
+        float distance = sqrt(down * down + layer.height * (2.0 * r + layer.height)) - down;
+        float2 p = direction.xz * distance - layer.drift;
+        float depth = cloudDepth(layer, cloudPattern(p, footprint * distance * distance / layer.height));
+        straight = exp(-depth);
+        scattered = (1.0 - straight) * cloudThrough(depth);
+        // The air between hides far clouds as it does the sky behind them, unless they are all there is.
+        static const float seen_far = 30.0;
+        float hidden = (1.0 - exp(-distance / seen_far)) * (1.0 - smoothstep(0.6, 1.0, layer.opacity));
+        straight = lerp(straight, 1.0, hidden);
+        scattered *= 1.0 - hidden;
+    }
+    else
+    {
+        float2 mean = cloudMean(layer);
+        straight = mean.x;
+        scattered = mean.y * layer.light_gain;
+    }
+    // The planet's ground is lit by what comes through.
+    if (direction.y <= 0.0)
+        return behind * (straight + scattered);
+    // An overcast sky is three times as bright straight up as at the horizon (CIE).
+    float3 below = suns / pi * (9.0 / 7.0) * (1.0 + 2.0 * direction.y) / 3.0;
+    return behind * (straight + scattered) + below * scattered;
+}
+
+// The average of what `cloudsOver` finds over all the clouds of a layer:
+// what comes straight through, and what is scattered below.
+float2 cloudMean(SkyLayer layer)
+{
+    static const uint samples = 8;
+    float2 sum = float2(0.0);
+    for (uint i = 0; i < samples; i++)
+    {
+        float depth = cloudDepth(layer, lerp(0.15, 0.85, (float(i) + 0.5) / float(samples)));
+        float straight = exp(-depth);
+        sum += float2(straight, (1.0 - straight) * cloudThrough(depth));
+    }
+    return sum / float(samples);
+}
+
 // The sky's light from along unit `direction`: every layer drawn over the
 // ones behind it. Images are read from the mip level for `footprint`
 // radians, or for drawing (`drawn`) from the full-size image when their
@@ -494,22 +610,38 @@ float3 skyLight(SkyData* data, float3 direction, bool drawn, float footprint)
         }
         else if (layer.kind == layer_sun && drawn)
             light += sunDisc(layer, direction);
+        else if (layer.kind == layer_clouds)
+            light = cloudsOver(data, i, direction, light, drawn, footprint);
     }
     return light;
 }
 
 // How much of the light from along unit `direction` the layers from
-// `first` on let through.
-float3 transmittanceFrom(SkyData* data, uint first, float3 direction)
+// `first` to before `end` let through.
+float3 transmittanceBetween(SkyData* data, uint first, uint end, float3 direction)
 {
     float3 through = float3(1.0);
-    for (uint i = first; i < data.sky.count; i++)
+    for (uint i = first; i < end; i++)
     {
         SkyLayer layer = data.sky.layers[i];
         if (layer.kind == layer_atmosphere)
             through *= atmosphereTransmittance(data.sky.atmosphere, direction);
         else if (layer.kind == layer_image)
             through *= 1.0 - layer.opacity;
+        else if (layer.kind == layer_clouds)
+            through *= cloudMean(layer).x;
+    }
+    return through;
+}
+
+// How much light the clouds from layer `first` on let straight through.
+float cloudsThrough(SkyData* data, uint first)
+{
+    float through = 1.0;
+    for (uint i = first; i < data.sky.count; i++)
+    {
+        if (data.sky.layers[i].kind == layer_clouds)
+            through *= cloudMean(data.sky.layers[i]).x;
     }
     return through;
 }
@@ -565,12 +697,15 @@ void computeLight(uint3 thread : SV_GroupThreadID)
     for (uint axis = 0; axis < 3; axis++)
         data.light.directional[axis] = float4(light_sums[0][axis + 1] * solid_angle * 0.488603 * 0.488603, 0.0);
     uint suns = 0;
+    float baked_through = data.sky.is_baked != 0 ? cloudsThrough(data, 0) : 1.0;
     for (uint i = 0; i < data.sky.count; i++)
     {
         SkyLayer layer = data.sky.layers[i];
         if (layer.kind != layer_sun)
             continue;
-        float3 light = layer.color * transmittanceFrom(data, i + 1, layer.direction);
+        float3 light = layer.color * transmittanceBetween(data, i + 1, data.sky.count, layer.direction);
+        if (layer.baked != 0)
+            baked_through = cloudsThrough(data, i + 1);
         if (layer.use == use_soft)
         {
             data.light.ambient.rgb += light * 0.282095 * 0.282095;
@@ -584,6 +719,8 @@ void computeLight(uint3 thread : SV_GroupThreadID)
         suns++;
     }
     data.light.sun_count = suns;
+    data.light.baked_through = baked_through;
+    data.light.share = data.sky.is_baked != 0 ? 1.0 - baked_through : 1.0;
 }
 
 struct SkyVertex

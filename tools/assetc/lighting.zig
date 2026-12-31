@@ -99,12 +99,13 @@ pub fn apply(
     diagnostics: *std.Io.Writer,
 ) Error!Result {
     var sky = settings.sky;
-    if (settings.mode != .bake) sky.light = .baked;
+    if (settings.mode == .none) sky.light = .baked;
+    if (settings.mode == .external) sky.light = .replaceable;
     if (settings.mode == .none or map.indices.len == 0) {
         try setSky(allocator, map, sky);
         return .{};
     }
-    const live_sky = sky.light == .live;
+    const has_sky_answers = sky.light != .baked;
     const inputs: []const []const u8 = if (settings.mode == .external and settings.lightmap_image != null)
         try allocator.dupe([]const u8, &.{settings.lightmap_image.?})
     else
@@ -125,19 +126,23 @@ pub fn apply(
             break :atlas null;
         },
     };
-    var rays: RayScene = try .init(allocator, map, looks, if (live_sky) @splat(0) else settings.sky_color);
+    var rays: RayScene = try .init(allocator, map, looks, if (sky.light == .live) @splat(0) else settings.sky_color);
     defer rays.deinit(allocator);
     var baked: lightmap_bake.Result = if (atlas) |a|
-        try lightmap_bake.bake(allocator, .{ .rays = &rays, .atlas = a, .live_sky = live_sky }, settings.bake)
+        try lightmap_bake.bake(allocator, .{ .rays = &rays, .atlas = a, .live_sky = has_sky_answers }, settings.bake)
     else baked: {
         const full_path = try std.fs.path.joinZ(allocator, &.{ input_folder, settings.lightmap_image.? });
         defer allocator.free(full_path);
-        break :baked .{ .light = try loadImage(allocator, full_path, diagnostics) };
+        var light = try loadImage(allocator, full_path, diagnostics);
+        errdefer light.deinit(allocator);
+        var traced = try lightmap_bake.bake(allocator, .{ .rays = &rays, .atlas = .{ .width = light.width, .height = light.height }, .live_sky = true }, settings.bake);
+        traced.light.deinit(allocator);
+        break :baked .{ .light = light, .sky = traced.sky };
     };
     defer baked.deinit(allocator);
     if (settings.mode == .external) try seams.close(allocator, map, &baked.light);
     const image = baked.light;
-    const probes = try probe_bake.bake(allocator, .{ .rays = &rays, .lightmap = image, .live_sky = live_sky, .sky_lightmap = baked.sky }, settings.probes, diagnostics);
+    const probes = try probe_bake.bake(allocator, .{ .rays = &rays, .lightmap = image, .live_sky = has_sky_answers, .sky_lightmap = baked.sky }, settings.probes, diagnostics);
     const ktx2 = try encodeLight(allocator, image);
     errdefer allocator.free(ktx2);
     var result: Result = .{ .ktx2 = ktx2, .inputs = inputs };
