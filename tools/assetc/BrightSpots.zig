@@ -223,6 +223,8 @@ pub const Aim = struct {
     bright: *const BrightSpots,
     /// Per group, how likely a ray goes to it.
     shares: []f32,
+    /// How likely to it or a group before it.
+    shares_until: []f32,
     origin: Vec3 = .zero,
     normal: Vec3 = .zero,
     /// Rays aimed at bright spots, and rays spread evenly beside them.
@@ -230,11 +232,14 @@ pub const Aim = struct {
     spread: f32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, bright: *const BrightSpots) error{OutOfMemory}!Aim {
-        return .{ .bright = bright, .shares = try allocator.alloc(f32, bright.groups.items.len) };
+        const shares = try allocator.alloc(f32, bright.groups.items.len);
+        errdefer allocator.free(shares);
+        return .{ .bright = bright, .shares = shares, .shares_until = try allocator.alloc(f32, shares.len) };
     }
 
     pub fn deinit(aim: *Aim, allocator: std.mem.Allocator) void {
         allocator.free(aim.shares);
+        allocator.free(aim.shares_until);
         aim.* = undefined;
     }
 
@@ -256,9 +261,12 @@ pub const Aim = struct {
         }
         aim.aimed = if (sums[0] + sums[1] > 0) @floatFromInt(aimed) else 0;
         const each: f32 = if (sums[0] > 0 and sums[1] > 0) 0.5 else 1;
-        for (aim.shares, aim.bright.groups.items) |*share, group| {
+        var before: f32 = 0;
+        for (aim.shares, aim.shares_until, aim.bright.groups.items) |*share, *until, group| {
             const sum = sums[@intFromBool(group.glows)];
             share.* = if (sum > 0) share.* * each / sum else 0;
+            before += share.*;
+            until.* = before;
         }
     }
 
@@ -312,15 +320,8 @@ pub const Aim = struct {
     }
 
     fn pick(aim: *const Aim, group_at: f32, spot_at: f32) *const Spot {
-        var left = group_at;
-        var chosen: usize = 0;
-        for (aim.shares, 0..) |share, i| {
-            if (share <= 0) continue;
-            chosen = i;
-            if (left < share) break;
-            left -= share;
-        }
-        const group = aim.bright.groups.items[chosen];
+        const chosen = std.sort.partitionPoint(f32, aim.shares_until, group_at * aim.shares_until[aim.shares.len - 1], isUntil);
+        const group = aim.bright.groups.items[@min(chosen, aim.shares.len - 1)];
         const spots = aim.bright.spots.items[group.first..][0..group.count];
         const index = std.sort.partitionPoint(Spot, spots, spot_at, struct {
             fn before(at: f32, spot: Spot) bool {
@@ -328,6 +329,10 @@ pub const Aim = struct {
             }
         }.before);
         return &spots[@min(index, spots.len - 1)];
+    }
+
+    fn isUntil(at: f32, until: f32) bool {
+        return until <= at;
     }
 
     /// How likely an aimed ray goes to a point on `spot`, per m^2.
