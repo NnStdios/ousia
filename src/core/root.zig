@@ -16,6 +16,9 @@ pub const BitWriter = @import("BitWriter.zig").BitWriter;
 /// Bit-level reader; the inverse of `BitWriter`.
 pub const BitReader = @import("BitReader.zig").BitReader;
 
+/// How the wind comes in gusts, the same at a place for all that ask.
+pub const Gusts = @import("Gusts.zig");
+
 /// Where a client frame's time goes, per zone.
 pub const FrameProfile = @import("FrameProfile.zig");
 
@@ -67,6 +70,7 @@ pub const openness_format = @import("openness_format.zig");
 test {
     _ = &log;
     _ = &FrameProfile;
+    _ = &Gusts;
     _ = &math;
     _ = &BitWriter;
     _ = &BitReader;
