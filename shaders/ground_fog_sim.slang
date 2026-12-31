@@ -31,7 +31,7 @@ struct GroundFogBakedLight
     float3 sky_color;
     float padding1;
     float3 sky_direction;
-    float padding2;
+    float lamps;
 };
 
 // Must match `Step` in src/renderer/vulkan/GroundFogSim.zig.
@@ -385,7 +385,7 @@ void gatherLight(uint3 thread : SV_DispatchThreadID)
         GroundFogBakedLight* baked = &step().baked_light[cell.y * count.x + cell.x];
         sum = baked.ambient;
         if (step().has_sky != 0)
-            sum = sum * bakedKept(step().sky, dot(baked.sky_color, float3(1.0 / 3.0))) + baked.sky_color * skyRadiance(step().sky, baked.sky_direction) * step().sky.share;
+            sum = sum * bakedKept(step().sky, baked.lamps) + baked.sky_color * skyRadiance(step().sky, baked.sky_direction) * step().sky.share;
     }
     else
         sum = meanOpenLight(step().sky, step().has_sky != 0, step().has_suns != 0);

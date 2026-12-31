@@ -151,6 +151,8 @@ pub const SkyResponse = struct {
     /// The spot's mean direction to the sky it sees, weighted as its light
     /// is: unit length or shorter (shorter is more spread out).
     direction: [3]f32 = @splat(0),
+    /// The share of the spot's baked light that is from lamps, which clouds in front of what else is in it do not dim.
+    lamps: f32 = 1,
 };
 
 /// A `SkyResponse` per ambient cube direction, in `AmbientCube`'s order.
@@ -314,7 +316,7 @@ pub const World = struct {
     pub const SkyLightmap = struct {
         /// `SkyResponse.color`, linear RGB.
         color: Texture,
-        /// `SkyResponse.direction`, stored as 0.5 + 0.5 * xyz, linear.
+        /// `SkyResponse.direction`, stored as 0.5 + 0.5 * xyz, linear, and `SkyResponse.lamps` as alpha.
         direction: Texture,
     };
 };

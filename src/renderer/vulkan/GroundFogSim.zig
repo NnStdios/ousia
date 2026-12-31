@@ -78,7 +78,7 @@ const BakedLight = extern struct {
     sky_color: [3]f32,
     padding1: f32 = 0,
     sky_direction: [3]f32,
-    padding2: f32 = 0,
+    lamps: f32,
 };
 
 /// Must match `GroundFogStep` in `shaders/ground_fog_sim.slang`.
@@ -245,7 +245,7 @@ fn makeFog(gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAlloc
     if (desc.light.len > 0) {
         const light = try gpa.alloc(BakedLight, desc.light.len);
         defer gpa.free(light);
-        for (light, desc.light) |*out, in| out.* = .{ .ambient = in.ambient, .sky_color = in.sky_color, .sky_direction = in.sky_direction };
+        for (light, desc.light) |*out, in| out.* = .{ .ambient = in.ambient, .sky_color = in.sky_color, .sky_direction = in.sky_direction, .lamps = in.lamps };
         // The cells are whole tiles of 16 by 16, so this stays aligned.
         try uploads.write(buffer.handle, desc.blocked.len, std.mem.sliceAsBytes(light));
         fog.baked_light = buffer.address + desc.blocked.len;

@@ -51,9 +51,9 @@ pub const Input = struct {
     sky_lightmap: ?lightmap_bake.SkyImage = null,
 };
 
-/// Per face of an ambient cube, its light (rgb) and its answer to the sky
-/// (`lightmap_bake.SkyMoment`).
-const Cube = [6][9]f32;
+/// Per face of an ambient cube, its light (rgb), its answer to the sky
+/// (`lightmap_bake.SkyMoment`), and what of the light is from where (`lightmap_bake.Sources`).
+const Cube = [6][11]f32;
 
 /// A baked grid; `probes` is owned by the caller, `grid.count()` long.
 pub const Result = struct {
@@ -95,11 +95,12 @@ pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params, diagnost
     const probes = try allocator.alloc(format.Probe, count);
     for (probes, cubes, inside) |*probe, cube, is_inside| {
         probe.* = .{ .light = undefined, .place = if (is_inside) .inside_geometry else .open };
-        for (&probe.light, &probe.sky_color, &probe.sky_direction, cube) |*light, *sky_color, *sky_direction, face| {
+        for (&probe.light, &probe.sky_color, &probe.sky_direction, &probe.lamps, cube) |*light, *sky_color, *sky_direction, *lamps, face| {
             for (light, face[0..3]) |*channel, value| channel.* = @floatCast(value);
             const answer = lightmap_bake.skyAnswer(face[3..9].*);
             for (sky_color, answer.color) |*channel, value| channel.* = @floatCast(value);
             for (sky_direction, answer.direction) |*channel, value| channel.* = @floatCast(value);
+            lamps.* = @floatCast(lightmap_bake.lampsShare(face[9..11].*));
         }
     }
     return .{ .grid = grid, .probes = probes };
@@ -190,6 +191,7 @@ fn trace(input: Input, params: Params, point: Vec3, random: std.Random) struct {
             const cosine = axis.dot(arrival.direction);
             if (cosine <= 0) continue;
             for (face[0..3], light.color) |*out, c| out.* += c * arrival.irradiance * cosine / std.math.pi;
+            face[9 + lightmap_bake.sourceOf(light)] += lightmap_bake.luminance(light.color) * arrival.irradiance * cosine / std.math.pi;
         }
     }
 
@@ -198,7 +200,7 @@ fn trace(input: Input, params: Params, point: Vec3, random: std.Random) struct {
     var back_faces: u32 = 0;
     for (0..rays) |_| {
         const direction = sampling.sphereDirection(random);
-        var arriving: [9]f32 = @splat(0);
+        var arriving: [11]f32 = @splat(0);
         if (scene.trace(point, direction, RayScene.far, random)) |hit| {
             if (hit.from_inside) {
                 back_faces += 1;
@@ -210,10 +212,14 @@ fn trace(input: Input, params: Params, point: Vec3, random: std.Random) struct {
                 for (arriving[0..3], surface.color, incoming) |*out, c, l| out.* = c * l;
             }
             if (input.live_sky) {
-                if (input.sky_lightmap) |sky| arriving[3..9].* = lightmap_bake.bouncedSkyMoment(surface.color, sky.sample(surface.uv));
+                if (input.sky_lightmap) |sky| {
+                    arriving[3..9].* = lightmap_bake.bouncedSkyMoment(surface.color, sky.sample(surface.uv));
+                    arriving[9..11].* = sky.sourcesOf(surface.uv, arriving[0..3].*);
+                }
             }
         } else {
             arriving[0..3].* = scene.sky_color;
+            arriving[10] = lightmap_bake.luminance(scene.sky_color);
             if (input.live_sky) arriving[3..9].* = .{ 1, 1, 1, direction.x, direction.y, direction.z };
         }
         for (&gathered, axes) |*face, axis| {
@@ -391,8 +397,8 @@ test "a probe below the floor is inside geometry and takes its neighbour's light
     const grid: format.ProbeGrid = .{ .origin = .zero, .spacing = 1, .counts = .{ 3, 1, 1 } };
     var cubes = [3]Cube{ @splat(@splat(2)), @splat(@splat(0)), @splat(@splat(0)) };
     try fill(testing.allocator, grid, &cubes, &.{ false, true, true }, 1);
-    try testing.expectEqual(@as([9]f32, @splat(2)), cubes[1][0]);
-    try testing.expectEqual(@as([9]f32, @splat(0)), cubes[2][0]);
+    try testing.expectEqual(@as([11]f32, @splat(2)), cubes[1][0]);
+    try testing.expectEqual(@as([11]f32, @splat(0)), cubes[2][0]);
 }
 
 test "a probe in the open answers the sky above it fully and none below" {

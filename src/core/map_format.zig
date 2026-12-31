@@ -19,7 +19,7 @@ const Pose = math.Pose;
 pub const magic = "OUMP".*;
 
 /// Bumped whenever the layout changes; `decode` refuses any other version.
-pub const version: u16 = 18;
+pub const version: u16 = 19;
 
 /// File extension of packed maps.
 pub const extension = ".oumap";
@@ -65,7 +65,8 @@ pub const Lightmap = extern struct {
     /// included); empty when the sky is only baked into `texture`.
     sky_color: Str = .empty,
     /// Per texel, its mean direction to the sky it sees, stored linear as
-    /// 0.5 + 0.5 * xyz; empty when `sky_color` is.
+    /// 0.5 + 0.5 * xyz, and as alpha, the share of the light in `texture` that is from lamps and not a sun's or the
+    /// sky's; empty when `sky_color` is.
     sky_direction: Str = .empty,
 };
 
@@ -187,6 +188,8 @@ pub const Probe = extern struct {
     /// its mean direction to it, unit length or shorter. Zero for a baked sky.
     sky_color: [6][3]f16 = @splat(@splat(0)),
     sky_direction: [6][3]f16 = @splat(@splat(0)),
+    /// The share of `light` that is from lamps and not a sun's or the sky's.
+    lamps: [6]f16 = @splat(1),
     place: ProbePlace = .open,
 };
 

@@ -199,7 +199,7 @@ fn encodeLight(allocator: std.mem.Allocator, image: lightmap_bake.Image) error{O
 }
 
 /// Encodes a sky image's texels, 0 to 1 (`.color`) or -1 to 1
-/// (`.direction`, stored as 0.5 + 0.5 * xyz), as a linear KTX2 file.
+/// (`.direction`, stored as 0.5 + 0.5 * xyz, w as it is), as a linear KTX2 file.
 fn encodeSkyImage(allocator: std.mem.Allocator, texels: []const [4]f32, width: u32, height: u32, kind: enum { color, direction }) Error![]u8 {
     const bytes = try allocator.alloc(u8, texels.len * 4);
     defer allocator.free(bytes);
@@ -211,7 +211,7 @@ fn encodeSkyImage(allocator: std.mem.Allocator, texels: []const [4]f32, width: u
             };
             bytes[i * 4 + c] = @intFromFloat(@round(std.math.clamp(value, 0, 1) * 255));
         }
-        bytes[i * 4 + 3] = 255;
+        bytes[i * 4 + 3] = @intFromFloat(@round(std.math.clamp(texel[3], 0, 1) * 255));
     }
     return basis.encode(allocator, &.{bytes}, width, height, .{ .srgb = false, .quality = 100, .bc7_level = 4 });
 }

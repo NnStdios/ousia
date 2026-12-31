@@ -32,6 +32,9 @@ pub const GpuProbe = extern struct {
     /// Moving things a reflection in its box could show; see `traced_things`.
     moving_count: u32 = 0,
     padding: u32 = 0,
+    /// `DrawList.SkyResponse.lamps`.
+    lamps: [6]f32 = @splat(1),
+    padding2: [2]u32 = @splat(0),
     /// How each face answers the sky: `DrawList.SkyResponse.direction` in
     /// xyz, the luminance of its colour in w.
     sky: [6][4]f32 = @splat(@splat(0)),
@@ -84,6 +87,8 @@ fn volume(probe: GpuProbe) f32 {
 fn gpuProbe(probe: DrawList.ReflectionProbe, cube: u32, levels: u32) GpuProbe {
     var ambient: [6]f32 = undefined;
     for (&ambient, probe.ambient) |*a, rgb| a.* = luminance(rgb);
+    var lamps: [6]f32 = undefined;
+    for (&lamps, probe.sky) |*share, face| share.* = face.lamps;
     var sky: [6][4]f32 = undefined;
     for (&sky, probe.sky) |*s, face| s.* = .{ face.direction[0], face.direction[1], face.direction[2], luminance(face.color) };
     return .{
@@ -94,6 +99,7 @@ fn gpuProbe(probe: DrawList.ReflectionProbe, cube: u32, levels: u32) GpuProbe {
         .box_max = array(probe.box_max),
         .last_level = @floatFromInt(levels - 1),
         .ambient = ambient,
+        .lamps = lamps,
         .sky = sky,
     };
 }
@@ -108,7 +114,7 @@ fn array(v: Vec3) [3]f32 {
 }
 
 comptime {
-    std.debug.assert(@sizeOf(GpuProbe) == 176);
+    std.debug.assert(@offsetOf(GpuProbe, "lamps") == 80 and @offsetOf(GpuProbe, "sky") == 112 and @sizeOf(GpuProbe) == 208);
 }
 
 const testing = std.testing;

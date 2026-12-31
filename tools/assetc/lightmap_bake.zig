@@ -83,7 +83,8 @@ pub const SkyImage = struct {
     height: u32,
     /// Linear RGB share of the sky each texel sees, bounces included; alpha 1.
     color: [][4]f32,
-    /// Each texel's mean direction to the sky it sees, unit length or shorter; w 0.
+    /// Each texel's mean direction to the sky it sees, unit length or shorter; w is the share of its light that is from
+    /// lamps, and not a sun's or the sky's.
     direction: [][4]f32,
 
     pub fn deinit(image: *SkyImage, allocator: std.mem.Allocator) void {
@@ -101,7 +102,24 @@ pub const SkyImage = struct {
         const weight = luminance(.{ color[0], color[1], color[2] });
         return .{ color[0], color[1], color[2], direction[0] * weight, direction[1] * weight, direction[2] * weight };
     }
+
+    /// What of `light`, the lightmap's at `uv`, is from where.
+    pub fn sourcesOf(image: SkyImage, uv: Vec2, light: Rgb) Sources {
+        const lamps = sampleTexels(image.direction, image.width, image.height, uv)[3];
+        const all = luminance(light);
+        return .{ all * lamps, all * (1 - lamps) };
+    }
 };
+
+/// How bright the light from lamps is, and that from suns and the sky, bounces included.
+pub const Sources = [2]f32;
+
+/// The share of the light of `sources` that is from lamps, which clouds do not dim. None where nothing
+/// is known, such as at the lip of a roof that lies in its wall: a bright edge in dark weather is seen, a dim one is not.
+pub fn lampsShare(sources: Sources) f32 {
+    const all = sources[0] + sources[1];
+    return if (all > 1e-7) sources[0] / all else 0;
+}
 
 /// How a spot answers the sky in a form that adds up: the colour, then the
 /// mean direction to the sky times the colour's luminance.
@@ -139,6 +157,13 @@ pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params) Error!Re
     var sky_previous = try SkyLayer.init(allocator, sky_count);
     defer sky_previous.deinit(allocator);
 
+    var sources_direct = try SourceLayer.init(allocator, sky_count);
+    defer sources_direct.deinit(allocator);
+    var sources_total = try SourceLayer.init(allocator, sky_count);
+    defer sources_total.deinit(allocator);
+    var sources_previous = try SourceLayer.init(allocator, sky_count);
+    defer sources_previous.deinit(allocator);
+
     const inside = try allocator.alloc(bool, scene.samples.len);
     defer allocator.free(inside);
     @memset(inside, false);
@@ -151,11 +176,18 @@ pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params) Error!Re
         .total = &total,
         .sky_previous = &sky_previous,
         .sky_total = &sky_total,
+        .sources_direct = &sources_direct,
+        .sources_previous = &sources_previous,
+        .sources_total = &sources_total,
         .inside = inside,
     };
     try job.run(allocator, .direct);
     try dilate(3, allocator, &direct, scene.covered, input.atlas, params.dilation_steps);
     @memcpy(previous.texels, direct.texels);
+    if (input.live_sky) {
+        @memcpy(sources_previous.texels, sources_direct.texels);
+        try dilate(2, allocator, &sources_previous, scene.covered, input.atlas, params.dilation_steps);
+    }
     for (0..@max(params.bounces, 1)) |bounce| {
         job.bounce = @intCast(bounce);
         try job.run(allocator, .gather);
@@ -169,6 +201,9 @@ pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params) Error!Re
             try dilate(6, allocator, &sky_total, scene.covered, input.atlas, params.dilation_steps);
             try fillInside(6, allocator, &sky_total, scene, inside);
             @memcpy(sky_previous.texels, sky_total.texels);
+            try dilate(2, allocator, &sources_total, scene.covered, input.atlas, params.dilation_steps);
+            try fillInside(2, allocator, &sources_total, scene, inside);
+            @memcpy(sources_previous.texels, sources_total.texels);
         }
     }
 
@@ -177,18 +212,18 @@ pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params) Error!Re
     for (texels, total.texels) |*out, value| out.* = .{ value[0], value[1], value[2], 1 };
     const light: Image = .{ .width = input.atlas.width, .height = input.atlas.height, .texels = texels };
     if (!input.live_sky) return .{ .light = light };
-    return .{ .light = light, .sky = try skyImage(allocator, sky_total, input.atlas) };
+    return .{ .light = light, .sky = try skyImage(allocator, sky_total, sources_total, input.atlas) };
 }
 
-/// `layer`'s moments as colours and directions.
-fn skyImage(allocator: std.mem.Allocator, layer: SkyLayer, atlas: lightmap_uv.Atlas) error{OutOfMemory}!SkyImage {
+/// `layer`'s moments as colours and directions, and what of the light is from lamps.
+fn skyImage(allocator: std.mem.Allocator, layer: SkyLayer, sources: SourceLayer, atlas: lightmap_uv.Atlas) error{OutOfMemory}!SkyImage {
     const color = try allocator.alloc([4]f32, layer.texels.len);
     errdefer allocator.free(color);
     const direction = try allocator.alloc([4]f32, layer.texels.len);
-    for (color, direction, layer.texels) |*c, *d, moment| {
+    for (color, direction, layer.texels, sources.texels) |*c, *d, moment, source| {
         const answer = skyAnswer(moment);
         c.* = .{ answer.color[0], answer.color[1], answer.color[2], 1 };
-        d.* = .{ answer.direction[0], answer.direction[1], answer.direction[2], 0 };
+        d.* = .{ answer.direction[0], answer.direction[1], answer.direction[2], lampsShare(source) };
     }
     return .{ .width = atlas.width, .height = atlas.height, .color = color, .direction = direction };
 }
@@ -282,6 +317,8 @@ const Scene = struct {
 const Layer = LayerOf(3);
 /// One `SkyMoment` per texel.
 const SkyLayer = LayerOf(6);
+/// One `Sources` per texel.
+const SourceLayer = LayerOf(2);
 
 /// `channels` floats per texel.
 fn LayerOf(comptime channels: usize) type {
@@ -335,6 +372,10 @@ const Job = struct {
     /// As `previous` and `total`, for the answer to the sky; empty without a live sky.
     sky_previous: *SkyLayer,
     sky_total: *SkyLayer,
+    /// As `direct`, `previous`, and `total`, for what of the light is from where; empty without a live sky.
+    sources_direct: *SourceLayer,
+    sources_previous: *SourceLayer,
+    sources_total: *SourceLayer,
     /// Per sample, whether the first gather found it inside geometry; such
     /// samples are left to dilation from then on.
     inside: []bool,
@@ -376,7 +417,11 @@ const Job = struct {
                 var prng: std.Random.DefaultPrng = .init(seed(i, job.pass, job.bounce));
                 const random = prng.random();
                 switch (job.pass) {
-                    .direct => job.direct.texels[sample.texel] = directLight(job.scene, job.params, sample, random),
+                    .direct => {
+                        var sources: Sources = .{ 0, 0 };
+                        job.direct.texels[sample.texel] = directLight(job.scene, job.params, sample, &sources, random);
+                        if (job.scene.input.live_sky) job.sources_direct.texels[sample.texel] = sources;
+                    },
                     .gather => job.gatherSample(aim, i, sample, random),
                 }
             }
@@ -385,14 +430,16 @@ const Job = struct {
 
     fn gatherSample(job: *Job, aim: *BrightSpots.Aim, index: usize, sample: Sample, random: std.Random) void {
         if (job.inside[index]) return;
-        const gathered = gather(job.scene, job.params, job.previous.*, job.sky_previous.*, aim, sample, job.bounce, random);
+        const gathered = gather(job.scene, job.params, job.previous.*, job.sky_previous.*, job.sources_previous.*, aim, sample, job.bounce, random);
         const direct = job.direct.texels[sample.texel];
         if (gathered.inside) {
             job.inside[index] = true;
             return;
         }
         for (&job.total.texels[sample.texel], direct, gathered.light) |*out, d, g| out.* = d + g;
-        if (job.scene.input.live_sky) job.sky_total.texels[sample.texel] = gathered.sky;
+        if (!job.scene.input.live_sky) return;
+        job.sky_total.texels[sample.texel] = gathered.sky;
+        for (&job.sources_total.texels[sample.texel], job.sources_direct.texels[sample.texel], gathered.sources) |*out, d, g| out.* = d + g;
     }
 };
 
@@ -401,8 +448,8 @@ fn seed(sample: usize, pass: Job.Pass, bounce: u8) u64 {
 }
 
 /// Light from the map's baked lights reaching `sample`, divided by pi, so
-/// a white surface there gives off this much.
-fn directLight(scene: *const Scene, params: Params, sample: Sample, random: std.Random) Rgb {
+/// a white surface there gives off this much; adds what is from where to `sources`.
+fn directLight(scene: *const Scene, params: Params, sample: Sample, sources: *Sources, random: std.Random) Rgb {
     var light: Rgb = @splat(0);
     var shadows = params.shadows();
     shadows.rays = 1;
@@ -422,9 +469,16 @@ fn directLight(scene: *const Scene, params: Params, sample: Sample, random: std.
             // Most texels are wholly in the light or out of it.
             if (traced == agreeing_rays and (reached == 0 or reached == traced)) break;
         }
-        for (&light, l.color) |*out, c| out.* += c * irradiance / (std.math.pi * @as(f32, @floatFromInt(traced)));
+        const arrived = irradiance / (std.math.pi * @as(f32, @floatFromInt(traced)));
+        for (&light, l.color) |*out, c| out.* += c * arrived;
+        sources[sourceOf(l)] += luminance(l.color) * arrived;
     }
     return light;
+}
+
+/// Where in `Sources` the light of `light` belongs.
+pub fn sourceOf(light: core.map_format.Light) usize {
+    return if (light.kind == .directional) 1 else 0;
 }
 
 /// Once this many shadow rays from a texel agree, no more are traced.
@@ -482,13 +536,14 @@ fn spotInTexel(scene: *const Scene, sample: Sample, middle: Vec3, at: Vec2, rand
 /// reaches `sample` (divided by pi like `directLight`), with a live sky its
 /// answer to the sky from rays that leave the map and from `sky_previous`
 /// on surfaces, and whether the sample lies inside geometry.
-fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: SkyLayer, aim: *BrightSpots.Aim, sample: Sample, bounce: u8, random: std.Random) struct { light: Rgb, sky: SkyMoment, inside: bool } {
+fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: SkyLayer, sources_previous: SourceLayer, aim: *BrightSpots.Aim, sample: Sample, bounce: u8, random: std.Random) struct { light: Rgb, sky: SkyMoment, sources: Sources, inside: bool } {
     const scene_rays = scene.input.rays;
     const live_sky = scene.input.live_sky;
     const origin = sample.position.add(sample.face_normal.scale(params.surface_offset));
     const rays = @max(params.gather_rays, 1);
     var sum: Rgb = @splat(0);
     var sky: SkyMoment = @splat(0);
+    var sources: Sources = @splat(0);
     var back_faces: u32 = 0;
     aim.turnTo(origin, sample.normal, rays, if (params.bounces == 0) 0 else rays / @max(params.aimed_ray_divisor, 1));
     const turn: Vec2 = .{ .x = random.float(f32), .y = random.float(f32) };
@@ -498,6 +553,7 @@ fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: Sk
         if (direction.dot(sample.face_normal) <= 0) continue;
         const hit = scene_rays.trace(origin, direction, RayScene.far, random) orelse {
             for (&sum, scene_rays.sky_color) |*s, sky_color| s.* += sky_color;
+            sources[1] += luminance(scene_rays.sky_color);
             if (live_sky) addSkyMoment(&sky, .{ 1, 1, 1, direction.x, direction.y, direction.z });
             continue;
         };
@@ -512,15 +568,18 @@ fn gather(scene: *const Scene, params: Params, previous: Layer, sky_previous: Sk
         const texel = texelAt(scene.input.atlas, surface.uv);
         const incoming = aim.less(texel, direction, hit.distance, previous.texels[texel]);
         for (&sum, surface.color, incoming) |*s, c, l| s.* += c * l;
-        if (live_sky) addSkyMoment(&sky, bouncedSkyMoment(surface.color, sky_previous.sample(scene.input.atlas, surface.uv)));
+        if (!live_sky) continue;
+        addSkyMoment(&sky, bouncedSkyMoment(surface.color, sky_previous.sample(scene.input.atlas, surface.uv)));
+        for (&sources, sources_previous.sample(scene.input.atlas, surface.uv)) |*s, from| s.* += from * luminance(surface.color);
     }
     const count: f32 = @floatFromInt(rays);
     const inside = bounce == 0 and @as(f32, @floatFromInt(back_faces)) > params.inside_share_max * count;
     for (&sky) |*m| m.* /= count;
+    for (&sources) |*s| s.* /= count;
     // Cosine-weighted rays: the average is already the irradiance over pi.
     var light = aim.gather(scene_rays, sample.face_normal, random);
     for (&light, sum) |*out, s| out.* = @max(0, out.* + s / count);
-    return .{ .light = light, .sky = sky, .inside = inside };
+    return .{ .light = light, .sky = sky, .sources = sources, .inside = inside };
 }
 
 fn texelAt(atlas: lightmap_uv.Atlas, uv: Vec2) u32 {
@@ -870,6 +929,21 @@ test "a bounced sky moment keeps its direction and takes the surface's colour" {
 }
 
 const hard_light: Params = .{ .bounces = 0, .shadow_rays = 1, .light_radius = 0, .gather_rays = 16 };
+
+test "the share of the light that is from lamps is told apart from the sun's" {
+    const allocator = testing.allocator;
+    var charted = try testScene(allocator, 0.5, &.{0});
+    defer charted.deinit(allocator);
+    const lamp: core.map_format.Light = .{ .kind = .point, .position = .{ .x = 0, .y = 10, .z = 0 }, .intensity = 100 };
+    // As bright on the floor as the lamp.
+    const sun: core.map_format.Light = .{ .kind = .directional, .position = .zero, .direction = .{ .x = 0, .y = -1, .z = 0 }, .intensity = 1 };
+    for ([_][]const core.map_format.Light{ &.{lamp}, &.{ lamp, sun }, &.{sun} }, [_]f32{ 1, 0.5, 0 }) |lights, expected| {
+        const map: Map = .{ .vertices = charted.vertices, .indices = charted.indices, .lights = lights };
+        var result = try testSkyBake(allocator, &map, charted.atlas, &.{}, hard_light);
+        defer result.deinit(allocator);
+        try testing.expectApproxEqAbs(expected, result.sky.?.direction[charted.atlas.width * (charted.atlas.height / 2) + charted.atlas.width / 2][3], 0.02);
+    }
+}
 
 test "a point light falls off with the square of distance" {
     const allocator = testing.allocator;

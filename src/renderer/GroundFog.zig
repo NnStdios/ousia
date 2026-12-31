@@ -41,6 +41,8 @@ pub const Light = struct {
     /// Of the mean of a `DrawList.SkyCube`'s faces, which adds the sky's light live.
     sky_color: [3]f32 = @splat(0),
     sky_direction: [3]f32 = @splat(0),
+    /// See `DrawList.SkyResponse.lamps`.
+    lamps: f32 = 1,
 };
 
 /// Something moving through fog, as an upright cylinder.

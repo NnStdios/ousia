@@ -34,7 +34,7 @@ pub const DrawData = extern struct {
     model: Mat4,
     /// `DrawList.AmbientCube`, each face padded to four floats.
     ambient: [6][4]f32,
-    /// `MeshDraw.sky`, each face's colour and direction padded to four floats.
+    /// `MeshDraw.sky`, each face's colour, padded to four floats, and its direction and share of lamps.
     sky_color: [6][4]f32,
     sky_direction: [6][4]f32,
     /// 0 lights the mesh with the open sky, or a fixed sun and sky, instead of `ambient`.
@@ -111,7 +111,7 @@ pub fn drawData(draw: DrawList.MeshDraw) DrawData {
     }
     for (&data.sky_color, &data.sky_direction, draw.sky) |*color, *direction, face| {
         color.* = .{ face.color[0], face.color[1], face.color[2], 0 };
-        direction.* = .{ face.direction[0], face.direction[1], face.direction[2], 0 };
+        direction.* = .{ face.direction[0], face.direction[1], face.direction[2], face.lamps };
     }
     return data;
 }
