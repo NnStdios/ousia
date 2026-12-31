@@ -287,6 +287,9 @@ static const float press_height = 0.6;
 static const float ball_least = 0.05;
 // Of what lay there untouched, how much still has to for a ball to pile up more on it.
 static const float ball_piles_from = 0.6;
+// Nothing piles up where a ball is narrower than the first of these shares of its width, as what is thrown does not come
+// down behind corners, and as much as in the open from the second on.
+static const float2 ball_piles_wide = float2(0.6, 0.92);
 
 // How much narrower `press`, a ball, is for a spot of a floor `from` its middle, m, by how far round it is to there.
 float leftOfBall(Press press, float3 from)
@@ -359,12 +362,14 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         // How much of its width it has at the height of what lies here, and what is too low for it, m.
         float wide = 1.0;
         float under = 0.0;
+        float piles = 1.0;
         if (press.ball != 0)
         {
             float narrowed = leftOfBall(press, from);
             float ledge = spot.offEdge();
             if (ledge < ball_edge_reach && press.spread != 0)
                 narrowed = max(narrowed, leftPastEdge(press, from, job, local, ledge));
+            piles = smoothstep(ball_piles_wide.x, ball_piles_wide.y, narrowed);
             float radius = min(press.half_width, press.half_length) * narrowed;
             if (radius < 1e-3)
                 continue;
@@ -399,7 +404,7 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         left *= saturate((untouched - loose_thin) / (2.0 * loose_thin));
         // It piles up only what still lies over its bottom.
         float moved = clamp(untouched + height - (untouched - hole), 0.0, hole);
-        float raised = min(height, 0.0) + moved * wide * press.rim * shape.y * left;
+        float raised = min(height, 0.0) + moved * wide * press.rim * shape.y * left * piles;
         height = max(height, min(raised, rim_most * untouched));
         packed = max(packed, max(shape.x, press.packs * shape.y) * saturate(hole / 0.01));
     }
