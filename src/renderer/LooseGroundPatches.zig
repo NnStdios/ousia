@@ -89,6 +89,8 @@ seen: std.ArrayList(Near) = .empty,
 skinned: std.ArrayList(Skinned) = .empty,
 /// By piece, whether it is among those.
 is_skinned: std.ArrayList(bool) = .empty,
+/// By piece, whether anything was pressed into any of its sheets, seen or not.
+is_pressed: std.ArrayList(bool) = .empty,
 /// `LooseGroundSkin.by_sheet` and its pieces, or empty. Set both before `select`.
 skin_of: []const u32 = &.{},
 skin_pieces: []const LooseGroundSkin.Piece = &.{},
@@ -96,7 +98,7 @@ skin_pieces: []const LooseGroundSkin.Piece = &.{},
 piles: LooseGroundPiles = .{},
 near: std.ArrayList(Near) = .empty,
 
-pub const Skinned = struct { piece: u32, level: u3 };
+pub const Skinned = struct { piece: u32, level: u3, is_pressed: bool };
 
 const Near = struct {
     sheet: u32,
@@ -120,6 +122,7 @@ pub fn deinit(patches: *LooseGroundPatches) void {
     patches.seen.deinit(patches.gpa);
     patches.skinned.deinit(patches.gpa);
     patches.is_skinned.deinit(patches.gpa);
+    patches.is_pressed.deinit(patches.gpa);
     patches.near.deinit(patches.gpa);
     patches.piles.deinit(patches.gpa);
 }
@@ -132,6 +135,11 @@ pub fn select(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f
     patches.skinned.clearRetainingCapacity();
     try patches.is_skinned.resize(patches.gpa, patches.skin_pieces.len);
     @memset(patches.is_skinned.items, false);
+    try patches.is_pressed.resize(patches.gpa, patches.skin_pieces.len);
+    @memset(patches.is_pressed.items, false);
+    for (patches.skin_of, 0..) |skin, sheet| {
+        if (skin != LooseGroundSkin.none and tiles.slotOf(@intCast(sheet), null) != LooseGroundTiles.none) patches.is_pressed.items[skin] = true;
+    }
     patches.slots.clearRetainingCapacity();
     try patches.slots_by_sheet.resize(patches.gpa, ground.sheets.len);
     @memset(patches.slots_by_sheet.items, LooseGroundTiles.none);
@@ -190,7 +198,10 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
     // A piece may be that of several sheets.
     const has_skin = skin != LooseGroundSkin.none;
     if (has_skin) {
-        if (!patches.is_skinned.items[skin]) try patches.skinned.append(patches.gpa, .{ .piece = skin, .level = patches.skin_pieces[skin].levelFrom(eye) });
+        if (!patches.is_skinned.items[skin]) {
+            const is_pressed = patches.is_pressed.items[skin];
+            try patches.skinned.append(patches.gpa, .{ .piece = skin, .level = patches.skin_pieces[skin].levelFrom(eye, is_pressed), .is_pressed = is_pressed });
+        }
         patches.is_skinned.items[skin] = true;
         // The rest is its underside.
         if (eye.y >= outline.high) return;

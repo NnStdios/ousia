@@ -618,14 +618,13 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     LoosePressed pressed = { float4(0.0), float4(0.0), float4(0.0) };
     if (tiles.touched && many < 1.0)
         pressed.add(ground, tiles, v.color.a, true, 1.0 - many);
-    if (tiles.touched && many > 0.0)
+    // Not in a way that has the number known beforehand, or drivers write it all out that often, which slows down the rest.
+    uint looks = tiles.touched ? uint(ceil(many)) * loose_looks : 0;
+    float2 reach = along.xz / max(length(along.xz), 1e-3) * lengthways;
+    for (uint i = 0; i < looks; i++)
     {
-        float2 reach = along.xz / max(length(along.xz), 1e-3) * lengthways;
-        for (uint i = 0; i < loose_looks; i++)
-        {
-            float2 there = clamp(local + reach * ((float(i) + 0.5) / float(loose_looks) - 0.5), 0.0, ground.size);
-            pressed.add(ground, tilesAt(ground, sheet, slots, there, draw.scene.camera.xz), v.color.a, false, many / float(loose_looks));
-        }
+        float2 there = clamp(local + reach * ((float(i) + 0.5) / float(looks) - 0.5), 0.0, ground.size);
+        pressed.add(ground, tilesAt(ground, sheet, slots, there, draw.scene.camera.xz), v.color.a, false, many / float(looks));
     }
     float4 drawn = pressed.drawn;
     // Where it ends is found per pixel, not where the mesh does, so that it is round and stays in place.

@@ -359,17 +359,17 @@ LooseVertex slid(LooseVertex from, LooseVertex to, float share)
 LooseVertex skinTopVertex(LooseGround* ground, SkinVertex v)
 {
     SkinTop top = skinTopAt(ground, v, worldCamera());
-    return skinVertexAt(v, top, v.at + float3(0.0, top.height, 0.0), float3(-top.slope.x, 1.0, -top.slope.y), skinLightAt(ground, v), skin_top);
+    return skinVertexAt(v, top, v.at + float3(0.0, top.height, 0.0), float3(-top.slope.x, 1.0, -top.slope.y), v.lightAt(), skin_top);
 }
 
-// The vertex `number` of a piece whose first is `first`.
-LooseVertex slidingTopVertex(LooseGround* ground, uint first, uint number)
+// The vertex `number` of a piece whose first is `instance`, but for `skin_pressed`.
+LooseVertex slidingTopVertex(LooseGround* ground, uint instance, uint number)
 {
     SkinVertex v = ground.skin_vertices[number];
-    float share = v.slide(distance(v.at, worldCamera()));
+    float share = v.slide(skinAway(instance, v.at, worldCamera()));
     if (share <= 0.0)
         return skinTopVertex(ground, v);
-    LooseVertex to = skinTopVertex(ground, ground.skin_vertices[first + v.onto()]);
+    LooseVertex to = skinTopVertex(ground, ground.skin_vertices[(instance & ~skin_pressed) + v.onto()]);
     return share < 1.0 ? slid(skinTopVertex(ground, v), to, share) : to;
 }
 
@@ -393,7 +393,7 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRing ring, float row)
     {
         float low = min(top.height, max(top.height - skin_seam_hangs, -skin_under));
         world.y = v.at.y + lerp(top.height, low, row / float(skin_rows - 1));
-        return skinVertexAt(v, top, world, normal, skinLightAt(ground, v), skin_top);
+        return skinVertexAt(v, top, world, normal, v.lightAt(), skin_top);
     }
     SkinRound round_ = skinRoundAt(ring, v.at, top, ground.bed.overhang);
     float2 out_ = ring.out_();
@@ -409,7 +409,7 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRing ring, float row)
         side = normalize(side + float3(0.0, 1e-5, 0.0));
         normal = normalize(lerp(normalize(normal), side, smoothstep(0.0, 0.2, share)));
     }
-    LooseVertex output = skinVertexAt(v, top, world, normal, skinLightAt(ground, v), skin_edge);
+    LooseVertex output = skinVertexAt(v, top, world, normal, v.lightAt(), skin_edge);
     // What `SkinNear` needs.
     output.surface.color.y = v.at.y;
     output.surface.uv = v.at.xz;
@@ -418,11 +418,13 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRing ring, float row)
     return output;
 }
 
-LooseVertex slidingEdgeVertex(LooseGround* ground, SkinRun run, uint index)
+// The corner `index` of the run `instance`, but for `skin_pressed`.
+LooseVertex slidingEdgeVertex(LooseGround* ground, uint instance, uint index)
 {
+    SkinRun run = ground.skin_runs[instance & ~skin_pressed];
     uint number = run.first + min(index / skin_rows, run.count() - 1);
     SkinRing ring = ground.skin_rings[number];
-    float away = distance(ground.skin_vertices[ring.vertex].at, worldCamera());
+    float away = skinAway(instance, ground.skin_vertices[ring.vertex].at, worldCamera());
     float row = skinRowAt(index % skin_rows, away);
     float share = ring.back() != 0 ? skinSlideAt(run.level(), away) : 0.0;
     if (share <= 0.0)
@@ -436,7 +438,7 @@ LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : S
 {
     LooseGround* ground = worldLooseGround();
     if (vertex_index >= skin_edge_first)
-        return slidingEdgeVertex(ground, ground.skin_runs[instance], vertex_index - skin_edge_first);
+        return slidingEdgeVertex(ground, instance, vertex_index - skin_edge_first);
     if (vertex_index >= skin_top_first)
         return slidingTopVertex(ground, instance, vertex_index - skin_top_first);
     if (vertex_index >= under_first)

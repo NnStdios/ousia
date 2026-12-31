@@ -372,7 +372,7 @@ pub fn record(pass: *LooseGroundPass, sim: *const LooseGroundSim, surfaces: Surf
         const rows = skinRowsAt(own.level);
         var first_row = first_under;
         for (0..rows) |i| first_row += skinIndexCount(i);
-        if (level.run_count > 0) vkd.cmdDrawIndexed(command_buffer, skinIndexCount(rows), level.run_count, first_row, skin_edge_first, level.first_run);
+        if (level.run_count > 0) vkd.cmdDrawIndexed(command_buffer, skinIndexCount(rows), level.run_count, first_row, skin_edge_first, level.first_run + pressedInstance(own));
     }
     vkd.cmdSetCullMode(command_buffer, .{ .back = true });
     vkd.cmdBindIndexBuffer(command_buffer, skin.indices.handle, 0, .uint16);
@@ -380,8 +380,12 @@ pub fn record(pass: *LooseGroundPass, sim: *const LooseGroundSim, surfaces: Surf
         const piece = &skin.pieces[own.piece];
         const level = &piece.levels[own.level];
         // What its corners slide onto is counted from the first of the piece.
-        vkd.cmdDrawIndexed(command_buffer, level.index_count, 1, level.first_index, @intCast(skin_top_first + piece.first_vertex), piece.first_vertex);
+        vkd.cmdDrawIndexed(command_buffer, level.index_count, 1, level.first_index, @intCast(skin_top_first + piece.first_vertex), piece.first_vertex + pressedInstance(own));
     }
+}
+
+fn pressedInstance(skinned: patches_.Skinned) u32 {
+    return if (skinned.is_pressed) LooseGroundSkin.pressed_instance else 0;
 }
 
 test "a patch's triangles all face up, as the world's do, and cover it once whichever its step" {

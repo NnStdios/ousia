@@ -171,10 +171,16 @@ public struct SkinVertex
     uint toward_and_slope;
     uint gap_and_sheet;
     uint from_gap;
+    uint light;
 
     public property float3 at
     {
         get { return float3(x, y, z); }
+    }
+    // Where the light of what lies there is to be read, world x and z.
+    public float2 lightAt()
+    {
+        return at.xz + float2(int2(int(light << 16) >> 16, int(light) >> 16)) * 1e-4;
     }
     // How far off the deep edges are, and how far it drops there, m.
     float2 edge()
@@ -228,10 +234,6 @@ static const float2 skin_step_most = float2(1.25, 0.75);
 static const float skin_gap_most = 0.2;
 // `Vertex.gap_reach`, m.
 static const float skin_gap_reach = 0.1;
-// So far in from an edge, m, samples hold no light of what is below it.
-static const float skin_light_in = 0.12;
-// The least that going there gets away from all edges, of how far it goes, where no other one is near: less than to a corner's middle.
-static const float skin_light_gains = 0.35;
 // So far past an edge, in samples, all of them round a spot have the light of what is below: nearer, how much of it there is
 // would go by where the edge lies between them, and corners would have more.
 static const float skin_light_past = 1.5;
@@ -241,6 +243,17 @@ static const uint skin_seam = 255;
 // `slides` in src/renderer/LooseGroundSkin.zig.
 static const uint skin_slide_count = 5;
 static const float2 skin_slides[skin_slide_count] = { float2(4.0, 6.0), float2(9.0, 12.0), float2(18.0, 24.0), float2(36.0, 48.0), float2(72.0, 96.0) };
+
+// `pressed_instance` and `pressed_reach` there: an instance has it whose piece had anything pressed into it, and that many
+// times as far off it gets coarser.
+public static const uint skin_pressed = 0x80000000;
+static const float skin_pressed_reach = 2.0;
+
+// How far off `at` counts as for how coarse the sheets' own mesh is there, m.
+public float skinAway(uint instance, float3 at, float3 eye)
+{
+    return distance(at, eye) / ((instance & skin_pressed) != 0 ? skin_pressed_reach : 1.0);
+}
 
 // How far what goes after `level` is on its way when it is `away` m off, 0 to 1.
 public float skinSlideAt(uint level, float away)
@@ -729,73 +742,6 @@ public struct SkinRound
         return float2(under > 0.0 ? max(lowest - (lowest + round_closes) * sqrt(saturate(1.0 - under * under)), 0.0) : 0.0, far);
     }
 };
-
-// How far `local` is from where the floor of a sheet ends at a ledge, m, less than 0 past it.
-float edgeAway(LooseBed bed, uint sheet, float2 local)
-{
-    float2 place = sheetPlace(bed, sheet, local);
-    float4 floor_ = textures[NonUniformResourceIndex(bed.floors)].SampleLevel(clamp_sampler, place, 0.0);
-    return min(floor_.z, textures[NonUniformResourceIndex(bed.cliffs)].SampleLevel(clamp_sampler, place, 0.0).x);
-}
-
-// The place nearest to `local`, m from the corner of a sheet, whose light is only that of samples on the floor: on a narrow
-// wall any other has some of what is below it.
-float2 onFloorSamples(LooseBed bed, uint sheet, float2 local)
-{
-    float2 at = local / bed.spacing;
-    float2 low = floor(at);
-    float2 share = at - low;
-    float2 found = float2(0.0);
-    float whole = 0.0;
-    for (uint i = 0; i < 4; i++)
-    {
-        float2 corner = float2(i & 1, i >> 1);
-        float2 sides = lerp(1.0 - share, share, corner);
-        float weight = edgeAway(bed, sheet, (low + corner) * bed.spacing) > 0.0 ? sides.x * sides.y + 1e-3 : 0.0;
-        found += weight * (low + corner);
-        whole += weight;
-    }
-    return whole > 0.0 ? found / whole * bed.spacing : local;
-}
-
-// Where the light of the top of a sheet's own mesh is to be read for `at`, world x and z: not right at a ledge, where that
-// is of what is below, nor by either one at a corner, nor past the other side of what is narrow.
-public float2 skinLightAt(LooseGround* ground, SkinVertex v)
-{
-    if (min(v.edge().x, v.stepEdge().x) >= skin_light_in && v.gap() <= 0.0)
-        return v.at.xz;
-    const float apart = 0.02;
-    // One from each edge near it, and one more, as what is known of how far off those are is rounded at corners.
-    const uint steps = 3;
-    LooseBed bed = ground.bed;
-    uint sheet = v.sheet();
-    float2 from = v.at.xz - bed.sheets[sheet].corner;
-    float2 local = from;
-    float away = edgeAway(bed, sheet, local);
-    for (uint i = 0; i < steps; i++)
-    {
-        float lacks = skin_light_in - away;
-        if (lacks < 0.002)
-            break;
-        float2 inward = float2(
-            edgeAway(bed, sheet, local + float2(apart, 0.0)) - edgeAway(bed, sheet, local - float2(apart, 0.0)),
-            edgeAway(bed, sheet, local + float2(0.0, apart)) - edgeAway(bed, sheet, local - float2(0.0, apart)));
-        inward /= max(length(inward), 0.2 * apart);
-        float there = edgeAway(bed, sheet, local + lacks * inward);
-        // It came nearer to another edge than it got away from this one: the farthest from both is between.
-        if (there < away + skin_light_gains * lacks)
-        {
-            local += clamp(0.5 * (lacks + there - away), 0.0, lacks) * inward;
-            away = edgeAway(bed, sheet, local);
-            continue;
-        }
-        local += lacks * inward;
-        away = there;
-    }
-    if (away < bed.spacing)
-        local = onFloorSamples(bed, sheet, local);
-    return v.at.xz + local - from;
-}
 
 // Where the light of what is below `edge` is to be read, world x and z, `out_` being away from its floor, and shorter near a gap.
 public float2 skinLightBelow(LooseBed bed, float2 edge, float2 out_)

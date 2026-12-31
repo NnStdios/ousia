@@ -33,6 +33,11 @@ pub const level_count = 6;
 pub const slides = [level_count - 1][2]f32{ .{ 4, 6 }, .{ 9, 12 }, .{ 18, 24 }, .{ 36, 48 }, .{ 72, 96 } };
 /// So much farther off a piece has to be, m, for the eyes of a headset.
 const slides_past = 0.2;
+/// How many times as far off a piece gets coarser if anything was pressed into it, as a footprint is no wider than the
+/// corners of the next level are apart. Must match `skin_pressed_reach` in `shaders/loose_ground.slang`.
+pub const pressed_reach = 2;
+/// Added to the first instance of what is drawn of such a piece. Must match `skin_pressed` in `shaders/loose_ground.slang`.
+pub const pressed_instance = 1 << 31;
 
 /// A corner of the top. Must match `SkinVertex` in `shaders/loose_ground.slang`.
 pub const Vertex = extern struct {
@@ -60,6 +65,8 @@ pub const Vertex = extern struct {
     from_gap: [2]i8 = @splat(0),
     /// The vertex it slides onto then, from its piece's first.
     onto: u16 = 0,
+    /// Where its light is to be read, from `at` along x and z, in parts of `light_part` m.
+    light: [2]i16 = @splat(0),
 
     /// Must match `SkinVertex.step` in `shaders/loose_ground.slang`.
     pub const Step = packed struct(u32) {
@@ -94,6 +101,8 @@ pub const Vertex = extern struct {
     };
 
     pub const stays = 7;
+    /// Must match `SkinVertex.lightAt` in `shaders/loose_ground.slang`.
+    pub const light_part = 1e-4;
     pub const slope_most = 1.5;
     /// m.
     pub const gap_reach = 0.1;
@@ -145,14 +154,14 @@ pub const Piece = struct {
         run_count: u32,
     };
 
-    /// The coarsest whose corners are all where they belong, seen from `eye`.
-    pub fn levelFrom(piece: *const Piece, eye: core.math.Vec3) u3 {
+    /// The coarsest whose corners are all where they belong, seen from `eye`, `is_pressed` being whether anything was pressed into it.
+    pub fn levelFrom(piece: *const Piece, eye: core.math.Vec3, is_pressed: bool) u3 {
         const near = core.math.Vec3{
             .x = std.math.clamp(eye.x, piece.box.min.x, piece.box.max.x),
             .y = std.math.clamp(eye.y, piece.box.min.y, piece.box.max.y),
             .z = std.math.clamp(eye.z, piece.box.min.z, piece.box.max.z),
         };
-        const away = near.sub(eye).length();
+        const away = near.sub(eye).length() / @as(f32, if (is_pressed) pressed_reach else 1);
         var level: u3 = 0;
         while (level < slides.len and away > slides[level][1] + slides_past) level += 1;
         return level;
@@ -189,9 +198,11 @@ pub fn validate(skin: *const LooseGroundSkin, sheet_count: usize) Error!void {
 
 test "a piece is drawn as coarse as the nearest of it allows, and those on their way are never two in a row" {
     const piece: Piece = .{ .first_vertex = 0, .vertex_count = 0, .box = .{ .min = .{ .x = 0, .y = 0, .z = 0 }, .max = .{ .x = 1.28, .y = 0.1, .z = 1.28 } }, .levels = undefined };
-    try std.testing.expectEqual(0, piece.levelFrom(.{ .x = 0.5, .y = 1.6, .z = 0.5 }));
-    try std.testing.expectEqual(0, piece.levelFrom(.{ .x = 1.28 + 5.9, .y = 0, .z = 0.5 }));
-    try std.testing.expectEqual(1, piece.levelFrom(.{ .x = 1.28 + 6.3, .y = 0, .z = 0.5 }));
-    try std.testing.expectEqual(level_count - 1, piece.levelFrom(.{ .x = 0, .y = 200, .z = 0 }));
+    try std.testing.expectEqual(0, piece.levelFrom(.{ .x = 0.5, .y = 1.6, .z = 0.5 }, false));
+    try std.testing.expectEqual(0, piece.levelFrom(.{ .x = 1.28 + 5.9, .y = 0, .z = 0.5 }, false));
+    try std.testing.expectEqual(1, piece.levelFrom(.{ .x = 1.28 + 6.3, .y = 0, .z = 0.5 }, false));
+    try std.testing.expectEqual(level_count - 1, piece.levelFrom(.{ .x = 0, .y = 200, .z = 0 }, false));
+    try std.testing.expectEqual(0, piece.levelFrom(.{ .x = 1.28 + 11.9, .y = 0, .z = 0.5 }, true));
+    try std.testing.expectEqual(1, piece.levelFrom(.{ .x = 1.28 + 12.6, .y = 0, .z = 0.5 }, true));
     for (slides[0 .. slides.len - 1], slides[1..]) |before, after| try std.testing.expect(after[0] - before[1] >= 3);
 }

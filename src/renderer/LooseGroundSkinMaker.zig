@@ -7,6 +7,7 @@ const core = @import("core");
 const LooseGround = @import("LooseGround.zig");
 const LooseGroundSkin = @import("LooseGroundSkin.zig");
 const LooseGroundSkinCoarser = @import("LooseGroundSkinCoarser.zig");
+const LooseGroundSkinLight = @import("LooseGroundSkinLight.zig");
 const Triangulation = @import("Triangulation.zig");
 
 const Vec3 = core.math.Vec3;
@@ -1616,6 +1617,8 @@ const Filler = struct {
             .from_gap = .{ partOf(from_gap[0]), partOf(from_gap[1]) },
         };
         if (filler.isLedge(spot.*)) onEdge(&vertex, &maker.points.items[spot.point]);
+        const light: LooseGroundSkinLight = .{ .ground = maker.ground, .sheet = vertex.of.sheet };
+        for (&vertex.light, light.offset(.{ at.x, at.z })) |*part, by| part.* = @intFromFloat(@round(by / Vertex.light_part));
         return vertex;
     }
 
