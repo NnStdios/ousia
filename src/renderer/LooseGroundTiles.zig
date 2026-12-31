@@ -283,29 +283,6 @@ fn slotAt(tiles: *const LooseGroundTiles, key: Key) u32 {
     return tiles.slots[key.index()];
 }
 
-/// The fine parts of `sheet`, a bit each, row by row, into which anything was pressed or slid, all of them where that is not known.
-/// Not by which have fine tiles: those come and go with the camera, and the mesh of all others would jump each time.
-pub fn touchedParts(tiles: *const LooseGroundTiles, sheet: u32) u64 {
-    if (tiles.slotOf(sheet, null) == none) return 0;
-    const touched = tiles.pressed_parts[sheet];
-    return if (touched == 0) std.math.maxInt(u64) else touched;
-}
-
-/// Those of a sheet's `parts` by `parts` parts, each `size` m long, that lie from `low` to `high`, m from its corner; as `touchedParts` has them.
-pub fn partsIn(low: [2]f32, high: [2]f32, size: f32, parts: u32) u64 {
-    const from = [2]usize{ partAt(low[0], size, parts), partAt(low[1], size, parts) };
-    const to = [2]usize{ partAt(high[0] - size * 0.01, size, parts), partAt(high[1] - size * 0.01, size, parts) };
-    var found: u64 = 0;
-    for (from[1]..to[1] + 1) |z| for (from[0]..to[0] + 1) |x| {
-        found |= @as(u64, 1) << @intCast(z * parts + x);
-    };
-    return found;
-}
-
-fn partAt(along: f32, size: f32, parts: u32) usize {
-    return @intFromFloat(std.math.clamp(@floor(along / size), 0, @as(f32, @floatFromInt(parts - 1))));
-}
-
 /// What `plan` is told of the frame.
 pub const Moment = struct {
     eye: Vec3,
@@ -731,7 +708,7 @@ fn testGround() !LooseGround {
     const samples = try testing.allocator.alloc(LooseGround.Sample, sheets.len * LooseGround.samples_per_sheet);
     @memset(samples, .{ .height = 0, .inside = 1, .inside_other = 1, .light = .{ 0, 0 } });
     const outlines = try testing.allocator.alloc(LooseGround.Outline, sheets.len);
-    @memset(outlines, .{ .low = 0, .high = 0, .errors = @splat(0), .covered = std.math.maxInt(u64) });
+    @memset(outlines, .{ .low = 0, .high = 0 });
     const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = sheets, .samples = samples, .outlines = outlines };
     try ground.validate();
     return ground;
@@ -1010,12 +987,12 @@ test "which parts were pressed into does not go by where the camera is" {
     defer tiles.deinit();
     const presses = [_]Press{testPress(0.2, 0)};
     try tiles.plan(&presses, placesFrom(0, 1), .{ .eye = far, .steps = 0, .seconds = 1 });
-    const from_far = tiles.touchedParts(0);
+    const from_far = tiles.pressed_parts[0];
     try testing.expect(from_far != 0 and @popCount(from_far) < 16);
     const at = presses[0].at;
     for ([_]f32{ 5.2, 4.8, 3, 0 }) |away| {
         try tiles.plan(&presses, &.{}, .{ .eye = .{ .x = at.x + away, .y = at.y, .z = at.z }, .steps = 0, .seconds = 1 });
-        try testing.expectEqual(from_far, tiles.touchedParts(0));
+        try testing.expectEqual(from_far, tiles.pressed_parts[0]);
         for (0..16) |part| if (tiles.slotOf(0, part) != none) try testing.expect(from_far >> @intCast(part) & 1 != 0);
     }
 }

@@ -149,8 +149,7 @@ test {
     _ = @import("GroundFogSteps.zig");
     _ = &LooseGround;
     _ = @import("LooseGroundTiles.zig");
-    _ = @import("LooseGroundPatches.zig");
-    _ = @import("LooseGroundPiles.zig");
+    _ = @import("LooseGroundPieces.zig");
     _ = @import("LooseGroundSkinLight.zig");
     _ = @import("LooseGroundTunnels.zig");
     _ = @import("LooseGroundOutline.zig");

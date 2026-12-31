@@ -41,6 +41,8 @@ pub const pressed_reach = 2;
 pub const finer_reach = 14;
 /// Added to the first instance of what is drawn of such a piece. Must match `skin_pressed` in `shaders/loose_ground.slang`.
 pub const pressed_instance = 1 << 31;
+/// The same of the lower side of a top, right over its floor. Must match `skin_under` there.
+pub const under_instance = 1 << 30;
 
 /// A corner of the top. Must match `SkinVertex` in `shaders/loose_ground.slang`.
 pub const Vertex = extern struct {

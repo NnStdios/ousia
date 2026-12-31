@@ -433,14 +433,13 @@ pub fn stepGroundFog(renderer: *Renderer, seconds: f32, stirrers: []const Ground
 /// lying anywhere until `setLooseGroundShares`; null takes it away. What
 /// `ground` points to must stay as it is until then. Scenes show it with
 /// `DrawList.loose_ground`, once `setLooseGroundShapes` was called. Once shown
-/// it takes 100 MB on the GPU, and 13 KB for each of its sheets.
+/// it takes 100 MB on the GPU, and 20 KB for each of its sheets.
 pub fn setLooseGround(renderer: *Renderer, ground: ?LooseGround) LooseGroundError!void {
     return renderer.backend.setLooseGround(ground);
 }
 
-/// Gives the loose ground there is closed meshes that end just where its floors do, for the sheets that have one in `skin`:
-/// those are drawn by them where `LooseGround.State.has_skin` says so. All of it is copied. Null, or
-/// another ground, takes them away.
+/// Gives the loose ground there is the closed meshes it is drawn with, which end just where its floors do; nothing is drawn
+/// of sheets that have none in `skin`. All of it is copied. Null, or another ground, takes them away.
 pub fn setLooseGroundSkin(renderer: *Renderer, skin: ?*const LooseGroundSkin) LooseGroundError!void {
     return renderer.backend.setLooseGroundSkin(skin);
 }

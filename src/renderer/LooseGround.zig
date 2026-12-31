@@ -31,9 +31,8 @@ fine_parts: u32 = 4,
 /// How far from the camera those go, m, for 4 of them; see `fineReach`.
 fine_reach: f32 = 16,
 
-/// How far it hangs down over the edge of a floor at most, m. Must match `lip_hangs` in `shaders/loose_ground.slang`.
-pub const lip_most = 0.07;
-/// The same for a sheet's own mesh, and how far it stands out past the edge. Must match `round_most` there.
+/// How far it hangs down over the edge of a floor and stands out past that at most, m. Must match `round_most` in
+/// `shaders/loose_ground.slang`.
 pub const skin_wraps_most = 0.25;
 
 /// Squares between samples along each side of a sheet.
@@ -99,36 +98,10 @@ pub const Sample = extern struct {
     beside: f16 = 0,
     /// See `inside`.
     inside_other: f16,
-    /// How it wraps round the edge of the floor there; without any it ends straight down.
-    lip: Lip = .{},
 
     /// How far inside of both ends of the ground it is, below 0 past either.
     pub fn insideOf(sample: *const Sample) f32 {
         return @min(sample.inside, sample.inside_other);
-    }
-};
-
-/// How the ground wraps round an edge: known of all samples near one, and alike for all sheets that have the sample, or
-/// there are cracks. Blended between them, so that corners are round.
-pub const Lip = extern struct {
-    /// Away from the floor, along x and z, up to 127 long, and shorter where edges face away from each other.
-    out: [2]i8 = .{ 0, 0 },
-    /// How far off a wall is that the edge runs into without it sticking out past that, below 0 on past it: there
-    /// the lip ends. 127 is `room_most`.
-    room: i8 = 0,
-    /// How far out something is in the way, likewise.
-    free: i8 = 0,
-
-    /// As far off as neither matters any more, m. Must match `lip_room_most` in `shaders/loose_ground.slang`.
-    pub const room_most = 0.2;
-
-    /// `out` at most 1 long, the others m.
-    pub fn of(out: [2]f32, room: f32, free: f32) Lip {
-        return .{ .out = .{ partOf(out[0]), partOf(out[1]) }, .room = partOf(room / room_most), .free = partOf(free / room_most) };
-    }
-
-    fn partOf(value: f32) i8 {
-        return @intFromFloat(@round(std.math.clamp(value, -1, 1) * 127));
     }
 };
 
@@ -171,8 +144,6 @@ pub const State = struct {
     fine: bool = true,
     /// Whether it shades itself, in dents and behind rims.
     shades: bool = true,
-    /// Whether sheets are drawn by the meshes of `Renderer.setLooseGroundSkin`, those that have one.
-    has_skin: bool = false,
 
     /// With every value one that can be drawn.
     pub fn clamped(state: State) State {
@@ -524,7 +495,7 @@ test "presses without a size, or past the shapes, are not valid" {
 test "sheets that do not name each other, or not one beside them, are not valid" {
     var samples: [2 * samples_per_sheet]Sample = @splat(.{ .height = 0, .inside = 1, .inside_other = 1, .light = .{ 0, 0 } });
     var sheets = [_]Sheet{ .{ .at = .{ 0, 0 }, .base = 0 }, .{ .at = .{ 1, 0 }, .base = 0 } };
-    const outlines: [2]Outline = @splat(.{ .low = 0, .high = 0, .errors = @splat(0), .covered = std.math.maxInt(u64) });
+    const outlines: [2]Outline = @splat(.{ .low = 0, .high = 0 });
     const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = &samples, .outlines = &outlines };
     try ground.validate();
     sheets[0].links[4] = 1;

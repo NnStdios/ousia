@@ -41,8 +41,6 @@ pub const Image = enum {
     /// Per cell, the horizons, as `Relief` has them.
     even,
     odd,
-    /// Per sample, `LooseGround.Lip`.
-    lips,
 
     fn format(image: Image) vk.Format {
         return switch (image) {
@@ -50,7 +48,6 @@ pub const Image = enum {
             .shares => .r16_sfloat,
             .light, .sky_color => .b10g11r11_ufloat_pack32,
             .sky_direction, .even, .odd => .r8g8b8a8_unorm,
-            .lips => .r8g8b8a8_snorm,
         };
     }
 

@@ -165,7 +165,7 @@ fn add(found: *LooseGroundTunnels, ground: *const LooseGround, tunnel: *const Tu
                 const list = found.sheets.get(.{ x, z }) orelse continue;
                 for (list.items) |sheet| {
                     const outline = &ground.outlines[sheet];
-                    if (outline.covered == 0 or low[1] > outline.high + rise_most * found.depth or high[1] < outline.low - LooseGround.skin_wraps_most) continue;
+                    if (outline.is_bare or low[1] > outline.high + rise_most * found.depth or high[1] < outline.low - LooseGround.skin_wraps_most) continue;
                     is_near = true;
                     try found.pieces.append(found.gpa, .{ .tunnel = index, .sheet = sheet, .start = shares[0] * length, .end = shares[1] * length });
                 }

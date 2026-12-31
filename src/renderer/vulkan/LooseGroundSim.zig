@@ -22,7 +22,7 @@ const Retired = @import("Retired.zig").Retired;
 const Textures = @import("Textures.zig");
 const LooseGround = @import("../LooseGround.zig");
 const Texture = @import("../Texture.zig");
-const LooseGroundPatches = @import("../LooseGroundPatches.zig");
+const LooseGroundPieces = @import("../LooseGroundPieces.zig");
 const LooseGroundTunnels = @import("../LooseGroundTunnels.zig");
 const LooseGroundTiles = @import("../LooseGroundTiles.zig");
 const LooseGroundSkin = @import("../LooseGroundSkin.zig");
@@ -104,8 +104,8 @@ const GpuBed = extern struct {
     bare_depth: f32,
     bare_seed: f32,
     cliffs: u32,
-    lips: u32,
     overhang: f32,
+    padding: u32 = 0,
     waviness: [2]f32,
 };
 
@@ -140,8 +140,6 @@ const Programs = ComputePrograms(Entry, Constants);
 /// Must match `LooseGround` in `shaders/loose_ground.slang`.
 pub const GpuGround = extern struct {
     bed: GpuBed,
-    patches: vk.DeviceAddress = 0,
-    rims: vk.DeviceAddress = 0,
     tunnels: vk.DeviceAddress = 0,
     tunnel_pieces: vk.DeviceAddress = 0,
     tunnel_starts: vk.DeviceAddress = 0,
@@ -193,13 +191,13 @@ const Made = struct {
 /// What is known of a ground without the GPU.
 const Plan = struct {
     tiles: LooseGroundTiles,
-    patches: LooseGroundPatches,
+    pieces: LooseGroundPieces,
     tunnels: LooseGroundTunnels,
 
     fn deinit(plan: *Plan) void {
         plan.tunnels.deinit();
         plan.tiles.deinit();
-        plan.patches.deinit();
+        plan.pieces.deinit();
     }
 };
 
@@ -285,7 +283,7 @@ pub fn set(sim: *LooseGroundSim, ground: ?LooseGround, submitted: u64) (LooseGro
         var tunnels: LooseGroundTunnels = .init(sim.gpa);
         errdefer tunnels.deinit();
         try tunnels.setGround(wanted);
-        break :new .{ .tiles = tiles, .patches = .{ .gpa = sim.gpa, .piles = try .init(sim.gpa, wanted.sheets.len) }, .tunnels = tunnels };
+        break :new .{ .tiles = tiles, .pieces = .{ .gpa = sim.gpa }, .tunnels = tunnels };
     } else null;
     // None lies anywhere until it is said how much.
     @memset(sim.shares.items, 0);
@@ -322,7 +320,6 @@ fn dropSkin(sim: *LooseGroundSim, submitted: u64) void {
 pub fn setShares(sim: *LooseGroundSim, shares: []const u8) void {
     if (sim.ground == null or shares.len != sim.shares.items.len) return;
     if (std.mem.eql(u8, sim.shares.items, shares)) return;
-    if (sim.plan) |*plan| plan.patches.piles.note(sim.shares.items, shares);
     @memcpy(sim.shares.items, shares);
     sim.shares_changed = true;
 }
@@ -504,11 +501,10 @@ fn gpuBed(sim: *const LooseGroundSim) GpuBed {
         .bare_depth = sim.state.bare_depth,
         .bare_seed = sim.state.bare_seed,
         .cliffs = made.images.descriptor(.cliffs),
-        .lips = made.images.descriptor(.lips),
     };
 }
 
-/// What scenes read, but for the patches and what is by tile; null when nothing is to be seen.
+/// What scenes read, but for what is by tile; null when nothing is to be seen.
 pub fn gpuGround(sim: *const LooseGroundSim) ?GpuGround {
     if (sim.prepared == null) return null;
     const images = &sim.made.?.images;
@@ -690,7 +686,7 @@ const Recording = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(GpuPress) == 72 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 28);
+    std.debug.assert(@sizeOf(GpuPress) == 72 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 24);
     std.debug.assert(@sizeOf(GpuBed) == 64 and @offsetOf(Step, "samples") == 96 and @sizeOf(Step) == 168);
-    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 168 and @offsetOf(GpuGround, "laid") == 216 and @sizeOf(GpuSheet) == 32);
+    std.debug.assert(@offsetOf(GpuGround, "fine_from") == 152 and @offsetOf(GpuGround, "laid") == 200 and @sizeOf(GpuSheet) == 32);
 }

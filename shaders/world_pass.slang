@@ -256,14 +256,14 @@ static const uint loose_looks = 4;
 // What is seen flatter than this, as the sine, is looked at as if it were not.
 static const float loose_flattest = 0.08;
 
-// Whose patch a pixel of loose ground is of. Never blended, not even between equal corners: seen from the
+// Which sheet a pixel of loose ground is of. Never blended, not even between equal corners: seen from the
 // edge up close that divides by next to nothing, and what is read by such an index lies outside of all memory.
 public struct LoosePlace
 {
     public nointerpolation uint sheet : TEXCOORD2;
-    // As `LoosePatch.slots`.
+    // As `LooseGround.slots_by_sheet`.
     public nointerpolation uint slots : TEXCOORD3;
-    // Which tunnel's wall it is, `no_tunnel`, `underside`, or `lip`.
+    // Which tunnel's wall it is, or `underside`, `skin_edge`, or `skin_top`.
     public nointerpolation uint tunnel : TEXCOORD4;
     // `SkinRound.falls`, blended.
     public float falls : TEXCOORD5;
@@ -312,24 +312,21 @@ float4 shadedTunnel<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGr
 
 // How deep the ground is, m, that light comes down through as through a tunnel's wall one width thick.
 static const float under_light_depth = 0.12;
-// So far in from where the floor ends, m, that ends, or its side would be seen from beside the floor.
-static const float under_in = 0.01;
 
 // What lies on a floor, seen from below: flat, and lit by what comes down through it.
 float4 shadedUnderside<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGround* ground)
 {
     float3 eye = draw.scene.camera.xyz;
     float2 local = clamp(v.world.xz - ground.bed.sheets[place.sheet].corner, 0.0, ground.size);
-    LooseSpot spot = untouchedAt(ground.bed, place.sheet, local, float2(1.0));
-    if (any(spot.insides < under_in))
-        discard;
     LooseTiles tiles = tilesAt(ground, place.sheet, place.slots, local, eye.xz);
-    float pressed = tiles.touched ? tiles.readDrawn(ground, spot.depth, false).x : 0.0;
-    float depth = spot.depth + pressed;
-    if (spot.share <= 0.0 || depth < thinnestAt(spot.share))
+    float pressed = tiles.touched ? tiles.readDrawn(ground, v.color.a, false).x : 0.0;
+    float depth = v.color.a + pressed;
+    if (v.color.y <= 0.0 || depth < thinnestAt(v.color.y))
         discard;
-    if (isTunnelledOut(ground, v.world, no_tunnel, tunnel_into, eye, ground.bed.sheets[place.sheet].base + spot.floor, spot.depth))
+    if (isTunnelledOut(ground, v.world, no_tunnel, tunnel_into, eye, v.world.y, v.color.a))
         discard;
+    v.lightmap_uv = skinLightPlace(ground.bed, place.sheet, v.lightmap_uv);
+    v.normal = normalize(v.normal);
     SurfaceInput input = worldInput<false>(v, true);
     input.loose = looseInput(ground, place.sheet, eye.xz, depth, pressed, 0.0, cellSize(ground, tiles.share));
     Surface surface = S.surface(input);
@@ -340,25 +337,22 @@ float4 shadedUnderside<S : ISurfaceShader>(WorldVertex v, LoosePlace place, Loos
     return float4(shadeGround(draw.scene, surface, v.world, light, light, v.normal), 1.0);
 }
 
-// How far a ray is followed through a lip that a tunnel is in, m, and in how many steps of what length; so near what it
-// meets, m, it is there.
-static const float lip_through = 0.22;
-static const float lip_march = 0.012;
-static const uint lip_marches = 30;
-static const float lip_met = 0.0008;
-// The same for the rows round an edge of a sheet's own mesh.
+// How far a ray is followed through what hangs past an edge that a tunnel is in, m, and in how many steps of what length;
+// so near what it meets, m, it is there.
 static const float skin_through = 0.36;
+static const float skin_march = 0.012;
 static const uint skin_marches = 42;
+static const float skin_met = 0.0008;
 
 // Follows a ray from `from` m past `start` on, up to `to`, until it meets what is solid there: `met` is how far past
 // `start` that is, `normal` how the tunnel's wall it is in faces. False where it meets nothing, or what it begins in.
-bool seenInside<N : INearEdge>(N near, float3 start, float3 along, float from, float to, uint marches, bool may_begin, out float met, inout float3 normal, inout EdgeSpot spot)
+bool seenInside(SkinNear near, float3 start, float3 along, float from, float to, bool may_begin, out float met, inout float3 normal, inout EdgeSpot spot)
 {
     met = 1e3;
     float next = from;
-    float length_ = lip_march;
+    float length_ = skin_march;
     EdgeSpot found = spot;
-    for (uint i = 0; i < marches; i++)
+    for (uint i = 0; i < skin_marches; i++)
     {
         EdgeSpot at = near.look(start + next * along);
         if (at.is_solid)
@@ -382,7 +376,7 @@ bool seenInside<N : INearEdge>(N near, float3 start, float3 along, float from, f
         if (met < 1e3)
             length_ *= 0.5;
         next += at.is_solid ? -length_ : length_;
-        if (length_ < lip_met || next > to)
+        if (length_ < skin_met || next > to)
             break;
     }
     if (met == 1e3)
@@ -392,47 +386,7 @@ bool seenInside<N : INearEdge>(N near, float3 start, float3 along, float from, f
     return true;
 }
 
-// The lip in which it wraps round the edge of a floor. It is a solid: where a tunnel opens it, what one sees through its
-// outside is looked for in it. Drawn from behind, too, for that.
-float4 shadedLip<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGround* ground)
-{
-    float3 eye = draw.scene.camera.xyz;
-    float3 normal = normalize(v.normal);
-    float3 facing = cross(ddy(v.world), ddx(v.world));
-    bool is_front = dot(facing, eye - v.world) * dot(facing, normal) > 0.0;
-    float away = max(distance(v.world, eye), 1e-3);
-    float3 along = (v.world - eye) / away;
-    float from = is_front ? 0.0 : -min(lip_through, away - 0.01);
-    float open = 1.0;
-    bool is_near = isTunnelNear(ground, v.world, 0.08, eye) || (!is_front && (isTunnelNear(ground, v.world + 0.5 * from * along, 0.08, eye) || isTunnelNear(ground, v.world + from * along, 0.08, eye)));
-    if (!is_near && !is_front)
-        discard;
-    if (is_near)
-    {
-        LipNear near = lipNear(ground, place.sheet, v.world.xz - ground.bed.sheets[place.sheet].corner, v.color.x, eye);
-        EdgeSpot spot = near.look(v.world);
-        if (!is_front || spot.is_cut)
-        {
-            float met;
-            if (!seenInside(near, v.world, along, from, is_front ? lip_through : 0.0, lip_marches, is_front, met, normal, spot))
-                discard;
-            v.world += met * along;
-            open = 1.0 / (1.0 + 8.0 * spot.deep);
-        }
-    }
-    float depth = v.color.a;
-    v.color = float4(0.0, 0.0, 0.0, depth);
-    SurfaceInput input = worldInput<false>(v, true);
-    input.normal = normal;
-    input.loose = looseInput(ground, place.sheet, eye.xz, depth, 0.0, 0.0, 0.01);
-    Surface surface = S.surface(input);
-    surface.relief = noRelief();
-    float3 light = bakedLight(surface.normal, v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true) * open;
-    float3 reflected = reflectedLight(draw.scene, surface, v.world, light, light);
-    return float4(shadeGround(draw.scene, surface, v.world, light, reflected, normal), 1.0);
-}
-
-// The rows round an edge of a sheet's own mesh. Where a tunnel opens them, what one sees through the hole is looked for
+// The rows round an edge of the mesh. Where a tunnel opens them, what one sees through the hole is looked for
 // in the solid that they are the outside of. Drawn from behind, too, for holes that come from its top.
 float4 shadedSkinEdge<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGround* ground)
 {
@@ -467,7 +421,7 @@ float4 shadedSkinEdge<S : ISurfaceShader>(WorldVertex v, LoosePlace place, Loose
         if (!is_front || spot.is_cut)
         {
             float met;
-            if (!seenInside(near, v.world, along, from, is_front ? skin_through : 0.0, skin_marches, is_front, met, normal, spot))
+            if (!seenInside(near, v.world, along, from, is_front ? skin_through : 0.0, is_front, met, normal, spot))
                 discard;
             v.world += met * along;
             v.lightmap_uv = v.world.xz;
@@ -514,14 +468,14 @@ struct LoosePressed
     }
 };
 
-// How far what was pressed in may be from a sheet's own mesh, m, for that to be right; how far it is looked for along the
+// How far what was pressed in may be from the mesh, m, for that to be right; how far it is looked for along the
 // line of sight at most, m, in how many steps; and as how steep the line counts at least, as the sine.
 static const float loose_met = 0.0015;
 static const float loose_march = 0.35;
 static const uint loose_marches = 7;
 static const float loose_march_flattest = 0.15;
 
-// The surface of loose ground along a line of sight, from what is drawn of a sheet's own mesh on.
+// The surface of loose ground along a line of sight, from what is drawn of the mesh on.
 struct PressedSight
 {
     LooseGround* ground;
@@ -579,20 +533,15 @@ float pressedAhead(PressedSight sight)
 public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace place)
 {
     LooseGround* ground = worldLooseGround();
-    if (place.tunnel == lip)
-        return shadedLip<S>(v, place, ground);
     if (place.tunnel == underside)
         return shadedUnderside<S>(v, place, ground);
     if (place.tunnel == skin_edge)
         return shadedSkinEdge<S>(v, place, ground);
-    // Its own mesh ends where the floor does, so that needs no looking for.
-    bool is_skin = place.tunnel == skin_top;
-    if (place.tunnel != no_tunnel && !is_skin)
+    if (place.tunnel != skin_top)
         return shadedTunnel<S>(v, place, ground);
     uint sheet = place.sheet;
     uint slots = place.slots;
-    if (is_skin)
-        v.lightmap_uv = skinLightPlace(ground.bed, sheet, v.lightmap_uv);
+    v.lightmap_uv = skinLightPlace(ground.bed, sheet, v.lightmap_uv);
     float2 local = clamp(v.world.xz - ground.bed.sheets[sheet].corner, 0.0, ground.size);
     if (isTunnelled(ground, v.world, no_tunnel, tunnel_into, draw.scene.camera.xyz))
     {
@@ -610,7 +559,7 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     float apart = max(across, lengthways / float(loose_looks));
     LooseTiles tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz, apart);
     float evened = 1.0;
-    if (is_skin && tiles.touched)
+    if (tiles.touched)
     {
         evened = evenedAt(ground, sheet, local, away);
         PressedSight sight = { ground, place, local, along, v.color.x, v.color.a, v.color.y, -v.normal.xz / max(v.normal.y, 0.1), evened };
@@ -641,8 +590,8 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     if (depth < loose_near_thin * loose_thin)
     {
         LooseSpot spot = untouchedAt(ground.bed, sheet, local, float2(1.0));
-        share = is_skin ? v.color.y : spot.share;
-        depth = (is_skin ? spot.full * share : spot.depth) + drawn_truly;
+        share = v.color.y;
+        depth = spot.full * share + drawn_truly;
         if (share <= 0.0 || depth < thinnestAt(share))
             discard;
     }

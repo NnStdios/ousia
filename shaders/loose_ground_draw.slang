@@ -1,235 +1,18 @@
-// The corners of loose ground's patches (`LooseGroundPatches`); the fragment
+// The corners of loose ground (`LooseGroundSkin`), and of the walls of tunnels through it; the fragment
 // stage is `looseMain` of the game's surface shader.
 
 import scene;
 import loose_ground;
 import world_pass;
 
-// Must match `quads` in src/renderer/LooseGroundPatches.zig.
-static const int quads = 8;
-// With one more on each side, for the strip hanging down round a patch.
-static const int corners_per_side = quads + 3;
-// How far that hangs, in the sides of the patch's squares, and at most, m; less by a
-// floor's end, and hardly into the floor, or only to the underside for an eye below it.
-static const float strip_depth = 2.0;
-static const float strip_most = 0.4;
-static const float strip_into_floor = 0.05;
-// How far it does right before a floor's end, m, not to the floor: patches of two sizes are apart by no more there.
-static const float strip_by_ledge = 0.03;
-// How far apart, m, heights are compared for the way the surface faces, at
-// least; at most as far as samples are, as a sheet knows no more beside it.
-static const float slope_step = 0.02;
-// From this vertex on they are those of its sides at ledges, two for each square of a patch. Must match
-// `rim_first` in src/renderer/vulkan/LooseGroundPass.zig.
-static const uint rim_first = uint(corners_per_side * corners_per_side);
-// How far a side may go on past the other line that cuts the ground off, m, for both being the same to leave it.
-static const float rim_past = 0.0005;
-// How far each side goes on over the next, m, for no pixel between the two to be left out.
-static const float rim_overlap = 0.0007;
-// How far in under the edge the lip ends, m, which closes it where nothing is below that.
-static const float rim_closes = 0.004;
 struct LooseVertex
 {
     WorldVertex surface;
     LoosePlace place;
-    // The ground is cut off where the floor ends, to the pixel.
-    float insides[2] : SV_ClipDistance;
 };
 
-float topAt(LooseGround* ground, uint sheet, float2 local, float2 uneven_left)
-{
-    LooseSpot spot = untouchedAt(ground.bed, sheet, local, uneven_left);
-    return spot.floor + (spot.share > 0.0 ? raisedBy(spot.depth, spot.share) : meshHeight(spot, 0.0));
-}
-
-struct LooseCorner
-{
-    float3 world;
-    // How high the floor is there, world m.
-    float floor;
-    float2 slope;
-    float depth;
-    float2 light_place;
-    float2 insides;
-
-    // `share` of the way to `other`.
-    LooseCorner towards(LooseCorner other, float share)
-    {
-        LooseCorner between;
-        between.world = lerp(world, other.world, share);
-        between.floor = lerp(floor, other.floor, share);
-        between.slope = lerp(slope, other.slope, share);
-        between.depth = lerp(depth, other.depth, share);
-        between.light_place = lerp(light_place, other.light_place, share);
-        between.insides = lerp(insides, other.insides, share);
-        return between;
-    }
-
-    LooseVertex asVertex(LoosePatch patch)
-    {
-        LooseVertex output;
-        WorldVertex surface;
-        surface.world = world;
-        surface.position = worldPosition(world);
-        // Not yet with the slopes of what was pressed, which `looseMain` reads per pixel.
-        surface.normal = float3(-slope.x, 1.0, -slope.y);
-        surface.tangent = float4(1.0, 0.0, 0.0, 1.0);
-        surface.color = float4(0.0, 0.0, 0.0, depth);
-        surface.uv = world.xz;
-        surface.lightmap_uv = light_place;
-        output.surface = surface;
-        output.place = { patch.sheet, patch.slots, no_tunnel, 0.0 };
-        output.insides = { insides.x, insides.y };
-        return output;
-    }
-};
-
-// A corner of a patch, counted from its first one; those outside of it hang down round it.
-LooseCorner cornerAt(LooseGround* ground, LoosePatch patch, int2 corner)
-{
-    LooseSheet sheet = ground.bed.sheets[patch.sheet];
-    float3 eye = worldCamera();
-    int2 inside = clamp(corner, 0, quads);
-    float2 grid = float2(inside);
-    float spacing = patch.spacing * float(patch.step);
-    float2 local = patch.corner + grid * patch.spacing;
-    // Measured to where it lies before it moves, which both patches sharing a corner agree on.
-    float3 before = float3(sheet.corner.x + local.x, sheet.base + untouchedAt(ground.bed, patch.sheet, local, float2(1.0)).floor, sheet.corner.y + local.y);
-    float away = length(before - eye);
-    float2 uneven_left = unevenLeft(away);
-    float moved = saturate((away - patch.morph_from) / (patch.morph_to - patch.morph_from));
-    local -= frac(grid * 0.5 / float(patch.step)) * 2.0 * spacing * moved;
-    LooseSpot spot = untouchedAt(ground.bed, patch.sheet, local, uneven_left);
-    LooseTiles tiles = tilesAt(ground, patch.sheet, patch.slots, local, eye.xz);
-    // As far apart as its corners are once they have moved, which patches of two sizes agree on where they meet.
-    LooseSpot shown = spot.onMesh(spacing * (1.0 + moved));
-    float height = meshHeight(shown, max(shown.depth + (tiles.touched ? tiles.readDrawn(ground, spot.depth, false).x : 0.0), 0.0));
-    // Not to be seen from under a ledge, which a thin roof does not hide: from the last corner before
-    // one it would go on below the floor to the first past it. Beside a wall it is as deep as anywhere.
-    if (any(corner != inside))
-    {
-        float before_ledge = max(spot.ledge - 1.5 * spacing * (1.0 + moved), 0.0);
-        float hangs = min(min(strip_depth * spacing, strip_most), before_ledge);
-        height -= max(hangs, clamp(height, 0.0, strip_by_ledge));
-        float into_floor = eye.y < sheet.base + spot.floor ? -2.0 * under_lift : strip_into_floor;
-        height = max(height, before_ledge > 0.0 ? -into_floor : height);
-    }
-
-    float apart = clamp(spacing, slope_step, ground.bed.spacing);
-    float2 slope = float2(
-        topAt(ground, patch.sheet, local + float2(apart, 0.0), uneven_left) - topAt(ground, patch.sheet, local - float2(apart, 0.0), uneven_left),
-        topAt(ground, patch.sheet, local + float2(0.0, apart), uneven_left) - topAt(ground, patch.sheet, local - float2(0.0, apart), uneven_left)) / (2.0 * apart);
-
-    LooseCorner found;
-    found.floor = sheet.base + spot.floor;
-    found.world = float3(sheet.corner.x + local.x, found.floor + height, sheet.corner.y + local.y);
-    found.slope = slope;
-    found.depth = spot.depth;
-    found.light_place = sheetPlace(ground.bed, patch.sheet, local);
-    found.insides = spot.insides;
-    return found;
-}
-
-// Where the ground is cut off before a ledge, it wraps round that: a strip from where the cut goes through each triangle
-// of its mesh, for one of the two lines and up to the other. Made of that triangle's own corners, so the two cannot come
-// apart. So many corners along it, and down it, of which the last is back in under the edge. Must match
-// src/renderer/vulkan/LooseGroundPass.zig.
-static const uint rim_along = 5;
-static const uint rim_down = 9;
-static const uint rim_strip = rim_along * rim_down;
-static const uint rim_corners = 2 * rim_strip;
-
-LooseVertex rimVertex(LooseGround* ground, uint rim, uint index)
-{
-    LoosePatch patch = ground.patches[rim >> 7];
-    uint line = (rim >> 6) & 1;
-    int step = int(patch.step);
-    int2 square = int2(rim & 7, (rim >> 3) & 7) * step;
-    bool second = index >= rim_strip;
-    index %= rim_strip;
-    LooseCorner corners[3];
-    corners[0] = cornerAt(ground, patch, square + (second ? int2(step, 0) : int2(0, 0)));
-    corners[1] = cornerAt(ground, patch, square + int2(0, step));
-    corners[2] = cornerAt(ground, patch, square + (second ? int2(step, step) : int2(step, 0)));
-    LooseCorner ends[2];
-    ends[0] = corners[0];
-    ends[1] = corners[0];
-    uint count = 0;
-    for (uint i = 0; i < 3; i++)
-    {
-        LooseCorner a = corners[i];
-        LooseCorner b = corners[(i + 1) % 3];
-        float from = a.insides[line];
-        float to = b.insides[line];
-        if ((from >= 0.0) == (to >= 0.0) || count == 2)
-            continue;
-        ends[count++] = a.towards(b, from / (from - to));
-    }
-    float2 others = float2(ends[0].insides[1 - line], ends[1].insides[1 - line]) + rim_past;
-    if (count < 2 || all(others < 0.0))
-    {
-        LooseVertex none = corners[0].asVertex(patch);
-        none.surface.position = float4(0.0);
-        none.insides = { -1.0, -1.0 };
-        return none;
-    }
-    // Only up to where the other line cuts it off, and there right at that, for both to end at the same corner.
-    float2 reach = float2(0.0, 1.0);
-    if (others.x < 0.0)
-        reach.x = others.x / (others.x - others.y);
-    if (others.y < 0.0)
-        reach.y = others.x / (others.x - others.y);
-    float overlap = rim_overlap / max(length(ends[1].world.xz - ends[0].world.xz), rim_overlap);
-    reach += float2(-overlap, overlap);
-    // Seen from outside its corners go to the left.
-    float2 along = ends[1].world.xz - ends[0].world.xz;
-    LooseCorner middle = ends[0].towards(ends[1], 0.5);
-    float2 corner_of = ground.bed.sheets[patch.sheet].corner;
-    float2 out_ = lipAt(ground.bed, patch.sheet, middle.world.xz - corner_of, middle.floor, 0.0).out_;
-    if (dot(float2(along.y, -along.x), out_) < 0.0)
-        reach = reach.yx;
-    uint column = index / rim_down;
-    uint row = index % rim_down;
-    LooseCorner end = ends[0].towards(ends[1], lerp(reach.x, reach.y, float(column) / float(rim_along - 1)));
-    float high = max(end.world.y - end.floor, 0.0);
-    LooseLip there = lipAt(ground.bed, patch.sheet, end.world.xz - corner_of, end.floor, high);
-    LooseVertex output = end.asVertex(patch);
-    output.place.tunnel = lip;
-    output.surface.color.x = high;
-    output.insides = { 1.0, 1.0 };
-    float3 world;
-    float3 normal;
-    if (row == rim_down - 1)
-    {
-        world = float3(end.world.x - there.out_.x * rim_closes, end.floor - 2.0 * under_lift, end.world.z - there.out_.y * rim_closes);
-        normal = float3(-there.out_.x, -1.0, -there.out_.y);
-    }
-    else
-    {
-        // Closer together at its end, where it turns in under itself.
-        float down = float(row) / float(rim_down - 2);
-        float share = 1.0 - (1.0 - down) * (1.0 - down * 0.5);
-        const float apart = 0.02;
-        world = there.at(share);
-        // A thin one has its top and its end at one place.
-        float3 below = there.at(min(share + apart, 1.0)) - there.at(share - (share + apart > 1.0 ? apart : 0.0)) - float3(0.0, 1e-5, 0.0);
-        float2 beside = float2(there.out_.y, -there.out_.x) * apart;
-        LooseLip next = there;
-        next.edge += float3(beside.x, 0.0, beside.y);
-        normal = normalize(cross(next.at(share) - world, below));
-        normal *= dot(normal.xz, there.out_) < 0.0 ? -1.0 : 1.0;
-        float3 top = normalize(float3(-end.slope.x, 1.0, -end.slope.y));
-        normal = normalize(lerp(top, normal, smoothstep(0.0, 0.3, share)));
-    }
-    output.surface.world = world;
-    output.surface.position = worldPosition(world);
-    output.surface.normal = normalize(normal);
-    return output;
-}
-
-// From this vertex on they are those of a tunnel's wall, `tunnel_around` for each ring of it, the last few of them for a
+// The first vertices are those of a tunnel's wall, `tunnel_around` for each ring of it, the last few of them for a
 // round end. Must match src/renderer/vulkan/LooseGroundPass.zig.
-static const uint tunnel_first = rim_first + rim_corners;
 static const uint tunnel_around = 14;
 static const uint tunnel_rings = 28;
 static const uint tunnel_end_rings = 5;
@@ -278,42 +61,10 @@ LooseVertex tunnelVertex(LooseGround* ground, LooseTunnelPiece piece, uint index
     LooseVertex output;
     output.surface = surface;
     output.place = { piece.sheet, no_slot, piece.tunnel, 0.0 };
-    output.insides = { 1.0, 1.0 };
     return output;
 }
 
-// From this vertex on they are those of a patch's underside, numbered as its own. Must match
-// src/renderer/vulkan/LooseGroundPass.zig.
-static const uint under_first = tunnel_first + tunnel_around * tunnel_rings;
-// How far over the floor that is, m: in front of the floor's own upper side, where one can see through it.
-static const float under_lift = 0.001;
-
-// What lies on the floor as it is seen through that, or where a floor has no lower side.
-LooseVertex undersideAt(LooseGround* ground, LoosePatch patch, int2 corner)
-{
-    LooseSheet sheet = ground.bed.sheets[patch.sheet];
-    float2 grid = float2(corner);
-    float2 local = patch.corner + grid * patch.spacing;
-    float3 before = float3(sheet.corner.x + local.x, sheet.base + untouchedAt(ground.bed, patch.sheet, local, float2(1.0)).floor, sheet.corner.y + local.y);
-    float away = length(before - worldCamera());
-    float moved = saturate((away - patch.morph_from) / (patch.morph_to - patch.morph_from));
-    local -= frac(grid * 0.5 / float(patch.step)) * 2.0 * patch.spacing * float(patch.step) * moved;
-    LooseSpot spot = untouchedAt(ground.bed, patch.sheet, local, unevenLeft(away));
-    LooseCorner found;
-    found.floor = sheet.base + spot.floor;
-    found.world = float3(sheet.corner.x + local.x, found.floor + under_lift, sheet.corner.y + local.y);
-    found.slope = float2(0.0);
-    found.depth = spot.depth;
-    found.light_place = sheetPlace(ground.bed, patch.sheet, local);
-    found.insides = spot.insides;
-    LooseVertex output = found.asVertex(patch);
-    output.surface.normal = float3(0.0, -1.0, 0.0);
-    output.place.tunnel = underside;
-    return output;
-}
-
-// From these vertices on they are those of the meshes that sheets have of their own (`LooseGroundSkin`), by their number
-// among all of them, and of the rows round the edges of those. Must match src/renderer/vulkan/LooseGroundPass.zig.
+// From these vertices on they are those of the ground's mesh, by their number among all of them, and of the rows round the edges of those. Must match src/renderer/vulkan/LooseGroundPass.zig.
 static const uint skin_top_first = 1 << 24;
 static const uint skin_edge_first = 1 << 25;
 static const uint skin_rows = 16;
@@ -321,6 +72,8 @@ static const uint skin_rows = 16;
 static const float skin_under = 0.003;
 // How far a sheet's border hangs down, m, to hide what rounding leaves open there.
 static const float skin_seam_hangs = 0.08;
+// How far over the floor its lower side is, m: in front of the floor's own upper side, where one can see through that.
+static const float under_lift = 0.001;
 
 LooseVertex skinVertexAt(SkinVertex v, SkinTop top, float3 world, float3 normal, float2 light_at, uint kind)
 {
@@ -336,7 +89,6 @@ LooseVertex skinVertexAt(SkinVertex v, SkinTop top, float3 world, float3 normal,
     LooseVertex output;
     output.surface = surface;
     output.place = { v.sheet(), top.slots, kind, 0.0 };
-    output.insides = { 1.0, 1.0 };
     return output;
 }
 
@@ -356,21 +108,24 @@ LooseVertex slid(LooseVertex from, LooseVertex to, float share)
     return output;
 }
 
-LooseVertex skinTopVertex(LooseGround* ground, SkinVertex v)
+LooseVertex skinTopVertex(LooseGround* ground, SkinVertex v, bool from_below)
 {
     SkinTop top = skinTopAt(ground, v, worldCamera());
+    if (from_below)
+        return skinVertexAt(v, top, v.at + float3(0.0, under_lift, 0.0), float3(0.0, -1.0, 0.0), v.lightAt(), underside);
     return skinVertexAt(v, top, v.at + float3(0.0, top.height, 0.0), float3(-top.slope.x, 1.0, -top.slope.y), v.lightAt(), skin_top);
 }
 
-// The vertex `number` of a piece whose first is `instance`, but for `skin_pressed`.
+// The vertex `number` of a piece whose first is `instance`, but for `skin_flags`.
 LooseVertex slidingTopVertex(LooseGround* ground, uint instance, uint number)
 {
+    bool from_below = (instance & skin_from_below) != 0;
     SkinVertex v = ground.skin_vertices[number];
     float share = v.slide(skinAway(instance, v.at, worldCamera()));
     if (share <= 0.0)
-        return skinTopVertex(ground, v);
-    LooseVertex to = skinTopVertex(ground, ground.skin_vertices[(instance & ~skin_pressed) + v.onto()]);
-    return share < 1.0 ? slid(skinTopVertex(ground, v), to, share) : to;
+        return skinTopVertex(ground, v, from_below);
+    LooseVertex to = skinTopVertex(ground, ground.skin_vertices[(instance & ~skin_flags) + v.onto()], from_below);
+    return share < 1.0 ? slid(skinTopVertex(ground, v, from_below), to, share) : to;
 }
 
 // Which row round an edge a corner of `row` is on, of `skin_rows`: far off there are only half as many, and then a quarter.
@@ -418,10 +173,10 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRing ring, float row)
     return output;
 }
 
-// The corner `index` of the run `instance`, but for `skin_pressed`.
+// The corner `index` of the run `instance`, but for `skin_flags`.
 LooseVertex slidingEdgeVertex(LooseGround* ground, uint instance, uint index)
 {
-    SkinRun run = ground.skin_runs[instance & ~skin_pressed];
+    SkinRun run = ground.skin_runs[instance & ~skin_flags];
     uint number = run.first + min(index / skin_rows, run.count() - 1);
     SkinRing ring = ground.skin_rings[number];
     float away = skinAway(instance, ground.skin_vertices[ring.vertex].at, worldCamera());
@@ -441,20 +196,10 @@ LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : S
         return slidingEdgeVertex(ground, instance, vertex_index - skin_edge_first);
     if (vertex_index >= skin_top_first)
         return slidingTopVertex(ground, instance, vertex_index - skin_top_first);
-    if (vertex_index >= under_first)
-    {
-        uint own = vertex_index - under_first;
-        return undersideAt(ground, ground.patches[instance], int2(own % corners_per_side, own / corners_per_side) - 1);
-    }
-    if (vertex_index >= tunnel_first)
-        return tunnelVertex(ground, ground.tunnel_pieces[instance], vertex_index - tunnel_first);
-    if (vertex_index >= rim_first)
-        return rimVertex(ground, ground.rims[instance], vertex_index - rim_first);
-    LoosePatch patch = ground.patches[instance];
-    return cornerAt(ground, patch, int2(vertex_index % corners_per_side, vertex_index / corners_per_side) - 1).asVertex(patch);
+    return tunnelVertex(ground, ground.tunnel_pieces[instance], vertex_index);
 }
 
-// What was pressed in is finer than the sheets' own mesh, so where that is off by more than so much of how far away it is,
+// What was pressed in is finer than the ground's mesh, so where that is off by more than so much of how far away it is,
 // its triangles are divided into finer ones, whose sides are at least so long, m; looked for at so many places along a side.
 static const float finer_off = 0.0007;
 static const float finer_side = 0.01;
