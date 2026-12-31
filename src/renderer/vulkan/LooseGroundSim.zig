@@ -133,6 +133,7 @@ const Step = extern struct {
     press_indices: vk.DeviceAddress,
     shapes: vk.DeviceAddress,
     touched: vk.DeviceAddress,
+    laid_by_tile: vk.DeviceAddress,
 };
 
 const Constants = extern struct { step: vk.DeviceAddress, jobs: vk.DeviceAddress };
@@ -247,6 +248,8 @@ const Prepared = struct {
     /// Steps of sliding.
     due: u32,
     step: vk.DeviceAddress,
+    /// By slot, how much its cells were given, m.
+    laid_by_tile: vk.DeviceAddress,
     stamped: Jobs,
     sliding: Jobs,
     changed: Jobs,
@@ -458,6 +461,8 @@ pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAll
         .depth = sim.state.depth,
     });
     sim.settlePresses();
+    const by_tile = try arena.alloc(tiles.tiles.len * @sizeOf(f32));
+    tiles.writeLaid(@alignCast(std.mem.bytesAsSlice(f32, by_tile.bytes)));
     const written: Step = .{
         .bed = sim.gpuBed(),
         .laid = laid,
@@ -477,10 +482,12 @@ pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAll
         .press_indices = if (tiles.press_indices.items.len == 0) 0 else (try arena.write(std.mem.sliceAsBytes(tiles.press_indices.items))).address,
         .shapes = sim.shapes.?.address,
         .touched = made.images.touched.address,
+        .laid_by_tile = by_tile.address,
     };
     sim.prepared = .{
         .due = due,
         .step = (try arena.write(std.mem.asBytes(&written))).address,
+        .laid_by_tile = by_tile.address,
         .stamped = try writeJobs(arena, tiles.stamped.items),
         .sliding = try writeJobs(arena, tiles.sliding.items),
         .changed = try writeJobs(arena, tiles.changed.items),
@@ -508,7 +515,7 @@ fn gpuBed(sim: *const LooseGroundSim) GpuBed {
 
 /// What scenes read, but for what is by tile; null when nothing is to be seen.
 pub fn gpuGround(sim: *const LooseGroundSim) ?GpuGround {
-    if (sim.prepared == null) return null;
+    const prepared = sim.prepared orelse return null;
     const images = &sim.made.?.images;
     const ground = &sim.ground.?;
     const size = ground.sheetSize();
@@ -516,6 +523,7 @@ pub fn gpuGround(sim: *const LooseGroundSim) ?GpuGround {
     return .{
         .bed = sim.gpuBed(),
         .touched = images.touched.address,
+        .laid_by_tile = prepared.laid_by_tile,
         .skin_vertices = if (sim.skin) |*skin| skin.vertices.address else 0,
         .skin_rings = if (sim.skin) |*skin| skin.rings.address else 0,
         .skin_runs = if (sim.skin) |*skin| skin.runs.address else 0,
@@ -689,6 +697,6 @@ const Recording = struct {
 
 comptime {
     std.debug.assert(@sizeOf(GpuPress) == 76 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 24);
-    std.debug.assert(@sizeOf(GpuBed) == 64 and @offsetOf(Step, "samples") == 96 and @sizeOf(Step) == 168);
+    std.debug.assert(@sizeOf(GpuBed) == 64 and @offsetOf(Step, "samples") == 96 and @sizeOf(Step) == 176);
     std.debug.assert(@offsetOf(GpuGround, "fine_from") == 152 and @offsetOf(GpuGround, "laid") == 200 and @sizeOf(GpuSheet) == 32);
 }

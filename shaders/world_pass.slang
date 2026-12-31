@@ -460,11 +460,16 @@ struct LoosePressed
     {
         if (!tiles.touched)
             return;
-        drawn += weight * tiles.readDrawn(ground, depth, smoothly);
         if (ground.shades == 0)
+        {
+            drawn += weight * tiles.readDrawn(ground, depth, smoothly);
             return;
-        even += weight * tiles.read(ground.even, smoothly);
-        odd += weight * tiles.read(ground.odd, smoothly);
+        }
+        float4 tile_even;
+        float4 tile_odd;
+        drawn += weight * tiles.readShaded(ground, depth, smoothly, tile_even, tile_odd);
+        even += weight * tile_even;
+        odd += weight * tile_odd;
     }
 };
 

@@ -659,8 +659,12 @@ fn listFor(tiles: *LooseGroundTiles, slot: u32, moment: *const Moment, first: u3
     tiles.stamped.appendAssumeCapacity(job);
 }
 
-/// Lists some of the tiles that were not given what was laid since, or lie on ground of another depth.
+/// Lists some of the tiles that were not given what was laid since, or lie on ground of another depth, and of those that
+/// slide all: they give to each other by how high they are, which has to mean the same in each.
 fn listChanged(tiles: *LooseGroundTiles, moment: *const Moment) void {
+    if (moment.steps > 0) for (tiles.tiles, 0..) |*slot, i| if (slot.*) |*tile| {
+        if (tile.steps > 0 and tile.job == none and tile.laid != moment.laid) tiles.listFor(@intCast(i), moment, 0, 0);
+    };
     var left: u32 = changed_per_frame;
     for (0..tiles.tiles.len) |i| {
         const slot = (tiles.change_next + i) % tiles.tiles.len;
@@ -835,6 +839,19 @@ test "tiles are given what is laid in the same steps, whenever they were made" {
     try testing.expectEqual(0, tiles.changed.items.len);
     try tiles.plan(&presses, &.{}, .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0121) });
     try testing.expect(tiles.changed.items.len > 0);
+}
+
+test "all tiles that slide are given what was laid at once, however many there are, and the others in turns" {
+    const ground = try testGround();
+    defer freeGround(&ground);
+    var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
+    defer tiles.deinit();
+    var presses: [30]Press = undefined;
+    for (&presses, 0..) |*press, i| press.* = testPress(0.1 + 0.12 * @as(f32, @floatFromInt(i % 30)), if (i % 2 == 0) 0 else 3);
+    try tiles.plan(&presses, placesFrom(0, 30), .{ .eye = near, .steps = 1, .seconds = 0.01 });
+    try tiles.plan(&presses, &.{}, .{ .eye = near, .steps = 1, .seconds = 0.01, .laid = 0.1 });
+    try testing.expect(tiles.sliding.items.len > 0);
+    for (tiles.sliding.items) |job| try testing.expectEqual(0.1, tiles.tiles[job.slot].?.laid);
 }
 
 test "a press that takes another's place is pressed in last, and what it does not hide of that is made anew" {

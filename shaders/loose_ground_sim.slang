@@ -98,6 +98,8 @@ struct Step
     uint* shapes;
     // Per block of `block_cells` by as many cells, whether it is to be drawn as anything but untouched.
     uint* touched;
+    // Per tile, how much its cells were given by now of what was laid, m.
+    float* laid_by_tile;
 };
 
 struct Constants
@@ -192,6 +194,42 @@ uint loadShown(Job job, int2 cell)
 {
     uint place = placeOf(job, cell);
     return place == no_slot ? 0 : constants.step.shown[place];
+}
+
+// How much more was laid on the job's tile than on the one that has `cell`, m.
+float aheadOf(Job job, int2 cell)
+{
+    uint place = placeOf(job, cell);
+    if (place == no_slot)
+        return 0.0;
+    return constants.step.laid_by_tile[job.slot] - constants.step.laid_by_tile[place / uint(tile_cells * tile_cells)];
+}
+
+// How high `cell` is drawn once as much was laid on it as on the job's tile, of which `reaches` gets there. The tiles are
+// given that in turns, so what is read over an edge would be a step there.
+float shownHeight(Job job, int2 cell, float reaches)
+{
+    return heightUnder(heightOf(loadShown(job, cell)), aheadOf(job, cell) * reaches);
+}
+
+// Whether any tile around the job's was given more or less than it.
+bool anyAhead(Job job)
+{
+    bool any_ahead = false;
+    for (int i = 0; i < 8; i++)
+        if (job.around[i] != no_slot && constants.step.laid_by_tile[job.around[i]] != constants.step.laid_by_tile[job.slot])
+            any_ahead = true;
+    return any_ahead;
+}
+
+// How much of what is laid in the open gets to the job's `cell`, or 0 where no `shownHeight` asks for it.
+float reachesTo(Job job, int2 cell)
+{
+    if (!anyAhead(job))
+        return 0.0;
+    LooseBed bed = constants.step.bed;
+    float size = float(sheet_side - 3) * bed.spacing;
+    return laidShare(bed, untouchedAt(bed, job.sheet, clamp(localOf(job, cell), 0.0, size), float2(1.0)).depth);
 }
 
 // Dispatched with a tile per group along x and its parts along y. The cell of this thread in its tile.
@@ -561,13 +599,14 @@ void publish(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     int2 pixel;
     if (!cellOfPlace(group, thread, job, cell, pixel))
         return;
+    float reaches = reachesTo(job, cell);
     float around[9];
     for (int i = 0; i < 9; i++)
-        around[i] = heightOf(loadShown(job, cell + int2(i % 3 - 1, i / 3 - 1)));
+        around[i] = shownHeight(job, cell + int2(i % 3 - 1, i / 3 - 1), reaches);
     float2 slope = float2(
         around[2] - around[0] + 2.0 * (around[5] - around[3]) + around[8] - around[6],
         around[6] - around[0] + 2.0 * (around[7] - around[1]) + around[8] - around[2]) / (8.0 * job.cell_size);
-    drawn[pixel] = float4(around[4], packedOf(loadShown(job, cell)), slope);
+    drawn[pixel] = float4(around[4], packedOf(loadShown(job, cell)) * packedUnder(aheadOf(job, cell) * reaches), slope);
 }
 
 // How far away, in cells, what may stand in the light is looked for: at most as far as the tiles beside it go.
@@ -576,12 +615,12 @@ static const int looks[] = { 1, 2, 3, 5, 8, 12, 18, 27 };
 // A lower one keeps no light out that would be missed.
 static const float horizon_seen = 0.03;
 
-float horizonAlong(Job job, int2 cell, int2 direction, float height)
+float horizonAlong(Job job, int2 cell, int2 direction, float height, float reaches)
 {
     float steepest = 0.0;
     float apart = all(direction != 0) ? 1.41421356 : 1.0;
     for (int i = 0; i < 8; i++)
-        steepest = max(steepest, (heightOf(loadShown(job, cell + direction * looks[i])) - height) / (float(looks[i]) * apart));
+        steepest = max(steepest, (shownHeight(job, cell + direction * looks[i], reaches) - height) / (float(looks[i]) * apart));
     steepest /= job.cell_size;
     return steepest / sqrt(1.0 + steepest * steepest);
 }
@@ -595,13 +634,14 @@ void shadow(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     int2 pixel;
     if (!cellOfPlace(group, thread, job, cell, pixel))
         return;
-    float height = heightOf(loadShown(job, cell));
+    float reaches = reachesTo(job, cell);
+    float height = shownHeight(job, cell, reaches);
     even_horizons[pixel] = float4(
-        horizonAlong(job, cell, int2(1, 0), height), horizonAlong(job, cell, int2(0, 1), height),
-        horizonAlong(job, cell, int2(-1, 0), height), horizonAlong(job, cell, int2(0, -1), height));
+        horizonAlong(job, cell, int2(1, 0), height, reaches), horizonAlong(job, cell, int2(0, 1), height, reaches),
+        horizonAlong(job, cell, int2(-1, 0), height, reaches), horizonAlong(job, cell, int2(0, -1), height, reaches));
     odd_horizons[pixel] = float4(
-        horizonAlong(job, cell, int2(1, 1), height), horizonAlong(job, cell, int2(-1, 1), height),
-        horizonAlong(job, cell, int2(-1, -1), height), horizonAlong(job, cell, int2(1, -1), height));
+        horizonAlong(job, cell, int2(1, 1), height, reaches), horizonAlong(job, cell, int2(-1, 1), height, reaches),
+        horizonAlong(job, cell, int2(-1, -1), height, reaches), horizonAlong(job, cell, int2(1, -1), height, reaches));
 }
 
 // Has blocks drawn that lie in the shade of something, though untouched themselves.

@@ -971,10 +971,10 @@ static const float evens_out = 0.015;
 static const float evened = 0.0001;
 
 // What `height` over untouched is once `fill` more was laid, and in y how much of its slope is left. In small steps it
-// comes out as all at once.
+// comes out as all at once, and with less than none laid as it was before that much came.
 float2 laidUnder(float height, float fill)
 {
-    if (fill <= 0.0 || height == 0.0)
+    if (fill == 0.0 || height == 0.0)
         return float2(height, 1.0);
     float high = abs(height) / evens_out;
     float laid = fill / evens_out;
@@ -998,6 +998,16 @@ public float heightUnder(float height, float fill)
 public float packedUnder(float fill)
 {
     return exp(-fill / packed_under);
+}
+
+// Holes at least so deep, m, are taken to be what stands in the light.
+static const float shading_least = 0.05;
+
+// How much is left of the horizons at a spot `height` over untouched, under `fill` more.
+float horizonsUnder(float height, float fill)
+{
+    float high = max(abs(height), shading_least);
+    return laidUnder(high, fill).x / high;
 }
 
 // What `LooseGround.drawn` has, under `fill` more.
@@ -1036,14 +1046,27 @@ public struct LooseTiles
         return found;
     }
 
-    public float4 read(uint image, bool smoothly)
+    // As `readDrawn`, with both halves of `Relief`'s horizons, which sink with what stands in the light.
+    public float4 readShaded(LooseGround* ground, float depth, bool smoothly, out float4 even, out float4 odd)
     {
+        float reaches = laidShare(ground.bed, depth);
         float4 found = float4(0.0);
+        even = float4(0.0);
+        odd = float4(0.0);
         if (coarse != no_slot && share < 1.0)
-            found = (smoothly ? readLooseSmoothly(image, coarse_at) : readLoose(image, coarse_at)) * (1.0 - share);
+            found = readShadedIn(ground, coarse_at, coarse_since * reaches, 1.0 - share, smoothly, even, odd);
         if (fine != no_slot && share > 0.0)
-            found += (smoothly ? readLooseSmoothly(image, fine_at) : readLoose(image, fine_at)) * share;
+            found += readShadedIn(ground, fine_at, fine_since * reaches, share, smoothly, even, odd);
         return found;
+    }
+
+    float4 readShadedIn(LooseGround* ground, float2 at, float fill, float weight, bool smoothly, inout float4 even, inout float4 odd)
+    {
+        float4 found = smoothly ? readLooseSmoothly(ground.drawn, at) : readLoose(ground.drawn, at);
+        float left = weight * horizonsUnder(found.x, fill);
+        even += left * (smoothly ? readLooseSmoothly(ground.even, at) : readLoose(ground.even, at));
+        odd += left * (smoothly ? readLooseSmoothly(ground.odd, at) : readLoose(ground.odd, at));
+        return laidOver(found, fill) * weight;
     }
 };
 
