@@ -67,6 +67,7 @@ const GpuPress = extern struct {
     spread_cell: f32,
     over: [2]f32,
     packs: f32,
+    climbs: f32,
 
     fn of(one: *const LooseGround.Press) GpuPress {
         return .{
@@ -84,6 +85,7 @@ const GpuPress = extern struct {
             .spread_cell = if (one.spread) |spread| spread.cell_size else 1,
             .over = one.over,
             .packs = one.packs,
+            .climbs = one.climbs,
         };
     }
 };
@@ -686,7 +688,7 @@ const Recording = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(GpuPress) == 72 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 24);
+    std.debug.assert(@sizeOf(GpuPress) == 76 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 24);
     std.debug.assert(@sizeOf(GpuBed) == 64 and @offsetOf(Step, "samples") == 96 and @sizeOf(Step) == 168);
     std.debug.assert(@offsetOf(GpuGround, "fine_from") == 152 and @offsetOf(GpuGround, "laid") == 200 and @sizeOf(GpuSheet) == 32);
 }

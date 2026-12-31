@@ -23,17 +23,12 @@ pub const emitters_max = 16;
 /// They fall at `gravity / drag` m/s, and swing sideways if they `spin`;
 /// `speed` is not used. Without `collision` they stay where they land, for
 /// `landed_seconds`.
-/// Those that blend with `.alpha` are lit by the open sky, others are as
-/// bright as their colours.
+/// They are all `lit`.
 emitters: []const ParticleEmitter = &.{},
 /// World metres.
 center: Vec3,
 /// m/s. Takes along what has `drag`, sooner the more it has.
 wind: Vec3 = .zero,
-/// The light baked round there but for the sky's, linear RGB, what a white
-/// surface sends back of it. With it only suns casting shadows light the
-/// weather, as others are baked too. Null where nothing is baked.
-baked_light: ?[3]f32 = null,
 
 /// How long after it was stopped the last of it is gone, s. Must match
 /// `ending_seconds` in `shaders/particle_weather.slang`.

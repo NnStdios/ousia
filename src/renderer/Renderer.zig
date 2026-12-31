@@ -368,6 +368,13 @@ pub fn playParticles(renderer: *Renderer, burst: ParticleBurst) std.mem.Allocato
     return renderer.backend.playParticles(burst);
 }
 
+/// Lights weather, and what else is `ParticleEmitter.lit`, with `baked`: the light baked round the view but for the sky's,
+/// linear RGB, what a white surface sends back of it. With it only suns casting shadows light them, as others are baked
+/// too. Null where nothing is baked. Main thread only.
+pub fn setParticleLight(renderer: *Renderer, baked: ?[3]f32) void {
+    renderer.backend.setParticleLight(baked);
+}
+
 /// Has `weather` be in the air from the next frame drawn, as if it had been
 /// there for long, copied during the call. Call every frame with where its
 /// middle, wind, and light then are, before `stepParticles`; with other

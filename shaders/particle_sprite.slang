@@ -125,7 +125,7 @@ void stretch(float3 streak, float3 toward, float half_size, inout float3 middle,
 
 // The mean light on a small ball in the open. Suns casting no shadows are
 // in what was baked, if anything was.
-float3 weatherLight(ParticleKind kind)
+float3 openLight(ParticleKind kind)
 {
     SkyLight* sky = draw.scene.sky;
     if (kind.has_light == 0)
@@ -167,12 +167,9 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
     float3 world = middle + right * corner.x + up * corner.y;
     float4 color = particleColor(particle, kind);
     if (kind.weather != 0)
-    {
         color.a *= weatherShare(particle, kind, draw.scene.camera.xyz);
-        // What covers is lit, as a small ball in the open; what adds is light itself.
-        if (kind.additive == 0)
-            color.rgb *= weatherLight(kind);
-    }
+    if (kind.lit != 0)
+        color.rgb *= openLight(kind);
     VertexOutput output;
     output.position = mul(float4(world, 1.0), draw.scene.view_projection);
     output.color = float4(color.rgb * draw.scene.brightness, color.a);

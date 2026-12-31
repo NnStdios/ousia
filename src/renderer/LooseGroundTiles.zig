@@ -396,8 +396,9 @@ const SheetsUnder = struct {
                 const sheet = under.sheet;
                 under.sheet = under.tiles.next_there[sheet];
                 const bound = under.tiles.bounds[sheet];
-                const down = if (press.ball) press.radius() + under.depth else press_height;
-                const up = if (press.ball) press.radius() else press_height;
+                const climbs = @abs(press.climbs) * press.half_length * LooseGround.Shape.reach;
+                const down = if (press.ball) press.radius() + under.depth else press_height + climbs;
+                const up = if (press.ball) press.radius() else press_height + climbs;
                 if (press.at.y >= bound[0] - up and press.at.y <= bound[1] + down) return sheet;
             }
             under.at[0] += 1;

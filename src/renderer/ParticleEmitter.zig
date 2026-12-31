@@ -80,6 +80,9 @@ landed_growth: f32 = 1,
 /// Drawn along the way it flies, as long as it gets in this time, s, and `size_start` wide, as what is too fast to be
 /// seen as a dot: rain, sparks. 0 is a square that faces the eye.
 streak_seconds: f32 = 0,
+/// Whether the open sky lights it, and what `Renderer.setParticleLight` was given, as a small ball: its colours are then
+/// how much of that it sends back. Otherwise it is as bright as they are, as what blends with `.additive` always is.
+lit: bool = false,
 /// Whether it must be drawn far to near. While nothing alive needs that, no
 /// particle is sorted, which is most of what very many of them cost; those
 /// that overlap may then swap from frame to frame, so turn it off for small or

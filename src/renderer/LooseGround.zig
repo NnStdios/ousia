@@ -238,6 +238,8 @@ pub const Press = struct {
     /// lower stays, so that what flies in or skips leaves no more than it went through. Both 0
     /// follows the floor, however it slopes. Not for a `ball`.
     over: [2]f32 = .{ 0, 0 },
+    /// How much a floor it is on rises along its length, m for each m. It reaches floors near that, however long it is; not for a `ball`.
+    climbs: f32 = 0,
     /// `State.depth` when it was made: ground laid later makes it no deeper.
     depth: f32 = depth_max,
     /// How high its rim is, of what it took away.
@@ -264,7 +266,7 @@ pub const Press = struct {
 
     /// Whether every value can be drawn.
     pub fn isValid(press: *const Press) bool {
-        for ([_]f32{ press.at.x, press.at.y, press.at.z, press.turn, press.laid, press.over[0], press.over[1] }) |value| if (!std.math.isFinite(value)) return false;
+        for ([_]f32{ press.at.x, press.at.y, press.at.z, press.turn, press.laid, press.over[0], press.over[1], press.climbs }) |value| if (!std.math.isFinite(value)) return false;
         for ([_]f32{ press.half_width, press.half_length }) |half| if (!(half > 0 and half <= half_max)) return false;
         for ([_]f32{ press.share, press.rim, press.packs }) |value| if (!(value >= 0 and value <= 1)) return false;
         if (press.spread) |spread| if (!(spread.cell_size > 0) or spread.place >= SpreadImage.places) return false;

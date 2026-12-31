@@ -80,7 +80,9 @@ public struct ParticleKind
     public float streak_seconds;
     // How many times its size one gets while it fades where it landed.
     public float landed_growth;
-    public float2 padding;
+    // 1 for those that the open sky lights.
+    public uint lit;
+    public float padding;
 };
 
 // Particles to be born; ranges are the least and the most. Must match

@@ -254,6 +254,11 @@ pub fn play(pool: *ParticlePool, burst: ParticleBurst) std.mem.Allocator.Error!v
     try pool.bursts.play(burst, kind);
 }
 
+/// See `Renderer.setParticleLight`.
+pub fn setLight(pool: *ParticlePool, baked: ?[3]f32) void {
+    pool.kinds.baked_light = baked;
+}
+
 /// Has `weather` go on, moved if it did already; see `Renderer.setWeather`.
 pub fn setWeather(pool: *ParticlePool, weather: Weather) std.mem.Allocator.Error!void {
     const emitters = weather.emitters[0..@min(weather.emitters.len, Weather.emitters_max)];
@@ -266,7 +271,7 @@ pub fn setWeather(pool: *ParticlePool, weather: Weather) std.mem.Allocator.Error
     } else if (!std.mem.eql(u32, running.counts[0..running.len], counts)) {
         pool.stopWeather(.gone);
     }
-    pool.kinds.moveWeather(weather.center, weather.wind, weather.baked_light);
+    pool.kinds.moveWeather(weather.center, weather.wind);
     for (emitters[running.len..], counts[running.len..]) |emitter, count| {
         std.debug.assert(emitter.lifetime_seconds.min > 0 and emitter.start_radius.max > 0);
         const i = running.len;
@@ -275,7 +280,7 @@ pub fn setWeather(pool: *ParticlePool, weather: Weather) std.mem.Allocator.Error
         running.kinds[i] = null;
         running.len += 1;
         if (count == 0) continue;
-        const kind = try pool.kinds.takeWeather(emitter, .{ .course = .on, .center = weather.center, .wind = weather.wind, .baked_light = weather.baked_light }, pool.bursts.clock) orelse continue;
+        const kind = try pool.kinds.takeWeather(emitter, .{ .course = .on, .center = weather.center, .wind = weather.wind }, pool.bursts.clock) orelse continue;
         var fewer = emitter;
         fewer.count = count;
         try pool.bursts.playWeather(.{ .emitter = fewer, .origin = weather.center, .seed = kind }, kind);

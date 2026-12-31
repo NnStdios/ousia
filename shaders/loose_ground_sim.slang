@@ -51,6 +51,8 @@ struct Press
     float2 over;
     // How much what is round it gets packed.
     float packs;
+    // How much its floor rises along its length, m for each m.
+    float climbs;
 };
 
 // Must match `Sample` in src/renderer/LooseGround.zig.
@@ -386,7 +388,7 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             under = max(-from.y - sqrt(max(radius * radius - dot(from.xz, from.xz), 0.0)), 0.0);
         }
         // Floors above and below are not pressed.
-        else if (abs(from.y) > min(press_reach + press_slope * length(from.xz), press_height))
+        else if (abs(from.y - press.climbs * dot(from.xz, press.along)) > min(press_reach + press_slope * length(from.xz), press_height))
             continue;
         if (any(abs(place) >= shape_reach))
             continue;

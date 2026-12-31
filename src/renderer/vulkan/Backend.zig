@@ -360,6 +360,11 @@ pub fn playParticles(backend: *Backend, burst: ParticleBurst) std.mem.Allocator.
     return backend.recorder.particles.play(burst);
 }
 
+/// See `Renderer.setParticleLight`.
+pub fn setParticleLight(backend: *Backend, baked: ?[3]f32) void {
+    backend.recorder.particles.setLight(baked);
+}
+
 /// Has weather go on; see `Renderer.setWeather`.
 pub fn setWeather(backend: *Backend, weather: Weather) std.mem.Allocator.Error!void {
     return backend.recorder.particles.setWeather(weather);

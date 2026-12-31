@@ -61,6 +61,8 @@ const static_category: u64 = 1 << 0;
 const moving_category: u64 = 1 << 1;
 /// Shape category of static meshes that only boxes run into.
 const boxes_only_category: u64 = 1 << 2;
+/// Shape category of static meshes that keep everything in but the air.
+const airy_category: u64 = 1 << 3;
 
 /// A moving body. Plain data; valid for the world's lifetime.
 pub const BodyId = enum(u16) {
@@ -193,6 +195,13 @@ pub fn addBoxesOnlyMesh(world: *CollisionWorld, vertices: []const Vec3, triangle
     _ = try world.addStaticShape(vertices, triangles, boxes_only_category);
 }
 
+/// As `addMesh`, for what air, snow, and sound go through and nothing else does, such as a
+/// fence, or the lid over a map that has the sky on it: only `castAiryRay` goes through.
+pub fn addAiryMesh(world: *CollisionWorld, vertices: []const Vec3, triangles: []const [3]u32) AddMeshError!void {
+    try world.static_meshes.ensureUnusedCapacity(world.allocator, 1);
+    world.static_meshes.appendAssumeCapacity(try world.addStaticShape(vertices, triangles, airy_category));
+}
+
 fn addStaticShape(world: *CollisionWorld, vertices: []const Vec3, triangles: []const [3]u32, category: u64) AddMeshError!*const b3.MeshData {
     const mesh = try world.createMesh(vertices, triangles);
     var shape_def = b3.defaultShapeDef();
@@ -269,8 +278,17 @@ comptime {
 /// null. Surfaces facing away from the ray, and any the ray starts inside,
 /// are not hit, and neither are walls that stop only boxes.
 pub fn castRay(world: *const CollisionWorld, origin: Vec3, translation: Vec3) ?Hit {
+    return world.castRayAt(origin, translation, ~boxes_only_category);
+}
+
+/// As `castRay`, but goes through what `addAiryMesh` added, as what falls from the sky does.
+pub fn castAiryRay(world: *const CollisionWorld, origin: Vec3, translation: Vec3) ?Hit {
+    return world.castRayAt(origin, translation, ~(boxes_only_category | airy_category));
+}
+
+fn castRayAt(world: *const CollisionWorld, origin: Vec3, translation: Vec3, categories: u64) ?Hit {
     var filter = b3.defaultQueryFilter();
-    filter.maskBits = ~boxes_only_category;
+    filter.maskBits = categories;
     const result = world.world.castRayClosest(convert.toPos(origin), convert.toB3(translation), filter);
     if (!result.hit) return null;
     return .{
@@ -437,11 +455,11 @@ pub fn overlaps(world: *const CollisionWorld, box: Box, origin: Vec3) bool {
     return world.overlapsIgnoring(box, origin, null);
 }
 
-/// As `overlaps`, with what `addMesh` added alone: moving bodies and walls that stop
+/// As `overlaps`, with what `addMesh` and `addAiryMesh` added alone: moving bodies and walls that stop
 /// only boxes do not count.
 pub fn overlapsStatic(world: *const CollisionWorld, box: Box, origin: Vec3) bool {
     var filter = b3.defaultQueryFilter();
-    filter.maskBits = static_category;
+    filter.maskBits = static_category | airy_category;
     return world.overlapsFiltered(box, origin, filter, null);
 }
 
@@ -1161,4 +1179,17 @@ test "a wall that stops only boxes lets rays through" {
     try testing.expect(world.overlaps(box, v(0, 0, 5)));
     try testing.expect(!world.overlapsStatic(box, v(0, 0, 5)));
     try testing.expectEqual(null, world.castRay(.zero, v(0, 0, 10)));
+}
+
+test "a lid of sky stops boxes and rays, but not what goes through the air" {
+    var world: CollisionWorld = .init(testing.allocator);
+    defer world.deinit();
+    // Facing -Z at z = 5.
+    const corners = [_]Vec3{ v(-5, -5, 5), v(-5, 5, 5), v(5, 5, 5), v(5, -5, 5) };
+    try world.addAiryMesh(&corners, &.{ .{ 0, 1, 2 }, .{ 0, 2, 3 } });
+    const box: Box = .{ .half_extents = v(0.5, 0.5, 0.5) };
+    try testing.expect(world.castBox(box, .zero, v(0, 0, 10)) != null);
+    try testing.expect(world.overlapsStatic(box, v(0, 0, 5)));
+    try testing.expect(world.castRay(.zero, v(0, 0, 10)) != null);
+    try testing.expectEqual(null, world.castAiryRay(.zero, v(0, 0, 10)));
 }
