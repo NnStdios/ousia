@@ -29,6 +29,14 @@ const press_height = 0.6;
 const laid_step = 0.002;
 /// How much the depth has to change, m, before tiles are given it.
 const depth_step = 0.002;
+/// From what share of the tiles there can be on the fine ones reach less far, and below which they reach farther again.
+const crowded_share = 0.9;
+const roomy_share = 0.75;
+/// How fast their reach shrinks and grows, m/s: slowly enough that nothing is seen to change at once.
+const reach_shrinks = 4;
+const reach_grows = 1;
+/// The least it shrinks to, m.
+const reach_least = 4;
 /// How many tiles are given either in a frame.
 const changed_per_frame = 192;
 
@@ -115,6 +123,10 @@ sequences: []u32,
 newest: u32 = 0,
 /// Where the camera was when the tiles near it were last looked for.
 looked_from: ?Vec3 = null,
+/// How far from the camera fine tiles go now, m: `LooseGround.fineReach`, or less where that many have no room.
+reach: f32,
+/// That of when the camera was at `looked_from`.
+looked_reach: f32 = 0,
 /// Of the last `Moment`.
 eye: Vec3 = .zero,
 /// Where to go on giving tiles what was laid.
@@ -145,7 +157,7 @@ pub fn init(gpa: std.mem.Allocator, ground: LooseGround) std.mem.Allocator.Error
     const pressed_parts = try gpa.alloc(u64, ground.sheets.len);
     errdefer gpa.free(pressed_parts);
     @memset(pressed_parts, 0);
-    var result: LooseGroundTiles = .{ .gpa = gpa, .ground = ground, .bounds = bounds, .next_there = next_there, .tiles = tiles, .slots = slots, .sequences = sequences, .pressed_parts = pressed_parts };
+    var result: LooseGroundTiles = .{ .gpa = gpa, .ground = ground, .reach = ground.fineReach(), .bounds = bounds, .next_there = next_there, .tiles = tiles, .slots = slots, .sequences = sequences, .pressed_parts = pressed_parts };
     errdefer result.by_distance.deinit(gpa);
     try result.by_distance.ensureTotalCapacity(gpa, slots_max);
     errdefer result.places.deinit(gpa);
@@ -330,6 +342,7 @@ pub fn plan(tiles: *LooseGroundTiles, presses: []const Press, fresh: []const u32
         try tiles.take(&presses[index], index, &moment);
     }
     defer for (fresh) |index| if (index >= LooseGround.presses_max) tiles.leave(&presses[index], index, &presses[index]);
+    tiles.followRoom(moment.seconds);
     try tiles.followEye(presses, &moment);
     // Those woken may need tiles of their own, which must be there before any is listed.
     for (0..tiles.tiles.len) |slot| {
@@ -444,10 +457,24 @@ fn notePressed(tiles: *LooseGroundTiles, sheet: u32, press: *const Press) void {
     };
 }
 
+/// Has the fine tiles reach less far bit by bit before there is no room for them: the farthest would have
+/// to go at once, and what was pressed in there would change its look.
+fn followRoom(tiles: *LooseGroundTiles, seconds: f32) void {
+    const most = tiles.ground.fineReach();
+    const room: f32 = @floatFromInt(tiles.tiles.len);
+    const used = room - @as(f32, @floatFromInt(tiles.free.items.len));
+    const passed = @min(seconds, 0.1);
+    if (used > room * crowded_share) {
+        tiles.reach = @max(tiles.reach - reach_shrinks * passed, reach_least);
+    } else if (used < room * roomy_share) tiles.reach += reach_grows * passed;
+    tiles.reach = @min(tiles.reach, most);
+}
+
 /// Once the camera moved, makes the fine tiles that came near, and frees those that are no more.
 fn followEye(tiles: *LooseGroundTiles, presses: []const Press, moment: *const Moment) std.mem.Allocator.Error!void {
     const step = tiles.partSize() / 2;
-    if (moment.fine) if (tiles.looked_from) |from| if (@abs(from.x - moment.eye.x) < step and @abs(from.z - moment.eye.z) < step) return;
+    if (moment.fine) if (tiles.looked_from) |from| if (@abs(from.x - moment.eye.x) < step and @abs(from.z - moment.eye.z) < step and @abs(tiles.looked_reach - tiles.reach) < step) return;
+    tiles.looked_reach = tiles.reach;
     tiles.looked_from = if (moment.fine) moment.eye else null;
     for (tiles.tiles, 0..) |slot, i| if (slot) |tile| {
         if (tile.key.part != 0 and (!moment.fine or !tiles.isNear(tile.key, moment.eye, tiles.partSize()))) tiles.drop(@intCast(i));
@@ -455,7 +482,7 @@ fn followEye(tiles: *LooseGroundTiles, presses: []const Press, moment: *const Mo
     // It may list some of those.
     tiles.by_distance.clearRetainingCapacity();
     if (!moment.fine) return;
-    const reach = tiles.ground.fineReach() + tiles.ground.sheetSize();
+    const reach = tiles.reach + tiles.ground.sheetSize();
     for (tiles.pressed.keys(), tiles.pressed.values()) |sheet, list| {
         // It may have had to go while farther away.
         try tiles.ensure(.{ .sheet = sheet, .part = 0 });
@@ -494,14 +521,14 @@ fn partOf(tiles: *const LooseGroundTiles, key: Key) [2]u32 {
 /// Whether any of a fine tile is within the reach of fine ones, and `slack` m.
 fn isNear(tiles: *const LooseGroundTiles, key: Key, eye: Vec3, slack: f32) bool {
     const corner, const size = tiles.squareOf(key);
-    const reach = tiles.ground.fineReach() + slack;
+    const reach = tiles.reach + slack;
     const x = @max(corner[0] - eye.x, eye.x - corner[0] - size);
     const z = @max(corner[1] - eye.z, eye.z - corner[1] - size);
     return @max(x, z) <= reach and tiles.apartInHeight(key, eye) <= reach_height;
 }
 
-/// How far the floor of `key` may be under or over the camera for finer tiles, m: not that of the storey below.
-const reach_height = 3.5;
+/// How far the floor of `key` may be under or over the camera for finer tiles, m.
+const reach_height = 8;
 
 fn apartInHeight(tiles: *const LooseGroundTiles, key: Key, eye: Vec3) f32 {
     const bound = tiles.bounds[key.sheet];
@@ -889,6 +916,31 @@ test "a sheet keeps the tile for all of it however many fine ones want room, and
     on.x += 1;
     try tiles.plan(&presses, &.{}, .{ .eye = on, .steps = 0, .seconds = 1 });
     try testing.expect(tiles.slotOf(1, null) != none);
+}
+
+test "fine tiles reach less far bit by bit once there is little room, and farther again when there is" {
+    const ground = try testGround();
+    defer freeGround(&ground);
+    var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
+    defer tiles.deinit();
+    const most = ground.fineReach();
+    const seconds = 0.05;
+    try tiles.plan(&.{}, &.{}, .{ .eye = near, .steps = 0, .seconds = seconds });
+    try testing.expectEqual(most, tiles.reach);
+    const roomy = tiles.free.items.len;
+    tiles.free.items.len = 3;
+    var before = tiles.reach;
+    while (tiles.reach > reach_least) {
+        try tiles.plan(&.{}, &.{}, .{ .eye = near, .steps = 0, .seconds = seconds });
+        try testing.expect(tiles.reach < before and before - tiles.reach <= 1.01 * reach_shrinks * seconds);
+        before = tiles.reach;
+    }
+    tiles.free.items.len = roomy;
+    while (tiles.reach < most) {
+        try tiles.plan(&.{}, &.{}, .{ .eye = near, .steps = 0, .seconds = seconds });
+        try testing.expect(tiles.reach > before and tiles.reach - before <= 1.01 * reach_grows * seconds);
+        before = tiles.reach;
+    }
 }
 
 test "once there is no room for more, those nearest to the eye have it, and each is found by its place" {

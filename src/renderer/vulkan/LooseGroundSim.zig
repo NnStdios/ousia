@@ -44,7 +44,7 @@ const step_seconds: f32 = 1.0 / 60.0;
 /// After a long frame the rest is left out.
 const steps_max = 4;
 /// The share of the way to its edge at which the fine level starts to fade out.
-const fine_fades_from = 0.7;
+const fine_fades_from = 0.3;
 /// How long what is shown takes for about two thirds of the way to what the cells hold, s: as fast as snow gives way.
 const ease_seconds: f32 = 0.02;
 /// The entry points of the shader.
@@ -521,8 +521,8 @@ pub fn gpuGround(sim: *const LooseGroundSim) ?GpuGround {
         .skin_vertices = if (sim.skin) |*skin| skin.vertices.address else 0,
         .skin_rings = if (sim.skin) |*skin| skin.rings.address else 0,
         .skin_runs = if (sim.skin) |*skin| skin.runs.address else 0,
-        .fine_from = if (sim.state.fine) ground.fineReach() * fine_fades_from else 0,
-        .fine_to = if (sim.state.fine) ground.fineReach() else 0,
+        .fine_from = if (sim.state.fine) sim.plan.?.tiles.reach * fine_fades_from else 0,
+        .fine_to = if (sim.state.fine) sim.plan.?.tiles.reach else 0,
         .parts = ground.fine_parts,
         .part_size = size / @as(f32, @floatFromInt(ground.fine_parts)),
         .size = size,

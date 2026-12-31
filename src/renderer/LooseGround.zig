@@ -29,7 +29,7 @@ outlines: []const Outline,
 /// sheet has 32 along each side: a power of 2.
 fine_parts: u32 = 4,
 /// How far from the camera those go, m, for 4 of them; see `fineReach`.
-fine_reach: f32 = 10,
+fine_reach: f32 = 16,
 
 /// How far it hangs down over the edge of a floor at most, m. Must match `lip_hangs` in `shaders/loose_ground.slang`.
 pub const lip_most = 0.07;

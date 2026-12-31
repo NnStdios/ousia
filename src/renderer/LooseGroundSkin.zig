@@ -30,7 +30,7 @@ pub const level_count = 6;
 /// From how far to how far off corners that the next level does not have slide, m, by level. The least between two is more
 /// than a piece is large, so that none slides onto one that itself is on its way. Must match `skin_slides` in
 /// `shaders/loose_ground.slang`.
-pub const slides = [level_count - 1][2]f32{ .{ 4, 6 }, .{ 9, 12 }, .{ 18, 24 }, .{ 36, 48 }, .{ 72, 96 } };
+pub const slides = [level_count - 1][2]f32{ .{ 2, 6 }, .{ 9, 13.5 }, .{ 16.5, 25 }, .{ 28, 48 }, .{ 51, 96 } };
 /// So much farther off a piece has to be, m, for the eyes of a headset.
 const slides_past = 0.2;
 /// How many times as far off a piece gets coarser if anything was pressed into it, as a footprint is no wider than the

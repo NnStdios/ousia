@@ -244,7 +244,7 @@ static const float2 round_light = float2(0.05, 0.8);
 static const uint skin_seam = 255;
 // `slides` in src/renderer/LooseGroundSkin.zig.
 static const uint skin_slide_count = 5;
-static const float2 skin_slides[skin_slide_count] = { float2(4.0, 6.0), float2(9.0, 12.0), float2(18.0, 24.0), float2(36.0, 48.0), float2(72.0, 96.0) };
+static const float2 skin_slides[skin_slide_count] = { float2(2.0, 6.0), float2(9.0, 13.5), float2(16.5, 25.0), float2(28.0, 48.0), float2(51.0, 96.0) };
 
 // `pressed_instance` and `pressed_reach` there: an instance has it whose piece had anything pressed into it, and that many
 // times as far off it gets coarser.
@@ -1233,7 +1233,7 @@ public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 lo
 }
 
 // Between how many fine cells lying between two looks at them the coarse ones, each about the middle of those, show instead.
-static const float2 fine_cells_most = float2(1.0, 2.2);
+static const float2 fine_cells_most = float2(0.7, 3.0);
 
 // The same for looks that are `apart`, m.
 public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 local, float2 eye, float apart)
