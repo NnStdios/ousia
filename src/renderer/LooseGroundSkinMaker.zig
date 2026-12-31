@@ -74,6 +74,8 @@ const rows = [2]f32{ 0.018, 0.045 };
 /// How far apart points are elsewhere, m, and how far those are from ledges and walls at least.
 const inner_step = 0.04;
 const inner_from_ledge = 0.06;
+/// Farther from what drops than this, m, they are twice as far apart: what lies there is only wavy.
+const open_from = 0.25;
 const inner_from_wall = 0.024;
 /// Nearer to each other than this none are, m, but along edges.
 const apart_least = 0.0135;
@@ -221,7 +223,7 @@ pub fn make(gpa: std.mem.Allocator, ground: *const LooseGround, outlines: Outlin
     std.mem.sortUnstable(Chain, maker.chains.items, {}, Chain.isBefore);
 
     if (ground.sheets.len > std.math.maxInt(u21)) return error.OutOfMemory;
-    var job: Job = .{ .gpa = gpa, .maker = &maker, .is_stopped = is_stopped, .spot_of_point = try maker.arena.alloc(u32, maker.points.items.len) };
+    var job: Job = .{ .gpa = gpa, .maker = &maker, .is_stopped = is_stopped, .tiles = try maker.tilesWithSheets(), .spot_of_point = try maker.arena.alloc(u32, maker.points.items.len) };
     defer job.deinit();
     try job.run();
     var failed: u32 = 0;
@@ -229,16 +231,45 @@ pub fn make(gpa: std.mem.Allocator, ground: *const LooseGround, outlines: Outlin
     return .{ .gpa = gpa, .skin = try Built.join(gpa, job.parts.items, ground.sheets.len), .open_outlines = maker.open_outlines, .failed_pieces = failed };
 }
 
+/// A square of a sheet's size in which there are any, and the chains there.
+const Tile = struct {
+    at: [2]i32,
+    first_chain: u32 = 0,
+    chain_count: u32 = 0,
+
+    fn isBefore(_: void, a: Tile, b: Tile) bool {
+        for (a.at, b.at) |own, other| if (own != other) return own < other;
+        return false;
+    }
+};
+
+/// All tiles that have a sheet, in the order of the chains.
+fn tilesWithSheets(maker: *LooseGroundSkinMaker) std.mem.Allocator.Error![]const Tile {
+    const tiles = try maker.arena.alloc(Tile, maker.sheets_at.count());
+    var all = maker.sheets_at.keyIterator();
+    for (tiles) |*tile| tile.* = .{ .at = all.next().?.* };
+    std.mem.sortUnstable(Tile, tiles, {}, Tile.isBefore);
+    var chain: u32 = 0;
+    for (tiles) |*tile| {
+        const chains = maker.chains.items;
+        // Where there is no sheet there is nothing to fill.
+        while (chain < chains.len and Tile.isBefore({}, .{ .at = chains[chain].tile }, tile.*)) chain += 1;
+        tile.first_chain = chain;
+        while (chain < chains.len and std.meta.eql(chains[chain].tile, tile.at)) chain += 1;
+        tile.chain_count = chain - tile.first_chain;
+    }
+    return tiles;
+}
+
 /// Filling all tiles, split across threads. What comes of it does not depend on how many there are.
 const Job = struct {
     gpa: std.mem.Allocator,
     maker: *const LooseGroundSkinMaker,
     is_stopped: *const std.atomic.Value(bool),
+    tiles: []const Tile,
     spot_of_point: []u32,
     /// Of `tiles_at_once` tiles each, in their order.
     parts: std.ArrayList(Built) = .empty,
-    /// By part, its first chain; one more at the end.
-    firsts: std.ArrayList(usize) = .empty,
     next: std.atomic.Value(usize) = .init(0),
     is_out_of_memory: std.atomic.Value(bool) = .init(false),
 
@@ -248,21 +279,11 @@ const Job = struct {
     fn deinit(job: *Job) void {
         for (job.parts.items) |*part| part.deinit();
         job.parts.deinit(job.gpa);
-        job.firsts.deinit(job.gpa);
     }
 
     fn run(job: *Job) (std.mem.Allocator.Error || error{Stopped})!void {
-        const chains = job.maker.chains.items;
-        var tiles: usize = 0;
-        for (chains, 0..) |*chain, number| {
-            if (number > 0 and std.meta.eql(chain.tile, chains[number - 1].tile)) continue;
-            if (tiles % tiles_at_once == 0) {
-                try job.firsts.append(job.gpa, number);
-                try job.parts.append(job.gpa, .{ .gpa = job.gpa });
-            }
-            tiles += 1;
-        }
-        try job.firsts.append(job.gpa, chains.len);
+        const count = std.math.divCeil(usize, job.tiles.len, tiles_at_once) catch unreachable;
+        for (try job.parts.addManyAsSlice(job.gpa, count)) |*part| part.* = .{ .gpa = job.gpa };
         var threads: [threads_most - 1]std.Thread = undefined;
         const spare = @min((std.Thread.getCpuCount() catch 1) / 2, threads_most) -| 1;
         var started: usize = 0;
@@ -283,19 +304,15 @@ const Job = struct {
             const number = job.next.fetchAdd(1, .monotonic);
             if (number >= job.parts.items.len) return;
             filler.built = &job.parts.items[number];
-            job.fill(&filler, job.firsts.items[number], job.firsts.items[number + 1]) catch return job.is_out_of_memory.store(true, .monotonic);
+            const first = number * tiles_at_once;
+            job.fill(&filler, job.tiles[first..@min(first + tiles_at_once, job.tiles.len)]) catch return job.is_out_of_memory.store(true, .monotonic);
         }
     }
 
-    fn fill(job: *const Job, filler: *Filler, from: usize, to: usize) std.mem.Allocator.Error!void {
-        const chains = job.maker.chains.items[from..to];
-        var first: usize = 0;
-        while (first < chains.len) {
+    fn fill(job: *const Job, filler: *Filler, tiles: []const Tile) std.mem.Allocator.Error!void {
+        for (tiles) |*tile| {
             if (job.is_stopped.load(.monotonic)) return;
-            var end = first + 1;
-            while (end < chains.len and std.meta.eql(chains[end].tile, chains[first].tile)) end += 1;
-            filler.built.failed += try filler.fillTile(chains[first].tile, chains[first..end]);
-            first = end;
+            filler.built.failed += try filler.fillTile(tile.at, job.maker.chains.items[tile.first_chain..][0..tile.chain_count]);
         }
     }
 };
@@ -980,9 +997,10 @@ const Filler = struct {
             filler.far_corner[axis] = maker.borderAt(axis, tile[axis] + 1);
         }
         filler.near = if (maker.lines_near.get(tile)) |found| found.items else &.{};
-        const areas = try filler.areasOf(chains);
+        const edged = try filler.areasOf(chains);
         var failed: u32 = 0;
-        const joined = try filler.joinedBy(sheets.items, areas, chains);
+        const joined = try filler.joinedBy(sheets.items, edged, chains);
+        const areas = try filler.withWhole(sheets.items, edged, joined);
         for (0..sheets.items.len) |own| {
             if (joined[own] != own) continue;
             filler.sheets = try filler.sheetsJoined(sheets.items, joined, @intCast(own));
@@ -1018,6 +1036,32 @@ const Filler = struct {
             }
         }
         return joined;
+    }
+
+    /// `areas` and one all over the tile for each sheet that none of them has anything of, and whose floor ends nowhere in it.
+    fn withWhole(filler: *Filler, sheets: []const u32, areas: []const Area, joined: []const u32) std.mem.Allocator.Error![]const Area {
+        const arena = filler.scratch.allocator();
+        var all: std.ArrayList(Area) = .fromOwnedSlice(try arena.dupe(Area, areas));
+        for (sheets, joined, 0..) |sheet, first, own| {
+            if (std.mem.countScalar(u32, joined, first) > 1 or first != own or !filler.isWhole(sheet)) continue;
+            const is_known = for (areas) |*area| {
+                if (area.sheet == sheet) break true;
+            } else false;
+            if (is_known) continue;
+            var area: Area = .{ .sheet = sheet };
+            const start = filler.onBorder(0);
+            try area.parts.append(arena, .{ .border = .{ .from = 0, .to = filler.borderLength(), .from_height = filler.maker.heightOn(sheet, start), .to_height = null } });
+            try all.append(arena, area);
+        }
+        return all.items;
+    }
+
+    fn isWhole(filler: *const Filler, sheet: u32) bool {
+        const samples = filler.maker.ground.samplesOf(sheet);
+        for (0..LooseGround.sheet_quads + 1) |z| for (0..LooseGround.sheet_quads + 1) |x| {
+            if (samples[LooseGround.sampleIndex(@intCast(x), @intCast(z))].insideOf() < 0) return false;
+        };
+        return true;
     }
 
     fn joinAlong(filler: *const Filler, joined: []u32, sheets: []const u32, own: usize, chain: *const Chain) void {
@@ -1489,15 +1533,29 @@ const Filler = struct {
             }
         }
         const down = inner_step * 0.866;
-        var z = filler.corner[1] + down / 2.0;
-        var row: u32 = 0;
-        while (z < filler.far_corner[1]) : (z += down) {
-            row += 1;
-            var x = filler.corner[0] + (if (row % 2 == 0) @as(f32, inner_step) else inner_step / 2.0);
-            while (x < filler.far_corner[0]) : (x += inner_step) {
-                if (filler.isFree(.{ x, z }, inner_from_ledge, inner_from_wall, inner_from_wall)) try filler.addSpot(.{ .at = .{ .x = x, .y = 0, .z = z }, .is_known = false });
+        for (0..@intFromFloat(@ceil((filler.far_corner[1] - filler.corner[1]) / down))) |row| {
+            const z = filler.corner[1] + down * (@as(f32, @floatFromInt(row)) + 0.5);
+            const first: f32 = if (row % 2 == 0) 0.5 else 1;
+            for (0..@intFromFloat(@round((filler.far_corner[0] - filler.corner[0]) / inner_step))) |column| {
+                const at = [2]f32{ filler.corner[0] + inner_step * (@as(f32, @floatFromInt(column)) + first), z };
+                if (at[0] >= filler.far_corner[0] or z >= filler.far_corner[1]) continue;
+                // Those are the corners of triangles alike, but twice as large.
+                const is_of_open = row % 2 == 0 and (row / 2 + column) % 2 == 0;
+                if (!is_of_open and !filler.isNearDrop(at)) continue;
+                if (filler.isFree(at, inner_from_ledge, inner_from_wall, inner_from_wall)) try filler.addSpot(.{ .at = .{ .x = at[0], .y = 0, .z = at[1] }, .is_known = false });
             }
         }
+    }
+
+    fn isNearDrop(filler: *const Filler, at: [2]f32) bool {
+        for (filler.near) |number| {
+            const line = &filler.maker.lines.items[number];
+            const way = [2]f32{ line.to.x - line.from.x, line.to.z - line.from.z };
+            const off = [2]f32{ at[0] - line.from.x, at[1] - line.from.z };
+            const share = std.math.clamp((off[0] * way[0] + off[1] * way[1]) / (way[0] * way[0] + way[1] * way[1]), 0, 1);
+            if (std.math.hypot(off[0] - way[0] * share, off[1] - way[1] * share) < open_from) return true;
+        }
+        return false;
     }
 
     fn isInTile(filler: *const Filler, at: [2]f32) bool {
@@ -1841,7 +1899,8 @@ test "a floor over many sheets with a hole across their borders fits from sheet 
     try testing.expectEqual(0, tried.made.open_outlines);
     try testing.expectEqual(9, tried.made.skin.pieces.len);
     for (0..LooseGroundSkin.level_count) |level| {
-        try testing.expectApproxEqAbs(3.3 * 3.3 - 0.6 * 0.7, try tried.areaSeen(level), 5e-3);
+        // An edge may be off by a tenth of how far its corners are apart, which is half a metre at the last.
+        try testing.expectApproxEqAbs(3.3 * 3.3 - 0.6 * 0.7, try tried.areaSeen(level), @as(f32, if (level < 5) 5e-3 else 2e-2));
         // What hangs down there hides the few that differ farther off.
         try testing.expect(try tried.seamsUnmet(level) <= @as(u32, if (level < 3) 0 else 10));
     }
@@ -1917,9 +1976,9 @@ test "two floors at one place that a gap parts are one piece, whose corners each
     var made = try make(testing.allocator, &ground, .{ .points = &points, .edges = &edges }, .{ .context = &ground, .heightAt = flat.heightAt, .isSolid = isNowhere }, &.init(false));
     defer made.deinit();
     try made.skin.validate(sheets.len);
-    try testing.expectEqual(1, made.skin.pieces.len);
-    try testing.expectEqualSlices(u32, &.{ 0, 0, LooseGroundSkin.none }, made.skin.by_sheet);
-    for (made.skin.vertices) |*vertex| if (@abs(vertex.at[0] - 0.6) > 1e-3) try testing.expectEqual(@as(u20, @intFromBool(vertex.at[0] > 0.6)), vertex.of.sheet);
+    try testing.expectEqual(2, made.skin.pieces.len);
+    try testing.expectEqualSlices(u32, &.{ 0, 0, 1 }, made.skin.by_sheet);
+    for (made.skin.vertices[0..made.skin.pieces[0].vertex_count]) |*vertex| if (@abs(vertex.at[0] - 0.6) > 1e-3) try testing.expectEqual(@as(u20, @intFromBool(vertex.at[0] > 0.6)), vertex.of.sheet);
 }
 
 test "a corner at the edge of a step is on that step, not on the next one" {
@@ -1937,15 +1996,21 @@ test "a corner at the edge of a step is on that step, not on the next one" {
     try testing.expectEqual(null, maker.sheetAt(&.{ 0, 1 }, .{ .x = 0.5, .y = 1, .z = 0.5 }));
 }
 
-test "a hole within a sheet that has no other edge is found, and without any there is nothing" {
+test "a hole within a sheet that has no other edge is found, and one without any is whole and fits those next to it" {
     var tried: Tried = try .init(1, &.{&.{ .{ 0.4, 0.4 }, .{ 0.8, 0.4 }, .{ 0.8, 0.8 }, .{ 0.4, 0.8 } }}, .wall);
     defer tried.deinit();
     try testing.expectEqual(1, tried.made.skin.pieces.len);
     try testing.expectApproxEqAbs(1.28 * 1.28 - 0.16, try tried.areaSeen(0), 2e-3);
 
-    var none_there: Tried = try .init(1, &.{}, .ledge);
-    defer none_there.deinit();
-    try testing.expectEqual(0, none_there.made.skin.pieces.len);
+    // Only the one in the middle has an edge.
+    var whole: Tried = try .init(3, &.{&.{ .{ 1.7, 1.7 }, .{ 2.1, 1.7 }, .{ 2.1, 2.1 }, .{ 1.7, 2.1 } }}, .ledge);
+    defer whole.deinit();
+    try testing.expectEqual(9, whole.made.skin.pieces.len);
+    for (0..LooseGroundSkin.level_count) |level| {
+        try testing.expectApproxEqAbs(9 * 1.28 * 1.28 - 0.16, try whole.areaSeen(level), 2e-2);
+        // All but those round the whole of it.
+        if (level == 0) try testing.expectEqual(3 * 4 * 32, try whole.seamsUnmet(level));
+    }
 }
 
 test "steps and deep edges near each other are told apart, and a step knows of one beside it that drops less" {

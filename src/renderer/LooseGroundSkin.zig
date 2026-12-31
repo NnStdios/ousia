@@ -1,4 +1,4 @@
-//! The surface of loose ground as closed meshes, one for each sheet in which a floor ends, or for several there that it joins: its top, and rows of corners
+//! The surface of loose ground as closed meshes, one for each sheet, or for several at one place whose floors join: its top, and rows of corners
 //! that go round each edge from there and in under it. Made once by `LooseGroundSkinMaker`, for any depth: how high it
 //! lies and how far it stands out is worked out as it is drawn, from what each corner knows of the edges near it.
 //! Each is there in several levels, one coarser than the other. Between two of them corners slide onto others, by how far off each is
