@@ -534,13 +534,15 @@ struct PressedSight
     float depth;
     float share;
     float2 slope;
+    // `evenedAt` there.
+    float evened;
 
     // How high the line is over the surface so far on, m.
     float over(float t)
     {
         float2 moved = along.xz * t;
         LooseTiles tiles = tilesAt(ground, place.sheet, place.slots, clamp(local + moved, 0.0, ground.size), draw.scene.camera.xz);
-        float pressed = tiles.touched ? tiles.readDrawn(ground, depth, false).x : 0.0;
+        float pressed = tiles.touched ? evenedOut(tiles.readDrawn(ground, depth, false).x, evened) : 0.0;
         return height + along.y * t - raisedBy(max(depth + pressed, 0.0), share) - dot(slope, moved);
     }
 };
@@ -607,9 +609,11 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     float lengthways = across / max(abs(along.y), loose_flattest);
     float apart = max(across, lengthways / float(loose_looks));
     LooseTiles tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz, apart);
+    float evened = 1.0;
     if (is_skin && tiles.touched)
     {
-        PressedSight sight = { ground, place, local, along, v.color.x, v.color.a, v.color.y, -v.normal.xz / max(v.normal.y, 0.1) };
+        evened = evenedAt(ground, sheet, local, away);
+        PressedSight sight = { ground, place, local, along, v.color.x, v.color.a, v.color.y, -v.normal.xz / max(v.normal.y, 0.1), evened };
         local = clamp(local + along.xz * pressedAhead(sight), 0.0, ground.size);
         tiles = tilesAt(ground, sheet, slots, local, draw.scene.camera.xz, apart);
     }
@@ -629,6 +633,8 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
         pressed.add(ground, tilesAt(ground, sheet, slots, there, draw.scene.camera.xz, apart), v.color.a, false, many / float(looks));
     }
     float4 drawn = pressed.drawn;
+    float drawn_truly = drawn.x;
+    drawn.x = evenedOut(drawn.x, evened);
     // Where it ends is found per pixel, not where the mesh does, so that it is round and stays in place.
     float depth = v.color.a + drawn.x;
     float share = 1.0;
@@ -636,7 +642,7 @@ public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace pl
     {
         LooseSpot spot = untouchedAt(ground.bed, sheet, local, float2(1.0));
         share = is_skin ? v.color.y : spot.share;
-        depth = (is_skin ? spot.full * share : spot.depth) + drawn.x;
+        depth = (is_skin ? spot.full * share : spot.depth) + drawn_truly;
         if (share <= 0.0 || depth < thinnestAt(share))
             discard;
     }

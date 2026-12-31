@@ -551,6 +551,37 @@ float2 sharesBy(float2 ledges, float full, float2 drops, float2 leasts)
     return leasts + (1.0 - leasts) * (1.0 - bent) * select(ledges < 0.0, float2(-1.0), float2(1.0));
 }
 
+// The share of what lies there that its unevenness leaves, `floor_` being the spot's height over the sheet's base.
+float unevenAt(LooseBed bed, uint sheet, float2 local, float floor_, float2 uneven_left)
+{
+    LooseSheet of = bed.sheets[sheet];
+    float2 at = of.corner + local;
+    // Two sizes of unevenness, turned so that no cell of the noise lines up with a
+    // wall, and with the height, so that floors above each other are not alike.
+    float3 turned = float3(0.8 * at.x - 0.6 * at.y, 2.3 * (of.base + floor_), 0.6 * at.x + 0.8 * at.y);
+    float2 large = noisePairAt(turned * 0.8, 0.0);
+    float2 bumps = float2(large.x, noisePairAt(turned * 2.9 + 17.0, 0.0).x);
+    float thinner = min(bed.unevenness * wavinessBy(bed, large.y), thinner_most);
+    return 1.0 - thinner * dot(float2(0.55, 0.45), lerp(float2(0.5), bumps, uneven_left));
+}
+
+// How much deeper it lies `away` m off than it does up close, as a share, for `evenedOut`.
+public float evenedAt(LooseGround* ground, uint sheet, float2 local, float away)
+{
+    float2 left = unevenLeft(away);
+    if (all(left >= 1.0))
+        return 1.0;
+    float floor_ = textures[NonUniformResourceIndex(ground.bed.floors)].SampleLevel(clamp_sampler, sheetPlace(ground.bed, sheet, local), 0.0).x;
+    return unevenAt(ground.bed, sheet, local, floor_, left) / unevenAt(ground.bed, sheet, local, floor_, float2(1.0));
+}
+
+// `pressed`, m, where it lies `evened` times as deep as when that was pressed in: a hole down to the floor still goes
+// down to that, and one with little left in it has some left.
+public float evenedOut(float pressed, float evened)
+{
+    return pressed < 0.0 ? pressed * evened : pressed;
+}
+
 // `uneven_left` is as `unevenLeft` has it, 1 for all there is.
 public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 uneven_left)
 {
@@ -561,13 +592,7 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
     LooseSheet of = bed.sheets[sheet];
     float2 at = of.corner + local;
     float3 world = float3(at.x, of.base + floor_.x, at.y);
-    // Two sizes of unevenness, turned so that no cell of the noise lines up with a
-    // wall, and with the height, so that floors above each other are not alike.
-    float3 turned = float3(0.8 * at.x - 0.6 * at.y, 2.3 * world.y, 0.6 * at.x + 0.8 * at.y);
-    float2 large = noisePairAt(turned * 0.8, 0.0);
-    float2 bumps = float2(large.x, noisePairAt(turned * 2.9 + 17.0, 0.0).x);
-    float thinner = min(bed.unevenness * wavinessBy(bed, large.y), thinner_most);
-    float uneven = 1.0 - thinner * dot(float2(0.55, 0.45), lerp(float2(0.5), bumps, uneven_left));
+    float uneven = unevenAt(bed, sheet, local, floor_.x, uneven_left);
     float full = bed.depth * share * uneven;
     if (bed.bare_depth > 0.0 && full > 0.0)
         full = max(full - bed.bare_depth * patchesAt(world, bed.bare_share, bed.bare_seed, 0.0), 0.0);
@@ -636,7 +661,8 @@ public SkinTop skinTopAt(LooseGround* ground, SkinVertex v, float3 eye)
     LooseBed bed = ground.bed;
     uint sheet = v.sheet();
     float2 local = v.at.xz - bed.sheets[sheet].corner;
-    float2 uneven_left = unevenLeft(length(v.at - eye));
+    float away = length(v.at - eye);
+    float2 uneven_left = unevenLeft(away);
     SkinTop found;
     LooseSpot spot = untouchedAt(bed, sheet, local, uneven_left);
     float full = spot.full;
@@ -664,7 +690,7 @@ public SkinTop skinTopAt(LooseGround* ground, SkinVertex v, float3 eye)
     found.depth = spot.depth;
     found.slots = ground.slots_by_sheet != nullptr ? ground.slots_by_sheet[sheet] : no_slot;
     LooseTiles tiles = tilesAt(ground, sheet, found.slots, clamp(local, 0.0, ground.size), eye.xz);
-    float pressed = tiles.touched ? tiles.readDrawn(ground, spot.depth, false).x : 0.0;
+    float pressed = tiles.touched ? evenedOut(tiles.readDrawn(ground, spot.depth, false).x, evenedAt(ground, sheet, local, away)) : 0.0;
     found.height = meshHeight(spot, max(spot.depth + pressed, 0.0));
     found.slope = v.slope() + share * fullSlope(bed, sheet, local, uneven_left, full) + full * steep;
     return found;

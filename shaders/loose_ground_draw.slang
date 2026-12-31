@@ -499,6 +499,12 @@ LooseTiles pressedTilesAt(LooseGround* ground, LoosePlace place, float2 at)
     return tilesAt(ground, place.sheet, place.slots, clamp(at - ground.bed.sheets[place.sheet].corner, 0.0, ground.size), worldCamera().xz);
 }
 
+// `evenedAt` for `at`, world x and z, of `place`'s sheet, `away` m off.
+float evenedOn(LooseGround* ground, LoosePlace place, float2 at, float away)
+{
+    return evenedAt(ground, place.sheet, clamp(at - ground.bed.sheets[place.sheet].corner, 0.0, ground.size), away);
+}
+
 // How high it lies where `pressed` m are added, `color` being as `skinVertexAt` has it, blended.
 float finerHeight(float4 color, float pressed)
 {
@@ -538,11 +544,13 @@ float finerSide(LooseGround* ground, LooseFinerVertex a, LooseFinerVertex b)
     {
         float share = float(i) / float(finer_looks + 1);
         float2 at = lerp(from.surface.world.xz, to.surface.world.xz, share);
-        LooseTiles tiles = pressedTilesAt(ground, placeOn(ground, from.place, to.place, at), at);
+        LoosePlace place = placeOn(ground, from.place, to.place, at);
+        LooseTiles tiles = pressedTilesAt(ground, place, at);
         if (!tiles.touched)
             continue;
         float4 color = lerp(from.surface.color, to.surface.color, share);
-        off = max(off, abs(max(finerHeight(color, tiles.readDrawn(ground, color.w, false).x), 0.0) - lerp(ends[0], ends[1], share)));
+        float pressed = evenedOut(tiles.readDrawn(ground, color.w, false).x, evenedOn(ground, place, at, away));
+        off = max(off, abs(max(finerHeight(color, pressed), 0.0) - lerp(ends[0], ends[1], share)));
     }
     // That gets less with the square of how many there are.
     float count = sqrt(off / (finer_off * max(away, 1.0)));
@@ -628,12 +636,13 @@ LooseVertex looseFinerCorner(LooseFinerSides sides, float3 shares : SV_DomainLoc
     LooseTiles tiles = pressedTilesAt(ground, place, world.xz);
     if (tiles.touched)
     {
-        float plainly = smoothstep(finer_mesh.x, finer_mesh.y, distance(world, worldCamera()));
+        float away = distance(world, worldCamera());
+        float plainly = smoothstep(finer_mesh.x, finer_mesh.y, away);
         // Smoothly, or lumps as small as the cells would have teeth.
         float pressed = plainly < 1.0 ? tiles.readDrawn(ground, color.w, true).x * (1.0 - plainly) : 0.0;
         if (plainly > 0.0)
             pressed += tiles.readDrawn(ground, color.w, false).x * plainly;
-        float height = finerHeight(color, pressed);
+        float height = finerHeight(color, evenedOut(pressed, evenedOn(ground, place, world.xz, away)));
         world.y += height - color.x;
         color.x = height;
     }
