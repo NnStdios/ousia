@@ -39,6 +39,7 @@ struct Press
     float share;
     float depth;
     float rim;
+    // As `Step.laid` was when it was made.
     float laid;
     uint shape;
     // 1 for what goes as far up and down as to its sides.
@@ -353,6 +354,9 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         seen = filled(seen, job.fill * reaches);
     float height = heightOf(before);
     float packed = packedOf(before);
+    // How much was laid by the last press. Each is pressed into what lay there then, and what came later lies on it, or a
+    // tile made late would differ from one beside it that was there all along.
+    float laid = job.reset != 0 ? 0.0 : step.laid;
     float3 at = float3(step.bed.sheets[job.sheet].corner + local, step.bed.sheets[job.sheet].base + spot.floor).xzy;
     for (uint i = 0; i < job.press_count; i++)
     {
@@ -386,13 +390,20 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             continue;
         if (any(abs(place) >= shape_reach))
             continue;
+        if (press.laid > laid)
+        {
+            float fill = (press.laid - laid) * reaches;
+            height = heightUnder(height, fill);
+            packed *= packedUnder(fill);
+            laid = press.laid;
+        }
         // Where the snow is gone, none is thrown up again.
         float left = saturate(1.0 + min(height, 0.0) / max(untouched, 1e-4));
         float then = min(1.0, press.depth / max(step.bed.depth, 1e-4));
         float goes = press.share * untouched * then;
         if (any(press.over != 0.0))
             goes = min(goes, untouched - (lerp(press.over.x, press.over.y, saturate(place.y * 0.5 + 0.5)) - from.y));
-        float hole = max(goes - (step.laid - press.laid) * reaches, 0.0);
+        float hole = max(goes - (laid - press.laid) * reaches, 0.0);
         float2 shape = readShape(press.shape, place);
         float to = max(-hole * shape.x, under - untouched);
         if (shape.x > 0.0 && hole > 0.0)
@@ -408,6 +419,9 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         height = max(height, min(raised, rim_most * untouched));
         packed = max(packed, max(shape.x, press.packs * shape.y) * saturate(hole / 0.01));
     }
+    float since = (step.laid - laid) * reaches;
+    height = heightUnder(height, since);
+    packed *= packedUnder(since);
     uint after = cellOf(int(round(max(height, -untouched) * units_per_meter)), packed);
     uint index = placeOf(job, cell);
     step.cells[index] = after;

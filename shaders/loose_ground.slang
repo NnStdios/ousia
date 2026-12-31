@@ -958,10 +958,6 @@ float4 readLooseSmoothly(uint image, float2 texel)
 
 // What was laid on top hides that what is under it was packed, m.
 static const float packed_under = 0.03;
-// What was laid reaches untouched height where it filled this much, m, more than there was: there the slopes
-// fade out. Not where nothing was laid, or a line would show where a wall crosses that height.
-static const float slope_ends = 0.001;
-
 // How much of what is laid in the open gets to a spot with `depth` of it, untouched: a hole
 // there is as much shallower, so that all of them are full at the same time.
 public float laidShare(LooseBed bed, float depth)
@@ -969,10 +965,33 @@ public float laidShare(LooseBed bed, float depth)
     return depth / max(bed.depth, 1e-4);
 }
 
-// What `height` over untouched is once `fill` more was laid: holes fill in and rims sink.
+// Holes fill in and rims sink by as much as is laid, but for the last of it, about so much, m, which evens out more and more
+// slowly: with a sudden end, steep sides would get a ledge right between the two. What is lower than the second is gone.
+static const float evens_out = 0.015;
+static const float evened = 0.0001;
+
+// What `height` over untouched is once `fill` more was laid, and in y how much of its slope is left. In small steps it
+// comes out as all at once.
+float2 laidUnder(float height, float fill)
+{
+    if (fill <= 0.0 || height == 0.0)
+        return float2(height, 1.0);
+    float high = abs(height) / evens_out;
+    float laid = fill / evens_out;
+    if (high - laid > 12.0)
+        return float2(height - sign(height) * fill, 1.0);
+    float up = 0.5 * exp(high - laid);
+    float down = 0.5 * exp(-high - laid);
+    float left = evens_out * asinh(up - down);
+    if (left < evened)
+        return float2(0.0);
+    return float2(sign(height) * left, (up + down) / sqrt(1.0 + (up - down) * (up - down)));
+}
+
+// Only the height of that.
 public float heightUnder(float height, float fill)
 {
-    return height < 0.0 ? min(height + fill, 0.0) : max(height - fill, 0.0);
+    return laidUnder(height, fill).x;
 }
 
 // How much of how packed it was still shows under `fill`.
@@ -984,8 +1003,8 @@ public float packedUnder(float fill)
 // What `LooseGround.drawn` has, under `fill` more.
 float4 laidOver(float4 drawn, float fill)
 {
-    float height = heightUnder(drawn.x, fill);
-    return float4(height, drawn.y * packedUnder(fill), drawn.zw * saturate(1.0 - (fill - abs(height)) / slope_ends));
+    float2 left = laidUnder(drawn.x, fill);
+    return float4(left.x, drawn.y * packedUnder(fill), drawn.zw * left.y);
 }
 
 // A spot in the tiles over it.
