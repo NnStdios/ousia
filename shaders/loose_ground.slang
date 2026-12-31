@@ -187,7 +187,7 @@ public struct SkinVertex
     // How far off the deep edges are, and how far it drops there, m.
     float2 edge()
     {
-        return f16tof32(uint2(away_and_drop & 0xffff, away_and_drop >> 16));
+        return unpackHalf2x16ToFloat(away_and_drop);
     }
     // The same of steps, and which way is away from them.
     float2 stepEdge()
@@ -217,7 +217,11 @@ public struct SkinVertex
     }
     public uint sheet()
     {
-        return (gap_and_sheet >> 8) & 0x1fffff;
+        return (gap_and_sheet >> 8) & 0xfffff;
+    }
+    public bool isOnRing()
+    {
+        return ((gap_and_sheet >> 28) & 1) != 0;
     }
     // How far it is on its way onto the vertex `onto`, counted from its piece's first, seen from so far off, m.
     public float slide(float away)

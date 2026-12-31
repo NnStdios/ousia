@@ -36,6 +36,9 @@ const slides_past = 0.2;
 /// How many times as far off a piece gets coarser if anything was pressed into it, as a footprint is no wider than the
 /// corners of the next level are apart. Must match `skin_pressed_reach` in `shaders/loose_ground.slang`.
 pub const pressed_reach = 2;
+/// Nearer than this, m, the triangles of what was pressed in are divided into finer ones. Must match `finer_mesh.y` in
+/// `shaders/loose_ground_draw.slang`.
+pub const finer_reach = 14;
 /// Added to the first instance of what is drawn of such a piece. Must match `skin_pressed` in `shaders/loose_ground.slang`.
 pub const pressed_instance = 1 << 31;
 
@@ -57,7 +60,9 @@ pub const Vertex = extern struct {
         /// How near a gap is that it closes, from 0 as far off as `gap_reach` to 255 at it. Those count for none of the others.
         gap: u8 = 0,
         /// The one that says how much lies there.
-        sheet: u21,
+        sheet: u20,
+        /// Whether it is that of a ring, where the top ends or its sheet does.
+        is_on_ring: bool = false,
         /// The last level that it is in, where it slides onto another; `stays` for none.
         leaves: u3 = stays,
     },
@@ -154,14 +159,19 @@ pub const Piece = struct {
         run_count: u32,
     };
 
-    /// The coarsest whose corners are all where they belong, seen from `eye`, `is_pressed` being whether anything was pressed into it.
-    pub fn levelFrom(piece: *const Piece, eye: core.math.Vec3, is_pressed: bool) u3 {
+    /// How far the nearest of its box is from `eye`, m.
+    pub fn awayFrom(piece: *const Piece, eye: core.math.Vec3) f32 {
         const near = core.math.Vec3{
             .x = std.math.clamp(eye.x, piece.box.min.x, piece.box.max.x),
             .y = std.math.clamp(eye.y, piece.box.min.y, piece.box.max.y),
             .z = std.math.clamp(eye.z, piece.box.min.z, piece.box.max.z),
         };
-        const away = near.sub(eye).length() / @as(f32, if (is_pressed) pressed_reach else 1);
+        return near.sub(eye).length();
+    }
+
+    /// The coarsest whose corners are all where they belong, seen from `eye`, `is_pressed` being whether anything was pressed into it.
+    pub fn levelFrom(piece: *const Piece, eye: core.math.Vec3, is_pressed: bool) u3 {
+        const away = piece.awayFrom(eye) / @as(f32, if (is_pressed) pressed_reach else 1);
         var level: u3 = 0;
         while (level < slides.len and away > slides[level][1] + slides_past) level += 1;
         return level;

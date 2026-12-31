@@ -42,6 +42,8 @@ pub const Candidate = struct {
     dual_source_blend: bool,
     /// Cutting triangles off to the pixel, and storage images of the smaller float formats, which every desktop GPU has.
     clip_distance: bool,
+    /// Whether it divides triangles into finer ones.
+    tessellation: bool,
     storage_image_formats: bool,
     swapchain: bool,
     /// See `PhysicalDevice.ray_queries`.
@@ -117,6 +119,8 @@ faults: bool,
 /// The pixels each texel of an image of shading rates covers; null when the
 /// GPU takes none. See `ShadingRates`.
 shading_rate_tile: ?vk.Extent2D,
+/// Whether pipelines may have a `Pipeline.Desc.tessellation`.
+tessellation: bool,
 
 /// What tracing rays in any shader stage takes.
 pub const ray_query_extensions = [_][*:0]const u8{
@@ -163,6 +167,7 @@ pub fn select(gpa: std.mem.Allocator, instance: *const Instance, library: *const
         .checkpoints = candidates[index].checkpoints,
         .faults = candidates[index].faults,
         .shading_rate_tile = candidates[index].shading_rate_tile,
+        .tessellation = candidates[index].tessellation,
     };
 }
 
@@ -260,6 +265,7 @@ fn describe(
         .sampler_anisotropy = features.features.sampler_anisotropy == .true,
         .dual_source_blend = features.features.dual_src_blend == .true,
         .clip_distance = features.features.shader_clip_distance == .true,
+        .tessellation = features.features.tessellation_shader == .true,
         .storage_image_formats = features.features.shader_storage_image_extended_formats == .true,
         .swapchain = hasExtensions(extensions, &.{vk.device_extensions.khr_swapchain.name}),
         .ray_queries = traces and acceleration_structure.acceleration_structure == .true and ray_query.ray_query == .true,
@@ -339,6 +345,7 @@ fn testCandidate(kind: vk.PhysicalDeviceType, families: []const Candidate.Family
         .checkpoints = true,
         .faults = true,
         .shading_rate_tile = null,
+        .tessellation = true,
         .families = families,
     };
 }

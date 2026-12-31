@@ -1651,6 +1651,7 @@ const Filler = struct {
             // The one of the top, or the two would come apart.
             const vertex = filler.writtenOf(filler.spot_of_point[number]) orelse return error.NoFit;
             try filler.vertex_of.append(arena, vertex);
+            filler.built.vertices.items[first_vertex + vertex].of.is_on_ring = true;
             try filler.rings.append(arena, .{
                 .vertex = first_vertex + vertex,
                 .out = .{ partOf(point.out[0]), partOf(point.out[1]) },
@@ -1682,6 +1683,7 @@ const Filler = struct {
             const spot: u32 = if (i < seam.end) @intCast(i) else seam.last;
             const vertex = filler.writtenOf(spot) orelse return error.NoFit;
             try filler.vertex_of.append(arena, vertex);
+            filler.built.vertices.items[first_vertex + vertex].of.is_on_ring = true;
             try filler.rings.append(arena, .{ .vertex = first_vertex + vertex, .out = .{ 0, 0 }, .wall = 255, .width = Ring.seam });
         }
         try filler.along.append(arena, .{ .first = first, .count = @as(u32, @intCast(filler.rings.items.len)) - first });
@@ -1917,7 +1919,7 @@ test "two floors at one place that a gap parts are one piece, whose corners each
     try made.skin.validate(sheets.len);
     try testing.expectEqual(1, made.skin.pieces.len);
     try testing.expectEqualSlices(u32, &.{ 0, 0, LooseGroundSkin.none }, made.skin.by_sheet);
-    for (made.skin.vertices) |*vertex| if (@abs(vertex.at[0] - 0.6) > 1e-3) try testing.expectEqual(@as(u21, @intFromBool(vertex.at[0] > 0.6)), vertex.of.sheet);
+    for (made.skin.vertices) |*vertex| if (@abs(vertex.at[0] - 0.6) > 1e-3) try testing.expectEqual(@as(u20, @intFromBool(vertex.at[0] > 0.6)), vertex.of.sheet);
 }
 
 test "a corner at the edge of a step is on that step, not on the next one" {

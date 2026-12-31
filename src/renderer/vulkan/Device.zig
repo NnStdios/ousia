@@ -27,6 +27,8 @@ present_queue: vk.Queue,
 /// `PhysicalDevice.shading_rate_tile` where it is used. Only a headset wants
 /// it, so on a device of our own no pipeline is built for it.
 shading_rate_tile: ?vk.Extent2D,
+/// As `PhysicalDevice.tessellation`.
+tessellation: bool,
 
 /// Creates the device, through `host` if there is one, and fetches queue 0 of each needed family.
 pub fn init(instance: *const Instance, gpu: *const PhysicalDevice, host: ?VulkanHost) Error!Device {
@@ -47,7 +49,7 @@ pub fn init(instance: *const Instance, gpu: *const PhysicalDevice, host: ?Vulkan
     var buffer_device_address: vk.PhysicalDeviceBufferDeviceAddressFeatures = .{ .p_next = &vulkan13, .buffer_device_address = .true };
     var descriptor_indexing = PhysicalDevice.bindless_features;
     descriptor_indexing.p_next = &buffer_device_address;
-    const features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &descriptor_indexing, .features = .{ .texture_compression_bc = .true, .shader_clip_distance = .true, .shader_storage_image_extended_formats = .true, .sampler_anisotropy = .true, .dual_src_blend = .true, .shader_sampled_image_array_dynamic_indexing = .true } };
+    const features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &descriptor_indexing, .features = .{ .texture_compression_bc = .true, .shader_clip_distance = .true, .tessellation_shader = if (gpu.tessellation) .true else .false, .shader_storage_image_extended_formats = .true, .sampler_anisotropy = .true, .dual_src_blend = .true, .shader_sampled_image_array_dynamic_indexing = .true } };
     var extensions_buffer: [4 + PhysicalDevice.ray_query_extensions.len][*:0]const u8 = undefined;
     var extensions: std.ArrayList([*:0]const u8) = .initBuffer(&extensions_buffer);
     extensions.appendAssumeCapacity(vk.device_extensions.khr_swapchain.name);
@@ -75,6 +77,7 @@ pub fn init(instance: *const Instance, gpu: *const PhysicalDevice, host: ?Vulkan
         .graphics_queue = wrapper.getDeviceQueue(handle, families.graphics, 0),
         .present_queue = wrapper.getDeviceQueue(handle, families.present, 0),
         .shading_rate_tile = shading_rate_tile,
+        .tessellation = gpu.tessellation,
     };
 }
 

@@ -77,6 +77,8 @@ fn skinRowsAt(level: u3) usize {
 /// From these on they are numbers of the skin's own vertices, and of those rows. Must match the same there.
 const skin_top_first = 1 << 24;
 const skin_edge_first = 1 << 25;
+/// Those that read what is pushed where triangles are divided into finer ones.
+pub const finer_stages: vk.ShaderStageFlags = .{ .vertex = true, .tessellation_control = true, .tessellation_evaluation = true, .fragment = true };
 
 fn underCount(step_index: usize) u32 {
     const across = @as(u32, patches_.quads) >> @intCast(step_index);
@@ -93,6 +95,8 @@ indices: ?GpuBuffer = null,
 /// Of all scenes of a frame, the pieces of the skin.
 skinned: std.ArrayList(patches_.Skinned) = .empty,
 warned: bool = false,
+/// Whether triangles can be divided into finer ones.
+has_finer: bool = false,
 
 /// What a scene draws of it.
 pub const Prepared = struct {
@@ -120,6 +124,7 @@ pub fn deinit(pass: *LooseGroundPass, gpa: std.mem.Allocator, context: *const Co
 /// Makes what every ground is drawn with. Call before the first is shown.
 pub fn ready(pass: *LooseGroundPass, context: *const Context, allocator: *GpuAllocator, uploads: *BufferUploads) (GpuBuffer.Error || std.mem.Allocator.Error)!void {
     if (pass.indices != null) return;
+    pass.has_finer = context.device.tessellation;
     var buffer: GpuBuffer = try .initFor(context, allocator, (index_count + rim_index_count + tunnel_corners + tunnel_far_corners + under_index_count + skin_index_count) * @sizeOf(u16), .device_local, .{ .index_buffer = true }, "loose ground indices");
     errdefer buffer.deinit(context, allocator);
     const indices = patchIndices() ++ rimIndices() ++ tunnelIndices(tunnel_corners, &nearRings(), 1) ++ tunnelIndices(tunnel_far_corners, &far_rings, 2) ++ underIndices() ++ skinIndices();
@@ -310,14 +315,15 @@ pub fn prepare(pass: *LooseGroundPass, gpa: std.mem.Allocator, arena: *FrameAren
 }
 
 /// Has what draws `draw` compiled in the background, so that it is there once the ground is.
-pub fn warmUp(surfaces: SurfaceDrawing, draw: *const LooseGround.Draw, shades: bool) SurfaceDrawing.Error!void {
-    _ = try surfaces.looseGroundPipeline(draw.material, shades);
+pub fn warmUp(pass: *const LooseGroundPass, surfaces: SurfaceDrawing, draw: *const LooseGround.Draw, shades: bool) SurfaceDrawing.Error!void {
+    _ = try surfaces.looseGroundPipeline(draw.material, shades, .plain);
+    if (pass.has_finer) _ = try surfaces.looseGroundPipeline(draw.material, shades, .finer);
 }
 
 /// Records it into the scene at `scene`, with the viewport and scissor
 /// already set. Nothing until its shader is compiled.
 pub fn record(pass: *LooseGroundPass, sim: *const LooseGroundSim, surfaces: SurfaceDrawing, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, textures: *const Textures, prepared: *const Prepared, draw: *const LooseGround.Draw, shades: bool, scene: vk.DeviceAddress) SurfaceDrawing.Error!void {
-    const pipeline = try surfaces.looseGroundPipeline(draw.material, shades) orelse {
+    const pipeline = try surfaces.looseGroundPipeline(draw.material, shades, .plain) orelse {
         if (draw.material.shader == null and !pass.warned) {
             log.warn(.render, "loose ground's material has no shader; not drawing it (logged once)", .{});
             pass.warned = true;
@@ -376,8 +382,20 @@ pub fn record(pass: *LooseGroundPass, sim: *const LooseGroundSim, surfaces: Surf
     }
     vkd.cmdSetCullMode(command_buffer, .{ .back = true });
     vkd.cmdBindIndexBuffer(command_buffer, skin.indices.handle, 0, .uint16);
+    const finer = if (pass.has_finer) try surfaces.looseGroundPipeline(draw.material, shades, .finer) else null;
+    drawTops(vkd, command_buffer, skin.pieces, skinned, if (finer == null) null else false);
+    const finer_pipeline = finer orelse return;
+    vkd.cmdBindPipeline(command_buffer, .graphics, finer_pipeline.handle);
+    vkd.cmdBindDescriptorSets(command_buffer, .graphics, finer_pipeline.layout, 0, &.{textures.set}, null);
+    vkd.cmdPushConstants(command_buffer, finer_pipeline.layout, finer_stages, 0, @sizeOf(WorldPass.DrawConstants), &constants);
+    drawTops(vkd, command_buffer, skin.pieces, skinned, true);
+}
+
+/// Draws the tops of those of `skinned` that are `finer` or not, or of all.
+fn drawTops(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pieces: []const LooseGroundSkin.Piece, skinned: []const patches_.Skinned, finer: ?bool) void {
     for (skinned) |own| {
-        const piece = &skin.pieces[own.piece];
+        if (finer) |wanted| if (own.is_finer != wanted) continue;
+        const piece = &pieces[own.piece];
         const level = &piece.levels[own.level];
         // What its corners slide onto is counted from the first of the piece.
         vkd.cmdDrawIndexed(command_buffer, level.index_count, 1, level.first_index, @intCast(skin_top_first + piece.first_vertex), piece.first_vertex + pressedInstance(own));

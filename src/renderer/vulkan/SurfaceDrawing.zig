@@ -88,11 +88,11 @@ pub fn pipeline(drawing: SurfaceDrawing, material: *const Material, overlays: Ov
 
 /// What loose ground of `material` is drawn with, shading itself if `shades`;
 /// null while that is not compiled, and without a shader.
-pub fn looseGroundPipeline(drawing: SurfaceDrawing, material: *const Material, shades: bool) Error!?Pipeline {
+pub fn looseGroundPipeline(drawing: SurfaceDrawing, material: *const Material, shades: bool, which: enum { plain, finer }) Error!?Pipeline {
     const surface = material.shader orelse return null;
     if (drawing.key.isMask()) return null;
     const key = drawing.key.tracing(false).inGroundFog(false).shadingRelief(drawing.key.relief_shadows and shades);
-    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, .loose_ground, key, .soon);
+    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (which == .plain) .loose_ground else .loose_ground_finer, key, .soon);
 }
 
 /// Whether any of `overlays` changes what is drawn.

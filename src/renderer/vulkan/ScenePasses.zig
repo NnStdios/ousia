@@ -354,7 +354,7 @@ pub fn record(passes: *ScenePasses, builder: PipelineVariants.Builder, key: Pipe
     if (r.parts.world) {
         // First, as what it covers is then not shaded.
         if (scene.list.loose_ground) |*draw| if (scene.loose_ground == null and scene.light == .all) {
-            try LooseGroundPass.warmUp(surfaces, draw, passes.loose_ground.?.state.shades);
+            try passes.loose_ground_pass.warmUp(surfaces, draw, passes.loose_ground.?.state.shades);
         };
         if (scene.loose_ground) |*prepared| {
             r.vkd.cmdSetViewport(r.command_buffer, 0, &.{scene_viewport});

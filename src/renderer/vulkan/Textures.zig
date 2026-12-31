@@ -623,14 +623,14 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_sam
             .descriptor_type = .sampled_image,
             .descriptor_count = descriptor_count,
             // Compute too, for `GlassChain` copying the scene and `SkyPass` reading its tables.
-            .stage_flags = .{ .vertex = true, .fragment = true, .compute = true },
+            .stage_flags = .{ .vertex = true, .tessellation_control = true, .tessellation_evaluation = true, .fragment = true, .compute = true },
         },
         .{
             .binding = sampler_binding,
             .descriptor_type = .sampler,
             .descriptor_count = 1,
             // Compute too, for `SkyPass` reading its tables.
-            .stage_flags = .{ .vertex = true, .fragment = true, .compute = true },
+            .stage_flags = .{ .vertex = true, .tessellation_control = true, .tessellation_evaluation = true, .fragment = true, .compute = true },
             .p_immutable_samplers = @ptrCast(sampler),
         },
         .{
@@ -638,7 +638,7 @@ fn createSetLayout(vkd: vk.DeviceProxy, sampler: *const vk.Sampler, material_sam
             .descriptor_type = .sampler,
             .descriptor_count = material_sampler_count,
             // Compute too, for `SkyPass` measuring the light of sky images and its tables.
-            .stage_flags = .{ .vertex = true, .fragment = true, .compute = true },
+            .stage_flags = .{ .vertex = true, .tessellation_control = true, .tessellation_evaluation = true, .fragment = true, .compute = true },
             .p_immutable_samplers = material_samplers,
         },
         .{

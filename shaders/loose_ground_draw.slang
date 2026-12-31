@@ -453,3 +453,196 @@ LooseVertex looseVertex(uint vertex_index : SV_VulkanVertexID, uint instance : S
     LoosePatch patch = ground.patches[instance];
     return cornerAt(ground, patch, int2(vertex_index % corners_per_side, vertex_index / corners_per_side) - 1).asVertex(patch);
 }
+
+// What was pressed in is finer than the sheets' own mesh, so where that is off by more than so much of how far away it is,
+// its triangles are divided into finer ones, whose sides are at least so long, m; looked for at so many places along a side.
+static const float finer_off = 0.0007;
+static const float finer_side = 0.01;
+static const uint finer_looks = 3;
+// From how far to how far off that ends, m. The last must match `finer_reach` in src/renderer/LooseGroundSkin.zig.
+static const float2 finer_mesh = float2(8.0, 14.0);
+
+struct LooseFinerVertex
+{
+    LooseVertex corner;
+    nointerpolation uint is_on_ring : TEXCOORD6;
+};
+
+struct LooseFinerSides
+{
+    float sides[3] : SV_TessFactor;
+    float inside : SV_InsideTessFactor;
+};
+
+[shader("vertex")]
+LooseFinerVertex looseFinerVertex(uint vertex_index : SV_VulkanVertexID, uint instance : SV_VulkanInstanceID)
+{
+    LooseGround* ground = worldLooseGround();
+    uint number = vertex_index - skin_top_first;
+    LooseFinerVertex output;
+    output.corner = slidingTopVertex(ground, instance, number);
+    output.is_on_ring = ground.skin_vertices[number].isOnRing() ? 1 : 0;
+    return output;
+}
+
+// How far `at`, world x and z, is outside of a sheet, m.
+float outsideOf(LooseGround* ground, uint sheet, float2 at)
+{
+    float2 local = at - ground.bed.sheets[sheet].corner;
+    float2 past = max(max(-local, local - ground.size), 0.0);
+    return max(past.x, past.y);
+}
+
+// What was pressed in at `at`, world x and z, of `place`'s sheet.
+LooseTiles pressedTilesAt(LooseGround* ground, LoosePlace place, float2 at)
+{
+    return tilesAt(ground, place.sheet, place.slots, clamp(at - ground.bed.sheets[place.sheet].corner, 0.0, ground.size), worldCamera().xz);
+}
+
+// How high it lies where `pressed` m are added, `color` being as `skinVertexAt` has it, blended.
+float finerHeight(float4 color, float pressed)
+{
+    LooseSpot spot;
+    spot.share = color.y;
+    spot.full = color.z;
+    spot.depth = color.w;
+    return meshHeight(spot, max(color.w + pressed, 0.0));
+}
+
+// Which of the two sheets `at`, world x and z, is on.
+LoosePlace placeOn(LooseGround* ground, LoosePlace a, LoosePlace b, float2 at)
+{
+    float off = outsideOf(ground, a.sheet, at) - outsideOf(ground, b.sheet, at);
+    return off < 0.0 || (off == 0.0 && a.sheet <= b.sheet) ? a : b;
+}
+
+// Into how many the side between `a` and `b` is divided. By nothing but those two, and the same from either end, so that
+// both its triangles agree on it.
+float finerSide(LooseGround* ground, LooseFinerVertex a, LooseFinerVertex b)
+{
+    // What goes round the edge from there, or hangs down there, is not divided.
+    if (a.is_on_ring != 0 && b.is_on_ring != 0)
+        return 1.0;
+    float3 a_at = a.corner.surface.world;
+    float3 b_at = b.corner.surface.world;
+    bool swapped = a_at.x != b_at.x ? a_at.x > b_at.x : a_at.z > b_at.z;
+    LooseVertex from = swapped ? b.corner : a.corner;
+    LooseVertex to = swapped ? a.corner : b.corner;
+    float away = distance((from.surface.world + to.surface.world) * 0.5, worldCamera());
+    if (away >= finer_mesh.y)
+        return 1.0;
+    // How far what lies there is off the straight line between the two, m.
+    float off = 0.0;
+    float ends[2] = { max(from.surface.color.x, 0.0), max(to.surface.color.x, 0.0) };
+    for (uint i = 1; i <= finer_looks; i++)
+    {
+        float share = float(i) / float(finer_looks + 1);
+        float2 at = lerp(from.surface.world.xz, to.surface.world.xz, share);
+        LooseTiles tiles = pressedTilesAt(ground, placeOn(ground, from.place, to.place, at), at);
+        if (!tiles.touched)
+            continue;
+        float4 color = lerp(from.surface.color, to.surface.color, share);
+        off = max(off, abs(max(finerHeight(color, tiles.readDrawn(ground, color.w, false).x), 0.0) - lerp(ends[0], ends[1], share)));
+    }
+    // That gets less with the square of how many there are.
+    float count = sqrt(off / (finer_off * max(away, 1.0)));
+    count = clamp(count, 1.0, max(distance(from.surface.world.xz, to.surface.world.xz) / finer_side, 1.0));
+    return lerp(count, 1.0, smoothstep(finer_mesh.x, finer_mesh.y, away));
+}
+
+// Whether all of a triangle is past the same side of the picture, with some room for what is divided.
+bool isOutside(InputPatch<LooseFinerVertex, 3> corners)
+{
+    bool2 past_low = true;
+    bool2 past_high = true;
+    for (uint i = 0; i < 3; i++)
+    {
+        float4 at = corners[i].corner.surface.position;
+        float room = 1.05 * at.w + 0.1;
+        past_low = past_low && at.xy < -room;
+        past_high = past_high && at.xy > room;
+    }
+    return any(past_low) || any(past_high);
+}
+
+LooseFinerSides finerSides(InputPatch<LooseFinerVertex, 3> corners)
+{
+    LooseGround* ground = worldLooseGround();
+    LooseFinerSides found;
+    if (isOutside(corners))
+    {
+        found.sides[0] = found.sides[1] = found.sides[2] = found.inside = 0.0;
+        return found;
+    }
+    found.sides[0] = finerSide(ground, corners[1], corners[2]);
+    found.sides[1] = finerSide(ground, corners[2], corners[0]);
+    found.sides[2] = finerSide(ground, corners[0], corners[1]);
+    found.inside = max(found.sides[0], max(found.sides[1], found.sides[2]));
+    return found;
+}
+
+[shader("hull")]
+[domain("tri")]
+[partitioning("fractional_odd")]
+[outputtopology("triangle_cw")]
+[outputcontrolpoints(3)]
+[patchconstantfunc("finerSides")]
+LooseFinerVertex looseFinerSides(InputPatch<LooseFinerVertex, 3> corners, uint corner : SV_OutputControlPointID)
+{
+    return corners[corner];
+}
+
+[shader("domain")]
+[domain("tri")]
+[partitioning("fractional_odd")]
+[outputtopology("triangle_cw")]
+LooseVertex looseFinerCorner(LooseFinerSides sides, float3 shares : SV_DomainLocation, const OutputPatch<LooseFinerVertex, 3> corners)
+{
+    LooseGround* ground = worldLooseGround();
+    LooseVertex output = corners[0].corner;
+    // Without rounding that goes by the order of the corners, or cracks would open between two triangles.
+    precise float3 world = corners[0].corner.surface.world * shares.x + corners[1].corner.surface.world * shares.y + corners[2].corner.surface.world * shares.z;
+    precise float4 color = corners[0].corner.surface.color * shares.x + corners[1].corner.surface.color * shares.y + corners[2].corner.surface.color * shares.z;
+    float3 normal = float3(0.0);
+    float2 light_at = float2(0.0);
+    LoosePlace place = corners[0].corner.place;
+    float least = 1e9;
+    for (uint i = 0; i < 3; i++)
+    {
+        // Where it goes on as the rows round the edge, which are not as smooth.
+        if (shares[i] >= 1.0 && corners[i].is_on_ring != 0)
+            return corners[i].corner;
+        if (shares[i] <= 0.0)
+            continue;
+        LooseVertex own = corners[i].corner;
+        normal += normalize(own.surface.normal) * shares[i];
+        light_at += own.surface.lightmap_uv * shares[i];
+        // Of a triangle over two sheets, the one that this is on.
+        float outside = outsideOf(ground, own.place.sheet, world.xz);
+        if (outside < least || (outside == least && own.place.sheet < place.sheet))
+        {
+            least = outside;
+            place = own.place;
+        }
+    }
+    LooseTiles tiles = pressedTilesAt(ground, place, world.xz);
+    if (tiles.touched)
+    {
+        float plainly = smoothstep(finer_mesh.x, finer_mesh.y, distance(world, worldCamera()));
+        // Smoothly, or lumps as small as the cells would have teeth.
+        float pressed = plainly < 1.0 ? tiles.readDrawn(ground, color.w, true).x * (1.0 - plainly) : 0.0;
+        if (plainly > 0.0)
+            pressed += tiles.readDrawn(ground, color.w, false).x * plainly;
+        float height = finerHeight(color, pressed);
+        world.y += height - color.x;
+        color.x = height;
+    }
+    output.surface.world = world;
+    output.surface.position = worldPosition(world);
+    output.surface.normal = normal;
+    output.surface.color = color;
+    output.surface.uv = world.xz;
+    output.surface.lightmap_uv = light_at;
+    output.place = corners[0].corner.place;
+    return output;
+}

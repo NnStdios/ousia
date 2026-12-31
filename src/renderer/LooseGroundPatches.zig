@@ -98,7 +98,13 @@ skin_pieces: []const LooseGroundSkin.Piece = &.{},
 piles: LooseGroundPiles = .{},
 near: std.ArrayList(Near) = .empty,
 
-pub const Skinned = struct { piece: u32, level: u3, is_pressed: bool };
+pub const Skinned = struct {
+    piece: u32,
+    level: u3,
+    is_pressed: bool,
+    /// Whether its triangles are divided into finer ones where anything was pressed in.
+    is_finer: bool,
+};
 
 const Near = struct {
     sheet: u32,
@@ -200,7 +206,8 @@ fn add(patches: *LooseGroundPatches, ground: *const LooseGround, depth: f32, til
     if (has_skin) {
         if (!patches.is_skinned.items[skin]) {
             const is_pressed = patches.is_pressed.items[skin];
-            try patches.skinned.append(patches.gpa, .{ .piece = skin, .level = patches.skin_pieces[skin].levelFrom(eye, is_pressed), .is_pressed = is_pressed });
+            const piece = &patches.skin_pieces[skin];
+            try patches.skinned.append(patches.gpa, .{ .piece = skin, .level = piece.levelFrom(eye, is_pressed), .is_pressed = is_pressed, .is_finer = is_pressed and piece.awayFrom(eye) < LooseGroundSkin.finer_reach });
         }
         patches.is_skinned.items[skin] = true;
         // The rest is its underside.
