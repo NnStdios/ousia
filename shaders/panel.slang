@@ -23,8 +23,10 @@ struct Params
 
 // Reads per axis at most; with smooth reads this is good down to an eighth of the size.
 static const int reads_max = 4;
-// How much farther than a surface the panel still shows, so it can lie on one.
-static const float depth_slack = 1.002;
+// How much farther than a surface the panel still shows, so it can lie on one: this share of the way there, and so
+// many m. More of it would show through what rises before the panel at a flat angle, such as snow.
+static const float depth_slack = 0.0002;
+static const float depth_slack_least = 0.0005;
 // A surface up to this far behind the panel, m, is what it lies on; the light
 // on it is gone from the panel at twice as far.
 static const float surface_near = 0.05;
@@ -50,7 +52,7 @@ float4 fragmentMain(FullscreenInput input) : SV_Target
     float2 inside = saturate((0.5 - abs(at - 0.5)) / max(abs(across) + abs(down), 1e-6) + 0.5);
     float coverage = inside.x * inside.y;
     float scene_depth = readDepth(1, screen_uv);
-    if (!(depth > 0.0) || !(coverage > 0.0) || depth > scene_depth * depth_slack)
+    if (!(depth > 0.0) || !(coverage > 0.0) || depth > scene_depth * (1.0 + depth_slack) + depth_slack_least)
         discard;
 
     float2 picture_size = readSize(0);
