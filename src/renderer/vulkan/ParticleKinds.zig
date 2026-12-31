@@ -65,8 +65,8 @@ pub const Weather = struct {
     wind: Vec3,
 };
 
-/// How weather that says nothing of collision lands: it stays where it is.
-const dead_landing: ParticleEmitter.Collision = .{ .bounce = 0, .friction = 20 };
+/// How weather that says nothing of collision lands: it stays where it is, also when it only grazes a wall.
+const dead_landing: ParticleEmitter.Collision = .{ .bounce = 0, .friction = 1e4 };
 
 /// The part of an emitter its living particles still need.
 const Look = struct {

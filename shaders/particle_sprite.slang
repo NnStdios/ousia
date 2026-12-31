@@ -72,6 +72,8 @@ static const float2 corners[6] = {
 };
 
 static const float pi = 3.14159265358979;
+// What lies on something fades before it over this much of half its width: it is drawn that half in front of it.
+static const float lying_fade = 0.9;
 
 // `VertexOutput.ends` of a particle at `middle`, whose picture's half sides are `right` and `up` in the world.
 void endsOf(ParticleKind kind, float3 middle, float3 right, float3 up, out float4 ends_a, out float4 ends_b)
@@ -178,6 +180,9 @@ VertexOutput vertexMain(uint vertex_index : SV_VulkanVertexID)
     output.texture = kind.texture;
     output.additive = kind.additive;
     output.fade = float2(kind.fade_reach, kind.fade_exponent);
+    // Lying on something it is half in it from most sides, however small it is, and would end there in a hard line.
+    if ((particle.kind & (particle_resting | particle_landed)) != 0)
+        output.fade = float2(max(kind.fade_reach, lying_fade * half_size), kind.fade_reach > 0.0 ? kind.fade_exponent : 1.0);
     output.closed = particleClosed(particle, kind);
     endsOf(kind, middle, right, up, output.ends_a, output.ends_b);
     return output;

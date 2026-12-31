@@ -21,7 +21,7 @@ public struct ParticleState
     // Width at birth and at death, as half floats.
     public uint sizes;
     // Index among the frame's kinds in the low half, `particleKind`, and
-    // `particle_resting`, `particle_hidden`, and `particle_landed`.
+    // `particle_resting`, `particle_hidden`, `particle_landed`, and `particle_standing`.
     public uint kind;
 };
 
@@ -32,6 +32,8 @@ public static const uint particle_hidden = 1u << 30;
 // Once something that moves has held it still against itself: it does not
 // turn any more, also when that has gone from under it.
 public static const uint particle_landed = 1u << 29;
+// Set with `particle_resting` for one that stands on a floor, and is not held by a wall.
+public static const uint particle_standing = 1u << 28;
 
 public uint particleKind(ParticleState particle)
 {
@@ -266,10 +268,10 @@ public float3 particleStreak(ParticleState particle, ParticleKind kind)
     return is_still ? float3(0.0) : -0.5 * kind.streak_seconds * particle.velocity;
 }
 
-// The middle of what is drawn: one at rest stands on what it rests on.
+// The middle of what is drawn: one at rest on a floor stands on it.
 public float3 particleMiddle(ParticleState particle)
 {
-    float raised = (particle.kind & particle_resting) != 0 ? 0.5 * particleSize(particle) : 0.0;
+    float raised = (particle.kind & particle_standing) != 0 ? 0.5 * particleSize(particle) : 0.0;
     return particle.position + float3(0.0, raised, 0.0);
 }
 

@@ -438,7 +438,7 @@ public void stepCollidingParticle(inout ParticleState particle, ParticleKind kin
         left -= left * end.share;
         if (!end.hit)
             return;
-        particle.kind &= ~particle_resting;
+        particle.kind &= ~(particle_resting | particle_standing);
         float3 surface = float3(0.0);
         float3 normal = end.normal;
         bool pressed = hit_shape == world.shape_count && -dot(particle.velocity, normal) <= rest;
@@ -447,9 +447,10 @@ public void stepCollidingParticle(inout ParticleState particle, ParticleKind kin
         particle.velocity = bounceOff(particle.velocity, surface, normal, kind, rest);
         if (hit_shape < world.shape_count && all(particle.velocity == surface))
             particle.kind |= particle_landed;
-        if (pressed && all(particle.velocity == 0.0))
+        // Weather stays where it lands, also when the wind does not press it on there.
+        if ((pressed || (kind.weather != 0 && hit_shape == world.shape_count)) && all(particle.velocity == 0.0))
         {
-            particle.kind |= particle_resting;
+            particle.kind |= particle_resting | (normal.y > 0.5 ? particle_standing : 0);
             return;
         }
     }
