@@ -545,12 +545,17 @@ fn addSkyMoment(sum: *SkyMoment, moment: SkyMoment) void {
     for (sum, moment) |*s, m| s.* += m;
 }
 
-/// Every texel whose centre a triangle covers, in texel order, marked in `covered`.
+/// Every texel whose centre a triangle covers, in texel order, marked in `covered`. A triangle too narrow to cover any
+/// centre has those it touches, at its spots nearest to their centres, or it would be left with no light at all.
 pub fn rasterize(allocator: std.mem.Allocator, map: *const Map, triangles: []const [3]u32, face_normals: []const Vec3, atlas: lightmap_uv.Atlas, covered: *std.bit_set.Dynamic) error{OutOfMemory}![]Sample {
     var samples: std.ArrayList(Sample) = .empty;
     errdefer samples.deinit(allocator);
     const size: Vec2 = .{ .x = @floatFromInt(atlas.width), .y = @floatFromInt(atlas.height) };
-    for (triangles, face_normals, 0..) |triangle, face_normal, number| {
+    const is_narrow = try allocator.alloc(bool, triangles.len);
+    defer allocator.free(is_narrow);
+    @memset(is_narrow, true);
+    for ([_]bool{ false, true }) |by_touch| for (triangles, face_normals, is_narrow, 0..) |triangle, face_normal, *narrow, number| {
+        if (by_touch and !narrow.*) continue;
         var corners: [3]Vec2 = undefined;
         for (&corners, triangle) |*c, index| {
             const uv = map.vertices[index].lightmap_uv;
@@ -564,9 +569,10 @@ pub fn rasterize(allocator: std.mem.Allocator, map: *const Map, triangles: []con
         for (min_y..max_y + 1) |y| {
             for (min_x..max_x + 1) |x| {
                 const texel = y * atlas.width + x;
-                if (covered.isSet(texel)) continue;
                 const centre: Vec2 = .{ .x = @as(f32, @floatFromInt(x)) + 0.5, .y = @as(f32, @floatFromInt(y)) + 0.5 };
-                const w = barycentric2d(corners, centre) orelse continue;
+                const w = (if (by_touch) touchedAt(corners, centre) else barycentric2d(corners, centre)) orelse continue;
+                if (!by_touch) narrow.* = false;
+                if (covered.isSet(texel)) continue;
                 covered.set(texel);
                 var position: Vec3 = .zero;
                 var normal: Vec3 = .zero;
@@ -578,13 +584,40 @@ pub fn rasterize(allocator: std.mem.Allocator, map: *const Map, triangles: []con
                 try samples.append(allocator, .{ .texel = @intCast(texel), .triangle = @intCast(number), .position = position, .normal = shading, .face_normal = face_normal, .across = across });
             }
         }
-    }
+    };
     std.mem.sortUnstable(Sample, samples.items, {}, struct {
         fn lessThan(_: void, a: Sample, b: Sample) bool {
             return a.texel < b.texel;
         }
     }.lessThan);
     return samples.toOwnedSlice(allocator);
+}
+
+/// Corner weights of the spot of the triangle `corners` nearest to a texel's `centre`, which is not in it; null where that is not in the texel.
+fn touchedAt(corners: [3]Vec2, centre: Vec2) ?[3]f32 {
+    var least: f32 = std.math.inf(f32);
+    var nearest: [3]f32 = undefined;
+    var spot: Vec2 = undefined;
+    for (0..3) |i| {
+        const next = (i + 1) % 3;
+        const edge = corners[next].sub(corners[i]);
+        const to = centre.sub(corners[i]);
+        const along = std.math.clamp((to.x * edge.x + to.y * edge.y) / @max(edge.x * edge.x + edge.y * edge.y, 1e-12), 0, 1);
+        const at = corners[i].add(edge.scale(along));
+        const off = centre.sub(at);
+        const distance = off.x * off.x + off.y * off.y;
+        if (distance >= least) continue;
+        least = distance;
+        spot = at;
+        nearest = @splat(0);
+        nearest[i] = 1 - along;
+        nearest[next] = along;
+    }
+    if (@abs(spot.x - centre.x) > 0.5 or @abs(spot.y - centre.y) > 0.5) return null;
+    // Off the edge a little, as rays from there could start in a wall that stands on it.
+    const inward = 0.02;
+    for (&nearest) |*weight| weight.* = std.math.lerp(weight.*, 1.0 / 3.0, inward);
+    return nearest;
 }
 
 /// How far on the map one texel along u and along v is, on a triangle with
@@ -788,6 +821,17 @@ test "an open floor answers all of the sky, from straight above on average" {
         try testing.expectApproxEqAbs(@as(f32, 2.0 / 3.0), sky.direction[sample.texel][1], 0.02);
         try testing.expectApproxEqAbs(@as(f32, 0), sky.direction[sample.texel][0], 0.03);
     }
+}
+
+test "a strip between two rows of texel centres has light, and one that covers centres is as it was" {
+    const strip = [3]Vec2{ .{ .x = 1.2, .y = 2.6 }, .{ .x = 6.8, .y = 2.6 }, .{ .x = 6.8, .y = 3.4 } };
+    for (0..8) |x| for (2..4) |y| try testing.expectEqual(null, barycentric2d(strip, .{ .x = @as(f32, @floatFromInt(x)) + 0.5, .y = @as(f32, @floatFromInt(y)) + 0.5 }));
+    const weights = touchedAt(strip, .{ .x = 4.5, .y = 2.5 }).?;
+    try testing.expectApproxEqAbs(1, weights[0] + weights[1] + weights[2], 1e-5);
+    for (weights) |weight| try testing.expect(weight > 0);
+    try testing.expect(touchedAt(strip, .{ .x = 6.5, .y = 3.5 }) != null);
+    try testing.expectEqual(null, touchedAt(strip, .{ .x = 4.5, .y = 5.5 }));
+    try testing.expectEqual(null, touchedAt(strip, .{ .x = 0.5, .y = 2.5 }));
 }
 
 test "a floor under a red ceiling sees less sky, tinted red by the bounce" {
