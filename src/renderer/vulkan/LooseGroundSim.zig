@@ -68,6 +68,7 @@ const GpuPress = extern struct {
     over: [2]f32,
     packs: f32,
     climbs: f32,
+    leans: f32,
     ragged: f32,
     leaves: f32,
 
@@ -88,6 +89,7 @@ const GpuPress = extern struct {
             .over = one.over,
             .packs = one.packs,
             .climbs = one.climbs,
+            .leans = one.leans,
             .ragged = one.ragged,
             .leaves = one.leaves,
         };
@@ -700,7 +702,7 @@ const Recording = struct {
 };
 
 comptime {
-    std.debug.assert(@sizeOf(GpuPress) == 84 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 24);
+    std.debug.assert(@sizeOf(GpuPress) == 88 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 24);
     std.debug.assert(@sizeOf(GpuBed) == 64 and @offsetOf(Step, "samples") == 96 and @sizeOf(Step) == 176);
     std.debug.assert(@offsetOf(GpuGround, "fine_from") == 152 and @offsetOf(GpuGround, "laid") == 200 and @sizeOf(GpuSheet) == 32);
 }

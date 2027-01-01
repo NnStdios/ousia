@@ -54,6 +54,8 @@ struct Press
     float packs;
     // How much its floor rises along its length, m for each m.
     float climbs;
+    // The same toward its right.
+    float leans;
     // How far its outline is torn, m, and how much it leaves behind where that is the most.
     float ragged;
     float leaves;
@@ -437,7 +439,7 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             under = max(-from.y - sqrt(max(radius * radius - dot(from.xz, from.xz), 0.0)), 0.0);
         }
         // Floors above and below are not pressed.
-        else if (abs(from.y - press.climbs * dot(from.xz, press.along)) > min(press_reach + press_slope * length(from.xz), press_height))
+        else if (abs(from.y - press.climbs * dot(from.xz, press.along) - press.leans * (from.x * press.along.y - from.z * press.along.x)) > min(press_reach + press_slope * length(from.xz), press_height))
             continue;
         if (any(abs(place) >= shape_reach))
             continue;
@@ -448,10 +450,12 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
             packed *= packedUnder(fill);
             laid = press.laid;
         }
+        // A ball is the weaker the farther off it is: that goes down far faster than how wide it is there.
+        float force = wide * wide * wide * wide * wide;
         // Where the snow is gone, none is thrown up again.
         float left = saturate(1.0 + min(height, 0.0) / max(untouched, 1e-4));
         float then = min(1.0, press.depth / max(step.bed.depth, 1e-4));
-        float goes = press.share * untouched * then;
+        float goes = press.share * untouched * then * force;
         if (any(press.over != 0.0))
             goes = min(goes, untouched - (lerp(press.over.x, press.over.y, saturate(place.y * 0.5 + 0.5)) - from.y));
         if (press.leaves > 0.0)
