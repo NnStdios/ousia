@@ -9,6 +9,7 @@ const LooseGroundSkin = @import("LooseGroundSkin.zig");
 const LooseGroundSkinCoarser = @import("LooseGroundSkinCoarser.zig");
 const LooseGroundSkinLight = @import("LooseGroundSkinLight.zig");
 const Triangulation = @import("Triangulation.zig");
+const tucked_floors = @import("tucked_floors.zig");
 
 const Vec3 = core.math.Vec3;
 const Ring = LooseGroundSkin.Ring;
@@ -150,24 +151,26 @@ open_outlines: u32 = 0,
 /// Where edges end at what stands flush with them, by tile, in those near it, too.
 flush_at: std.AutoHashMapUnmanaged([2]i32, std.ArrayList(Vec3)) = .empty,
 
-const Line = struct {
+/// A piece of an outline, with the floor to its left as `Edge` has it.
+pub const Line = struct {
     from: Vec3,
     to: Vec3,
     past: Past,
     size: [2]f32,
 
-    fn length(line: *const Line) f32 {
+    /// As seen from above, m.
+    pub fn length(line: *const Line) f32 {
         return std.math.hypot(line.to.x - line.from.x, line.to.z - line.from.z);
     }
 
     /// Away from the floor, unit length, x and z.
-    fn out(line: *const Line) [2]f32 {
+    pub fn out(line: *const Line) [2]f32 {
         const size = line.length();
         return .{ -(line.to.z - line.from.z) / size, (line.to.x - line.from.x) / size };
     }
 
     /// How far it drops `share` of the way along, m, or how wide the gap is there.
-    fn sizeAt(line: *const Line, share: f32) f32 {
+    pub fn sizeAt(line: *const Line, share: f32) f32 {
         return std.math.lerp(line.size[0], line.size[1], share);
     }
 };
@@ -466,7 +469,7 @@ fn trace(maker: *LooseGroundSkinMaker, outlines: Outlines) std.mem.Allocator.Err
             maker.open_outlines += 1;
             continue;
         }
-        const straight = try maker.straightened(round.items);
+        const straight = try tucked_floors.cutOff(maker, try maker.straightened(round.items));
         if (straight.len >= 3) try maker.layPoints(straight);
     }
 }
@@ -800,7 +803,7 @@ fn blended(maker: *const LooseGroundSkinMaker, number: u32, at: [2]f32, comptime
 }
 
 /// The height of the floor at `to`, followed there from `from`.
-fn follow(maker: *const LooseGroundSkinMaker, from: Vec3, to: [2]f32) f32 {
+pub fn follow(maker: *const LooseGroundSkinMaker, from: Vec3, to: [2]f32) f32 {
     const way = [2]f32{ to[0] - from.x, to[1] - from.z };
     const steps = @max(@ceil(std.math.hypot(way[0], way[1]) / follow_step), 1);
     var height = from.y;
@@ -2025,6 +2028,83 @@ test "two floors at one place that a gap parts are one piece, whose corners each
     try testing.expectEqual(2, made.skin.pieces.len);
     try testing.expectEqualSlices(u32, &.{ 0, 0, 1 }, made.skin.by_sheet);
     for (made.skin.vertices[0..made.skin.pieces[0].vertex_count]) |*vertex| if (@abs(vertex.at[0] - 0.6) > 1e-3) try testing.expectEqual(@as(u20, @intFromBool(vertex.at[0] > 0.6)), vertex.of.sheet);
+}
+
+/// A flat floor with a slope up to it that goes a little way under it first, which is how the eaves of two roofs meet.
+const Tucked = struct {
+    /// Where the slope starts and where it is as high, how far the floor over it goes, and where the slope ends under that.
+    const low_x = 0.5;
+    const joined_x = 0.8;
+    const over_z = 0.3;
+    const under_z = 0.4;
+
+    fn slopeAt(x: f32) f32 {
+        return 1 - (joined_x - x);
+    }
+
+    fn insideOf(sheet: usize, x: f32, z: f32) f32 {
+        if (sheet == 0) return if (x < joined_x) z - over_z else 1;
+        return if (x < joined_x) @min(under_z - z, x - low_x) else -1;
+    }
+
+    /// `context` is whether all is the other way round along x.
+    fn heightAt(context: *const anyopaque, at: [2]f32, near: f32, apart: f32) ?f32 {
+        const is_mirrored: *const bool = @ptrCast(context);
+        const x = if (is_mirrored.*) LooseGround.sheet_quads * 0.08 - at[0] else at[0];
+        var best: ?f32 = null;
+        for ([_]f32{ 1, slopeAt(x) }, 0..) |height, sheet| {
+            if (insideOf(sheet, x, at[1]) < 0 or @abs(height - near) > @min(apart, if (best) |found| @abs(found - near) else apart)) continue;
+            best = height;
+        }
+        return best;
+    }
+};
+
+test "a slope that goes a little way under the edge of a floor it leads up to ends below that edge, either way round" {
+    const size = LooseGround.sheet_quads * 0.08;
+    const sheets = [_]LooseGround.Sheet{ .{ .at = .{ 0, 0 }, .base = 1 }, .{ .at = .{ 0, 0 }, .base = 0.5 } };
+    const corners = [_]Vec3{
+        .{ .x = 1.2, .y = 1, .z = 0.1 },                        .{ .x = Tucked.joined_x, .y = 1, .z = 0.1 },
+        .{ .x = Tucked.low_x, .y = 0.7, .z = 0.1 },             .{ .x = Tucked.low_x, .y = 0.7, .z = Tucked.under_z },
+        .{ .x = Tucked.joined_x, .y = 1, .z = Tucked.under_z }, .{ .x = Tucked.joined_x, .y = 1, .z = Tucked.over_z },
+        .{ .x = 0.1, .y = 1, .z = Tucked.over_z },              .{ .x = 0.1, .y = 1, .z = 1 },
+        .{ .x = 1.2, .y = 1, .z = 1 },
+    };
+    for ([_]bool{ false, true }) |is_mirrored| {
+        var tried: Tried = .{ .arena = .init(testing.allocator), .made = undefined };
+        errdefer tried.arena.deinit();
+        const arena = tried.arena.allocator();
+        const samples = try arena.alloc(LooseGround.Sample, sheets.len * LooseGround.samples_per_sheet);
+        for (samples, 0..) |*sample, i| {
+            const sheet = i / LooseGround.samples_per_sheet;
+            const at = i % LooseGround.samples_per_sheet;
+            const along = (@as(f32, @floatFromInt(at % LooseGround.sheet_side)) - 1) * 0.08;
+            const x = if (is_mirrored) size - along else along;
+            const z = (@as(f32, @floatFromInt(at / LooseGround.sheet_side)) - 1) * 0.08;
+            sample.* = .{ .height = @floatCast(if (sheet == 0) 0 else Tucked.slopeAt(x) - 0.5), .inside = @floatCast(Tucked.insideOf(sheet, x, z)), .inside_other = 1, .light = .{ 0, 0 } };
+        }
+        var points: [corners.len]Vec3 = corners;
+        var edges: [corners.len]Edge = undefined;
+        for (&points, &edges, 0..) |*point, *edge, i| {
+            if (is_mirrored) point.x = size - point.x;
+            const next = (i + 1) % corners.len;
+            edge.* = .{ .from = @intCast(if (is_mirrored) next else i), .to = @intCast(if (is_mirrored) i else next), .past = if (i == 3) .wall else .ledge, .size = @splat(0.3) };
+        }
+        const ground: LooseGround = .{ .origin = .{ 0, 0 }, .sheets = &sheets, .samples = samples, .outlines = &.{} };
+        tried.made = try make(testing.allocator, &ground, .{ .points = &points, .edges = &edges }, .{ .context = &is_mirrored, .heightAt = Tucked.heightAt, .isSolid = isNowhere }, &.init(false));
+        defer tried.deinit();
+        try tried.made.skin.validate(sheets.len);
+        try testing.expectEqual(0, tried.made.open_outlines);
+        try testing.expectEqual(0, tried.made.failed_pieces);
+        const flat = 0.4 * 0.9;
+        const over = 0.7 * (1 - Tucked.over_z);
+        const slope = (Tucked.joined_x - Tucked.low_x) * (Tucked.over_z - 0.1);
+        try testing.expectApproxEqAbs(flat + over + slope, try tried.areaSeen(0), 3e-3);
+        // The slope is seen up to the edge above it, as low as it is.
+        var lowest: f32 = 1;
+        for (tried.made.skin.vertices) |*vertex| lowest = @min(lowest, vertex.at[1]);
+        try testing.expectApproxEqAbs(0.7, lowest, 1e-3);
+    }
 }
 
 test "a corner at the edge of a step is on that step, not on the next one" {
