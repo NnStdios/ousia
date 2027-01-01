@@ -195,6 +195,7 @@ pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params) Error!Re
         .sources_total = &sources_total,
         .inside = inside,
     };
+    try job.run(allocator, .unbury);
     try job.run(allocator, .direct);
     try dilate(3, allocator, &direct, scene.covered, input.atlas, params.dilation_steps);
     @memcpy(previous.texels, direct.texels);
@@ -403,7 +404,7 @@ const Job = struct {
     next: std.atomic.Value(usize) = .init(0),
     pass: Pass = .direct,
 
-    const Pass = enum { direct, gather };
+    const Pass = enum { unbury, direct, gather };
     /// Samples a thread takes at a time.
     const chunk = 256;
 
@@ -433,10 +434,12 @@ const Job = struct {
         while (true) {
             const first = job.next.fetchAdd(chunk, .monotonic);
             if (first >= samples.len) return;
-            for (samples[first..@min(first + chunk, samples.len)], first..) |sample, i| {
+            for (samples[first..@min(first + chunk, samples.len)], first..) |*place, i| {
+                const sample = place.*;
                 var prng: std.Random.DefaultPrng = .init(seed(i, job.pass, job.bounce));
                 const random = prng.random();
                 switch (job.pass) {
+                    .unbury => place.position = openSpot(job.scene, job.params, sample, random),
                     .direct => {
                         var sources: Sources = @splat(0);
                         job.direct.texels[sample.texel] = directLight(job.scene, job.params, sample, &sources, random);
@@ -556,6 +559,39 @@ fn spotInTexel(scene: *const Scene, sample: Sample, middle: Vec3, at: Vec2, rand
     return middle.add(offset);
 }
 
+/// Where in its texel `sample` is to be: where it is, or the nearest spot of the same surface that is not inside geometry,
+/// such as beside a rug its middle is under.
+fn openSpot(scene: *const Scene, params: Params, sample: Sample, random: std.Random) Vec3 {
+    if (!isInside(scene, params, sample, sample.position, random)) return sample.position;
+    for (buried_moves) |move| {
+        const position = sample.position.add(sample.across[0].scale(move[0])).add(sample.across[1].scale(move[1]));
+        const over = position.add(sample.face_normal.scale(params.surface_offset));
+        // Not past the edge of what it is on.
+        if (!scene.input.rays.blocked(over, sample.face_normal.neg(), 2 * params.surface_offset, random)) continue;
+        if (!isInside(scene, params, sample, position, random)) return position;
+    }
+    return sample.position;
+}
+
+/// In texels, the nearest first.
+const buried_moves = [_][2]f32{ .{ 0.25, 0 }, .{ -0.25, 0 }, .{ 0, 0.25 }, .{ 0, -0.25 }, .{ 0.48, 0 }, .{ -0.48, 0 }, .{ 0, 0.48 }, .{ 0, -0.48 }, .{ 0.48, 0.48 }, .{ -0.48, 0.48 }, .{ 0.48, -0.48 }, .{ -0.48, -0.48 } };
+/// Rays that look for it; far fewer than light takes, as most samples are in the open.
+const inside_rays = 48;
+
+fn isInside(scene: *const Scene, params: Params, sample: Sample, position: Vec3, random: std.Random) bool {
+    const origin = position.add(sample.face_normal.scale(params.surface_offset));
+    const turn: Vec2 = .{ .x = random.float(f32), .y = random.float(f32) };
+    var back_faces: f32 = 0;
+    for (0..inside_rays) |i| {
+        const at = evenPoint(@intCast(i), turn);
+        const direction = sampling.cosineDirection(at.x, at.y, sample.normal);
+        if (direction.dot(sample.face_normal) <= 0) continue;
+        const hit = scene.input.rays.trace(origin, direction, RayScene.far, random) orelse continue;
+        if (hit.from_inside) back_faces += 1;
+    }
+    return back_faces > params.inside_share_max * inside_rays;
+}
+
 /// Light from the sky and from `previous` on the surfaces rays hit, as it
 /// reaches `sample` (divided by pi like `directLight`), with a live sky its
 /// answer to the sky from rays that leave the map and from `sky_previous`
@@ -672,7 +708,7 @@ pub fn rasterize(allocator: std.mem.Allocator, map: *const Map, triangles: []con
             for (min_x..max_x + 1) |x| {
                 const texel = y * atlas.width + x;
                 const centre: Vec2 = .{ .x = @as(f32, @floatFromInt(x)) + 0.5, .y = @as(f32, @floatFromInt(y)) + 0.5 };
-                const w = (if (by_touch) touchedAt(corners, centre) else barycentric2d(corners, centre)) orelse continue;
+                const w = (if (by_touch) touchedAt(corners, centre) else offEdge(corners, barycentric2d(corners, centre))) orelse continue;
                 if (!by_touch) narrow.* = false;
                 if (covered.isSet(texel)) continue;
                 covered.set(texel);
@@ -716,10 +752,18 @@ fn touchedAt(corners: [3]Vec2, centre: Vec2) ?[3]f32 {
         nearest[next] = along;
     }
     if (@abs(spot.x - centre.x) > 0.5 or @abs(spot.y - centre.y) > 0.5) return null;
-    // Off the edge a little, as rays from there could start in a wall that stands on it.
-    const inward = 0.02;
-    for (&nearest) |*weight| weight.* = std.math.lerp(weight.*, 1.0 / 3.0, inward);
-    return nearest;
+    return offEdge(corners, nearest);
+}
+
+/// `weights` in `corners`, in texels, a little off the edge if they are on one, as rays from there could start in a wall that stands on it.
+fn offEdge(corners: [3]Vec2, weights: ?[3]f32) ?[3]f32 {
+    const wide = @max(corners[0].x, corners[1].x, corners[2].x) - @min(corners[0].x, corners[1].x, corners[2].x);
+    const high = @max(corners[0].y, corners[1].y, corners[2].y) - @min(corners[0].y, corners[1].y, corners[2].y);
+    const inward = @min(0.02, 0.1 / @max(wide, high));
+    var moved = weights orelse return null;
+    if (@min(moved[0], moved[1], moved[2]) > 1e-3) return moved;
+    for (&moved) |*weight| weight.* = std.math.lerp(weight.*, 1.0 / 3.0, inward);
+    return moved;
 }
 
 /// How far on the map one texel along u and along v is, on a triangle with
@@ -1204,4 +1248,27 @@ test "samples inside geometry are filled from those outside it, however many" {
     }
     try fillInside(3, allocator, &layer, scene, inside);
     for (scene.samples) |sample| try testing.expectApproxEqAbs(2, layer.texels[sample.texel][0], 1e-5);
+}
+
+test "a texel whose middle is under a rug has its light from beside it, and one that is all under it stays" {
+    const allocator = testing.allocator;
+    // A floor 1 m wide, and the top of a rug just over it up to x = 0.03, as maps leave out what is under one.
+    var vertices: [8]format.Vertex = undefined;
+    for (&vertices, [_][3]f32{ .{ -0.5, 0, -0.5 }, .{ -0.5, 0, 0.5 }, .{ 0.5, 0, 0.5 }, .{ 0.5, 0, -0.5 }, .{ -0.5, 0.02, -0.5 }, .{ -0.5, 0.02, 0.5 }, .{ 0.03, 0.02, 0.5 }, .{ 0.03, 0.02, -0.5 } }) |*vertex, at| {
+        vertex.* = .{ .position = .{ .x = at[0], .y = at[1], .z = at[2] }, .normal = .{ .x = 0, .y = 1, .z = 0 }, .uv = .zero };
+    }
+    const indices = [_]u32{ 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7 };
+    const map: Map = .{ .vertices = &vertices, .indices = &indices };
+    var rays: RayScene = try .init(allocator, &map, &.{}, @splat(1));
+    defer rays.deinit(allocator);
+    var covered: std.bit_set.Dynamic = try .initEmpty(allocator, 64);
+    defer covered.deinit(allocator);
+    const scene: Scene = .{ .input = .{ .rays = &rays, .atlas = .{ .width = 8, .height = 8 } }, .samples = &.{}, .covered = covered };
+    var prng: std.Random.DefaultPrng = .init(1);
+    const up: Vec3 = .{ .x = 0, .y = 1, .z = 0 };
+    for ([_]f32{ 0, -0.3, 0.3 }, [_][2]f32{ .{ 0.031, 0.07 }, .{ -0.3, -0.3 }, .{ 0.3, 0.3 } }) |x, expected| {
+        const sample: Sample = .{ .texel = 0, .triangle = 0, .position = .{ .x = x, .y = 0, .z = 0 }, .normal = up, .face_normal = up, .across = .{ .{ .x = 0.125, .y = 0, .z = 0 }, .{ .x = 0, .y = 0, .z = 0.125 } } };
+        const spot = openSpot(&scene, .{}, sample, prng.random());
+        try testing.expect(spot.x >= expected[0] and spot.x <= expected[1]);
+    }
 }
