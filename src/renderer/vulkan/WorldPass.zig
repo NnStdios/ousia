@@ -39,7 +39,8 @@ pub const DrawConstants = extern struct {
     shader_data: vk.DeviceAddress,
     /// The material's `MaterialSections`; 0 without any.
     sections: vk.DeviceAddress,
-    /// 0 when the surface has no lightmap.
+    /// The slots of `Surface.lightmap` in the low 16 bits and of its `sky_lightmap`'s lamps in the high; 0 when the
+    /// surface has no lightmap.
     lightmap: u32,
     /// The slots of `Surface.sky_lightmap`'s colour in the low 16 bits and
     /// direction in the high; 0 when it has none.
@@ -399,7 +400,11 @@ pub const LightmapSlots = struct {
         if (sky_lightmap) |images| {
             const color = slots.slotOf(images.color, textures);
             const direction = slots.slotOf(images.direction, textures);
-            if (color != 0 and direction != 0) slots.sky_lightmaps = color | direction << 16;
+            const lamps = slots.slotOf(images.lamps, textures);
+            if (color != 0 and direction != 0 and lamps != 0 and slots.lightmap != 0) {
+                slots.sky_lightmaps = color | direction << 16;
+                slots.lightmap |= lamps << 16;
+            }
         }
         return slots;
     }

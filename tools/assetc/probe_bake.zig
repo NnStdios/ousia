@@ -49,10 +49,12 @@ pub const Input = struct {
     /// How the lightmap's texels answer the sky, for the sky bounced off
     /// surfaces rays hit; null leaves that out.
     sky_lightmap: ?lightmap_bake.SkyImage = null,
+    /// How many times as bright each kind of what glows is as its material says, where `lightmap` was made by another baker.
+    glow_strengths: [lightmap_bake.lamp_kinds]Rgb = @splat(@splat(1)),
 };
 
 /// Per face of an ambient cube, its light (rgb), its answer to the sky
-/// (`lightmap_bake.SkyMoment`), and what of the light is from where (`lightmap_bake.Sources`).
+/// (`lightmap_bake.SkyMoment`), and how bright what of the light is that is from lamps, and the rest.
 const Cube = [6][11]f32;
 
 /// A baked grid; `probes` is owned by the caller, `grid.count()` long.
@@ -100,7 +102,7 @@ pub fn bake(allocator: std.mem.Allocator, input: Input, params: Params, diagnost
             const answer = lightmap_bake.skyAnswer(face[3..9].*);
             for (sky_color, answer.color) |*channel, value| channel.* = @floatCast(value);
             for (sky_direction, answer.direction) |*channel, value| channel.* = @floatCast(value);
-            lamps.* = @floatCast(lightmap_bake.lampsShare(face[9..11].*));
+            lamps.* = @floatCast(if (face[9] + face[10] > 1e-7) face[9] / (face[9] + face[10]) else 0);
         }
     }
     return .{ .grid = grid, .probes = probes };
@@ -191,9 +193,11 @@ fn trace(input: Input, params: Params, point: Vec3, random: std.Random) struct {
             const cosine = axis.dot(arrival.direction);
             if (cosine <= 0) continue;
             for (face[0..3], light.color) |*out, c| out.* += c * arrival.irradiance * cosine / std.math.pi;
-            face[9 + lightmap_bake.sourceOf(light)] += lightmap_bake.luminance(light.color) * arrival.irradiance * cosine / std.math.pi;
+            face[if (lightmap_bake.isLamp(light)) 9 else 10] += lightmap_bake.luminance(light.color) * arrival.irradiance * cosine / std.math.pi;
         }
     }
+
+    addGlow(&cube, input, point, random);
 
     const rays = @max(params.rays, 1);
     var gathered: Cube = @splat(@splat(0));
@@ -211,15 +215,15 @@ fn trace(input: Input, params: Params, point: Vec3, random: std.Random) struct {
                 const incoming = sampleImage(lightmap, surface.uv);
                 for (arriving[0..3], surface.color, incoming) |*out, c, l| out.* = c * l;
             }
-            const glow = scene.glowOf(hit.triangle);
             if (input.live_sky) {
                 if (input.sky_lightmap) |sky| {
                     arriving[3..9].* = lightmap_bake.bouncedSkyMoment(surface.color, sky.sample(surface.uv));
-                    arriving[9..11].* = sky.sourcesOf(surface.uv, arriving[0..3].*);
+                    var lamps = sky.lampsAt(surface.uv);
+                    for (&lamps, surface.color) |*lamp, c| lamp.* *= c;
+                    arriving[9] = lightmap_bake.luminance(lamps);
+                    arriving[10] = @max(lightmap_bake.luminance(arriving[0..3].*) - arriving[9], 0);
                 }
-                arriving[9] += lightmap_bake.luminance(glow);
             }
-            for (arriving[0..3], glow) |*out, g| out.* += g;
         } else {
             arriving[0..3].* = scene.sky_color;
             arriving[10] = lightmap_bake.luminance(scene.sky_color);
@@ -239,6 +243,43 @@ fn trace(input: Input, params: Params, point: Vec3, random: std.Random) struct {
     const inside = @as(f32, @floatFromInt(back_faces)) > params.inside_share_max * @as(f32, @floatFromInt(rays));
     return .{ .cube = cube, .inside = inside };
 }
+
+/// Adds the light of what glows at `point` to `cube`: looked for from there, as few rays to all sides would meet a lamp.
+fn addGlow(cube: *Cube, input: Input, point: Vec3, random: std.Random) void {
+    const scene = input.rays;
+    if (scene.triangle_glows.len == 0) return;
+    for (scene.triangle_glows, scene.triangles, scene.face_normals) |glow, triangle, normal| {
+        if (std.mem.max(f32, &glow) <= 0) continue;
+        const corner = scene.map.vertices[triangle[0]].position;
+        if (point.sub(corner).dot(normal) <= 0) continue;
+        const sides = [2]Vec3{ scene.map.vertices[triangle[1]].position.sub(corner), scene.map.vertices[triangle[2]].position.sub(corner) };
+        const area = sides[0].cross(sides[1]).length() / 2;
+        for (0..glow_rays) |_| {
+            var along = [2]f32{ random.float(f32), random.float(f32) };
+            if (along[0] + along[1] > 1) along = .{ 1 - along[0], 1 - along[1] };
+            const to = corner.add(sides[0].scale(along[0])).add(sides[1].scale(along[1])).sub(point);
+            const distance = @max(to.length(), glow_near);
+            const direction = to.scale(1 / distance);
+            if (scene.blocked(point, direction, distance * 0.999, random)) continue;
+            // How much of all directions it fills, over pi as all light here is.
+            const fills = area * @max(-direction.dot(normal), 0) / (distance * distance * std.math.pi * glow_rays);
+            for (cube, axes) |*face, axis| {
+                const share = fills * @max(axis.dot(direction), 0);
+                var light = glow;
+                for (face[0..3], &light, input.glow_strengths[scene.kindOf(glow)]) |*out, *value, strength| {
+                    value.* *= strength * share;
+                    out.* += value.*;
+                }
+                face[9] += lightmap_bake.luminance(light);
+            }
+        }
+    }
+}
+
+/// To each triangle that glows.
+const glow_rays = 4;
+/// Nothing counts as nearer to one than this, m.
+const glow_near = 0.15;
 
 /// Bilinearly filtered value of `image` at `uv` (0 to 1 across it).
 fn sampleImage(image: lightmap_bake.Image, uv: Vec2) Rgb {
@@ -431,4 +472,25 @@ test "too many probes widen the spacing" {
     defer testing.allocator.free(result.probes);
     try testing.expectEqual(4, result.grid.spacing);
     try testing.expectEqual([3]u32{ 5, 1, 5 }, result.grid.counts);
+}
+
+test "a small lamp lights the side of a probe that faces it as its size and distance say, as strongly as it is said to be" {
+    var map = try testMap(testing.allocator, 0.4, 3);
+    defer freeTestMap(testing.allocator, map);
+    map.surfaces = &.{ .{ .first_index = 0, .index_count = 6, .material = 0 }, .{ .first_index = 6, .index_count = 6, .material = 1 } };
+    defer map.surfaces = &.{};
+    const looks = [_]RayScene.Look{ .{ .color = @splat(0) }, .{ .color = @splat(0), .glow = .{ 1, 0.5, 0 } } };
+    var rays: RayScene = try .init(testing.allocator, &map, &looks, @splat(0));
+    defer rays.deinit(testing.allocator);
+    var prng: std.Random.DefaultPrng = .init(1);
+    var input: Input = .{ .rays = &rays, .lightmap = null, .live_sky = true };
+    input.glow_strengths[0] = .{ 10, 10, 10 };
+    const lit = trace(input, quick, .{ .x = 0, .y = 1, .z = 0 }, prng.random()).cube;
+    const expected: f32 = 10 * 0.4 * 0.4 / (4.0 * std.math.pi);
+    try testing.expectApproxEqRel(expected, lit[2][0], 0.05);
+    try testing.expectApproxEqRel(expected / 2, lit[2][1], 0.05);
+    try testing.expectEqual(0, lit[3][0]);
+    // All of it is from a lamp.
+    try testing.expectApproxEqRel(lightmap_bake.luminance(lit[2][0..3].*), lit[2][9], 1e-3);
+    try testing.expectEqual(0, lit[2][10]);
 }

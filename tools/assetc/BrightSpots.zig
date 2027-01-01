@@ -36,8 +36,10 @@ const Spot = struct {
     excess: Rgb,
     /// How much of all its light that is.
     excess_share: f32 = 1,
-    /// How bright its colour is.
-    brightness: f32 = 1,
+    /// What its colour leaves of each of `lightmap_bake.Sources`.
+    tints: lightmap_bake.Sources = @splat(1),
+    /// Of a triangle, which kind of lamp it is.
+    kind: usize = 0,
     /// Or its triangle.
     texel: u32,
     /// How likely its group's rays go to it or a spot before it.
@@ -106,7 +108,7 @@ pub fn init(allocator: std.mem.Allocator, scene: *const RayScene, samples: []con
             .area = area,
             .excess = undefined,
             .excess_share = 1 - threshold / brightness,
-            .brightness = lightmap_bake.luminance(color),
+            .tints = lightmap_bake.tintsOf(color),
             .texel = sample.texel,
         };
         for (&spot.excess, value, color) |*excess, v, c| excess.* = v * spot.excess_share * c;
@@ -142,6 +144,7 @@ fn addGlowing(bright: *BrightSpots, allocator: std.mem.Allocator, scene: *const 
             .normal = normal,
             .area = sides[0].cross(sides[1]).length() / 2,
             .excess = glow,
+            .kind = scene.kindOf(glow),
             .texel = @intCast(number),
         };
         if (!(spot.area * lightmap_bake.luminance(glow) > 0)) continue;
@@ -290,9 +293,9 @@ pub const Aim = struct {
             const weight = spread / (aim.spread * spread + aim.aimed * aim.density(spot));
             for (&sum, spot.excess) |*s, e| s.* += e * weight;
             if (spot.is_triangle) {
-                from[0] += lightmap_bake.luminance(spot.excess) * weight;
-            } else if (sources.len > 0) for (&from, sources[spot.texel]) |*f, source| {
-                f.* += source * spot.excess_share * spot.brightness * weight;
+                lightmap_bake.addLamp(&from, spot.kind, .{ spot.excess[0] * weight, spot.excess[1] * weight, spot.excess[2] * weight });
+            } else if (sources.len > 0) for (&from, sources[spot.texel], spot.tints) |*f, source, tint| {
+                f.* += source * tint * spot.excess_share * weight;
             };
         }
         return .{ .light = sum, .sources = from };

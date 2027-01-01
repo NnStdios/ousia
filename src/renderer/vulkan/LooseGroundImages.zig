@@ -41,12 +41,14 @@ pub const Image = enum {
     /// Per cell, the horizons, as `Relief` has them.
     even,
     odd,
+    /// Per sample, as `light`, what of it is from lamps.
+    lamps,
 
     fn format(image: Image) vk.Format {
         return switch (image) {
             .floors, .cliffs, .drawn => .r16g16b16a16_sfloat,
             .shares => .r16_sfloat,
-            .light, .sky_color => .b10g11r11_ufloat_pack32,
+            .light, .sky_color, .lamps => .b10g11r11_ufloat_pack32,
             .sky_direction, .even, .odd => .r8g8b8a8_unorm,
         };
     }

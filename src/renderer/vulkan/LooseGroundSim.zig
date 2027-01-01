@@ -533,7 +533,7 @@ pub fn gpuGround(sim: *const LooseGroundSim) ?GpuGround {
         .part_size = size / @as(f32, @floatFromInt(ground.fine_parts)),
         .size = size,
         .shades = @intFromBool(sim.state.shades),
-        .light = if (sim.lightmaps.lightmap != 0) images.descriptor(.light) else 0,
+        .light = if (sim.lightmaps.lightmap != 0) images.descriptor(.light) | (if (has_sky) images.descriptor(.lamps) << 16 else 0) else 0,
         .sky_color = if (has_sky) images.descriptor(.sky_color) else 0,
         .sky_direction = if (has_sky) images.descriptor(.sky_direction) else 0,
         .drawn = images.descriptor(.drawn),

@@ -23,7 +23,7 @@ struct DrawConstants
     uint* shader_data;
     // The material's sections, written for transparent and layered ones and those with a subsurface.
     Sections* sections;
-    // Slot in `textures` of the lightmap; 0 means none.
+    // Slots in `textures` of the lightmap in the low 16 bits, and of what of its light is from lamps in the high; 0 means none.
     uint lightmap;
     // Slots in `textures` of the surface's answer to the sky: the share of
     // the sky each texel sees in the low 16 bits, its mean direction to it,
@@ -89,17 +89,24 @@ float3 lightmapRead(uint slot, float2 uv)
     return smooth > 0.0 ? lerp(plain, cubicRead(slot, uv, 1.0 / size, 0.0), smooth) : plain;
 }
 
-// What a surface with this baked light, and answer to the sky, is lit by.
+// The same, or with `plain` only as the sampler blends it.
+float3 lightmapAs(uint slot, float2 uv, bool plain)
+{
+    return plain ? textures[NonUniformResourceIndex(slot)].SampleLevel(clamp_sampler, uv, 0.0).rgb : lightmapRead(slot, uv);
+}
+
+// What a surface with this baked light, `lightmap` as `DrawConstants` has it, and answer to the sky, is lit by.
 float3 bakedLight(float3 normal, float2 uv, uint lightmap, uint sky_color, uint sky_direction, bool plain)
 {
     float3 light = lightmap == 0
         ? sceneLight(draw.scene, normal)
-        : (plain ? textures[NonUniformResourceIndex(lightmap)].SampleLevel(clamp_sampler, uv, 0.0).rgb : lightmapRead(lightmap, uv));
+        : lightmapAs(lightmap & 0xffff, uv, plain);
     if (sky_color == 0)
         return light;
-    float3 color = plain ? textures[NonUniformResourceIndex(sky_color)].SampleLevel(clamp_sampler, uv, 0.0).rgb : lightmapRead(sky_color, uv);
-    float4 direction = textures[NonUniformResourceIndex(sky_direction)].SampleLevel(clamp_sampler, uv, 0.0);
-    return bakedUnderSky(draw.scene, light, direction.a) + skyResponse(draw.scene, color, direction.rgb * 2.0 - 1.0);
+    float3 color = lightmapAs(sky_color, uv, plain);
+    float3 direction = textures[NonUniformResourceIndex(sky_direction)].SampleLevel(clamp_sampler, uv, 0.0).rgb;
+    float3 lamps = lightmap >> 16 != 0 ? lightmapAs(lightmap >> 16, uv, plain) : light;
+    return bakedUnderSky(draw.scene, light, lamps) + skyResponse(draw.scene, color, direction * 2.0 - 1.0);
 }
 
 void worldLight(WorldVertex v, Surface surface, out float3 light, out float3 reflected)

@@ -367,12 +367,13 @@ float3 bakedMapLight(Scene* scene, TracedPart* part, float2 uv, float3 n)
 {
     if (part.lightmap == 0)
         return sceneLight(scene, n);
-    float3 light = textures[NonUniformResourceIndex(part.lightmap)].SampleLevel(clamp_sampler, uv, 0.0).rgb;
+    float3 light = textures[NonUniformResourceIndex(part.lightmap & 0xffff)].SampleLevel(clamp_sampler, uv, 0.0).rgb;
     if (part.sky_lightmaps != 0)
     {
         float3 color = textures[NonUniformResourceIndex(part.sky_lightmaps & 0xffff)].SampleLevel(clamp_sampler, uv, 0.0).rgb;
-        float4 direction = textures[NonUniformResourceIndex(part.sky_lightmaps >> 16)].SampleLevel(clamp_sampler, uv, 0.0);
-        light = bakedUnderSky(scene, light, direction.a) + skyResponse(scene, color, direction.rgb * 2.0 - 1.0);
+        float3 direction = textures[NonUniformResourceIndex(part.sky_lightmaps >> 16)].SampleLevel(clamp_sampler, uv, 0.0).rgb;
+        float3 lamps = part.lightmap >> 16 != 0 ? textures[NonUniformResourceIndex(part.lightmap >> 16)].SampleLevel(clamp_sampler, uv, 0.0).rgb : light;
+        light = bakedUnderSky(scene, light, lamps) + skyResponse(scene, color, direction * 2.0 - 1.0);
     }
     return light;
 }

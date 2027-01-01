@@ -62,9 +62,10 @@ pub const Result = struct {
     ktx2: ?[]u8 = null,
     /// With a live sky, how texels answer it: `lightmap_bake.SkyImage`'s
     /// colour and direction (as 0.5 + 0.5 * xyz), linear KTX2 files (XUBC7),
-    /// written at `skyPaths`.
+    /// and the light of its lamps, as `ktx2` is; written at `skyPaths`.
     sky_color_ktx2: ?[]u8 = null,
     sky_direction_ktx2: ?[]u8 = null,
+    lamps_ktx2: ?[]u8 = null,
     /// A `core.openness_format` file.
     openness: ?[]u8 = null,
     /// Files outside the glTF that were read, relative to its folder; the
@@ -129,6 +130,7 @@ pub fn apply(
     };
     var rays: RayScene = try .init(allocator, map, looks, if (sky.light == .live) @splat(0) else settings.sky_color);
     defer rays.deinit(allocator);
+    var glow_strengths: [lightmap_bake.lamp_kinds][3]f32 = @splat(@splat(1));
     var baked: lightmap_bake.Result = if (atlas) |a|
         try lightmap_bake.bake(allocator, .{ .rays = &rays, .atlas = a, .live_sky = has_sky_answers }, settings.bake)
     else baked: {
@@ -138,7 +140,10 @@ pub fn apply(
         errdefer light.deinit(allocator);
         var traced = try lightmap_bake.bake(allocator, .{ .rays = &rays, .atlas = .{ .width = light.width, .height = light.height }, .live_sky = true }, tracedAs(settings.bake));
         traced.light.deinit(allocator);
-        try light_sources.weigh(allocator, light, &traced.sky.?, traced.sources);
+        glow_strengths = try light_sources.weigh(allocator, light, &traced.sky.?, traced.sources);
+        for (glow_strengths[0..rays.kind_count], rays.kinds[0..rays.kind_count]) |strength, glow| {
+            try diagnostics.print("lightmap: what glows as {d:.3} {d:.3} {d:.3} is {d:.2} {d:.2} {d:.2} times as bright in it\n", .{ glow[0], glow[1], glow[2], strength[0], strength[1], strength[2] });
+        }
         break :baked .{ .light = light, .sky = traced.sky, .sources = traced.sources };
     };
     defer baked.deinit(allocator);
@@ -148,23 +153,27 @@ pub fn apply(
             .{ .texels = baked.light.texels },
             .{ .texels = sky_image.color },
             .{ .texels = sky_image.direction, .least = -1 },
+            .{ .texels = sky_image.lamps },
         });
     }
     const image = baked.light;
-    const probes = try probe_bake.bake(allocator, .{ .rays = &rays, .lightmap = image, .live_sky = has_sky_answers, .sky_lightmap = baked.sky }, settings.probes, diagnostics);
+    const probes = try probe_bake.bake(allocator, .{ .rays = &rays, .lightmap = image, .live_sky = has_sky_answers, .sky_lightmap = baked.sky, .glow_strengths = glow_strengths }, settings.probes, diagnostics);
     const ktx2 = try encodeLight(allocator, image);
     errdefer allocator.free(ktx2);
     var result: Result = .{ .ktx2 = ktx2, .inputs = inputs };
     errdefer if (result.sky_color_ktx2) |bytes| allocator.free(bytes);
     errdefer if (result.sky_direction_ktx2) |bytes| allocator.free(bytes);
+    errdefer if (result.lamps_ktx2) |bytes| allocator.free(bytes);
     var sky_paths: ?SkyPaths = null;
     defer if (sky_paths) |paths| {
         allocator.free(paths.color);
         allocator.free(paths.direction);
+        allocator.free(paths.lamps);
     };
     if (baked.sky) |sky_image| {
         result.sky_color_ktx2 = try encodeSkyImage(allocator, sky_image.color, sky_image.width, sky_image.height, .color);
         result.sky_direction_ktx2 = try encodeSkyImage(allocator, sky_image.direction, sky_image.width, sky_image.height, .direction);
+        result.lamps_ktx2 = try encodeLight(allocator, .{ .width = sky_image.width, .height = sky_image.height, .texels = sky_image.lamps });
         sky_paths = try skyPaths(allocator, lightmap_path);
     }
     errdefer if (result.openness) |bytes| allocator.free(bytes);
@@ -180,6 +189,7 @@ pub fn apply(
 pub const SkyPaths = struct {
     color: []const u8,
     direction: []const u8,
+    lamps: []const u8,
 };
 
 /// The paths of a live sky's images beside `lightmap_path`, allocated with `allocator`.
@@ -189,6 +199,7 @@ pub fn skyPaths(allocator: std.mem.Allocator, lightmap_path: []const u8) error{O
     return .{
         .color = try std.fmt.allocPrint(allocator, "{s}{s}sky_color.ktx2", .{ folder, separator }),
         .direction = try std.fmt.allocPrint(allocator, "{s}{s}sky_direction.ktx2", .{ folder, separator }),
+        .lamps = try std.fmt.allocPrint(allocator, "{s}{s}lamps.ktx2", .{ folder, separator }),
     };
 }
 
@@ -311,18 +322,17 @@ fn loadImage(allocator: std.mem.Allocator, path: [:0]const u8, diagnostics: *std
 /// Adds the lightmap at `path`, and a live sky's images at `sky_paths`,
 /// to `map` and draws every surface with them.
 fn pointSurfacesAt(allocator: std.mem.Allocator, map: *Map, path: []const u8, sky_paths: ?SkyPaths) error{OutOfMemory}!void {
-    const offset: u32 = @intCast(map.strings.len);
-    const sky = sky_paths orelse SkyPaths{ .color = "", .direction = "" };
-    const strings = try std.mem.concat(allocator, u8, &.{ map.strings, path, sky.color, sky.direction });
+    var offset: u32 = @intCast(map.strings.len);
+    const sky = sky_paths orelse SkyPaths{ .color = "", .direction = "", .lamps = "" };
+    const strings = try std.mem.concat(allocator, u8, &.{ map.strings, path, sky.color, sky.direction, sky.lamps });
     errdefer allocator.free(strings);
     const lightmaps = try allocator.alloc(format.Lightmap, 1);
     errdefer allocator.free(lightmaps);
-    const color_offset: u32 = offset + @as(u32, @intCast(path.len));
-    lightmaps[0] = .{
-        .texture = .{ .offset = offset, .len = @intCast(path.len) },
-        .sky_color = if (sky_paths == null) .empty else .{ .offset = color_offset, .len = @intCast(sky.color.len) },
-        .sky_direction = if (sky_paths == null) .empty else .{ .offset = color_offset + @as(u32, @intCast(sky.color.len)), .len = @intCast(sky.direction.len) },
-    };
+    lightmaps[0] = .{ .texture = .empty };
+    for ([_]*format.Str{ &lightmaps[0].texture, &lightmaps[0].sky_color, &lightmaps[0].sky_direction, &lightmaps[0].lamps }, [_][]const u8{ path, sky.color, sky.direction, sky.lamps }) |string, text| {
+        if (text.len > 0) string.* = .{ .offset = offset, .len = @intCast(text.len) };
+        offset += @intCast(text.len);
+    }
     const surfaces = try allocator.dupe(format.Surface, map.surfaces);
     for (surfaces) |*surface| surface.lightmap = 0;
     allocator.free(map.strings);

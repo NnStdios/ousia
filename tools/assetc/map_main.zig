@@ -51,6 +51,7 @@ fn writeMap(arena: std.mem.Allocator, io: std.Io, input: [:0]const u8, output_fo
         const sky_paths = try lighting.skyPaths(arena, lightmap_path);
         try folder.writeFile(io, .{ .sub_path = sky_paths.color, .data = color });
         try folder.writeFile(io, .{ .sub_path = sky_paths.direction, .data = lit.sky_direction_ktx2.? });
+        try folder.writeFile(io, .{ .sub_path = sky_paths.lamps, .data = lit.lamps_ktx2.? });
     }
 
     if (lit.openness) |openness| {

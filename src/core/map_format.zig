@@ -19,7 +19,7 @@ const Pose = math.Pose;
 pub const magic = "OUMP".*;
 
 /// Bumped whenever the layout changes; `decode` refuses any other version.
-pub const version: u16 = 19;
+pub const version: u16 = 20;
 
 /// File extension of packed maps.
 pub const extension = ".oumap";
@@ -65,9 +65,11 @@ pub const Lightmap = extern struct {
     /// included); empty when the sky is only baked into `texture`.
     sky_color: Str = .empty,
     /// Per texel, its mean direction to the sky it sees, stored linear as
-    /// 0.5 + 0.5 * xyz, and as alpha, the share of the light in `texture` that is from lamps and not a sun's or the
-    /// sky's; empty when `sky_color` is.
+    /// 0.5 + 0.5 * xyz; empty when `sky_color` is.
     sky_direction: Str = .empty,
+    /// Per texel, what of the light in `texture` is from lamps and not a sun's or the sky's, likewise: all of it that
+    /// clouds leave. Empty when `sky_color` is.
+    lamps: Str = .empty,
 };
 
 /// Something placed in the map; what it does is up to its class.
@@ -318,8 +320,8 @@ pub fn validate(map: Map) bool {
     }
     if (!material_format.Set.of(map).valid()) return false;
     for (map.lightmaps) |lightmap| {
-        if (!strInRange(map, lightmap.texture) or !strInRange(map, lightmap.sky_color) or !strInRange(map, lightmap.sky_direction)) return false;
-        if ((lightmap.sky_color.len == 0) != (lightmap.sky_direction.len == 0)) return false;
+        if (!strInRange(map, lightmap.texture) or !strInRange(map, lightmap.sky_color) or !strInRange(map, lightmap.sky_direction) or !strInRange(map, lightmap.lamps)) return false;
+        if ((lightmap.sky_color.len == 0) != (lightmap.sky_direction.len == 0) or (lightmap.sky_color.len == 0) != (lightmap.lamps.len == 0)) return false;
     }
     if (map.skies.len > 1) return false;
     for (map.skies) |sky| if (std.enums.tagName(SkyLight, sky.light) == null or !(sky.haze >= 0)) return false;

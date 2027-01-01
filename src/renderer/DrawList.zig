@@ -312,12 +312,14 @@ pub const World = struct {
         overlays: Overlay.Set = .empty,
     };
 
-    /// A `SkyResponse` per texel of a lightmap, on the same lightmap UVs.
+    /// How each texel of a lightmap answers the sky, on the same lightmap UVs.
     pub const SkyLightmap = struct {
         /// `SkyResponse.color`, linear RGB.
         color: Texture,
-        /// `SkyResponse.direction`, stored as 0.5 + 0.5 * xyz, linear, and `SkyResponse.lamps` as alpha.
+        /// `SkyResponse.direction`, stored as 0.5 + 0.5 * xyz, linear.
         direction: Texture,
+        /// What of the light in `Surface.lightmap` is from lamps, which clouds do not dim, likewise.
+        lamps: Texture,
     };
 };
 

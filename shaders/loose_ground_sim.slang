@@ -140,6 +140,9 @@ RWTexture2D<float4> even_horizons;
 [[vk::binding(8, 1)]]
 [format("rgba8")]
 RWTexture2D<float4> odd_horizons;
+[[vk::binding(9, 1)]]
+[format("r11f_g11f_b10f")]
+RWTexture2D<float3> lamps;
 
 // A cell is its height over untouched in the high bits, signed, and how packed it is in the low ones.
 static const int packed_bits = 8;
@@ -287,7 +290,9 @@ void lay(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     shares[pixel] = float(step.sample_shares[index >> 2] >> ((index & 3) * 8) & 0xff) / 255.0 * share_most;
     float2 uv = unpackUnorm2x16ToFloat(sample.light);
     if (step.light != 0)
-        light[pixel] = lightRound(step.light, sample, uv);
+        light[pixel] = lightRound(step.light & 0xffff, sample, uv);
+    if (step.light >> 16 != 0)
+        lamps[pixel] = lightRound(step.light >> 16, sample, uv);
     if (step.sky_color == 0)
         return;
     sky_color[pixel] = lightRound(step.sky_color, sample, uv);

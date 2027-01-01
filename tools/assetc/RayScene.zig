@@ -6,6 +6,7 @@
 const std = @import("std");
 const core = @import("core");
 const Bvh = @import("Bvh.zig");
+const lightmap_bake = @import("lightmap_bake.zig");
 const sampling = @import("sampling.zig");
 const srgbToLinear = @import("mipmaps.zig").srgbToLinear;
 const format = core.map_format;
@@ -43,6 +44,9 @@ triangles: [][3]u32,
 triangle_colors: []Rgb,
 /// Per triangle, `Look.glow`; empty where nothing glows.
 triangle_glows: []Rgb,
+/// The different ones of those.
+kinds: [lightmap_bake.lamp_kinds - 1]Rgb = @splat(@splat(0)),
+kind_count: usize = 0,
 /// The share of rays each stops, 1 for solid ones.
 covers: []f32,
 /// Whether each is a sheet to be seen from both sides, not a wall's outside.
@@ -134,7 +138,7 @@ pub fn init(allocator: std.mem.Allocator, map: *const Map, looks: []const Look, 
     errdefer solid.deinit(allocator);
     const has_sheer = std.mem.indexOfNone(f32, covers, &.{1}) != null;
     const sheer: ?Part = if (has_sheer) try partOf(allocator, positions, triangles, covers, .sheer) else null;
-    return .{
+    var scene: RayScene = .{
         .map = map,
         .sky_color = sky_color,
         .solid = solid,
@@ -147,6 +151,13 @@ pub fn init(allocator: std.mem.Allocator, map: *const Map, looks: []const Look, 
         .vertex_colors = vertex_colors,
         .face_normals = face_normals,
     };
+    for (map.surfaces) |surface| {
+        const look = if (surface.material == format.none) continue else looks[surface.material];
+        if (!look.isGlowing() or scene.kind_count == scene.kinds.len or scene.kindOf(look.glow) < scene.kind_count) continue;
+        scene.kinds[scene.kind_count] = look.glow;
+        scene.kind_count += 1;
+    }
+    return scene;
 }
 
 pub fn deinit(scene: *RayScene, allocator: std.mem.Allocator) void {
@@ -219,6 +230,13 @@ pub const Surface = struct { color: Rgb, uv: Vec2 };
 /// What `triangle` gives off by itself.
 pub fn glowOf(scene: *const RayScene, triangle: u32) Rgb {
     return if (scene.triangle_glows.len > 0) scene.triangle_glows[triangle] else @splat(0);
+}
+
+/// Which of `lightmap_bake.lamp_kinds` a lamp is that gives off `glow`: what glows alike is of one. The last is for
+/// those there are too many of, and for the map's own lights.
+pub fn kindOf(scene: *const RayScene, glow: Rgb) usize {
+    for (scene.kinds[0..scene.kind_count], 0..) |kind, i| if (std.meta.eql(kind, glow)) return i;
+    return lightmap_bake.lamp_kinds - 1;
 }
 
 /// The surface of `triangle` at `point`, which lies on it.

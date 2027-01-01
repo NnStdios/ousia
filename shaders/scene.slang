@@ -388,11 +388,10 @@ public float3 skyResponse(Scene* scene, float3 color, float3 direction)
     return color * (skyRadiance(sky, direction) * sky.share + flashRadiance(sky, direction));
 }
 
-// `baked` light, the share `lamps` of which is from lamps, as clouds in front of the sun and the sky it was baked under
-// leave it.
-public float3 bakedUnderSky(Scene* scene, float3 baked, float lamps)
+// `baked` light, of which `lamps` is from lamps, as clouds in front of the sun and the sky it was baked under leave it.
+public float3 bakedUnderSky(Scene* scene, float3 baked, float3 lamps)
 {
-    return scene.has_sky == 0 ? baked : baked * bakedKept(scene.sky, lamps);
+    return scene.has_sky == 0 ? baked : lerp(lamps, baked, scene.sky.baked_through);
 }
 
 // How much of the baked light clouds leave at a spot that has the share `lamps` of it from lamps, 0 to 1.
@@ -988,7 +987,7 @@ float3 ambientLight(DrawData* data, Scene* scene, float3 n)
 // Face `face` of the ambient cube, its answer to the sky included.
 float3 ambientFace(DrawData* data, Scene* scene, uint face)
 {
-    return bakedUnderSky(scene, data.ambient[face].rgb, data.sky_direction[face].w) + skyResponse(scene, data.sky_color[face].rgb, data.sky_direction[face].xyz);
+    return bakedUnderSky(scene, data.ambient[face].rgb, data.ambient[face].rgb * data.sky_direction[face].w) + skyResponse(scene, data.sky_color[face].rgb, data.sky_direction[face].xyz);
 }
 
 float3 bakedModelLight(DrawData* data, Scene* scene, float3 n)
