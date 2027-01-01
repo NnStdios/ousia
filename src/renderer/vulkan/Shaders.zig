@@ -348,6 +348,15 @@ pub fn surfacePipeline(shaders: *Shaders, builder: PipelineVariants.Builder, sha
     return variants.getNeeded(builder, which.keyFor(plain), surfaceDesc(desc, which, plain), need);
 }
 
+/// What draws in place of `surfacePipeline` until that is compiled: the same but for how suns and relief light it. Null without any.
+pub fn surfaceStandIn(shaders: *Shaders, shader: Shader, wanted: SurfacePipeline, key: PipelineVariants.Key) ?Pipeline {
+    if (!shaders.isUsable(shader, .surface)) return null;
+    const desc = shaders.slots.getColumnAssumeLive(shader.handle, .desc);
+    const which = wanted.withDetails(desc);
+    const own = key.tracing(key.traced and desc.traced_spirv != null);
+    return shaders.slots.getColumnPtrAssumeLive(shader.handle, .surface_pipelines).getPtr(which).findOtherwiseLit(which.keyFor(own));
+}
+
 /// The pipeline drawing surfaces that the overlays of `key` reach into targets
 /// like it, with `shader` or, for a material without one, as it is by itself.
 /// Until it is compiled in the background, one with the most of its overlays

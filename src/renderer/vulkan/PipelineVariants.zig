@@ -170,6 +170,18 @@ pub fn findFewerOverlays(all: *const PipelineVariants, key: Key) ?Pipeline {
     return if (best) |variant| variant.pipeline else null;
 }
 
+/// A pipeline that draws into the same targets as the one for `key`, but is lit by suns or relief otherwise: to stand in until
+/// that one is compiled, as what is drawn with no other would be gone until then.
+pub fn findOtherwiseLit(all: *const PipelineVariants, key: Key) ?Pipeline {
+    for (all.variants.items) |*variant| {
+        var like = variant.key;
+        like.sun_shadows = key.sun_shadows;
+        like.relief_shadows = key.relief_shadows;
+        if (std.meta.eql(like, key)) return variant.pipeline;
+    }
+    return null;
+}
+
 /// The pipeline for `key`, built from `desc` (whose formats, blend,
 /// `sun_shadows`, `relief_shadows`, `ground_fog`, `overlays`, and tracing are filled in here) if it was not yet.
 pub fn get(all: *PipelineVariants, builder: Builder, key: Key, desc: Pipeline.Desc) Error!Pipeline {
@@ -244,4 +256,15 @@ test "until a pipeline is compiled, the one with the most of its overlays stands
     try std.testing.expectEqual(@as(vk.Pipeline, @fromBackingInt(@intCast(2))), all.findFewerOverlays(base.under(.{ .mask = 0b101 })).?.handle);
     try std.testing.expectEqual(@as(vk.Pipeline, @fromBackingInt(@intCast(1))), all.findFewerOverlays(base.under(.{ .mask = 0b100 })).?.handle);
     try std.testing.expect(all.findFewerOverlays(base.shadingRelief(true).under(wet)) == null);
+}
+
+test "what is lit otherwise by suns or relief stands in, and nothing that draws into other targets" {
+    const gpa = std.testing.allocator;
+    var all: PipelineVariants = .{};
+    defer all.variants.deinit(gpa);
+    const base: Key = .{ .color_format = .r8g8b8a8_unorm };
+    try all.variants.append(gpa, .{ .key = base.shadingRelief(true), .pipeline = .{ .handle = @fromBackingInt(@intCast(1)), .layout = .null } });
+    try std.testing.expect(all.findOtherwiseLit(base.litBySuns(true)) != null and all.findOtherwiseLit(base) != null);
+    try std.testing.expect(all.findOtherwiseLit(base.blended()) == null and all.findOtherwiseLit(base.tracing(true)) == null);
+    try std.testing.expect(all.findOtherwiseLit(.{ .color_format = .r16g16b16a16_sfloat }) == null);
 }

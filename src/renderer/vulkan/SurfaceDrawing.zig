@@ -92,7 +92,9 @@ pub fn looseGroundPipeline(drawing: SurfaceDrawing, material: *const Material, s
     const surface = material.shader orelse return null;
     if (drawing.key.isMask()) return null;
     const key = drawing.key.tracing(false).inGroundFog(false).shadingRelief(drawing.key.relief_shadows and shades);
-    return drawing.shaders.surfacePipeline(drawing.builder, surface.shader, if (which == .plain) .loose_ground else .loose_ground_finer, key, .soon);
+    const wanted: Shaders.SurfacePipeline = if (which == .plain) .loose_ground else .loose_ground_finer;
+    // A sun that comes out needs another one, and the ground is not to be gone until that is compiled.
+    return try drawing.shaders.surfacePipeline(drawing.builder, surface.shader, wanted, key, .soon) orelse drawing.shaders.surfaceStandIn(surface.shader, wanted, key);
 }
 
 /// Whether any of `overlays` changes what is drawn.
