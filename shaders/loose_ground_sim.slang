@@ -6,6 +6,7 @@
 import scene;
 import loose_ground;
 import ousia_spread;
+import ousia_torn;
 
 static const int group_cells = block_cells;
 
@@ -53,6 +54,9 @@ struct Press
     float packs;
     // How much its floor rises along its length, m for each m.
     float climbs;
+    // How far its outline is torn, m, and how much it leaves behind where that is the most.
+    float ragged;
+    float leaves;
 };
 
 // Must match `Sample` in src/renderer/LooseGround.zig.
@@ -407,6 +411,8 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     {
         Press press = step.presses[step.press_indices[job.first_press + i]];
         float3 from = at - press.at;
+        if (press.ragged > 0.0)
+            from.xz += tornAside(at, press.ragged);
         float2 place = float2(from.x * press.along.y - from.z * press.along.x, dot(from.xz, press.along)) / float2(press.half_width, press.half_length);
         // How much of its width it has at the height of what lies here, and what is too low for it, m.
         float wide = 1.0;
@@ -448,6 +454,8 @@ void stamp(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         float goes = press.share * untouched * then;
         if (any(press.over != 0.0))
             goes = min(goes, untouched - (lerp(press.over.x, press.over.y, saturate(place.y * 0.5 + 0.5)) - from.y));
+        if (press.leaves > 0.0)
+            goes *= 1.0 - press.leaves * tornLeft(at);
         float hole = max(goes - (laid - press.laid) * reaches, 0.0);
         float2 shape = readShape(press.shape, place);
         float to = max(-hole * shape.x, under - untouched);
