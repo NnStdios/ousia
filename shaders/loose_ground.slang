@@ -161,6 +161,7 @@ public struct SkinVertex
     uint gap_and_sheet;
     uint from_gap;
     uint light;
+    uint heap;
 
     public property float3 at
     {
@@ -170,6 +171,13 @@ public struct SkinVertex
     public float2 lightAt()
     {
         return at.xz + float2(int2(int(light << 16) >> 16, int(light) >> 16)) * 1e-4;
+    }
+    // How many times what the samples say lies there, and how that rises along x and z, 1/m.
+    float3 heaped()
+    {
+        if (heap == 0)
+            return float3(1.0, 0.0, 0.0);
+        return float3(float(heap & 0xfff) * (4.0 / 4095.0), float2(int2(int(heap << 10) >> 22, int(heap) >> 22)) * (32.0 / 511.0));
     }
     // How far off the deep edges are, and how far it drops there, m.
     float2 edge()
@@ -624,7 +632,8 @@ public SkinTop skinTopAt(LooseGround* ground, SkinVertex v, float3 eye)
     float2 uneven_left = unevenLeft(away);
     SkinTop found;
     LooseSpot spot = untouchedAt(bed, sheet, local, uneven_left);
-    float full = spot.full;
+    float3 heaped = v.heaped();
+    float full = spot.full * heaped.x;
     float2 deep = skinShareBy(v.edge(), full);
     float2 steps = skinShareBy(v.stepEdge(), full);
     // Past a step it goes on as high as before it, by what it is there by the deep edges alone.
@@ -651,7 +660,9 @@ public SkinTop skinTopAt(LooseGround* ground, SkinVertex v, float3 eye)
     LooseTiles tiles = tilesAt(ground, sheet, found.slots, clamp(local, 0.0, ground.size), eye.xz);
     float pressed = tiles.touched ? evenedOut(tiles.readDrawn(ground, spot.depth, false).x, evenedAt(ground, sheet, local, away)) : 0.0;
     found.height = meshHeight(spot, max(spot.depth + pressed, 0.0));
-    found.slope = v.slope() + share * fullSlope(bed, sheet, local, uneven_left, full) + full * steep;
+    // A heap is not as many samples wide as it takes to see how it rises from them.
+    float2 rises = v.heap != 0 ? spot.full * heaped.yz : fullSlope(bed, sheet, local, uneven_left, spot.full);
+    found.slope = v.slope() + share * rises + full * steep;
     return found;
 }
 

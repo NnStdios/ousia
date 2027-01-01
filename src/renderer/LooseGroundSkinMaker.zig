@@ -42,6 +42,21 @@ pub const Floors = struct {
     heightAt: *const fn (context: *const anyopaque, at: [2]f32, near: f32, apart: f32) ?f32,
     /// Whether at x and z something stands on, or higher than, a floor at `height`, world m.
     isSolid: *const fn (context: *const anyopaque, at: [2]f32, height: f32) bool,
+    /// How what lies at x and z on the floor of a sheet is heaped up, where that is not many samples wide; null for as the
+    /// samples say, and without this that is everywhere.
+    heapAt: ?*const fn (context: *const anyopaque, sheet: u32, at: [2]f32) ?Heap = null,
+};
+
+/// A smooth heap on a small floor, whatever shape that has under it.
+pub const Heap = struct {
+    /// Of the heap without what lies there as deep everywhere, world m.
+    height: f32,
+    /// How that rises along x and z.
+    slope: [2]f32,
+    /// How much has to lie there for the floor's own shape not to be seen any more, m. With less it is in between.
+    depth: f32,
+    /// How much more the samples say that there is, as a share of what lies there without the heap: it is taken off.
+    told: f32,
 };
 
 /// What was made, and of what nothing could be. Free with `deinit`.
@@ -1696,9 +1711,19 @@ const Filler = struct {
             .from_gap = .{ partOf(from_gap[0]), partOf(from_gap[1]) },
         };
         if (filler.isLedge(spot.*)) onEdge(&vertex, &maker.points.items[spot.point]);
+        if (maker.floors.heapAt) |heapAt| if (heapAt(maker.floors.context, vertex.of.sheet, .{ at.x, at.z })) |heap| {
+            vertex.heap = heaped(heap, at.y, slope);
+        };
         const light: LooseGroundSkinLight = .{ .ground = maker.ground, .sheet = vertex.of.sheet };
         for (&vertex.light, light.offset(.{ at.x, at.z })) |*part, by| part.* = @intFromFloat(@round(by / Vertex.light_part));
         return vertex;
+    }
+
+    /// What `heap` makes of a floor at `height` that rises by `slope`.
+    fn heaped(heap: Heap, height: f32, slope: [2]f32) Vertex.Heap {
+        const own = 1 / @max(1 + heap.told, 0.1);
+        const more = (heap.height - height) / heap.depth;
+        return .of(own * (1 + more), .{ own * (heap.slope[0] - slope[0]) / heap.depth, own * (heap.slope[1] - slope[1]) / heap.depth });
     }
 
     /// Right on an edge it is that one alone that counts of its kind.
@@ -2127,5 +2152,16 @@ test "an edge between a step and a deep one takes away no more than either" {
         try testing.expectApproxEqAbs(drop, point.drop + point.step, 1e-5);
         try testing.expect(@abs(point.drop - before) < 0.08);
         before = point.drop;
+    }
+}
+
+test "a vertex takes off what the samples say of a heap, and has the heap's own height and slope instead" {
+    // 0.1 m over the floor, where the samples already say a quarter more.
+    const packed_heap = Filler.heaped(.{ .height = 1.3, .slope = .{ 0.5, -1 }, .depth = 0.2, .told = 0.25 }, 1.2, .{ 1, 0 });
+    const by_samples = 0.2 * 1.25;
+    const share = @as(f32, @floatFromInt(packed_heap.share)) / std.math.maxInt(u12) * Vertex.Heap.share_most;
+    try std.testing.expectApproxEqAbs(0.2 + 0.1, by_samples * share, 1e-3);
+    for ([_]i10{ packed_heap.rises_x, packed_heap.rises_z }, [_]f32{ 0.5 - 1, -1 }) |rises, expected| {
+        try std.testing.expectApproxEqAbs(expected, by_samples * @as(f32, @floatFromInt(rises)) / std.math.maxInt(i10) * Vertex.Heap.rise_most, 0.01);
     }
 }

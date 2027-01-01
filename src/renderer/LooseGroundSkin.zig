@@ -74,6 +74,29 @@ pub const Vertex = extern struct {
     onto: u16 = 0,
     /// Where its light is to be read, from `at` along x and z, in parts of `light_part` m.
     light: [2]i16 = @splat(0),
+    /// How many times what the samples say lies there; `as_told` for just that.
+    heap: Heap = .as_told,
+
+    /// Must match `SkinVertex.heap` in `shaders/loose_ground.slang`.
+    pub const Heap = packed struct(u32) {
+        /// 4095 for `share_most`.
+        share: u12,
+        /// How that rises along x and z, 1/m, 511 for `rise_most`.
+        rises_x: i10 = 0,
+        rises_z: i10 = 0,
+
+        pub const as_told: Heap = .{ .share = 0 };
+        pub const share_most = 4;
+        pub const rise_most = 32;
+
+        pub fn of(share: f32, rises: [2]f32) Heap {
+            return .{ .share = @max(@as(u12, @intFromFloat(@round(std.math.clamp(share / share_most, 0, 1) * std.math.maxInt(u12)))), 1), .rises_x = riseOf(rises[0]), .rises_z = riseOf(rises[1]) };
+        }
+
+        fn riseOf(rise: f32) i10 {
+            return @intFromFloat(@round(std.math.clamp(rise / rise_most, -1, 1) * std.math.maxInt(i10)));
+        }
+    };
 
     /// Must match `SkinVertex.step` in `shaders/loose_ground.slang`.
     pub const Step = packed struct(u32) {
