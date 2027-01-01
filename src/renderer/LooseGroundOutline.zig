@@ -72,7 +72,7 @@ fn shareOf(ledges: *const [2]LooseGround.Ledge, full: f32) f32 {
 fn shareBy(ledge: *const LooseGround.Ledge, full: f32) f32 {
     const from = @as(f32, ledge.away) + ledge_over;
     const away = @abs(from);
-    const least = @max(std.math.clamp(1 - @as(f32, ledge.drop) / full, 0, 1), std.math.clamp(rim_least / full, rim_share, 0.5));
+    const least = @max(std.math.clamp(1 - @as(f32, ledge.drop) / full, 0, 1), rim_share);
     const reach = @min(ledge_least + ledge_slope * @min(full, @as(f32, ledge.drop)), ledge_most);
     const past = 1 - @min(away / reach, 1);
     const side: f32 = if (from < 0) -1 else 1;
@@ -90,8 +90,7 @@ const ledge_slope = 2.5;
 const ledge_least = 0.02;
 const ledge_most = 0.7;
 const ledge_over = 0.002;
-const rim_least = 0.02;
-const rim_share = 0.3;
+const rim_share = 0.5;
 const loose_thin = 0.012;
 const loose_lift = 0.002;
 const loose_rise = 0.012;

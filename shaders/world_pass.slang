@@ -393,16 +393,17 @@ bool seenInside(SkinNear near, float3 start, float3 along, float from, float to,
     return true;
 }
 
+// How much of the light of what lies over a gap there is under it.
+static const float gap_light = 0.6;
+
 // The rows round an edge of the mesh. Where a tunnel opens them, what one sees through the hole is looked for
 // in the solid that they are the outside of. Drawn from behind, too, for holes that come from its top.
-float4 shadedSkinEdge<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGround* ground)
+float4 shadedSkinEdge<S : ISurfaceShader>(WorldVertex v, LoosePlace place, LooseGround* ground, bool is_front)
 {
     float3 eye = draw.scene.camera.xyz;
     if (v.color.x <= 0.0)
         discard;
     float3 normal = normalize(v.normal);
-    float3 facing = cross(ddy(v.world), ddx(v.world));
-    bool is_front = dot(facing, eye - v.world) * dot(facing, normal) > 0.0;
     float away = max(distance(v.world, eye), 1e-3);
     float3 along = (v.world - eye) / away;
     float from = is_front ? 0.0 : -min(skin_through, away - 0.01);
@@ -412,8 +413,10 @@ float4 shadedSkinEdge<S : ISurfaceShader>(WorldVertex v, LoosePlace place, Loose
     float3 open = float3(1.0);
     bool is_inside = false;
     float2 below = skinLightBelow(ground.bed, v.uv, v.tangent.xy);
+    float in_gap = saturate((1.0 - length(v.tangent.xy)) / skin_gap_shorter);
     SkinRound round_ = { v.color.x, v.tangent.z, v.tangent.w, place.falls };
     float lit_below = skinLitBelow(round_, v.world.y - v.color.y);
+    float floor_ = v.color.y;
     if (is_near)
     {
         SkinNear near;
@@ -444,14 +447,18 @@ float4 shadedSkinEdge<S : ISurfaceShader>(WorldVertex v, LoosePlace place, Loose
     v.tangent = float4(1.0, 0.0, 0.0, 1.0);
     SurfaceInput input = worldInput<false>(v, true);
     input.normal = normal;
-    input.loose = looseInput(ground, place.sheet, eye.xz, depth, 0.0, 0.0, 0.01);
+    input.loose = looseInput(ground, place.sheet, eye.xz, v.world.y - floor_, 0.0, 0.0, 0.01);
     Surface surface = S.surface(input);
     surface.relief = noRelief();
     float3 lit_from = is_inside ? normalize(surface.normal + float3(0.0, 1.0, 0.0)) : surface.normal;
     float3 light = bakedLight(lit_from, v.lightmap_uv, ground.light, ground.sky_color, ground.sky_direction, true) * open;
     // Mixed from both, not read between them: samples there would show as teeth along the edge.
     if (!is_inside)
-        light = lerp(light, bakedLight(lit_from, skinLightPlace(ground.bed, place.sheet, below), ground.light, ground.sky_color, ground.sky_direction, true), lit_below);
+    {
+        float3 light_below = bakedLight(lit_from, skinLightPlace(ground.bed, place.sheet, below), ground.light, ground.sky_color, ground.sky_direction, true);
+        // Nor in a gap, beside which there is no light but that of what lies over it.
+        light = lerp(light, lerp(light_below, light * gap_light, in_gap), lit_below);
+    }
     float3 reflected = reflectedLight(draw.scene, surface, v.world, light, light);
     return float4(shadeGround(draw.scene, surface, v.world, light, reflected, normal), 1.0);
 }
@@ -542,13 +549,13 @@ float pressedAhead(PressedSight sight)
 }
 
 // Loose ground as a game's shader draws it, which is given how it lies.
-public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace place)
+public float4 shadedLooseGround<S : ISurfaceShader>(WorldVertex v, LoosePlace place, bool front_face)
 {
     LooseGround* ground = worldLooseGround();
     if (place.tunnel == underside)
         return shadedUnderside<S>(v, place, ground);
     if (place.tunnel == skin_edge)
-        return shadedSkinEdge<S>(v, place, ground);
+        return shadedSkinEdge<S>(v, place, ground, front_face);
     if (place.tunnel != skin_top)
         return shadedTunnel<S>(v, place, ground);
     uint sheet = place.sheet;

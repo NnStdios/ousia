@@ -138,7 +138,30 @@ float skinRowAt(uint row, float away)
     return row % 2 == 1 ? lerp(float(row), half_, skinSlideAt(1, away)) : lerp(half_, half_ - 2.0, skinSlideAt(2, away));
 }
 
-LooseVertex skinEdgeVertex(LooseGround* ground, SkinRing ring, float row)
+// Where `ring` is `share` of the way round, world.
+float3 skinRimAt(LooseGround* ground, SkinRing ring, float share)
+{
+    SkinVertex v = ground.skin_vertices[ring.vertex];
+    SkinTop top = skinTopAt(ground, v, worldCamera());
+    float2 past = skinRoundAt(ground.bed, ring, v.at, top).at(share);
+    float2 out_ = ring.out_();
+    return v.at + float3(out_.x * past.x, past.y, out_.y * past.x);
+}
+
+// How a row faces at `world`, `share` of the way round, that goes on round along `way`, where it changes from `before` to
+// `after`, the rings beside: where a gap begins that it closes it goes down along the edge, too. `side` is how it would on
+// an edge that is the same all along.
+float3 skinRimFacing(LooseGround* ground, SkinRing before, SkinRing after, float share, float3 way, float3 side)
+{
+    float3 edge = ground.skin_vertices[after.vertex].at - ground.skin_vertices[before.vertex].at;
+    float3 along = skinRimAt(ground, after, share) - skinRimAt(ground, before, share);
+    float3 found = cross(along, way) * (dot(cross(edge, way), side) < 0.0 ? -1.0 : 1.0);
+    float size = length(found);
+    return size > 1e-9 ? found / size : side;
+}
+
+// `before` and `after` are the numbers of the rings beside it.
+LooseVertex skinEdgeVertex(LooseGround* ground, SkinRing ring, float row, uint before, uint after)
 {
     SkinVertex v = ground.skin_vertices[ring.vertex];
     SkinTop top = skinTopAt(ground, v, worldCamera());
@@ -162,13 +185,17 @@ LooseVertex skinEdgeVertex(LooseGround* ground, SkinRing ring, float row)
         // Turned a quarter from the way down.
         float3 side = float3(-out_.x * way.y, way.x, -out_.y * way.y);
         side = normalize(side + float3(0.0, 1e-5, 0.0));
+        SkinRing from = ground.skin_rings[before];
+        SkinRing to = ground.skin_rings[after];
+        if (from.gap() != to.gap() && !from.isSeam() && !to.isSeam())
+            side = skinRimFacing(ground, from, to, min(share, 1.0), float3(out_.x * way.x, way.y, out_.y * way.x), side);
         normal = normalize(lerp(normalize(normal), side, smoothstep(0.0, 0.2, share)));
     }
     LooseVertex output = skinVertexAt(v, top, world, normal, v.lightAt(), skin_edge);
     // What `SkinNear` needs.
     output.surface.color.y = v.at.y;
     output.surface.uv = v.at.xz;
-    output.surface.tangent = float4(out_ * (1.0 - 0.99 * ring.gap()), round_.out_, round_.hangs);
+    output.surface.tangent = float4(out_ * (1.0 - skin_gap_shorter * ring.gap()), round_.out_, round_.hangs);
     output.place.falls = round_.falls;
     return output;
 }
@@ -182,10 +209,15 @@ LooseVertex slidingEdgeVertex(LooseGround* ground, uint instance, uint index)
     float away = skinAway(instance, ground.skin_vertices[ring.vertex].at, worldCamera());
     float row = skinRowAt(index % skin_rows, away);
     float share = ring.back() != 0 ? skinSlideAt(run.level(), away) : 0.0;
+    uint last = run.first + run.count() - 1;
+    uint before = max(number, run.first + 1) - 1;
+    uint after = min(number + 1, last);
     if (share <= 0.0)
-        return skinEdgeVertex(ground, ring, row);
-    LooseVertex to = skinEdgeVertex(ground, ground.skin_rings[uint(int(number) + ring.back())], row);
-    return share < 1.0 ? slid(skinEdgeVertex(ground, ring, row), to, share) : to;
+        return skinEdgeVertex(ground, ring, row, before, after);
+    uint onto = uint(int(number) + ring.back());
+    bool is_here = onto >= run.first && onto <= last;
+    LooseVertex to = skinEdgeVertex(ground, ground.skin_rings[onto], row, is_here ? max(onto, run.first + 1) - 1 : onto, is_here ? min(onto + 1, last) : onto);
+    return share < 1.0 ? slid(skinEdgeVertex(ground, ring, row, before, after), to, share) : to;
 }
 
 [shader("vertex")]

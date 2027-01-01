@@ -447,11 +447,10 @@ static const float ledge_slope = 2.5;
 static const float ledge_least = 0.02;
 static const float ledge_most = 0.7;
 // How far past a ledge it ends, m: hardly, or it is seen to stick out, but any less and what is painted on the floor
-// shows as a line. How high at least the side is that it has there, m.
+// shows as a line.
 static const float ledge_over = 0.002;
-static const float rim_least = 0.02;
-// The same as a share of what lies there: snow stands at an edge, and is only a little rounder toward it.
-static const float rim_share = 0.3;
+// How high the side is that it has there, as a share of what lies there: snow stands at an edge, and is only a little rounder toward it.
+static const float rim_share = 0.5;
 
 // How a spot of a floor lies: heights are over the sheet's base, m.
 public struct LooseSpot
@@ -568,7 +567,7 @@ public LooseSpot untouchedAt(LooseBed bed, uint sheet, float2 local, float2 unev
     spot.floor = floor_.x;
     spot.full = full;
     float2 drops = float2(floor_.w, cliff.y);
-    float2 leasts = max(saturate(1.0 - drops / max(full, 1e-4)), clamp(rim_least / max(full, 1e-4), rim_share, 0.5));
+    float2 leasts = max(saturate(1.0 - drops / max(full, 1e-4)), rim_share);
     spot.ledges = float2(floor_.z, cliff.x) + ledge_over;
     float2 shares = sharesBy(spot.ledges, full, drops, leasts);
     spot.share = min(shares.x, shares.y);
@@ -614,7 +613,7 @@ float2 fullSlope(LooseBed bed, uint sheet, float2 local, float2 uneven_left, flo
 // As `sharesBy`, but by how far off the edges truly are.
 float2 skinShareBy(float2 edge, float full)
 {
-    float least = max(saturate(1.0 - edge.y / max(full, 1e-4)), clamp(rim_least / max(full, 1e-4), rim_share, 0.5));
+    float least = max(saturate(1.0 - edge.y / max(full, 1e-4)), rim_share);
     float reach = min(ledge_least + ledge_slope * min(full, edge.y), ledge_most);
     float past = 1.0 - saturate(edge.x / reach);
     if (past <= 0.0 || edge.y <= 0.0)
@@ -638,11 +637,11 @@ public SkinTop skinTopAt(LooseGround* ground, SkinVertex v, float3 eye)
     float2 steps = skinShareBy(v.stepEdge(), full);
     // Past a step it goes on as high as before it, by what it is there by the deep edges alone.
     float share = deep.x + steps.x - 1.0;
-    float thinnest = clamp(rim_least / max(full, 1e-4), rim_share, 0.5);
     float2 steep = deep.y * v.toward() + steps.y * v.stepToward();
-    if (share < thinnest)
+    // Not for what rounding leaves off right at an edge.
+    if (share < rim_share - 1e-3)
     {
-        share = thinnest;
+        share = rim_share;
         steep = 0.0;
     }
     float sags = 1.0 - (1.0 - gap_share) * smoothstep(0.0, 1.0, v.gap());
@@ -755,6 +754,9 @@ public struct SkinRound
         return float2(under > 0.0 ? max(lowest - (lowest + round_closes) * sqrt(saturate(1.0 - under * under)), 0.0) : 0.0, far);
     }
 };
+
+// How much shorter the way out of an edge is given to its pixels where that is at a gap.
+public static const float skin_gap_shorter = 0.99;
 
 // Where the light of what is below `edge` is to be read, world x and z, `out_` being away from its floor, and shorter near a gap.
 public float2 skinLightBelow(LooseBed bed, float2 edge, float2 out_)

@@ -443,7 +443,7 @@ test "what lies at a spot is as high as it is drawn, and ends where the floor do
         before = top;
     }
     // It has a side there, just before the end.
-    try testing.expect(before > 3.25 + 0.1 and before < 3.25 + 0.15);
+    try testing.expect(before > 3.25 + 0.15 and before < 3.25 + 0.25);
     try testing.expectEqual(null, ground.topAt(0, &shares, 0.503, 0.3, &state));
     try testing.expectEqual(null, ground.topAt(0, &shares, -0.01, 0.3, &state));
 }
