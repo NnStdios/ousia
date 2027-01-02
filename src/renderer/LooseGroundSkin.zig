@@ -182,6 +182,13 @@ pub const Piece = struct {
         index_count: u32,
         first_run: u32,
         run_count: u32,
+        /// How many of those, the last ones, are all `Ring.seam`.
+        seam_count: u32 = 0,
+
+        /// How many go round an edge, the first ones.
+        pub fn edgeCount(level: *const Level) u32 {
+            return level.run_count - level.seam_count;
+        }
     };
 
     /// How far the nearest of its box is from `eye`, m.
@@ -225,7 +232,7 @@ pub fn validate(skin: *const LooseGroundSkin, sheet_count: usize) Error!void {
         for (skin.vertices[piece.first_vertex..][0..piece.vertex_count]) |*vertex| if (vertex.onto >= piece.vertex_count) return error.InvalidLooseGroundSkin;
         for (piece.levels) |level| {
             if (level.first_index > skin.indices.len or level.index_count > skin.indices.len - level.first_index) return error.InvalidLooseGroundSkin;
-            if (level.first_run > skin.runs.len or level.run_count > skin.runs.len - level.first_run) return error.InvalidLooseGroundSkin;
+            if (level.first_run > skin.runs.len or level.run_count > skin.runs.len - level.first_run or level.seam_count > level.run_count) return error.InvalidLooseGroundSkin;
             for (skin.indices[level.first_index..][0..level.index_count]) |index| if (index >= piece.vertex_count) return error.InvalidLooseGroundSkin;
         }
     }

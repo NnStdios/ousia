@@ -1194,10 +1194,16 @@ const Filler = struct {
             const is_changed = number + 1 < LooseGroundSkin.level_count and try coarser.coarsen(@intCast(number));
             if (was_changed or is_changed) {
                 level.first_run = @intCast(built.runs.items.len);
-                for (coarser.chains.items) |chain| {
-                    const first: u32 = @intCast(built.rings.items.len);
-                    try built.rings.appendSlice(built.gpa, coarser.rings.items[chain.first..][0..chain.count]);
-                    try filler.addRuns(first, @intCast(number));
+                for ([_]bool{ false, true }) |is_seam| {
+                    const before = built.runs.items.len;
+                    for (coarser.chains.items) |chain| {
+                        const rings = coarser.rings.items[chain.first..][0..chain.count];
+                        if ((rings[0].width == Ring.seam) != is_seam) continue;
+                        const first: u32 = @intCast(built.rings.items.len);
+                        try built.rings.appendSlice(built.gpa, rings);
+                        try filler.addRuns(first, @intCast(number));
+                    }
+                    if (is_seam) level.seam_count = @intCast(built.runs.items.len - before);
                 }
                 level.run_count = @as(u32, @intCast(built.runs.items.len)) - level.first_run;
             }
@@ -1980,6 +1986,7 @@ test "each level has fewer triangles, closed by its rings, and what it leaves ou
         }
         for (skin.runs[level.first_run..][0..level.run_count]) |run| {
             const rings = skin.rings[run.first..][0..run.count];
+            try testing.expect(rings[0].width != Ring.seam);
             for (rings[0 .. rings.len - 1], rings[1..]) |*a, *b| {
                 const side = [2][3]u32{ @bitCast(skin.vertices[a.vertex].at), @bitCast(skin.vertices[b.vertex].at) };
                 if (!std.meta.eql(side[0], side[1])) try testing.expect(sides.remove(side));
@@ -1989,6 +1996,18 @@ test "each level has fewer triangles, closed by its rings, and what it leaves ou
         if (number > 0) try testing.expect(level.index_count < piece.levels[number - 1].index_count);
     }
     try testing.expect(piece.levels[3].index_count * 12 < piece.levels[0].index_count);
+}
+
+test "where a sheet ends and the next goes on comes after the edges of each level" {
+    var tried: Tried = try .init(3, &.{&.{ .{ 0.2, 0.2 }, .{ 0.2, 3.5 }, .{ 3.5, 3.5 }, .{ 3.5, 0.2 } }}, .ledge);
+    defer tried.deinit();
+    const skin = &tried.made.skin;
+    for (skin.pieces) |*piece| for (piece.levels) |level| {
+        try testing.expect(level.seam_count > 0);
+        for (skin.runs[level.first_run..][0..level.run_count], 0..) |run, i| {
+            for (skin.rings[run.first..][0..run.count]) |ring| try testing.expectEqual(i >= level.edgeCount(), ring.width == Ring.seam);
+        }
+    };
 }
 
 test "a slit in a floor with a step over it, whose two sides lie on each other, is cut" {

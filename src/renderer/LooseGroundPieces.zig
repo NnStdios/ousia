@@ -26,6 +26,8 @@ pub const Seen = struct {
     is_finer: bool,
     /// Whether it may be seen from below, through its floor.
     is_over: bool,
+    /// Whether the backs of its edges may be seen, through a tunnel.
+    is_opened: bool,
 };
 
 const Near = struct {
@@ -50,6 +52,8 @@ slots: std.ArrayList(u32) = .empty,
 slots_by_sheet: std.ArrayList(u32) = .empty,
 /// By piece, whether anything was pressed into any of its sheets.
 is_pressed: std.ArrayList(bool) = .empty,
+/// The same of whether one may see into any of them.
+is_opened: std.ArrayList(bool) = .empty,
 /// Reused to go over the pieces from about the nearest: as found, and in that order.
 found: std.ArrayList(Near) = .empty,
 near: std.ArrayList(Near) = .empty,
@@ -59,14 +63,16 @@ pub fn deinit(pieces: *LooseGroundPieces) void {
     pieces.slots.deinit(pieces.gpa);
     pieces.slots_by_sheet.deinit(pieces.gpa);
     pieces.is_pressed.deinit(pieces.gpa);
+    pieces.is_opened.deinit(pieces.gpa);
     pieces.found.deinit(pieces.gpa);
     pieces.near.deinit(pieces.gpa);
 }
 
 /// Lists those of `all` that `frustum` may see from `eye`, the ground lying up to `depth` deep, m. `by_sheet` is as
 /// `LooseGroundSkin.by_sheet`, and `fine_parts` as `LooseGround.fine_parts`.
-pub fn select(pieces: *LooseGroundPieces, all: []const LooseGroundSkin.Piece, by_sheet: []const u32, fine_parts: u32, depth: f32, tiles: *const LooseGroundTiles, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
-    try pieces.findTiles(all.len, by_sheet, fine_parts, tiles);
+/// `is_opened` is as `LooseGroundTunnels.is_opened`.
+pub fn select(pieces: *LooseGroundPieces, all: []const LooseGroundSkin.Piece, by_sheet: []const u32, fine_parts: u32, depth: f32, tiles: *const LooseGroundTiles, is_opened: []const bool, frustum: Frustum, eye: Vec3) std.mem.Allocator.Error!void {
+    try pieces.findTiles(all.len, by_sheet, fine_parts, tiles, is_opened);
     pieces.found.clearRetainingCapacity();
     for (all, 0..) |*piece, i| {
         const box: core.math.Aabb = .{
@@ -87,20 +93,24 @@ pub fn select(pieces: *LooseGroundPieces, all: []const LooseGroundSkin.Piece, by
             .is_pressed = is_pressed,
             .is_finer = is_pressed and near.distance < LooseGroundSkin.finer_reach,
             .is_over = eye.y < piece.box.max.y and near.distance < under_reach,
+            .is_opened = pieces.is_opened.items[near.piece],
         });
     }
 }
 
 const wraps = LooseGround.skin_wraps_most;
 
-/// Fills `slots`, `slots_by_sheet`, and `is_pressed`.
-fn findTiles(pieces: *LooseGroundPieces, piece_count: usize, by_sheet: []const u32, fine_parts: u32, tiles: *const LooseGroundTiles) std.mem.Allocator.Error!void {
+/// Fills `slots`, `slots_by_sheet`, `is_pressed`, and `is_opened`.
+fn findTiles(pieces: *LooseGroundPieces, piece_count: usize, by_sheet: []const u32, fine_parts: u32, tiles: *const LooseGroundTiles, is_opened: []const bool) std.mem.Allocator.Error!void {
     pieces.slots.clearRetainingCapacity();
     try pieces.slots_by_sheet.resize(pieces.gpa, by_sheet.len);
     @memset(pieces.slots_by_sheet.items, LooseGroundTiles.none);
     try pieces.is_pressed.resize(pieces.gpa, piece_count);
     @memset(pieces.is_pressed.items, false);
+    try pieces.is_opened.resize(pieces.gpa, piece_count);
+    @memset(pieces.is_opened.items, false);
     for (by_sheet, 0..) |piece, i| {
+        if (piece != LooseGroundSkin.none and is_opened[i]) pieces.is_opened.items[piece] = true;
         const sheet: u32 = @intCast(i);
         const coarse = tiles.slotOf(sheet, null);
         if (coarse == LooseGroundTiles.none) continue;
@@ -175,14 +185,17 @@ test "pieces come from the nearest on, coarser the farther they are, and finer w
     defer pieces.deinit();
     const eye: Vec3 = .{ .x = 0.6, .y = 1.7, .z = 0.6 };
     const press: LooseGround.Press = .{ .at = .{ .x = 1.28 * 6.5, .y = 0, .z = 0.6 }, .half_width = 0.1, .half_length = 0.1, .share = 1 };
+    var is_opened: [Scene.count + 1]bool = @splat(false);
+    is_opened[9] = true;
     try tiles.plan(&.{press}, &.{0}, .{ .eye = eye, .steps = 0, .seconds = 1 });
-    try pieces.select(&scene.pieces, &scene.by_sheet, ground.fine_parts, 0.2, &tiles, open, eye);
+    try pieces.select(&scene.pieces, &scene.by_sheet, ground.fine_parts, 0.2, &tiles, &is_opened, open, eye);
     try testing.expectEqual(Scene.count, pieces.seen.items.len);
     for (pieces.seen.items, 0..) |seen, i| {
         try testing.expectEqual(i, seen.piece);
         try testing.expectEqual(i == 6, seen.is_pressed);
         try testing.expectEqual(i == 6, seen.is_finer);
         try testing.expect(!seen.is_over);
+        try testing.expectEqual(i == 9, seen.is_opened);
         if (i > 0 and i != 6 and i != 7) try testing.expect(seen.level >= pieces.seen.items[i - 1].level);
     }
     try testing.expect(pieces.seen.items[6].level < pieces.seen.items[7].level);
@@ -201,7 +214,7 @@ test "pieces are only looked at from below by an eye under them" {
     var pieces: LooseGroundPieces = .{ .gpa = testing.allocator };
     defer pieces.deinit();
     for ([_]f32{ 1.7, -1.7 }) |height| {
-        try pieces.select(scene.pieces[0..3], scene.by_sheet[0..3], ground.fine_parts, 0.2, &tiles, open, .{ .x = 0.6, .y = height, .z = 0.6 });
+        try pieces.select(scene.pieces[0..3], scene.by_sheet[0..3], ground.fine_parts, 0.2, &tiles, &@as([Scene.count + 1]bool, @splat(false)), open, .{ .x = 0.6, .y = height, .z = 0.6 });
         for (pieces.seen.items) |seen| try testing.expectEqual(height < 0, seen.is_over);
     }
 }

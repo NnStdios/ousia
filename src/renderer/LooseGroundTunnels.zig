@@ -25,6 +25,9 @@ const far_from = 10;
 const seen_most = 2500;
 /// How far past the edge of a floor what lies on it may hang, m, with some to spare.
 const lip_past = LooseGround.skin_wraps_most + 0.03;
+/// How far past a tunnel one can see into the ground through it, m. No less than `skin_through` in `shaders/world_pass.slang`
+/// and what is near one there.
+const seen_past = 0.45;
 /// How much higher than usual ground is piled up at most.
 const rise_most = LooseGround.share_most;
 
@@ -76,6 +79,8 @@ starts: [bucket_count + 1]u32 = @splat(0),
 near: std.ArrayList(u32) = .empty,
 /// Reused for `near`: a bucket in the upper half, a tunnel in the lower.
 pairs: std.ArrayList(u64) = .empty,
+/// By sheet, whether the inside of what lies there may be seen through a tunnel.
+is_opened: std.ArrayList(bool) = .empty,
 /// Of the ground, the sheets over each square of it.
 sheets: std.AutoHashMapUnmanaged([2]i32, std.ArrayList(u32)) = .empty,
 
@@ -90,6 +95,7 @@ pub fn deinit(found: *LooseGroundTunnels) void {
     found.pieces.deinit(found.gpa);
     found.near.deinit(found.gpa);
     found.pairs.deinit(found.gpa);
+    found.is_opened.deinit(found.gpa);
 }
 
 fn forget(found: *LooseGroundTunnels) void {
@@ -102,6 +108,8 @@ fn forget(found: *LooseGroundTunnels) void {
 /// Has them be in `ground` from now on; call for each new one.
 pub fn setGround(found: *LooseGroundTunnels, ground: *const LooseGround) std.mem.Allocator.Error!void {
     found.forget();
+    try found.is_opened.resize(found.gpa, ground.sheets.len);
+    @memset(found.is_opened.items, false);
     for (ground.sheets, 0..) |*sheet, i| {
         const entry = try found.sheets.getOrPutValue(found.gpa, sheet.at, .empty);
         try entry.value_ptr.append(found.gpa, @intCast(i));
@@ -123,6 +131,7 @@ pub fn update(found: *LooseGroundTunnels, ground: *const LooseGround, depth: f32
     found.depth = depth + 0.1;
     found.pieces.clearRetainingCapacity();
     found.pairs.clearRetainingCapacity();
+    @memset(found.is_opened.items, false);
     for (wanted, 0..) |*tunnel, i| try found.add(ground, tunnel, @intCast(i));
     std.mem.sortUnstable(u64, found.pairs.items, {}, std.sort.asc(u64));
     found.near.clearRetainingCapacity();
@@ -172,10 +181,28 @@ fn add(found: *LooseGroundTunnels, ground: *const LooseGround, tunnel: *const Tu
             }
         }
         if (!is_near) continue;
+        found.open(ground, low, high);
         var row = squareOf(low[2], cell);
         while (row <= squareOf(high[2], cell)) : (row += 1) {
             var column = squareOf(low[0], cell);
             while (column <= squareOf(high[0], cell)) : (column += 1) try found.pairs.append(found.gpa, @as(u64, bucketOf(column, row)) << 32 | index);
+        }
+    }
+}
+
+/// Marks the sheets that are seen into through a tunnel in the box from `low` to `high`.
+fn open(found: *LooseGroundTunnels, ground: *const LooseGround, low: [3]f32, high: [3]f32) void {
+    const size = ground.sheetSize();
+    const past = lip_past + seen_past;
+    var z = squareOf(low[2] - ground.origin[1] - past, size);
+    while (z <= squareOf(high[2] - ground.origin[1] + past, size)) : (z += 1) {
+        var x = squareOf(low[0] - ground.origin[0] - past, size);
+        while (x <= squareOf(high[0] - ground.origin[0] + past, size)) : (x += 1) {
+            const list = found.sheets.get(.{ x, z }) orelse continue;
+            for (list.items) |sheet| {
+                const outline = &ground.outlines[sheet];
+                if (low[1] <= outline.high + rise_most * found.depth + seen_past and high[1] >= outline.low - past) found.is_opened.items[sheet] = true;
+            }
         }
     }
 }
@@ -209,6 +236,7 @@ test "a tunnel is drawn only where the ground may be, and found from every place
     var over: [2]u32 = @splat(0);
     for (found.pieces.items) |piece| over[piece.sheet] += 1;
     try testing.expect(over[1] > 0);
+    try testing.expectEqualSlices(bool, &.{ true, true }, found.is_opened.items);
     // By any spot in it that is in the ground.
     for (0..100) |i| {
         const share = @as(f32, @floatFromInt(i)) / 100;
@@ -232,4 +260,10 @@ test "a tunnel is drawn only where the ground may be, and found from every place
     try found.update(&ground, 0.4, &.{});
     try testing.expectEqual(0, found.pieces.items.len);
     try testing.expectEqual(0, found.starts[bucket_count]);
+    try testing.expectEqualSlices(bool, &.{ false, false }, found.is_opened.items);
+    // One may see through it into the sheet beside the one it is in, but not into one farther off.
+    try found.update(&ground, 0.4, &.{.{ .from = .{ 0.9, 1.4, 0.5 }, .half_width = 0.02, .to = .{ 0.9, 1, 0.5 } }});
+    try testing.expectEqualSlices(bool, &.{ true, true }, found.is_opened.items);
+    try found.update(&ground, 0.4, &.{.{ .from = .{ 0.3, 1.4, 0.5 }, .half_width = 0.02, .to = .{ 0.3, 1, 0.5 } }});
+    try testing.expectEqualSlices(bool, &.{ true, false }, found.is_opened.items);
 }
