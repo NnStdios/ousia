@@ -38,7 +38,7 @@ pub const Image = enum {
     sky_direction,
     /// Per cell: height over untouched, how packed, and the height's slopes.
     drawn,
-    /// Per cell, the horizons, as `Relief` has them.
+    /// Per `shade_cells` cells along each side, the horizons, as `Relief` has them.
     even,
     odd,
     /// Per sample, as `light`, what of it is from lamps.
@@ -53,11 +53,17 @@ pub const Image = enum {
         };
     }
 
-    fn isOfTiles(image: Image) bool {
+    /// How large it is, with so many rows of sheets and cells to a texel of shade.
+    fn extent(image: Image, rows: u32, shade_cells: u32) vk.Extent2D {
         return switch (image) {
-            .drawn, .even, .odd => true,
-            else => false,
+            .drawn => tilesExtent(slotSide(1)),
+            .even, .odd => tilesExtent(slotSide(shade_cells)),
+            else => .{ .width = sheets_per_row * LooseGround.sheet_side, .height = rows * LooseGround.sheet_side },
         };
+    }
+
+    fn tilesExtent(side: u32) vk.Extent2D {
+        return .{ .width = slots_per_row * side, .height = slots_per_row * side };
     }
 };
 pub const image_count = std.enums.values(Image).len;
@@ -65,8 +71,8 @@ pub const image_count = std.enums.values(Image).len;
 /// Along each side of a block. Must match `block_cells` in `shaders/loose_ground.slang`.
 pub const block_cells = 8;
 const blocks_per_tile = (LooseGroundTiles.tile_cells / block_cells) * (LooseGroundTiles.tile_cells / block_cells);
-/// Of a tile's place, with what is beside it round its edge. Must match `slot_side` in `shaders/loose_ground.slang`.
-const slot_side = LooseGroundTiles.tile_cells + 4;
+/// Texels of a tile's place round its own. Must match `slot_edge` in `shaders/loose_ground.slang`.
+const slot_edge = 2;
 /// How many places a row has. The first must match `sheets_per_row`, the second `slots_per_row` in `shaders/loose_ground.slang`.
 const sheets_per_row = 128;
 const slots_per_row = 64;
@@ -81,6 +87,8 @@ pub fn createLayout(vkd: vk.DeviceProxy) Error!vk.DescriptorSetLayout {
 images: std.EnumArray(Image, PassImage),
 /// Of sheets.
 rows: u32,
+/// How many cells along each side have one texel of `Image.even` and `Image.odd`.
+shade_cells: u32,
 /// The heights of the tiles' cells, and those of the next step.
 cells: GpuBuffer,
 next_cells: GpuBuffer,
@@ -91,19 +99,18 @@ touched: GpuBuffer,
 pool: vk.DescriptorPool,
 set: vk.DescriptorSet,
 
-/// With places for `sheet_count` sheets, and all tiles there can be. `slots`
-/// are free ones among `Textures.looseGroundDescriptor`s.
-pub fn init(context: *const Context, allocator: *GpuAllocator, textures: *const Textures, layout: vk.DescriptorSetLayout, sheet_count: usize, slots: [image_count]u32) Error!LooseGroundImages {
+/// With places for `sheet_count` sheets, and all tiles there can be, with a texel
+/// of shade for `shade_cells` cells along each side, a power of 2. `slots` are free
+/// ones among `Textures.looseGroundDescriptor`s.
+pub fn init(context: *const Context, allocator: *GpuAllocator, textures: *const Textures, layout: vk.DescriptorSetLayout, sheet_count: usize, shade_cells: u32, slots: [image_count]u32) Error!LooseGroundImages {
     const vkd = context.device.api();
     var images: std.EnumArray(Image, PassImage) = undefined;
     var made: usize = 0;
     errdefer for (images.values[0..made]) |*image| image.deinit(context, allocator);
     const rows: u32 = @intCast(@max((sheet_count + sheets_per_row - 1) / sheets_per_row, 1));
-    const of_sheets: vk.Extent2D = .{ .width = sheets_per_row * LooseGround.sheet_side, .height = rows * LooseGround.sheet_side };
-    const of_tiles: vk.Extent2D = .{ .width = slots_per_row * slot_side, .height = slots_per_row * slot_side };
     for (std.enums.values(Image), slots) |which, slot| {
         images.set(which, try .init(context, allocator, .{
-            .extent = if (which.isOfTiles()) of_tiles else of_sheets,
+            .extent = which.extent(rows, shade_cells),
             .format = which.format(),
             .usage = .{ .storage = true, .sampled = true },
             .slot = slot,
@@ -126,7 +133,7 @@ pub fn init(context: *const Context, allocator: *GpuAllocator, textures: *const 
     var set: vk.DescriptorSet = .null;
     vkd.allocateDescriptorSets(&.{ .descriptor_pool = pool, .descriptor_set_count = 1, .p_set_layouts = &.{layout} }, (&set)[0..1]) catch |err| return failed("allocating a descriptor set", err);
 
-    const result: LooseGroundImages = .{ .images = images, .rows = rows, .cells = cells, .next_cells = next_cells, .shown = shown, .touched = touched, .pool = pool, .set = set };
+    const result: LooseGroundImages = .{ .images = images, .rows = rows, .shade_cells = shade_cells, .cells = cells, .next_cells = next_cells, .shown = shown, .touched = touched, .pool = pool, .set = set };
     result.writeSet(vkd);
     for (&result.images.values) |*image| textures.writePassImage(vkd, Textures.looseGroundDescriptor(image.slot), image.view, .general);
     log.debug(.render, "loose ground of {d} sheets", .{sheet_count});
@@ -140,6 +147,12 @@ pub fn deinit(all: *LooseGroundImages, context: *const Context, allocator: *GpuA
     all.shown.deinit(context, allocator);
     all.touched.deinit(context, allocator);
     for (&all.images.values) |*image| image.deinit(context, allocator);
+}
+
+/// How many texels along each side a tile's place has in an image with one for `cells` cells. Must match `slotSide` in
+/// `shaders/loose_ground.slang`.
+pub fn slotSide(cells: u32) u32 {
+    return LooseGroundTiles.tile_cells / cells + 2 * slot_edge;
 }
 
 /// How many rows of sheets the images have.

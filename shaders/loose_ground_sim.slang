@@ -104,8 +104,11 @@ struct Step
     uint* shapes;
     // Per block of `block_cells` by as many cells, whether it is to be drawn as anything but untouched.
     uint* touched;
-    // Per tile, how much its cells were given by now of what was laid, m.
-    float* laid_by_tile;
+    // By slot.
+    LooseLaid* laid_by_tile;
+    // How many cells along each side have one texel of shade: 1 or 2.
+    int shade_cells;
+    uint padding;
 };
 
 struct Constants
@@ -211,14 +214,15 @@ float aheadOf(Job job, int2 cell)
     uint place = placeOf(job, cell);
     if (place == no_slot)
         return 0.0;
-    return constants.step.laid_by_tile[job.slot] - constants.step.laid_by_tile[place / uint(tile_cells * tile_cells)];
+    return constants.step.laid_by_tile[job.slot].cells - constants.step.laid_by_tile[place / uint(tile_cells * tile_cells)].cells;
 }
 
 // How high `cell` is drawn once as much was laid on it as on the job's tile, of which `reaches` gets there. The tiles are
 // given that in turns, so what is read over an edge would be a step there.
 float shownHeight(Job job, int2 cell, float reaches)
 {
-    return heightUnder(heightOf(loadShown(job, cell)), aheadOf(job, cell) * reaches);
+    float height = heightOf(loadShown(job, cell));
+    return reaches == 0.0 ? height : heightUnder(height, aheadOf(job, cell) * reaches);
 }
 
 // Whether any tile around the job's was given more or less than it.
@@ -226,7 +230,7 @@ bool anyAhead(Job job)
 {
     bool any_ahead = false;
     for (int i = 0; i < 8; i++)
-        if (job.around[i] != no_slot && constants.step.laid_by_tile[job.around[i]] != constants.step.laid_by_tile[job.slot])
+        if (job.around[i] != no_slot && constants.step.laid_by_tile[job.around[i]].cells != constants.step.laid_by_tile[job.slot].cells)
             any_ahead = true;
     return any_ahead;
 }
@@ -560,25 +564,24 @@ void ease(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     step.shown[index] = job.arrives != 0 ? to : cellOf(heightUnits(from) + went, lerp(packedOf(from), packedOf(to), step.eased));
 }
 
-groupshared uint any_touched;
+groupshared uint any_found;
 
-// Notes for the block of `cell`, a group's, whether any of its threads found something. All of its threads must call it.
-void noteTouched(bool found, Job job, int2 cell, uint3 thread, bool starts)
+// Whether any thread of the group found something. All of them must call it.
+bool anyOfGroup(bool found, uint3 thread)
 {
     if (thread.x + thread.y == 0)
-        any_touched = 0;
+        any_found = 0;
     GroupMemoryBarrierWithGroupSync();
     if (found)
-        InterlockedOr(any_touched, 1);
+        InterlockedOr(any_found, 1);
     GroupMemoryBarrierWithGroupSync();
-    if (thread.x + thread.y != 0)
-        return;
-    int2 block = cell / block_cells;
-    uint index = job.slot * uint(blocks_per_side * blocks_per_side) + uint(block.y * blocks_per_side + block.x);
-    if (starts)
-        constants.step.touched[index] = any_touched;
-    else if (any_touched != 0)
-        constants.step.touched[index] = 1;
+    return any_found != 0;
+}
+
+// Where `Step.touched` has `block` of the tile in `slot`.
+uint touchedPlace(uint slot, int2 block)
+{
+    return slot * uint(blocks_per_side * blocks_per_side) + uint(block.y * blocks_per_side + block.x);
 }
 
 [shader("compute")]
@@ -591,7 +594,9 @@ void mark(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     uint any = 0;
     for (int i = 0; i < 9; i++)
         any |= load(job, cell + int2(i % 3 - 1, i / 3 - 1)) | loadShown(job, cell + int2(i % 3 - 1, i / 3 - 1));
-    noteTouched(any != 0, job, cell, thread, true);
+    bool touched = anyOfGroup(any != 0, thread);
+    if (thread.x + thread.y == 0)
+        constants.step.touched[touchedPlace(job.slot, cell / block_cells)] = uint(touched);
 }
 
 // The groups along each side of a tile's place in the images, which goes past its edges.
@@ -603,7 +608,7 @@ bool cellOfPlace(uint3 group, uint3 thread, out Job job, out int2 cell, out int2
     job = constants.jobs[group.x];
     int2 at = int2(int(group.y) % groups_per_slot, int(group.y) / groups_per_slot) * 8 + int2(thread.xy);
     cell = at - slot_edge;
-    pixel = int2(job.slot % uint(slots_per_row), job.slot / uint(slots_per_row)) * slot_side + at;
+    pixel = slotCorner(job.slot, slot_side) + at;
     return all(at < slot_side);
 }
 
@@ -627,32 +632,74 @@ void publish(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 }
 
 // How far away, in cells, what may stand in the light is looked for: at most as far as the tiles beside it go.
-static const int looks[] = { 1, 2, 3, 5, 8, 12, 18, 27 };
+static const int looks_far = 27;
+static const int looks[] = { 1, 2, 3, 5, 8, 12, 18, looks_far };
 
 // A lower one keeps no light out that would be missed.
 static const float horizon_seen = 0.03;
 
+// How high the ground stands along `direction` from the middle of a texel of shade whose lowest cell is `cell`, as a sine.
 float horizonAlong(Job job, int2 cell, int2 direction, float height, float reaches)
 {
+    int cells = constants.step.shade_cells;
+    // The middle of two by two cells is a corner of each: from there, the one that lies toward `direction`, or to its left.
+    int2 toward = int2(direction.x == 0 ? direction.y : direction.x, direction.y == 0 ? -direction.x : direction.y);
+    int2 from = cell + (cells - 1) * int2(toward > 0);
+    float over = 0.5 * float(cells - 1);
     float steepest = 0.0;
-    float apart = all(direction != 0) ? 1.41421356 : 1.0;
     for (int i = 0; i < 8; i++)
-        steepest = max(steepest, (shownHeight(job, cell + direction * looks[i], reaches) - height) / (float(looks[i]) * apart));
-    steepest /= job.cell_size;
+        steepest = max(steepest, (shownHeight(job, from + direction * looks[i], reaches) - height) / (float(looks[i]) + over));
+    steepest /= job.cell_size * (all(direction != 0) ? 1.41421356 : 1.0);
     return steepest / sqrt(1.0 + steepest * steepest);
 }
 
+// Whether anything was pressed in or piled up in `block`, which may lie up to a tile past the edges of the job's.
+bool isTouched(Job job, int2 block)
+{
+    int2 over = int2(block.x < 0 ? -1 : (block.x >= blocks_per_side ? 1 : 0), block.y < 0 ? -1 : (block.y >= blocks_per_side ? 1 : 0));
+    uint slot = all(over == 0) ? job.slot : job.around[besideAt(over)];
+    return slot != no_slot && constants.step.touched[touchedPlace(slot, block - over * blocks_per_side)] != 0;
+}
+
+// Whether any thread of a group whose texels' cells start at `low` and end before `high` looks at what `isTouched`.
+bool anySeen(Job job, int2 low, int2 high, uint3 thread)
+{
+    int2 first = max((low - looks_far + tile_cells) / block_cells - blocks_per_side, -blocks_per_side);
+    int2 last = min((high + looks_far - 1 + tile_cells) / block_cells - blocks_per_side, 2 * blocks_per_side - 1);
+    int2 across = last - first + 1;
+    bool found = false;
+    for (int i = int(thread.y * 8 + thread.x); i < across.x * across.y; i += 64)
+        found = found || isTouched(job, first + int2(i % across.x, i / across.x));
+    return anyOfGroup(found, thread);
+}
+
+// Dispatched with a tile per group along x and the parts of its place along y.
 [shader("compute")]
 [numthreads(8, 8, 1)]
 void shadow(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
-    Job job;
-    int2 cell;
-    int2 pixel;
-    if (!cellOfPlace(group, thread, job, cell, pixel))
+    Job job = constants.jobs[group.x];
+    int cells = constants.step.shade_cells;
+    int side = slotSide(cells);
+    int groups = (side + 7) / 8;
+    int2 first = int2(int(group.y) % groups, int(group.y) / groups) * 8;
+    int2 low = (first - slot_edge) * cells;
+    bool seen = anySeen(job, low, low + 8 * cells, thread) && job.reset == 0;
+    int2 at = first + int2(thread.xy);
+    if (any(at >= side))
         return;
+    int2 pixel = slotCorner(job.slot, side) + at;
+    if (!seen)
+    {
+        even_horizons[pixel] = float4(0.0);
+        odd_horizons[pixel] = float4(0.0);
+        return;
+    }
+    int2 cell = (at - slot_edge) * cells;
     float reaches = reachesTo(job, cell);
-    float height = shownHeight(job, cell, reaches);
+    float height = 0.0;
+    for (int i = 0; i < cells * cells; i++)
+        height += shownHeight(job, cell + int2(i % cells, i / cells), reaches) / float(cells * cells);
     even_horizons[pixel] = float4(
         horizonAlong(job, cell, int2(1, 0), height, reaches), horizonAlong(job, cell, int2(0, 1), height, reaches),
         horizonAlong(job, cell, int2(-1, 0), height, reaches), horizonAlong(job, cell, int2(0, -1), height, reaches));
@@ -668,6 +715,20 @@ void markShaded(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
 {
     Job job;
     int2 cell = cellOfThread(group, thread, job);
-    int2 pixel = int2(job.slot % uint(slots_per_row), job.slot / uint(slots_per_row)) * slot_side + slot_edge + cell;
-    noteTouched(any(max(even_horizons[pixel], odd_horizons[pixel]) > horizon_seen), job, cell, thread, false);
+    uint index = touchedPlace(job.slot, cell / block_cells);
+    int cells = constants.step.shade_cells;
+    bool shaded = false;
+    if (constants.step.touched[index] == 0 && all(cell % cells == 0))
+    {
+        int2 pixel = slotCorner(job.slot, slotSide(cells)) + slot_edge + cell / cells;
+        // Those beside it are blended in, too.
+        for (int i = 0; i < 9; i++)
+        {
+            int2 beside = pixel + int2(i % 3 - 1, i / 3 - 1);
+            shaded = shaded || any(max(even_horizons[beside], odd_horizons[beside]) > horizon_seen);
+        }
+    }
+    shaded = anyOfGroup(shaded, thread);
+    if (shaded && thread.x + thread.y == 0)
+        constants.step.touched[index] = 1;
 }

@@ -140,6 +140,9 @@ const Step = extern struct {
     shapes: vk.DeviceAddress,
     touched: vk.DeviceAddress,
     laid_by_tile: vk.DeviceAddress,
+    /// `LooseGroundImages.shade_cells`.
+    shade_cells: u32,
+    padding: u32 = 0,
 };
 
 const Constants = extern struct { step: vk.DeviceAddress, jobs: vk.DeviceAddress };
@@ -173,6 +176,8 @@ pub const GpuGround = extern struct {
     even: u32,
     odd: u32,
     laid: f32,
+    /// As in `Step`.
+    shade_cells: u32,
 };
 
 /// A list of tiles as the GPU has it this frame.
@@ -254,11 +259,12 @@ const Prepared = struct {
     /// Steps of sliding.
     due: u32,
     step: vk.DeviceAddress,
-    /// By slot, how much its cells were given, m.
+    /// By slot, the tiles' `LooseGroundTiles.Laid`.
     laid_by_tile: vk.DeviceAddress,
     stamped: Jobs,
     sliding: Jobs,
     changed: Jobs,
+    shaded: Jobs,
 };
 
 pub fn init(gpa: std.mem.Allocator) LooseGroundSim {
@@ -416,8 +422,8 @@ pub fn smooth(sim: *LooseGroundSim) void {
     if (sim.plan) |*plan| plan.tiles.smooth();
 }
 
-/// See `Renderer.stepLooseGround`.
-pub fn step(sim: *LooseGroundSim, seconds: f32, state: LooseGround.State) void {
+/// See `Renderer.stepLooseGround`; `submitted` frames in.
+pub fn step(sim: *LooseGroundSim, seconds: f32, state: LooseGround.State, submitted: u64) void {
     if (seconds > 0) {
         sim.seconds += seconds;
         sim.frame_seconds += seconds;
@@ -428,6 +434,18 @@ pub fn step(sim: *LooseGroundSim, seconds: f32, state: LooseGround.State) void {
     const same = old.slide_degrees == now.slide_degrees and old.packed_slide_degrees == now.packed_slide_degrees and
         old.settles == now.settles and old.shades == now.shades;
     if (!same) if (sim.plan) |*plan| plan.tiles.restart();
+    if (sim.made) |made| if (made.images.shade_cells != sim.shadeCells()) {
+        // Without the memory for it, all stays as it is until the next frame.
+        sim.retired.reserve(sim.gpa, 1) catch return;
+        sim.retired.add(made, submitted);
+        sim.made = null;
+        sim.unlaid = true;
+        sim.plan.?.tiles.restart();
+    };
+}
+
+fn shadeCells(sim: *const LooseGroundSim) u32 {
+    return if (sim.state.shades_finely) 1 else 2;
 }
 
 /// Frees what no frame in flight uses any more, `submitted` frames in.
@@ -465,10 +483,11 @@ pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAll
         .fine = sim.state.fine,
         .laid = laid,
         .depth = sim.state.depth,
+        .shaded_max = if (sim.state.shades) sim.state.shaded_tiles_max else 0,
     });
     sim.settlePresses();
-    const by_tile = try arena.alloc(tiles.tiles.len * @sizeOf(f32));
-    tiles.writeLaid(@alignCast(std.mem.bytesAsSlice(f32, by_tile.bytes)));
+    const by_tile = try arena.alloc(tiles.tiles.len * @sizeOf(LooseGroundTiles.Laid));
+    tiles.writeLaid(@alignCast(std.mem.bytesAsSlice(LooseGroundTiles.Laid, by_tile.bytes)));
     const written: Step = .{
         .bed = sim.gpuBed(),
         .laid = laid,
@@ -489,6 +508,7 @@ pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAll
         .shapes = sim.shapes.?.address,
         .touched = made.images.touched.address,
         .laid_by_tile = by_tile.address,
+        .shade_cells = made.images.shade_cells,
     };
     sim.prepared = .{
         .due = due,
@@ -497,6 +517,7 @@ pub fn prepare(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAll
         .stamped = try writeJobs(arena, tiles.stamped.items),
         .sliding = try writeJobs(arena, tiles.sliding.items),
         .changed = try writeJobs(arena, tiles.changed.items),
+        .shaded = try writeJobs(arena, tiles.shaded.items),
     };
 }
 
@@ -546,6 +567,7 @@ pub fn gpuGround(sim: *const LooseGroundSim) ?GpuGround {
         .even = images.descriptor(.even),
         .odd = images.descriptor(.odd),
         .laid = sim.state.laid,
+        .shade_cells = images.shade_cells,
     };
 }
 
@@ -569,7 +591,7 @@ fn readyPrograms(sim: *LooseGroundSim, context: *const Context, allocator: *GpuA
 /// Null while the last grounds still hold too many slots, for a frame or two.
 fn make(sim: *LooseGroundSim, context: *const Context, allocator: *GpuAllocator, uploads: *BufferUploads, textures: *const Textures, ground: *const LooseGround) Error!?Made {
     const slots = sim.freeSlots() orelse return null;
-    var images: LooseGroundImages = try .init(context, allocator, textures, sim.layout.?, ground.sheets.len, slots);
+    var images: LooseGroundImages = try .init(context, allocator, textures, sim.layout.?, ground.sheets.len, sim.shadeCells(), slots);
     errdefer images.deinit(context, allocator);
     var sheets: GpuBuffer = try .init(context, allocator, ground.sheets.len * @sizeOf(GpuSheet), .device_local, "loose ground sheets");
     errdefer sheets.deinit(context, allocator);
@@ -634,7 +656,7 @@ pub fn record(sim: *LooseGroundSim, vkd: vk.DeviceProxy, command_buffer: vk.Comm
     const made = &sim.made.?;
     if (!made.ready) made.images.readyLayouts(vkd, command_buffer);
     made.ready = true;
-    if (prepared.changed.count == 0 and !sim.unlaid) return;
+    if (prepared.changed.count == 0 and prepared.shaded.count == 0 and !sim.unlaid) return;
     // The last frame, on the same queue, is done reading them.
     barrier.memory(vkd, command_buffer, .{
         .src_stage_mask = readers.merge(.{ .compute_shader = true }),
@@ -658,8 +680,10 @@ pub fn record(sim: *LooseGroundSim, vkd: vk.DeviceProxy, command_buffer: vk.Comm
     r.run(.publish, prepared.changed, groups_per_slot * groups_per_slot);
     timers.mark(vkd, command_buffer, "loose_ground", "publish");
     if (sim.state.shades) {
-        r.run(.shadow, prepared.changed, groups_per_slot * groups_per_slot);
+        const groups = groupsOver(LooseGroundImages.slotSide(made.images.shade_cells));
+        r.run(.shadow, prepared.shaded, groups * groups);
         r.run(.markShaded, prepared.changed, groups_per_tile);
+        r.run(.markShaded, prepared.shaded, groups_per_tile);
     }
     barrier.memory(vkd, command_buffer, .{
         .src_stage_mask = .{ .compute_shader = true },
@@ -678,8 +702,12 @@ const both: vk.AccessFlags2 = .{ .shader_storage_read = true, .shader_storage_wr
 /// a tile's place and of a sheet's; as in the shader.
 const groups_per_tile = blocks_per_side * blocks_per_side;
 const blocks_per_side = LooseGroundTiles.tile_cells / LooseGroundImages.block_cells;
-const groups_per_slot = 5;
+const groups_per_slot = groupsOver(LooseGroundImages.slotSide(1));
 const groups_per_sheet = 3;
+
+fn groupsOver(side: u32) u32 {
+    return std.math.divCeil(u32, side, LooseGroundImages.block_cells) catch unreachable; // not 0
+}
 
 const Recording = struct {
     sim: *const LooseGroundSim,
@@ -703,6 +731,6 @@ const Recording = struct {
 
 comptime {
     std.debug.assert(@sizeOf(GpuPress) == 88 and @sizeOf(LooseGroundTiles.Job) == 80 and @sizeOf(LooseGround.Sample) == 24);
-    std.debug.assert(@sizeOf(GpuBed) == 64 and @offsetOf(Step, "samples") == 96 and @sizeOf(Step) == 176);
+    std.debug.assert(@sizeOf(GpuBed) == 64 and @offsetOf(Step, "samples") == 96 and @sizeOf(Step) == 184);
     std.debug.assert(@offsetOf(GpuGround, "fine_from") == 152 and @offsetOf(GpuGround, "laid") == 200 and @sizeOf(GpuSheet) == 32);
 }

@@ -144,6 +144,10 @@ pub const State = struct {
     fine: bool = true,
     /// Whether it shades itself, in dents and behind rims.
     shades: bool = true,
+    /// Whether that is worked out at every cell, not at every second one along each side.
+    shades_finely: bool = true,
+    /// For how many tiles of 32 by 32 cells that is done in a frame at most, the nearest and those that wait for it longest first.
+    shaded_tiles_max: u32 = 192,
 
     /// With every value one that can be drawn.
     pub fn clamped(state: State) State {

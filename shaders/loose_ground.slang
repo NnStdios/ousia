@@ -18,6 +18,19 @@ public static const int tile_cells = 32;
 // Cells of the tiles beside it that a tile's place has round its own.
 public static const int slot_edge = 2;
 public static const int blocks_per_side = tile_cells / block_cells;
+
+// How many texels along each side a tile's place has in an image with one for `cells` cells. Must match `slotSide` in
+// src/renderer/vulkan/LooseGroundImages.zig.
+public int slotSide(int cells)
+{
+    return tile_cells / cells + 2 * slot_edge;
+}
+
+// The corner of that place.
+public int2 slotCorner(uint slot, int side)
+{
+    return int2(slot % uint(slots_per_row), slot / uint(slots_per_row)) * side;
+}
 // A sheet that is none.
 public static const uint no_sheet = 0xffffffffu;
 // A slot that is none.
@@ -336,6 +349,14 @@ public struct SkinRun
     }
 };
 
+// How much of `LooseGround.laid` a tile's cells have, and had when their shade was worked out. Must match `Laid` in
+// src/renderer/LooseGroundTiles.zig.
+public struct LooseLaid
+{
+    public float cells;
+    public float shade;
+};
+
 // Must match `GpuGround` in src/renderer/vulkan/LooseGroundSim.zig.
 public struct LooseGround
 {
@@ -349,8 +370,8 @@ public struct LooseGround
     uint* slots;
     // Per block of a tile's cells, whether it has anything but untouched ground.
     uint* touched;
-    // By slot, `laid` as the tile's cells have it.
-    float* laid_by_tile;
+    // By slot.
+    LooseLaid* laid_by_tile;
     // By sheet, where its own start among `slots`, or `no_slot`; null while nothing was pressed in.
     public uint* slots_by_sheet;
     // Its mesh.
@@ -371,11 +392,12 @@ public struct LooseGround
     public uint sky_direction;
     // The same by tile: height over untouched in m, how packed, and the height's slope along x and z.
     public uint drawn;
-    // Sines of how high the ground stands around, as `Relief` has them.
+    // Sines of how high the ground stands around, as `Relief` has them, for `shade_cells` cells along each side.
     public uint even;
     public uint odd;
     // `State.laid` in src/renderer/LooseGround.zig.
     float laid;
+    int shade_cells;
 };
 
 uint tunnelBucket(float2 at)
@@ -943,15 +965,16 @@ public bool isTunnelNear(LooseGround* ground, float3 at, float reach, float3 eye
     return false;
 }
 
-float4 readLoose(uint image, float2 texel)
+// With places of `side` texels for the tiles.
+float4 readLoose(uint image, float2 texel, int side)
 {
-    return textures[NonUniformResourceIndex(image)].SampleLevel(clamp_sampler, texel / float(slots_per_row * slot_side), 0.0);
+    return textures[NonUniformResourceIndex(image)].SampleLevel(clamp_sampler, texel / float(slots_per_row * side), 0.0);
 }
 
 // `readLoose` with a cubic B-spline, for where the cells are so large that
 // blending in straight lines shows them. Four texture reads (Sigg and
 // Hadwiger, "Fast Third-Order Texture Filtering", 2005).
-float4 readLooseSmoothly(uint image, float2 texel)
+float4 readLooseSmoothly(uint image, float2 texel, int side)
 {
     float2 at = texel - 0.5;
     float2 low = floor(at);
@@ -965,8 +988,13 @@ float4 readLooseSmoothly(uint image, float2 texel)
     float2 g1 = 1.0 - g0;
     float2 h0 = low - 0.5 + w1 / g0;
     float2 h1 = low + 1.5 + w3 / g1;
-    return g0.y * (g0.x * readLoose(image, h0) + g1.x * readLoose(image, float2(h1.x, h0.y)))
-        + g1.y * (g0.x * readLoose(image, float2(h0.x, h1.y)) + g1.x * readLoose(image, h1));
+    return g0.y * (g0.x * readLoose(image, h0, side) + g1.x * readLoose(image, float2(h1.x, h0.y), side))
+        + g1.y * (g0.x * readLoose(image, float2(h0.x, h1.y), side) + g1.x * readLoose(image, h1, side));
+}
+
+float4 readLoose(uint image, float2 texel, int side, bool smoothly)
+{
+    return smoothly ? readLooseSmoothly(image, texel, side) : readLoose(image, texel, side);
 }
 
 // What was laid on top hides that what is under it was packed, m.
@@ -1053,9 +1081,9 @@ public struct LooseTiles
         float reaches = laidShare(ground.bed, depth);
         float4 found = float4(0.0);
         if (coarse != no_slot && share < 1.0)
-            found = laidOver(smoothly ? readLooseSmoothly(ground.drawn, coarse_at) : readLoose(ground.drawn, coarse_at), coarse_since * reaches) * (1.0 - share);
+            found = laidOver(readLoose(ground.drawn, coarse_at, slot_side, smoothly), coarse_since * reaches) * (1.0 - share);
         if (fine != no_slot && share > 0.0)
-            found += laidOver(smoothly ? readLooseSmoothly(ground.drawn, fine_at) : readLoose(ground.drawn, fine_at), fine_since * reaches) * share;
+            found += laidOver(readLoose(ground.drawn, fine_at, slot_side, smoothly), fine_since * reaches) * share;
         return found;
     }
 
@@ -1067,25 +1095,31 @@ public struct LooseTiles
         even = float4(0.0);
         odd = float4(0.0);
         if (coarse != no_slot && share < 1.0)
-            found = readShadedIn(ground, coarse_at, coarse_since * reaches, 1.0 - share, smoothly, even, odd);
+            found = readShadedIn(ground, coarse, coarse_at, coarse_since, reaches, 1.0 - share, smoothly, even, odd);
         if (fine != no_slot && share > 0.0)
-            found += readShadedIn(ground, fine_at, fine_since * reaches, share, smoothly, even, odd);
+            found += readShadedIn(ground, fine, fine_at, fine_since, reaches, share, smoothly, even, odd);
         return found;
     }
 
-    float4 readShadedIn(LooseGround* ground, float2 at, float fill, float weight, bool smoothly, inout float4 even, inout float4 odd)
+    float4 readShadedIn(LooseGround* ground, uint slot, float2 at, float since, float reaches, float weight, bool smoothly, inout float4 even, inout float4 odd)
     {
-        float4 found = smoothly ? readLooseSmoothly(ground.drawn, at) : readLoose(ground.drawn, at);
-        float left = weight * horizonsUnder(found.x, fill);
-        even += left * (smoothly ? readLooseSmoothly(ground.even, at) : readLoose(ground.even, at));
-        odd += left * (smoothly ? readLooseSmoothly(ground.odd, at) : readLoose(ground.odd, at));
-        return laidOver(found, fill) * weight;
+        float4 found = readLoose(ground.drawn, at, slot_side, smoothly);
+        float since_shaded = max(ground.laid - ground.laid_by_tile[slot].shade, 0.0);
+        float left = weight * horizonsUnder(found.x, since_shaded * reaches);
+        int side = slotSide(ground.shade_cells);
+        float2 shade_at = slotPlace(slot, side, (at - slotPlace(slot, slot_side, float2(0.0))) / float(ground.shade_cells));
+        // A spline over texels that large would leave next to no shade in small holes.
+        bool splined = smoothly && ground.shade_cells == 1;
+        even += left * readLoose(ground.even, shade_at, side, splined);
+        odd += left * readLoose(ground.odd, shade_at, side, splined);
+        return laidOver(found, since * reaches) * weight;
     }
 };
 
-float2 slotPlace(uint slot, float2 cell)
+// Where what lies `within` a tile, in texels, is in an image with places of `side` for them.
+float2 slotPlace(uint slot, int side, float2 within)
 {
-    return float2(int2(slot % slots_per_row, slot / slots_per_row) * slot_side + slot_edge) + cell;
+    return float2(slotCorner(slot, side) + slot_edge) + within;
 }
 
 bool touchedIn(uint* touched, uint slot, float2 cell)
@@ -1140,16 +1174,16 @@ public LooseTiles tilesAt(LooseGround* ground, uint sheet, uint slots, float2 lo
     float2 cell = local / ground.size * float(tile_cells);
     if (at.coarse != no_slot && at.share < 1.0)
     {
-        at.coarse_at = slotPlace(at.coarse, cell);
+        at.coarse_at = slotPlace(at.coarse, slot_side, cell);
         at.touched = touchedIn(ground.touched, at.coarse, cell);
-        at.coarse_since = max(ground.laid - ground.laid_by_tile[at.coarse], 0.0);
+        at.coarse_since = max(ground.laid - ground.laid_by_tile[at.coarse].cells, 0.0);
     }
     if (at.fine == no_slot)
         return at;
     cell = (local / ground.part_size - float2(part)) * float(tile_cells);
-    at.fine_at = slotPlace(at.fine, cell);
+    at.fine_at = slotPlace(at.fine, slot_side, cell);
     at.touched = at.touched || touchedIn(ground.touched, at.fine, cell);
-    at.fine_since = max(ground.laid - ground.laid_by_tile[at.fine], 0.0);
+    at.fine_since = max(ground.laid - ground.laid_by_tile[at.fine].cells, 0.0);
     return at;
 }
 

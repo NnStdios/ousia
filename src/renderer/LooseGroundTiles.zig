@@ -79,6 +79,20 @@ const Key = struct {
     }
 };
 
+/// How much of `State.laid` a tile's cells have, and had when their shade was worked out, m; must match `LooseLaid` in
+/// `shaders/loose_ground.slang`.
+pub const Laid = extern struct { cells: f32 = 0, shade: f32 = 0 };
+
+/// A tile whose shade is to be worked out, the one with the least `rank` first.
+const Unshaded = struct {
+    slot: u32,
+    rank: f32,
+
+    fn isBefore(_: void, a: Unshaded, b: Unshaded) bool {
+        return a.rank < b.rank;
+    }
+};
+
 const Tile = struct {
     key: Key,
     /// Everything pressed into it has to be pressed in again.
@@ -92,6 +106,10 @@ const Tile = struct {
     /// `Moment.laid` and `depth` as its cells have them.
     laid: f32 = 0,
     depth: f32 = 0,
+    /// Its `laid` when its shade was last worked out; null before that.
+    shaded: ?f32 = null,
+    /// For how many frames its shade has waited to be worked out anew; 0 where it is as its cells are.
+    unshaded_frames: u8 = 0,
 
     fn wake(tile: *Tile) void {
         tile.steps = settle_steps;
@@ -132,10 +150,13 @@ eye: Vec3 = .zero,
 /// Where to go on giving tiles what was laid.
 change_next: usize = 0,
 /// What the last `plan` found: the tiles to press into, those that slide,
-/// and those whose picture changed.
+/// those whose picture changed, and those whose shade is to be worked out.
 stamped: std.ArrayList(Job) = .empty,
 sliding: std.ArrayList(Job) = .empty,
 changed: std.ArrayList(Job) = .empty,
+shaded: std.ArrayList(Job) = .empty,
+/// Reused for those that wait for theirs.
+unshaded: std.ArrayList(Unshaded) = .empty,
 /// Places of presses, which `Job.first_press` is an index into.
 press_indices: std.ArrayList(u32) = .empty,
 
@@ -160,6 +181,8 @@ pub fn init(gpa: std.mem.Allocator, ground: LooseGround) std.mem.Allocator.Error
     var result: LooseGroundTiles = .{ .gpa = gpa, .ground = ground, .reach = ground.fineReach(), .bounds = bounds, .next_there = next_there, .tiles = tiles, .slots = slots, .sequences = sequences, .pressed_parts = pressed_parts };
     errdefer result.by_distance.deinit(gpa);
     try result.by_distance.ensureTotalCapacity(gpa, slots_max);
+    errdefer result.unshaded.deinit(gpa);
+    try result.unshaded.ensureTotalCapacity(gpa, slots_max);
     errdefer result.places.deinit(gpa);
     errdefer result.free.deinit(gpa);
     try result.places.ensureTotalCapacity(gpa, @intCast(ground.sheets.len));
@@ -198,6 +221,8 @@ pub fn deinit(tiles: *LooseGroundTiles) void {
     tiles.stamped.deinit(gpa);
     tiles.sliding.deinit(gpa);
     tiles.changed.deinit(gpa);
+    tiles.shaded.deinit(gpa);
+    tiles.unshaded.deinit(gpa);
     tiles.press_indices.deinit(gpa);
 }
 
@@ -214,9 +239,9 @@ pub fn laidInCells(laid: f32) f32 {
     return @floor(laid / laid_step) * laid_step;
 }
 
-/// Writes by slot how much the cells of its tile were given, into as many as there are slots.
-pub fn writeLaid(tiles: *const LooseGroundTiles, out: []f32) void {
-    for (tiles.tiles, out) |*slot, *laid| laid.* = if (slot.*) |*tile| tile.laid else 0;
+/// Writes what each slot's tile has, into as many as there are slots.
+pub fn writeLaid(tiles: *const LooseGroundTiles, out: []Laid) void {
+    for (tiles.tiles, out) |*slot, *laid| laid.* = if (slot.*) |*tile| .{ .cells = tile.laid, .shade = tile.shaded orelse tile.laid } else .{};
 }
 
 /// Has every tile made again, as when it is to slide in another way.
@@ -295,6 +320,8 @@ pub const Moment = struct {
     /// By `laidInCells`.
     laid: f32 = 0,
     depth: f32 = 0,
+    /// How many tiles may have their shade worked out; 0 where there is none.
+    shaded_max: u32 = slots_max,
 };
 
 /// Lists the work of a frame, `fresh` being the places in `presses` of those that came since the last,
@@ -302,7 +329,7 @@ pub const Moment = struct {
 /// and forgotten: a tile that is made later lacks them.
 pub fn plan(tiles: *LooseGroundTiles, presses: []const Press, fresh: []const u32, moment: Moment) std.mem.Allocator.Error!void {
     const gpa = tiles.gpa;
-    for ([_]*std.ArrayList(Job){ &tiles.stamped, &tiles.sliding, &tiles.changed }) |list| {
+    for ([_]*std.ArrayList(Job){ &tiles.stamped, &tiles.sliding, &tiles.changed, &tiles.shaded }) |list| {
         list.clearRetainingCapacity();
         try list.ensureTotalCapacity(gpa, tiles.tiles.len);
     }
@@ -327,6 +354,7 @@ pub fn plan(tiles: *LooseGroundTiles, presses: []const Press, fresh: []const u32
         if (tiles.isPressedInto(tile, presses, new_first)) try tiles.wake(tile.key, &moment);
     }
     for (0..tiles.tiles.len) |slot| if (tiles.tiles[slot] != null) try tiles.listPresses(@intCast(slot), presses, new_first, &moment);
+    const any_pressed = tiles.stamped.items.len > 0;
     tiles.listChanged(&moment);
     for (tiles.tiles, 0..) |*slot, i| if (slot.*) |*tile| {
         const slides = moment.steps > 0 and tile.steps > 0;
@@ -337,13 +365,15 @@ pub fn plan(tiles: *LooseGroundTiles, presses: []const Press, fresh: []const u32
             };
             tiles.sliding.appendAssumeCapacity(job);
         }
-        if (slides or tile.job != none or tile.easing > 0 or tiles.isBesideStamped(tile.key)) {
+        if (slides or tile.job != none or tile.easing > 0 or (any_pressed and tiles.isBesidePressed(tile.key))) {
             var job = tiles.jobOf(@intCast(i));
             tile.easing = if (slides) ease_seconds else @max(tile.easing - moment.seconds, 0);
             job.arrives = @intFromBool(tile.easing == 0);
             tiles.changed.appendAssumeCapacity(job);
+            tile.unshaded_frames = @max(tile.unshaded_frames, 1);
         }
     };
+    if (moment.shaded_max > 0) tiles.listShaded(moment.shaded_max);
     for (tiles.tiles) |*slot| if (slot.*) |*tile| {
         tile.stale = false;
         if (moment.steps > 0) tile.steps -|= @intCast(@min(moment.steps, settle_steps));
@@ -679,6 +709,27 @@ fn listChanged(tiles: *LooseGroundTiles, moment: *const Moment) void {
     }
 }
 
+/// Lists the tiles to have their shade worked out anew, up to `most`; the others wait. Those that never had any
+/// are listed too, to be emptied of what the last tile there left.
+fn listShaded(tiles: *LooseGroundTiles, most: u32) void {
+    tiles.unshaded.clearRetainingCapacity();
+    for (tiles.tiles, 0..) |*slot, i| if (slot.*) |*tile| {
+        if (tile.unshaded_frames == 0) continue;
+        tiles.unshaded.appendAssumeCapacity(.{ .slot = @intCast(i), .rank = tiles.distanceTo(tile.key) / @as(f32, @floatFromInt(tile.unshaded_frames)) });
+    };
+    if (tiles.unshaded.items.len > most) std.mem.sortUnstable(Unshaded, tiles.unshaded.items, {}, Unshaded.isBefore);
+    for (tiles.unshaded.items, 0..) |one, i| {
+        const tile = &tiles.tiles[one.slot].?;
+        const waits = i >= most;
+        tile.unshaded_frames = if (waits) tile.unshaded_frames +| 1 else 0;
+        if (waits and tile.shaded != null) continue;
+        var job = tiles.jobOf(one.slot);
+        job.reset = @intFromBool(waits);
+        tiles.shaded.appendAssumeCapacity(job);
+        tile.shaded = tile.laid;
+    }
+}
+
 fn jobOf(tiles: *const LooseGroundTiles, slot: u32) Job {
     const key = tiles.tiles[slot].?.key;
     var around: [Sheet.neighbors.len]u32 = undefined;
@@ -687,13 +738,15 @@ fn jobOf(tiles: *const LooseGroundTiles, slot: u32) Job {
     return .{ .sheet = key.sheet, .slot = slot, .part = tiles.partOf(key), .cell_size = size / tile_cells, .around = around };
 }
 
-/// Whether what is drawn of the tile reaches into one that was just stamped.
-fn isBesideStamped(tiles: *const LooseGroundTiles, key: Key) bool {
-    if (tiles.stamped.items.len == 0) return false;
+/// Whether what is drawn of the tile reaches into one that is new or was just pressed into. One that was only given what
+/// was laid looks the same from there: `shownHeight` in `shaders/loose_ground_sim.slang` reckons with that.
+fn isBesidePressed(tiles: *const LooseGroundTiles, key: Key) bool {
     for (0..Sheet.neighbors.len) |side| {
         const beside = tiles.keyBeside(key, side) orelse continue;
         const slot = tiles.slotAt(beside);
-        if (slot != none and tiles.tiles[slot].?.job != none) return true;
+        if (slot == none) continue;
+        const job = tiles.tiles[slot].?.job;
+        if (job != none and (tiles.stamped.items[job].press_count > 0 or tiles.stamped.items[job].reset != 0)) return true;
     }
     return false;
 }
@@ -832,9 +885,9 @@ test "tiles are given what is laid in the same steps, whenever they were made" {
     const presses = [_]Press{ testPress(0.2, 0), testPress(4.1, 0) };
     try tiles.plan(&presses, placesFrom(0, 1), .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0101) });
     try tiles.plan(&presses, placesFrom(1, 1), .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0119) });
-    var laid: [slots_max]f32 = undefined;
+    var laid: [slots_max]Laid = undefined;
     tiles.writeLaid(&laid);
-    for (tiles.tiles, laid) |slot, given| try testing.expectApproxEqAbs(if (slot != null) @as(f32, 0.01) else 0, given, 1e-6);
+    for (tiles.tiles, laid) |slot, given| try testing.expectApproxEqAbs(if (slot != null) @as(f32, 0.01) else 0, given.cells, 1e-6);
     try tiles.plan(&presses, &.{}, .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0119) });
     try testing.expectEqual(0, tiles.changed.items.len);
     try tiles.plan(&presses, &.{}, .{ .eye = far, .steps = 0, .seconds = 1, .laid = laidInCells(0.0121) });
@@ -1013,4 +1066,34 @@ test "which parts were pressed into does not go by where the camera is" {
         try testing.expectEqual(from_far, tiles.pressed_parts[0]);
         for (0..16) |part| if (tiles.slotOf(0, part) != none) try testing.expect(from_far >> @intCast(part) & 1 != 0);
     }
+}
+
+test "shade is worked out for the nearest tiles first, for every tile in the end, and none is left with what was there before it" {
+    const ground = try testGround();
+    defer freeGround(&ground);
+    var tiles: LooseGroundTiles = try .init(testing.allocator, ground);
+    defer tiles.deinit();
+    const presses = [_]Press{ testPress(0.6, 0), testPress(1.8, 0), testPress(3, 0) };
+    const eye: Vec3 = .{ .x = 0.6, .y = 1.7, .z = 0.6 };
+    try tiles.plan(&presses, placesFrom(0, 3), .{ .eye = eye, .steps = 0, .seconds = 1, .fine = false, .shaded_max = 1 });
+    try testing.expectEqual(3, tiles.changed.items.len);
+    try testing.expectEqual(3, tiles.shaded.items.len);
+    for (tiles.shaded.items, [_]u32{ 0, 1, 1 }) |job, reset| try testing.expectEqual(reset, job.reset);
+    try testing.expectEqual(0, tiles.shaded.items[0].sheet);
+    var seen: [3]bool = .{ true, false, false };
+    for (0..2) |_| {
+        try tiles.plan(&presses, &.{}, .{ .eye = eye, .steps = 0, .seconds = 1, .fine = false, .laid = 0.1, .shaded_max = 1 });
+        try testing.expectEqual(1, tiles.shaded.items.len);
+        try testing.expectEqual(0, tiles.shaded.items[0].reset);
+        seen[tiles.shaded.items[0].sheet] = true;
+    }
+    for (0..8) |_| {
+        for (tiles.shaded.items) |job| seen[job.sheet] = true;
+        try tiles.plan(&presses, &.{}, .{ .eye = eye, .steps = 0, .seconds = 1, .fine = false, .laid = 0.1, .shaded_max = 1 });
+    }
+    try testing.expectEqual([3]bool{ true, true, true }, seen);
+    try testing.expectEqual(0, tiles.shaded.items.len);
+    var laid: [slots_max]Laid = undefined;
+    tiles.writeLaid(&laid);
+    for (laid) |given| try testing.expectEqual(given.cells, given.shade);
 }

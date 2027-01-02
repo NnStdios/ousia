@@ -453,7 +453,7 @@ pub fn smoothLooseGround(backend: *Backend) void {
 
 /// Moves it on; see `Renderer.stepLooseGround`.
 pub fn stepLooseGround(backend: *Backend, seconds: f32, state: LooseGround.State) void {
-    backend.recorder.loose_ground.step(seconds, state);
+    backend.recorder.loose_ground.step(seconds, state, backend.frames.submitted);
 }
 
 /// Sets how ground fog is drawn; see `Renderer.setGroundFogQuality`.
