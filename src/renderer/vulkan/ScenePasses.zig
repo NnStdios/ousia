@@ -19,6 +19,7 @@ const GpuAllocator = @import("GpuAllocator.zig");
 const GpuTimers = @import("GpuTimers.zig");
 const GroundFogPass = @import("GroundFogPass.zig");
 const GroundFogSim = @import("GroundFogSim.zig");
+const HiddenPass = @import("HiddenPass.zig");
 const LooseGroundPass = @import("LooseGroundPass.zig");
 const LooseGroundSim = @import("LooseGroundSim.zig");
 const MeshPass = @import("MeshPass.zig");
@@ -26,6 +27,7 @@ const Meshes = @import("Meshes.zig");
 const MeshParts = @import("MeshParts.zig");
 const ParticlePass = @import("ParticlePass.zig");
 const ParticleView = @import("ParticleView.zig");
+const Pipeline = @import("Pipeline.zig");
 const PipelineVariants = @import("PipelineVariants.zig");
 const PixelRect = @import("PixelRect.zig");
 const PipelineWarmUp = @import("PipelineWarmUp.zig");
@@ -53,7 +55,7 @@ const Mat4 = core.math.Mat4;
 /// Owns the passes; free with `deinit` once the GPU is done with them. Main thread only.
 pub const ScenePasses = @This();
 
-pub const Error = TransparentPass.Error || ParticleView.Error || ReflectionRays.Error || SubsurfacePass.Error || GroundFogPass.Error;
+pub const Error = TransparentPass.Error || ParticleView.Error || ReflectionRays.Error || SubsurfacePass.Error || GroundFogPass.Error || HiddenPass.Error;
 
 /// A draw list as one camera sees it, its data in the frame's memory.
 pub const Scene = struct {
@@ -157,6 +159,7 @@ transparent_pass: TransparentPass = .{},
 subsurface: SubsurfacePass,
 ground_fog_pass: GroundFogPass = .{},
 loose_ground_pass: LooseGroundPass = .{},
+hidden_pass: HiddenPass,
 dynamic_lights: DynamicLights,
 reflection_probes: ReflectionProbeList,
 layer_tables: LayerTables.Addresses,
@@ -186,7 +189,7 @@ warned_stale_overlay: bool = false,
 
 /// `layer_tables` are read by every scene's layered materials.
 pub fn init(gpa: std.mem.Allocator, layer_tables: LayerTables.Addresses) std.mem.Allocator.Error!ScenePasses {
-    return .{ .gpa = gpa, .subsurface = .init(gpa), .dynamic_lights = try .init(gpa), .reflection_probes = .init(gpa), .layer_tables = layer_tables };
+    return .{ .gpa = gpa, .subsurface = .init(gpa), .hidden_pass = .init(gpa), .dynamic_lights = try .init(gpa), .reflection_probes = .init(gpa), .layer_tables = layer_tables };
 }
 
 pub fn deinit(passes: *ScenePasses, context: *const Context, allocator: *GpuAllocator, builder: PipelineVariants.Builder) void {
@@ -199,6 +202,7 @@ pub fn deinit(passes: *ScenePasses, context: *const Context, allocator: *GpuAllo
     passes.subsurface.deinit(context, allocator, builder);
     passes.ground_fog_pass.deinit(context, allocator, builder);
     passes.loose_ground_pass.deinit(passes.gpa, context, allocator);
+    passes.hidden_pass.deinit(context, allocator);
     passes.dynamic_lights.deinit();
     passes.reflection_probes.deinit();
     passes.scenes.deinit(passes.gpa);
@@ -208,7 +212,6 @@ pub fn deinit(passes: *ScenePasses, context: *const Context, allocator: *GpuAllo
 pub fn reset(passes: *ScenePasses) void {
     passes.scenes.clearRetainingCapacity();
     passes.transparent_pass.reset();
-    passes.loose_ground_pass.reset();
     passes.subsurface.pieces.clearRetainingCapacity();
 }
 
@@ -310,6 +313,34 @@ pub fn mayPause(passes: *const ScenePasses, index: u32) bool {
     const scene = &passes.scenes.items[index];
     const apart = passes.subsurface.settings.drawsApart() and scene.light == .all and scene.scattering.any();
     return apart or scene.ground_fog != null or scene.particles != null or passes.transparent_pass.mayPause(scene.transparent);
+}
+
+/// What draws the depth of scene `index`'s world alone into one like `format`; null when nothing would be left out for
+/// it, or until that is compiled in the background.
+pub fn hiderFor(passes: *ScenePasses, builder: PipelineVariants.Builder, index: u32, parts: Frame.Parts, format: vk.Format, textures: *const Textures) Error!?Pipeline {
+    const scene = &passes.scenes.items[index];
+    if (!parts.world or scene.list.world == null or scene.loose_ground == null) return null;
+    const pipeline = try passes.world_pass.depthPipeline(builder, format);
+    return if (try passes.hidden_pass.isReady(builder, textures)) pipeline else null;
+}
+
+/// Draws the depth of scene `index`'s world with what `hiderFor` gave, into a rendering of that alone.
+pub fn recordHider(passes: *ScenePasses, pipeline: Pipeline, index: u32, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, meshes: *const Meshes, textures: *const Textures, layout: frame_plan.Layout) void {
+    const scene = &passes.scenes.items[index];
+    passes.world_pass.recordDepth(pipeline, vkd, command_buffer, meshes, textures, scene.list.world.?, scene.constants, scene.frustum, depth.layerViewport(contentViewport(layout), .scene), rect2d(layout.placement.dst));
+}
+
+/// Has `record` leave out what of scene `index` lies behind what `recordHider` drew, which is at `depth_slot` among the
+/// bindless textures, ready for compute shaders to read.
+pub fn leaveOutHidden(passes: *ScenePasses, index: u32, r: HiddenPass.Recording, depth_slot: u32, extent: vk.Extent2D, layout: frame_plan.Layout) Error!void {
+    const scene = &passes.scenes.items[index];
+    const ground = &scene.loose_ground.?;
+    ground.place = try passes.hidden_pass.record(r, .{
+        .depth = depth_slot,
+        .extent = extent,
+        .view_projection = scene.view_projection,
+        .viewport = depth.layerViewport(contentViewport(layout), .scene),
+    }, ground.asked);
 }
 
 /// What `record` draws with and into.

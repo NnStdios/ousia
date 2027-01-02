@@ -45,9 +45,11 @@ public struct WorldVertex
     public float2 lightmap_uv : TEXCOORD1;
 };
 
+// Exactly the same in every shader, or what is hidden behind a depth drawn by another would show as holes along edges.
 public float4 worldPosition(float3 world)
 {
-    return mul(float4(world, 1.0), draw.scene.view_projection);
+    precise float4 position = mul(float4(world, 1.0), draw.scene.view_projection);
+    return position;
 }
 
 public float3 worldCamera()

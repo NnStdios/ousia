@@ -75,11 +75,7 @@ pub fn select(pieces: *LooseGroundPieces, all: []const LooseGroundSkin.Piece, by
     try pieces.findTiles(all.len, by_sheet, fine_parts, tiles, is_opened);
     pieces.found.clearRetainingCapacity();
     for (all, 0..) |*piece, i| {
-        const box: core.math.Aabb = .{
-            .min = piece.box.min.sub(.{ .x = wraps, .y = wraps, .z = wraps }),
-            .max = piece.box.max.add(.{ .x = wraps, .y = rise_most * depth, .z = wraps }),
-        };
-        if (frustum.intersects(box)) try pieces.found.append(pieces.gpa, .{ .piece = @intCast(i), .distance = piece.awayFrom(eye) });
+        if (frustum.intersects(boxAt(piece, depth))) try pieces.found.append(pieces.gpa, .{ .piece = @intCast(i), .distance = piece.awayFrom(eye) });
     }
     try pieces.order();
     pieces.seen.clearRetainingCapacity();
@@ -99,6 +95,14 @@ pub fn select(pieces: *LooseGroundPieces, all: []const LooseGroundSkin.Piece, by
 }
 
 const wraps = LooseGround.skin_wraps_most;
+
+/// Holds all of `piece` wherever its corners are put, the ground lying up to `depth` deep, m.
+pub fn boxAt(piece: *const LooseGroundSkin.Piece, depth: f32) core.math.Aabb {
+    return .{
+        .min = piece.box.min.sub(.{ .x = wraps, .y = wraps, .z = wraps }),
+        .max = piece.box.max.add(.{ .x = wraps, .y = rise_most * depth, .z = wraps }),
+    };
+}
 
 /// Fills `slots`, `slots_by_sheet`, `is_pressed`, and `is_opened`.
 fn findTiles(pieces: *LooseGroundPieces, piece_count: usize, by_sheet: []const u32, fine_parts: u32, tiles: *const LooseGroundTiles, is_opened: []const bool) std.mem.Allocator.Error!void {

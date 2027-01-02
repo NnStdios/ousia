@@ -45,6 +45,8 @@ pub const Candidate = struct {
     /// Whether it divides triangles into finer ones.
     tessellation: bool,
     storage_image_formats: bool,
+    /// Of many draws at once, each with a first instance.
+    indirect_draws: bool,
     swapchain: bool,
     /// See `PhysicalDevice.ray_queries`.
     ray_queries: bool,
@@ -75,6 +77,7 @@ pub const Rejection = enum {
     no_dual_source_blend,
     no_clip_distance,
     no_storage_image_formats,
+    no_indirect_draws,
     no_swapchain,
     no_graphics_queue,
     no_present_queue,
@@ -92,6 +95,7 @@ pub const Rejection = enum {
             .no_dual_source_blend => "no dual-source blending",
             .no_clip_distance => "no clip distances",
             .no_storage_image_formats => "no storage images of extended formats",
+            .no_indirect_draws => "no draws from the GPU's own memory",
             .no_swapchain => "no VK_KHR_swapchain",
             .no_graphics_queue => "no graphics queue",
             .no_present_queue => "no queue can present to the window",
@@ -189,6 +193,7 @@ pub fn evaluate(candidate: Candidate) Verdict {
     if (!candidate.dual_source_blend) return .{ .rejected = .no_dual_source_blend };
     if (!candidate.clip_distance) return .{ .rejected = .no_clip_distance };
     if (!candidate.storage_image_formats) return .{ .rejected = .no_storage_image_formats };
+    if (!candidate.indirect_draws) return .{ .rejected = .no_indirect_draws };
     if (!candidate.swapchain) return .{ .rejected = .no_swapchain };
 
     var graphics: ?u32 = null;
@@ -267,6 +272,7 @@ fn describe(
         .clip_distance = features.features.shader_clip_distance == .true,
         .tessellation = features.features.tessellation_shader == .true,
         .storage_image_formats = features.features.shader_storage_image_extended_formats == .true,
+        .indirect_draws = features.features.multi_draw_indirect == .true and features.features.draw_indirect_first_instance == .true,
         .swapchain = hasExtensions(extensions, &.{vk.device_extensions.khr_swapchain.name}),
         .ray_queries = traces and acceleration_structure.acceleration_structure == .true and ray_query.ray_query == .true,
         .checkpoints = hasExtensions(extensions, &.{vk.device_extensions.nv_device_diagnostic_checkpoints.name}),
@@ -340,6 +346,7 @@ fn testCandidate(kind: vk.PhysicalDeviceType, families: []const Candidate.Family
         .dual_source_blend = true,
         .clip_distance = true,
         .storage_image_formats = true,
+        .indirect_draws = true,
         .swapchain = true,
         .ray_queries = true,
         .checkpoints = true,

@@ -55,6 +55,12 @@ pub const State = struct {
         .access = .{ .shader_sampled_read = true },
         .layout = .read_only_optimal,
     };
+    /// As `sampled`, by compute shaders.
+    pub const computed_from: State = .{
+        .stage = .{ .compute_shader = true },
+        .access = .{ .shader_sampled_read = true },
+        .layout = .read_only_optimal,
+    };
     pub const copy_from: State = .{
         .stage = .{ .all_transfer = true },
         .access = .{ .transfer_read = true },

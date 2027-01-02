@@ -132,6 +132,8 @@ const Variant = enum {
 };
 
 variants: std.EnumArray(Variant, PipelineVariants) = .initFill(.{}),
+/// Of `depthPipeline`.
+depth: PipelineVariants = .{},
 /// Those that a surface needed extras in.
 wanted: Pipelines.Wanted = .initFill(.empty),
 /// What `findOrder` found: each surface's index in the low half, below what it
@@ -146,6 +148,7 @@ warned_bad_surface: bool = false,
 /// Frees the pipelines. The GPU must be done with them.
 pub fn deinit(pass: *WorldPass, builder: PipelineVariants.Builder) void {
     for (&pass.variants.values) |*variants| variants.free(builder);
+    pass.depth.free(builder);
     pass.order.deinit(builder.gpa);
 }
 
@@ -286,6 +289,62 @@ fn findOrder(pass: *WorldPass, gpa: std.mem.Allocator, world: []const DrawList.W
     std.mem.sortUnstable(u64, pass.order.items, {}, std.sort.asc(u64));
 }
 
+/// How much farther than the surfaces themselves `recordDepth` has them, in the steps `Pipeline.Desc.depth_bias` counts:
+/// 1/8192 of the distance, much more than rounding, so that they are not hidden by it.
+const depth_behind = 1024;
+
+/// What `recordDepth` draws with into depth like `format`; null until it is compiled in the background.
+pub fn depthPipeline(pass: *WorldPass, builder: PipelineVariants.Builder, format: vk.Format) std.mem.Allocator.Error!?Pipeline {
+    var desc = pipelineDesc();
+    desc.fragment_entry = null;
+    desc.depth_bias = -depth_behind;
+    desc.name = "world depth";
+    return pass.depth.getCompiled(builder, .{ .color_format = .undefined, .depth_format = format }, desc);
+}
+
+/// Records only the depth of `world`'s surfaces that `frustum` may see and that hide all behind them, as `record` has it
+/// but for `depth_behind`.
+pub fn recordDepth(pass: *WorldPass, pipeline: Pipeline, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, meshes: *const Meshes, textures: *const Textures, world: DrawList.World, scene: vk.DeviceAddress, frustum: Frustum, viewport: vk.Viewport, scissor: vk.Rect2D) void {
+    const mesh = meshes.get(world.mesh) orelse return warnOnce(&pass.warned_stale_mesh, stale_mesh_message);
+    vkd.cmdSetViewport(command_buffer, 0, &.{viewport});
+    vkd.cmdSetScissor(command_buffer, 0, &.{scissor});
+    vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
+    vkd.cmdBindPipeline(command_buffer, .graphics, pipeline.handle);
+    vkd.cmdBindDescriptorSets(command_buffer, .graphics, pipeline.layout, 0, &.{textures.set}, null);
+    const constants: DrawConstants = .{ .material = undefined, .vertices = mesh.vertices, .scene = scene, .shader_data = 0, .sections = 0, .lightmap = 0, .sky_lightmaps = 0 };
+    vkd.cmdPushConstants(command_buffer, pipeline.layout, push_constant_stages, 0, @sizeOf(DrawConstants), &constants);
+    var run: DepthRun = .{};
+    for (world.surfaces) |*surface| {
+        if (!hidesAll(surface.material) or @as(u64, surface.first_index) + surface.index_count > mesh.index_count or !frustum.intersects(surface.bounds)) continue;
+        const cull = MaterialConstants.cullMode(surface.material);
+        if (run.first_index + run.index_count == surface.first_index and run.cull == cull) {
+            run.index_count += surface.index_count;
+            continue;
+        }
+        run.record(vkd, command_buffer);
+        run = .{ .first_index = surface.first_index, .index_count = surface.index_count, .cull = cull };
+    }
+    run.record(vkd, command_buffer);
+}
+
+/// Neighbouring surfaces drawn as one.
+const DepthRun = struct {
+    first_index: u32 = 0,
+    index_count: u32 = 0,
+    cull: vk.CullModeFlags = .{},
+
+    fn record(run: DepthRun, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer) void {
+        if (run.index_count == 0) return;
+        vkd.cmdSetCullMode(command_buffer, run.cull);
+        vkd.cmdDrawIndexed(command_buffer, run.index_count, 1, run.first_index, 0, 0);
+    }
+};
+
+/// Whether nothing behind a surface of `material` is seen. A game's shader may cut holes, or move its corners.
+fn hidesAll(material: *const Material) bool {
+    return !material.isTransparent() and material.alpha_cutoff == 0 and material.shader == null;
+}
+
 /// How much farther a surface may be than another and still count as about as near, m.
 const band_width = 4;
 
@@ -339,7 +398,7 @@ pub fn recordOne(
 /// Binds the world's indices; null for a destroyed mesh (logged once).
 fn begin(pass: *WorldPass, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, meshes: *const Meshes, textures: *const Textures, surfaces: SurfaceDrawing, world: DrawList.World, scene: vk.DeviceAddress, frustum: Frustum) ?Recording {
     const mesh = meshes.get(world.mesh) orelse {
-        warnOnce(&pass.warned_stale_mesh, "a draw list's world used a destroyed mesh; skipping it (logged once)");
+        warnOnce(&pass.warned_stale_mesh, stale_mesh_message);
         return null;
     };
     vkd.cmdBindIndexBuffer(command_buffer, mesh.buffer, mesh.index_offset, .uint32);
@@ -419,6 +478,8 @@ pub const LightmapSlots = struct {
 
 /// The fragment stage reads the scene's dynamic lights.
 pub const push_constant_stages: vk.ShaderStageFlags = .{ .vertex = true, .fragment = true };
+
+const stale_mesh_message = "a draw list's world used a destroyed mesh; skipping it (logged once)";
 
 fn warnOnce(warned: *bool, comptime message: []const u8) void {
     if (warned.*) return;

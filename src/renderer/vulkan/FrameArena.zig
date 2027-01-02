@@ -108,6 +108,7 @@ fn addChunk(arena: *FrameArena, size: usize) Error!void {
     var buffer: DynamicBuffer = .init(.{
         .storage_buffer = true,
         .vertex_buffer = true,
+        .indirect_buffer = true,
         .shader_device_address = true,
         .transfer_src = true,
         .acceleration_structure_build_input_read_only_khr = arena.context.gpu.ray_queries,

@@ -49,7 +49,7 @@ pub fn init(instance: *const Instance, gpu: *const PhysicalDevice, host: ?Vulkan
     var buffer_device_address: vk.PhysicalDeviceBufferDeviceAddressFeatures = .{ .p_next = &vulkan13, .buffer_device_address = .true };
     var descriptor_indexing = PhysicalDevice.bindless_features;
     descriptor_indexing.p_next = &buffer_device_address;
-    const features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &descriptor_indexing, .features = .{ .texture_compression_bc = .true, .shader_clip_distance = .true, .tessellation_shader = if (gpu.tessellation) .true else .false, .shader_storage_image_extended_formats = .true, .sampler_anisotropy = .true, .dual_src_blend = .true, .shader_sampled_image_array_dynamic_indexing = .true } };
+    const features: vk.PhysicalDeviceFeatures2 = .{ .p_next = &descriptor_indexing, .features = .{ .texture_compression_bc = .true, .shader_clip_distance = .true, .tessellation_shader = if (gpu.tessellation) .true else .false, .shader_storage_image_extended_formats = .true, .sampler_anisotropy = .true, .dual_src_blend = .true, .multi_draw_indirect = .true, .draw_indirect_first_instance = .true, .shader_sampled_image_array_dynamic_indexing = .true } };
     var extensions_buffer: [4 + PhysicalDevice.ray_query_extensions.len][*:0]const u8 = undefined;
     var extensions: std.ArrayList([*:0]const u8) = .initBuffer(&extensions_buffer);
     extensions.appendAssumeCapacity(vk.device_extensions.khr_swapchain.name);

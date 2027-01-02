@@ -65,6 +65,8 @@ pub const Desc = struct {
     depth_write: bool = true,
     /// Keeps the farther of two depths in place of the nearer.
     depth_farthest: bool = false,
+    /// Makes depth this many of the smallest steps a float there has nearer.
+    depth_bias: f32 = 0,
     /// Which winding, as seen on screen with +Y up, faces the camera; the back is culled.
     front_face: vk.FrontFace = .counter_clockwise,
     /// Which side is not drawn, unless `dynamic_cull_mode`.
@@ -214,8 +216,8 @@ pub fn init(gpa: std.mem.Allocator, device: *const Device, cache: vk.PipelineCac
             // Vulkan judges winding in framebuffer space. The flipped viewport
             // keeps that matching +Y-up clip space.
             .front_face = desc.front_face,
-            .depth_bias_enable = .false,
-            .depth_bias_constant_factor = 0,
+            .depth_bias_enable = if (desc.depth_bias != 0) .true else .false,
+            .depth_bias_constant_factor = desc.depth_bias,
             .depth_bias_clamp = 0,
             .depth_bias_slope_factor = 0,
             .line_width = 1,

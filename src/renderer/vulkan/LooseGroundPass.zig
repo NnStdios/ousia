@@ -9,6 +9,7 @@ const Context = @import("Context.zig");
 const FrameArena = @import("FrameArena.zig");
 const GpuAllocator = @import("GpuAllocator.zig");
 const GpuBuffer = @import("GpuBuffer.zig");
+const HiddenPass = @import("HiddenPass.zig");
 const LooseGroundSim = @import("LooseGroundSim.zig");
 const MaterialConstants = @import("MaterialConstants.zig").MaterialConstants;
 const Pipeline = @import("Pipeline.zig");
@@ -18,7 +19,7 @@ const WorldPass = @import("WorldPass.zig");
 const Frustum = @import("../Frustum.zig");
 const LooseGround = @import("../LooseGround.zig");
 const LooseGroundSkin = @import("../LooseGroundSkin.zig");
-const Seen = @import("../LooseGroundPieces.zig").Seen;
+const LooseGroundPieces = @import("../LooseGroundPieces.zig");
 const tunnels_ = @import("../LooseGroundTunnels.zig").LooseGroundTunnels;
 
 const Vec3 = core.math.Vec3;
@@ -72,8 +73,9 @@ pub const finer_stages: vk.ShaderStageFlags = .{ .vertex = true, .tessellation_c
 
 /// Of tunnels and of the rows round edges, made with the first ground.
 indices: ?GpuBuffer = null,
-/// Of all scenes of a frame.
-seen: std.ArrayList(Seen) = .empty,
+/// Reused for those of a scene.
+draws: std.EnumArray(Part, std.ArrayList(HiddenPass.Draw)) = .initFill(.empty),
+boxes: std.ArrayList(HiddenPass.Box) = .empty,
 warned: bool = false,
 /// Whether triangles can be divided into finer ones.
 has_finer: bool = false,
@@ -84,14 +86,71 @@ pub const Prepared = struct {
     ground: vk.DeviceAddress,
     /// Of tunnels, those near and far.
     tunnel_counts: [2]u32,
-    /// Which of `seen` it draws.
-    first_seen: usize,
-    seen_count: usize,
+    draws: std.EnumArray(Part, Range),
+    /// What of them may be hidden.
+    asked: HiddenPass.Asked,
+    /// Where they are drawn from.
+    place: HiddenPass.Place,
+
+    fn drawPart(prepared: *const Prepared, vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, part: Part) void {
+        const range = prepared.draws.get(part);
+        const stride = @sizeOf(HiddenPass.Draw);
+        if (range.count > 0) vkd.cmdDrawIndexedIndirect(command_buffer, prepared.place.buffer, prepared.place.offset + @as(u64, range.first) * stride, range.count, stride);
+    }
 };
+
+/// What of its pieces is drawn alike.
+const Part = enum {
+    /// What goes round their edges.
+    edges,
+    /// The same of those whose backs are seen, through holes in them.
+    opened_edges,
+    /// The tops from below.
+    undersides,
+    tops,
+    /// Those with triangles divided into finer ones.
+    finer_tops,
+    /// What hides the cracks between one and those next to it.
+    seams,
+
+    fn has(part: Part, seen: LooseGroundPieces.Seen) bool {
+        return switch (part) {
+            .edges => !seen.is_opened,
+            .opened_edges => seen.is_opened,
+            .undersides => seen.is_over,
+            .tops => !seen.is_finer,
+            .finer_tops => seen.is_finer,
+            .seams => true,
+        };
+    }
+
+    /// Of `piece`, seen as `seen`.
+    fn command(part: Part, piece: *const LooseGroundSkin.Piece, seen: LooseGroundPieces.Seen) vk.DrawIndexedIndirectCommand {
+        const level = &piece.levels[seen.level];
+        const pressed: u32 = if (seen.is_pressed) LooseGroundSkin.pressed_instance else 0;
+        const rows = skinRowsAt(seen.level);
+        return switch (part) {
+            .edges, .opened_edges => .{ .index_count = skinIndexCount(rows), .instance_count = level.edgeCount(), .first_index = firstSkinIndex(rows), .vertex_offset = skin_edge_first, .first_instance = level.first_run + pressed },
+            .seams => .{ .index_count = skinIndexCount(seam_rows), .instance_count = level.seam_count, .first_index = comptime firstSkinIndex(seam_rows), .vertex_offset = skin_edge_first, .first_instance = level.first_run + level.edgeCount() + pressed },
+            // What its corners slide onto is counted from the first of the piece.
+            .undersides, .tops, .finer_tops => .{
+                .index_count = level.index_count,
+                .instance_count = 1,
+                .first_index = level.first_index,
+                .vertex_offset = @intCast(skin_top_first + piece.first_vertex),
+                .first_instance = piece.first_vertex + pressed + @as(u32, if (part == .undersides) LooseGroundSkin.under_instance else 0),
+            },
+        };
+    }
+};
+
+/// Some of a scene's draws, one after another.
+const Range = struct { first: u32, count: u32 };
 
 /// `gpa` is that of `prepare`.
 pub fn deinit(pass: *LooseGroundPass, gpa: std.mem.Allocator, context: *const Context, allocator: *GpuAllocator) void {
-    pass.seen.deinit(gpa);
+    for (&pass.draws.values) |*draws| draws.deinit(gpa);
+    pass.boxes.deinit(gpa);
     if (pass.indices) |*indices| indices.deinit(context, allocator);
 }
 
@@ -146,11 +205,6 @@ fn tunnelIndices(comptime count: usize, rings: []const usize, step: usize) [coun
     return indices;
 }
 
-/// Forgets the last frame's scenes.
-pub fn reset(pass: *LooseGroundPass) void {
-    pass.seen.clearRetainingCapacity();
-}
-
 /// What a scene seen from `eye` through `frustum` draws, written for this
 /// frame; null for nothing.
 pub fn prepare(pass: *LooseGroundPass, gpa: std.mem.Allocator, arena: *FrameArena, sim: *LooseGroundSim, tunnels: []const LooseGround.Tunnel, frustum: Frustum, eye: Vec3) (FrameArena.Error || std.mem.Allocator.Error)!?Prepared {
@@ -163,8 +217,18 @@ pub fn prepare(pass: *LooseGroundPass, gpa: std.mem.Allocator, arena: *FrameAren
     try cut.update(&sim.ground.?, sim.state.depth, tunnels);
     try pieces.select(skin.pieces, skin.by_sheet, sim.ground.?.fine_parts, sim.state.depth, &plan.tiles, cut.is_opened.items, frustum, eye);
     if (pieces.seen.items.len == 0) return null;
-    const first_seen = pass.seen.items.len;
-    try pass.seen.appendSlice(gpa, pieces.seen.items);
+    try pass.listDraws(gpa, skin.pieces, pieces.seen.items, sim.state.depth);
+    const boxes = try arena.write(std.mem.sliceAsBytes(pass.boxes.items));
+    var ranges: std.EnumArray(Part, Range) = undefined;
+    var draw_count: u32 = 0;
+    for (&ranges.values, &pass.draws.values) |*range, *own| {
+        range.* = .{ .first = draw_count, .count = @intCast(own.items.len) };
+        draw_count += range.count;
+    }
+    const draws = try arena.alloc(draw_count * @sizeOf(HiddenPass.Draw));
+    for (&ranges.values, &pass.draws.values) |range, *own| {
+        @memcpy(draws.bytes[range.first * @sizeOf(HiddenPass.Draw) ..][0 .. own.items.len * @sizeOf(HiddenPass.Draw)], std.mem.sliceAsBytes(own.items));
+    }
     if (pieces.slots.items.len > 0) {
         ground.slots = (try arena.write(std.mem.sliceAsBytes(pieces.slots.items))).address;
         ground.slots_by_sheet = (try arena.write(std.mem.sliceAsBytes(pieces.slots_by_sheet.items))).address;
@@ -177,7 +241,26 @@ pub fn prepare(pass: *LooseGroundPass, gpa: std.mem.Allocator, arena: *FrameAren
         ground.tunnel_starts = (try arena.write(std.mem.asBytes(&cut.starts))).address;
         ground.tunnels_near = (try arena.write(std.mem.sliceAsBytes(cut.near.items))).address;
     }
-    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .tunnel_counts = .{ seen.near, @intCast(seen.all.len - seen.near) }, .first_seen = first_seen, .seen_count = pieces.seen.items.len };
+    return .{ .ground = (try arena.write(std.mem.asBytes(&ground))).address, .tunnel_counts = .{ seen.near, @intCast(seen.all.len - seen.near) }, .draws = ranges, .asked = .{ .boxes = boxes.address, .draws = draws.address, .draw_count = draw_count }, .place = .{ .buffer = draws.buffer, .offset = draws.offset } };
+}
+
+/// Fills `draws` and `boxes` with those of `seen`.
+fn listDraws(pass: *LooseGroundPass, gpa: std.mem.Allocator, pieces: []const LooseGroundSkin.Piece, seen: []const LooseGroundPieces.Seen, depth: f32) std.mem.Allocator.Error!void {
+    pass.boxes.clearRetainingCapacity();
+    try pass.boxes.ensureTotalCapacity(gpa, seen.len);
+    for (&pass.draws.values) |*draws| {
+        draws.clearRetainingCapacity();
+        try draws.ensureTotalCapacity(gpa, seen.len);
+    }
+    for (seen, 0..) |own, box| {
+        const piece = &pieces[own.piece];
+        pass.boxes.appendAssumeCapacity(.of(LooseGroundPieces.boxAt(piece, depth)));
+        for (std.enums.values(Part)) |part| {
+            if (!part.has(own)) continue;
+            const command = part.command(piece, own);
+            if (command.instance_count > 0) pass.draws.getPtr(part).appendAssumeCapacity(.{ .command = command, .box = @intCast(box) });
+        }
+    }
 }
 
 /// Has what draws `draw` compiled in the background, so that it is there once the ground is.
@@ -208,7 +291,6 @@ pub fn record(pass: *LooseGroundPass, sim: *const LooseGroundSim, surfaces: Surf
         .sky_lightmaps = 0,
     };
     const skin = if (sim.skin) |*skin| skin else return;
-    const all = pass.seen.items[prepared.first_seen..][0..prepared.seen_count];
     const plain: Binding = .{ .pipeline = pipeline, .stages = WorldPass.push_constant_stages, .textures = textures, .constants = &constants };
     plain.bind(vkd, command_buffer);
     vkd.cmdBindIndexBuffer(command_buffer, pass.indices.?.handle, 0, .uint16);
@@ -216,25 +298,26 @@ pub fn record(pass: *LooseGroundPass, sim: *const LooseGroundSim, surfaces: Surf
     const near, const far = prepared.tunnel_counts;
     if (near > 0) vkd.cmdDrawIndexed(command_buffer, tunnel_corners, near, 0, 0, 0);
     if (far > 0) vkd.cmdDrawIndexed(command_buffer, tunnel_far_corners, far, tunnel_corners, 0, near);
-    for (all) |own| if (!own.is_opened) drawEdges(vkd, command_buffer, skin.pieces, own);
-    // Their backs are seen through holes in them.
+    prepared.drawPart(vkd, command_buffer, .edges);
     vkd.cmdSetCullMode(command_buffer, .{});
-    for (all) |own| if (own.is_opened) drawEdges(vkd, command_buffer, skin.pieces, own);
+    prepared.drawPart(vkd, command_buffer, .opened_edges);
     vkd.cmdBindIndexBuffer(command_buffer, skin.indices.handle, 0, .uint16);
     vkd.cmdSetCullMode(command_buffer, .{ .front = true });
-    for (all) |own| if (own.is_over) drawTop(vkd, command_buffer, skin.pieces, own, LooseGroundSkin.under_instance);
+    prepared.drawPart(vkd, command_buffer, .undersides);
     vkd.cmdSetCullMode(command_buffer, .{ .back = true });
-    const finer = if (pass.has_finer) try surfaces.looseGroundPipeline(draw.material, shades, .finer) else null;
-    for (all) |own| if (finer == null or !own.is_finer) drawTop(vkd, command_buffer, skin.pieces, own, 0);
-    if (finer) |finer_pipeline| {
-        const binding: Binding = .{ .pipeline = finer_pipeline, .stages = finer_stages, .textures = textures, .constants = &constants };
-        binding.bind(vkd, command_buffer);
-        for (all) |own| if (own.is_finer) drawTop(vkd, command_buffer, skin.pieces, own, 0);
-        plain.bind(vkd, command_buffer);
+    prepared.drawPart(vkd, command_buffer, .tops);
+    if (prepared.draws.get(.finer_tops).count > 0) {
+        const finer = if (pass.has_finer) try surfaces.looseGroundPipeline(draw.material, shades, .finer) else null;
+        if (finer) |finer_pipeline| {
+            const binding: Binding = .{ .pipeline = finer_pipeline, .stages = finer_stages, .textures = textures, .constants = &constants };
+            binding.bind(vkd, command_buffer);
+        }
+        prepared.drawPart(vkd, command_buffer, .finer_tops);
+        if (finer != null) plain.bind(vkd, command_buffer);
     }
     // Last, as the tops hide nearly all of them: measured 9% faster than before those.
     vkd.cmdBindIndexBuffer(command_buffer, pass.indices.?.handle, 0, .uint16);
-    for (all) |own| drawSeams(vkd, command_buffer, skin.pieces, own);
+    prepared.drawPart(vkd, command_buffer, .seams);
 }
 
 /// One of the pipelines with all it reads.
@@ -250,28 +333,3 @@ const Binding = struct {
         vkd.cmdPushConstants(command_buffer, binding.pipeline.layout, binding.stages, 0, @sizeOf(WorldPass.DrawConstants), binding.constants);
     }
 };
-
-/// Draws what goes round the edges of one.
-fn drawEdges(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pieces: []const LooseGroundSkin.Piece, seen: Seen) void {
-    const level = &pieces[seen.piece].levels[seen.level];
-    const rows = skinRowsAt(seen.level);
-    if (level.edgeCount() > 0) vkd.cmdDrawIndexed(command_buffer, skinIndexCount(rows), level.edgeCount(), firstSkinIndex(rows), skin_edge_first, level.first_run + pressedInstance(seen));
-}
-
-/// Draws what hides the cracks between one and those next to it.
-fn drawSeams(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pieces: []const LooseGroundSkin.Piece, seen: Seen) void {
-    const level = &pieces[seen.piece].levels[seen.level];
-    if (level.seam_count > 0) vkd.cmdDrawIndexed(command_buffer, skinIndexCount(seam_rows), level.seam_count, comptime firstSkinIndex(seam_rows), skin_edge_first, level.first_run + level.edgeCount() + pressedInstance(seen));
-}
-
-/// Draws the top of one, `flags` being added to its instance.
-fn drawTop(vkd: vk.DeviceProxy, command_buffer: vk.CommandBuffer, pieces: []const LooseGroundSkin.Piece, seen: Seen, flags: u32) void {
-    const piece = &pieces[seen.piece];
-    const level = &piece.levels[seen.level];
-    // What its corners slide onto is counted from the first of the piece.
-    vkd.cmdDrawIndexed(command_buffer, level.index_count, 1, level.first_index, @intCast(skin_top_first + piece.first_vertex), piece.first_vertex + pressedInstance(seen) + flags);
-}
-
-fn pressedInstance(seen: Seen) u32 {
-    return if (seen.is_pressed) LooseGroundSkin.pressed_instance else 0;
-}

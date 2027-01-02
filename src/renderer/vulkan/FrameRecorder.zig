@@ -329,6 +329,7 @@ pub fn begin(recorder: *FrameRecorder, slot: usize, submitted: u64, screen_forma
     recorder.loose_ground.collect(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.scenes.ground_fog_pass.targets.freeUnused(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.scenes.subsurface.targets.freeUnused(recorder.gpu.context, recorder.gpu.allocator, submitted);
+    recorder.scenes.hidden_pass.begin(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.glass.collect(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.shading_rates.freeUnused(recorder.gpu.context, recorder.gpu.allocator, submitted);
     recorder.shaders.collect(recorder.gpu.builder(), submitted);
@@ -620,10 +621,14 @@ fn surface(recorder: *FrameRecorder, r: Recording, target: Target) Surface {
     };
 }
 
-fn recordGroup(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) Error!void {
+fn recordGroup(recorder: *FrameRecorder, r: Recording, planned: frame_plan.Group) Error!void {
+    var group = planned;
     const color = recorder.surface(r, group.color);
     recorder.barriers.use(color.image, color.state, .{ .color = true }, .color, group.color_load != .load);
     const depth = if (group.depth) |target| recorder.surface(r, target) else null;
+    if (depth) |surface_| if (try recorder.recordHider(r, group, color.layout, surface_)) {
+        group.depth_load = .load;
+    };
     if (depth) |surface_| recorder.barriers.use(surface_.image, surface_.state, .{ .depth = true }, .depth, group.depth_load != .load);
     for (r.frame.passes.items[group.first..][0..group.count], group.first..) |*pass, i| {
         if (!recorder.plan.isLive(i)) continue;
@@ -652,6 +657,38 @@ fn recordGroup(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group) 
         if (recorder.plan.isLive(i)) try recorder.recordPass(r, pass, recorder.prepared.items[i], key, color, depth);
     }
     r.vkd.cmdEndRendering(r.command_buffer);
+}
+
+/// Before `group` is drawn, draws the depth of its first scene's world alone into `into`, and has what that hides left
+/// out of the scene. Whether it did; nothing is drawn otherwise.
+fn recordHider(recorder: *FrameRecorder, r: Recording, group: frame_plan.Group, layout: frame_plan.Layout, into: Surface) Error!bool {
+    const pass = &r.frame.passes.items[group.first];
+    const prepared = recorder.prepared.items[group.first];
+    const slot = into.descriptor orelse return false;
+    if (group.depth_load != .clear or pass.work != .scene or prepared != .scene) return false;
+    const gpu = recorder.gpu;
+    const pipeline = try recorder.scenes.hiderFor(gpu.builder(), prepared.scene, pass.work.scene.parts, into.format, gpu.textures) orelse return false;
+    SceneRendering.use(r.vkd, r.command_buffer, into.image, into.state, .{ .depth = true }, .depth, 1);
+    var attachment = SceneRendering.attachment(into.view, State.depth.layout);
+    attachment.load_op = .clear;
+    attachment.clear_value = .{ .depth_stencil = .{ .depth = depth_buffer.clear_depth, .stencil = 0 } };
+    SceneRendering.begin(r.vkd, r.command_buffer, .{ .offset = .{ .x = 0, .y = 0 }, .extent = into.extent }, &.{}, &attachment);
+    hideUnseen(r, pass.work.scene.unseen, into.extent);
+    recorder.scenes.recordHider(pipeline, prepared.scene, r.vkd, r.command_buffer, gpu.meshes, gpu.textures, layout);
+    r.vkd.cmdEndRendering(r.command_buffer);
+    r.timers.mark(r.vkd, r.command_buffer, pass.label, "world depth");
+    SceneRendering.use(r.vkd, r.command_buffer, into.image, into.state, .{ .depth = true }, .computed_from, 1);
+    try recorder.scenes.leaveOutHidden(prepared.scene, .{
+        .vkd = r.vkd,
+        .command_buffer = r.command_buffer,
+        .context = gpu.context,
+        .allocator = gpu.allocator,
+        .arena = &recorder.arena,
+        .textures = gpu.textures,
+        .submitted = recorder.submitted,
+    }, slot, into.extent, layout);
+    r.timers.mark(r.vkd, r.command_buffer, pass.label, "what is hidden");
+    return true;
 }
 
 /// How large to shade fragments in `group`, as its first scene that says so wants it.
