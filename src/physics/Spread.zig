@@ -40,6 +40,8 @@ const Cell = struct {
     /// Where in the cell it gets to: the middle, or beside that in a gap that is narrower than a cell.
     at: Vec3,
     state: enum { unreached, open, settled, solid },
+    /// Of one whose middle is solid, the shortest way to its face, m: a gap in it may be farther round.
+    to_face: f32 = std.math.inf(f32),
 };
 
 const Waiting = struct { length: f32, cell: u16 };
@@ -125,6 +127,7 @@ fn tryWay(spread: *Spread, world: *const CollisionWorld, from: u16, to: u16, ray
     if (cell.state == .unreached and isClear(world, there, here)) {
         cell.state = .solid;
         cell.length = near.length + there.sub(spread.start.from).length() - here.sub(spread.start.from).length();
+        cell.to_face = cell.length;
         return spread.tryGap(world, from, to, rays);
     }
 }
@@ -154,8 +157,12 @@ fn tryAt(spread: *Spread, world: *const CollisionWorld, from: u16, to: u16, ther
     const near = spread.cells[from];
     const step = spread.positionOf(to).sub(spread.positionOf(from));
     const before = there.sub(step);
-    rays.* += 2;
+    rays.* += 3;
     if (!isClear(world, near.at, before) or !isClear(world, before, there)) return false;
+    if (isClear(world, near.bend, there)) {
+        try spread.reach(to, there, near.bend_length + spread.lengthPast(near.into, there.sub(near.bend)), near.bend, near.bend_length, near.into);
+        return true;
+    }
     const came = near.at.sub(near.bend);
     const into = if (came.length() > 1e-6) came.normalized() else near.into;
     const length = near.length + spread.lengthPast(into, step);
@@ -180,7 +187,7 @@ fn lengthPast(spread: *const Spread, into: Vec3, past: Vec3) f32 {
 
 fn reach(spread: *Spread, to: u16, at: Vec3, length: f32, bend: Vec3, bend_length: f32, into: Vec3) std.mem.Allocator.Error!void {
     if (length > spread.start.reach) return;
-    spread.cells[to] = .{ .length = length, .bend = bend, .bend_length = bend_length, .into = into, .at = at, .state = .open };
+    spread.cells[to] = .{ .length = length, .bend = bend, .bend_length = bend_length, .into = into, .at = at, .state = .open, .to_face = spread.cells[to].to_face };
     try spread.waiting.push(spread.gpa, .{ .length = length, .cell = to });
 }
 
@@ -194,7 +201,7 @@ pub fn detourTo(spread: *const Spread, at: [3]usize) ?f32 {
     const index = indexOf(at);
     const cell = &spread.cells[index];
     if (cell.state == .unreached) return null;
-    return @max(cell.length - spread.positionOf(index).sub(spread.start.from).length(), 0);
+    return @max(@min(cell.length, cell.to_face) - spread.positionOf(index).sub(spread.start.from).length(), 0);
 }
 
 /// How much open space it gets to within `radius` m, of what there would be over level ground.
@@ -292,6 +299,21 @@ test "behind a wall it goes round its end, and not through it" {
     const behind = spread.detourTo(.{ middle + 4, middle, middle }).?;
     try testing.expect(behind > 1.1 and behind < 1.8);
     try testing.expect(spread.openShare(2) < 0.88);
+}
+
+test "beside a corner it gets to all of a wall's face that it sees, wherever the grid lies" {
+    const corner: Vec3 = .{ .x = 0, .y = 0, .z = 0 };
+    for (0..9) |i| for (0..7) |k| {
+        const from: Vec3 = .{ .x = -0.6 + 0.13 * @as(f32, @floatFromInt(i)), .y = 0.05, .z = -0.15 - 0.07 * @as(f32, @floatFromInt(k)) };
+        const spread = try spreadAmong(&.{.{ .{ .x = -20, .y = -0.5, .z = corner.z }, .{ .x = corner.x, .y = 8, .z = 20 } }}, from, 1.5);
+        defer free(spread);
+        // The cells before the face, and those just behind it, which are read together with them.
+        for (0..side) |x| for (0..side) |z| {
+            const at = spread.positionOf(indexOf(.{ x, middle + 1, z }));
+            if (at.x > corner.x or at.x < -1.5 or at.z > 0.95 * spread.start.cell_size or at.z < -1) continue;
+            try testing.expect(spread.detourTo(.{ x, middle + 1, z }).? < 0.1);
+        };
+    };
 }
 
 test "nothing of it gets into a closed room or through a floor" {
