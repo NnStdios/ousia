@@ -45,7 +45,10 @@ pub fn proceedWith(rendering: SceneRendering, vkd: vk.DeviceProxy, command_buffe
     var colors: [colors_max]vk.RenderingAttachmentInfo = undefined;
     colors[0] = attachment(rendering.color.view, .color_attachment_optimal);
     @memcpy(colors[1..][0..more.len], more);
-    begin(vkd, command_buffer, area, colors[0 .. 1 + more.len], &attachment(rendering.depth.view, if (rendering.shares_depth) State.depth_shared.layout else State.depth.layout));
+    var depth = attachment(rendering.depth.view, if (rendering.shares_depth) State.depth_shared.layout else State.depth.layout);
+    // Storing counts as writing, which nothing later waits for.
+    if (rendering.shares_depth) depth.store_op = .none;
+    begin(vkd, command_buffer, area, colors[0 .. 1 + more.len], &depth);
 }
 
 /// The most colour images every GPU can draw into at once.
